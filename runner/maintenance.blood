@@ -1,0 +1,86 @@
+namespace flatline.runner
+
+/// Counters produced by a single `run_signal_pump_once` sweep.
+@derive(Copy, Eq, Show)
+pub struct SignalPumpResult {
+    pub claimed: u64 = 0
+    pub delivered: u64 = 0
+    pub failed: u64 = 0
+}
+
+/// Sweep up to `limit` expired `InFlight` activity leases into `UnknownOutcome` and return
+/// the number of recovered intents.
+pub fn run_reaper_once(
+    limit: u64,
+) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { RunnerError } {
+    let recovered = flatline.workflow.recover_expired_intents(.None, limit) catch {
+        err => fail RunnerError.Workflow(err)
+    }
+    recovered.len()
+}
+
+/// Fire up to `limit` due one-shot or cron timers and return the number of fired timers.
+pub fn run_timer_sweep_once(
+    limit: u64,
+) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { RunnerError } {
+    let fired = flatline.workflow.poll_due_timers(limit) catch {
+        err => fail RunnerError.Workflow(err)
+    }
+    fired.len()
+}
+
+/// Claim up to `limit` pending or lease-expired signals for `owner` and dispatch each one
+/// to `WorkflowDriver.deliver_signal` with per-signal error isolation.
+///
+/// Failed signals are left unacknowledged so they remain reclaimable after `lease_ttl_ns`
+/// expires without stalling delivery of subsequent signals. Successful deliveries execute an
+/// idempotent `ack_signal` safeguard so drivers that do not pass `ack_signal_id` still avoid
+/// duplicate redelivery after lease expiry.
+pub fn run_signal_pump_once(
+    owner: str,
+    lease_ttl_ns: u64,
+    limit: u64,
+) -> SignalPumpResult needs {
+    flatline.workflow.Store,
+    WorkflowDriver,
+    std.sys.Clock,
+} fails { RunnerError } {
+    if owner.is_empty() {
+        fail RunnerError.InvalidConfig { detail: "signal pump owner must not be empty" }
+    }
+    if lease_ttl_ns == 0 {
+        fail RunnerError.InvalidConfig { detail: "signal pump lease_ttl_ns must be > 0" }
+    }
+
+    let signals = flatline.workflow.claim_signals(.None, owner, lease_ttl_ns, limit) catch {
+        err => fail RunnerError.Workflow(err)
+    }
+    let result = SignalPumpResult { claimed: signals.len() }
+
+    for sig in signals {
+        let env_res = try flatline.workflow.Store.load_workflow(sig.workflow_id)
+        let .Ok(env) = env_res else {
+            result.failed = std.u64.saturating_add(result.failed, 1)
+            continue
+        }
+
+        let deliver_res = try WorkflowDriver.deliver_signal(
+            sig.workflow_id,
+            env.workflow_type,
+            sig,
+        )
+        if deliver_res.is_err() {
+            result.failed = std.u64.saturating_add(result.failed, 1)
+            continue
+        }
+
+        let ack_res = try flatline.workflow.ack_signal(sig.signal_id)
+        if ack_res.is_ok() {
+            result.delivered = std.u64.saturating_add(result.delivered, 1)
+        } else {
+            result.failed = std.u64.saturating_add(result.failed, 1)
+        }
+    }
+
+    result
+}

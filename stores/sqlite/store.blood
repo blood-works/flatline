@@ -28,25 +28,55 @@ priv fn release_sqlite_handle(
     }
 }
 
-/// Open (or create) a file-backed `SqliteStore` at `path` with WAL mode,
-/// `synchronous = NORMAL`, a 5-second busy timeout, and idempotent Flatline
+priv fn is_wal_mode(mode: str) -> bool {
+    if mode.len() != 3 {
+        return false
+    }
+    let b0 = mode.byte(0)
+    let b1 = mode.byte(1)
+    let b2 = mode.byte(2)
+    (b0 == 'w' || b0 == 'W') && (b1 == 'a' || b1 == 'A') && (b2 == 'l' || b2 == 'L')
+}
+
+priv fn configure_wal_connection(
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = db.query("PRAGMA journal_mode = WAL") catch {
+        err => fail map_bsqlite_err(err)
+    }
+    if rs.is_empty() {
+        fail flatline.workflow.StoreError.Backend {
+            detail: "PRAGMA journal_mode = WAL returned no rows"
+        }
+    }
+    let mode = cell_str(rs, 0, 0, "journal_mode")?
+    if !is_wal_mode(mode) {
+        fail flatline.workflow.StoreError.Backend {
+            detail: "failed to activate SQLite WAL journal_mode: got '$mode'"
+        }
+    }
+    sql_exec(mut db, "PRAGMA synchronous = FULL;")?
+    init_schema(mut db) catch {
+        err => fail map_bsqlite_err(err)
+    }
+}
+
+/// Open (or create) a file-backed `SqliteStore` at `path` with verified WAL
+/// mode, `synchronous = FULL`, a 5-second busy timeout, and idempotent Flatline
 /// schema initialization.
 pub fn SqliteStore.open(path: str) -> SqliteStore needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     let db = bsqlite.Database.open_rw(path) catch {
         err => fail map_bsqlite_err(err)
     }
     db.set_busy_timeout(std.time.seconds(5))
-    let init_res = try {
-        let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?
-        init_schema(mut db)?
-    }
+    let init_res = try configure_wal_connection(mut db)
     match init_res {
         .Ok(()) => SqliteStore {
             db: std.sync.Shared.new_mutex(move db)
         }
         .Err(err) => {
             bsqlite.Database.close(move db)
-            fail map_bsqlite_err(err)
+            fail err
         }
     }
 }
@@ -1029,13 +1059,14 @@ priv fn commit_transition_tx(
     let wf_id = req.next.workflow_id.clone()
     let cur_rs = sql_query_params(
         mut tx,
-        "SELECT revision FROM workflows WHERE workflow_id = ?",
+        "SELECT revision, dedupe_key FROM workflows WHERE workflow_id = ?",
         [bsqlite.OwnedVal.text(wf_id)],
     )?
     if cur_rs.is_empty() {
         fail flatline.workflow.StoreError.NotFound { key: wf_id }
     }
     let actual_rev = cell_u64(cur_rs, 0, 0, "revision")?
+    let cur_dedupe_key = cell_nullable_str(cur_rs, 0, 1, "dedupe_key")?
     if actual_rev != req.expected_revision {
         fail flatline.workflow.StoreError.Conflict {
             expected_revision: req.expected_revision
@@ -1045,6 +1076,11 @@ priv fn commit_transition_tx(
     if req.next.revision <= req.expected_revision {
         fail flatline.workflow.StoreError.InvalidState {
             detail: "next revision must be strictly greater than expected_revision"
+        }
+    }
+    if !req.next.dedupe_key.is_empty() && req.next.dedupe_key != cur_dedupe_key {
+        fail flatline.workflow.StoreError.InvalidState {
+            detail: "workflows.dedupe_key is immutable after create_workflow"
         }
     }
 
@@ -1133,12 +1169,11 @@ priv fn commit_transition_tx(
 
     sql_exec_params(
         mut tx,
-        "UPDATE workflows SET workflow_type = ?, parent_workflow_id = ?, barrier_id = ?, dedupe_key = ?, status_tag = ?, schema_version = ?, revision = ?, state_json = ?, created_at_ns = ?, updated_at_ns = ? WHERE workflow_id = ?",
+        "UPDATE workflows SET workflow_type = ?, parent_workflow_id = ?, barrier_id = ?, status_tag = ?, schema_version = ?, revision = ?, state_json = ?, created_at_ns = ?, updated_at_ns = ? WHERE workflow_id = ?",
         [
             bsqlite.OwnedVal.text(req.next.workflow_type),
             bsqlite.OwnedVal.text(req.next.parent_workflow_id),
             bsqlite.OwnedVal.text(req.next.barrier_id),
-            encode_nullable_text(req.next.dedupe_key),
             bsqlite.OwnedVal.text(req.next.status_tag),
             bsqlite.OwnedVal.Int(req.next.schema_version.to_i64()),
             encode_u64(req.next.revision),
