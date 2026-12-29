@@ -1,0 +1,448 @@
+namespace flatline.patterns
+
+/// Lifecycle phase of an embeddable saga tracker.
+@derive(Copy, Eq, Hash, Show, std.Json, verify.Statechart)
+pub enum SagaPhase {
+    @verify.Statechart(initial: true)
+    Running
+    Compensating
+    @verify.Statechart(terminal: true)
+    Completed
+    @verify.Statechart(terminal: true)
+    Compensated
+    @verify.Statechart(terminal: true)
+    CompensationEscalated
+}
+
+/// Errors returned when a `SagaTracker` transition violates phase or step preconditions.
+@derive(Eq, Show)
+pub enum SagaError {
+    InvalidPhase { expected: str, actual: SagaPhase }
+    DuplicateStep
+    CompensationStepMismatch
+    EmptyReason
+}
+
+/// Next reverse-compensation action returned by `begin_compensation` and `complete_compensation`.
+@derive(Copy, Eq, Show)
+pub enum SagaCompensationStep<StepId> {
+    Compensate(StepId)
+    AllCompensated
+}
+
+/// Pure, JSON-serializable, `pkg/verify`-embeddable LIFO saga progress and compensation tracker.
+@derive(Eq, Hash, Show, std.Json)
+pub struct SagaTracker<StepId> {
+    pub phase: SagaPhase = .Running
+    pub completed_steps: Vec<StepId> = []
+    pub compensated_steps: Vec<StepId> = []
+    pub active_compensation: Option<StepId> = .None
+    pub failure_reason: str = ""
+    pub escalation_reason: str = ""
+}
+
+priv fn is_blank_reason(reason: str) -> bool {
+    for i in 0..reason.len() {
+        let b = reason.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_duplicate_step<StepId: Eq>(steps: [StepId]) -> bool {
+    let n = steps.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if steps[i] == steps[j] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_overlapping_step<StepId: Eq>(left: [StepId], right: [StepId]) -> bool {
+    for a in left {
+        for b in right {
+            if a == b {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_corrupt_running_fields<StepId>(t: SagaTracker<StepId>) -> bool {
+    t.active_compensation.is_some()
+        || !t.compensated_steps.is_empty()
+        || !t.failure_reason.is_empty()
+        || !t.escalation_reason.is_empty()
+}
+
+priv fn has_corrupt_compensating_state<StepId: Eq>(t: SagaTracker<StepId>) -> bool {
+    if is_blank_reason(t.failure_reason) || !t.escalation_reason.is_empty() {
+        return true
+    }
+    if has_duplicate_step(t.completed_steps)
+        || has_duplicate_step(t.compensated_steps)
+        || has_overlapping_step(t.completed_steps, t.compensated_steps)
+    {
+        return true
+    }
+    match t.active_compensation {
+        .Some(active) => {
+            t.completed_steps.contains(active) || t.compensated_steps.contains(active)
+        }
+        .None => true
+    }
+}
+
+/// Construct a new `SagaTracker` in `SagaPhase.Running` with no completed steps.
+pub fn SagaTracker.new<StepId>() -> SagaTracker<StepId> {
+    SagaTracker {
+        phase: SagaPhase.Running
+        completed_steps: []
+        compensated_steps: []
+        active_compensation: Option.None
+        failure_reason: ""
+        escalation_reason: ""
+    }
+}
+
+/// Record a newly completed forward step in execution order.
+/// Fails with `InvalidPhase` if not in a valid `Running` state or `DuplicateStep` if `step` was already recorded.
+pub fn SagaTracker.record_completed<StepId: Eq>(
+    mut t: SagaTracker<StepId>,
+    move step: StepId,
+) fails { SagaError } {
+    if !(t.phase is .Running) {
+        fail SagaError.InvalidPhase { expected: "Running", actual: t.phase }
+    }
+    if has_corrupt_running_fields(t) || has_duplicate_step(t.completed_steps) {
+        fail SagaError.InvalidPhase { expected: "valid Running state", actual: t.phase }
+    }
+    if t.completed_steps.contains(step) {
+        fail SagaError.DuplicateStep
+    }
+    t.completed_steps.push(move step)
+}
+
+/// Mark the saga as successfully `Completed`.
+/// Fails with `InvalidPhase` if not in a valid `Running` state.
+pub fn SagaTracker.mark_completed<StepId>(mut t: SagaTracker<StepId>) fails { SagaError } {
+    if !(t.phase is .Running) {
+        fail SagaError.InvalidPhase { expected: "Running", actual: t.phase }
+    }
+    if has_corrupt_running_fields(t) {
+        fail SagaError.InvalidPhase { expected: "valid Running state", actual: t.phase }
+    }
+    t.phase = SagaPhase.Completed
+}
+
+/// Begin reverse LIFO compensation from `Running`.
+/// Fails with `InvalidPhase` if not in a valid `Running` state or `EmptyReason` if `reason` is empty/whitespace.
+/// If no forward steps have completed, transitions directly to `Compensated` and returns `AllCompensated`.
+pub fn SagaTracker.begin_compensation<StepId: std.Clone>(
+    mut t: SagaTracker<StepId>,
+    reason: str,
+) -> SagaCompensationStep<StepId> fails { SagaError } {
+    if !(t.phase is .Running) {
+        fail SagaError.InvalidPhase { expected: "Running", actual: t.phase }
+    }
+    if has_corrupt_running_fields(t) {
+        fail SagaError.InvalidPhase { expected: "valid Running state", actual: t.phase }
+    }
+    if is_blank_reason(reason) {
+        fail SagaError.EmptyReason
+    }
+
+    let popped: Option<StepId> = try {
+        Option.Some(t.completed_steps.pop()?)
+    } catch {
+        NotFound { .. } => Option.None
+    }
+
+    t.failure_reason = reason.clone()
+    match move popped {
+        .Some(step) => {
+            let out = step.clone()
+            t.active_compensation = Option.Some(move step)
+            t.phase = SagaPhase.Compensating
+            SagaCompensationStep.Compensate(move out)
+        }
+        .None => {
+            t.active_compensation = Option.None
+            t.phase = SagaPhase.Compensated
+            SagaCompensationStep.AllCompensated
+        }
+    }
+}
+
+/// Acknowledge completion of the active compensation step and pop the next LIFO step to compensate.
+/// Fails with `InvalidPhase` if not in a valid `Compensating` state or `CompensationStepMismatch` if `step` does not match `active_compensation`.
+pub fn SagaTracker.complete_compensation<StepId: Eq + std.Clone>(
+    mut t: SagaTracker<StepId>,
+    step: StepId,
+) -> SagaCompensationStep<StepId> fails { SagaError } {
+    if !(t.phase is .Compensating) {
+        fail SagaError.InvalidPhase { expected: "Compensating", actual: t.phase }
+    }
+    if has_corrupt_compensating_state(t) {
+        fail SagaError.InvalidPhase { expected: "valid Compensating state", actual: t.phase }
+    }
+    let done_step = match t.active_compensation {
+        .Some(active) => {
+            if active != step {
+                fail SagaError.CompensationStepMismatch
+            }
+            active.clone()
+        }
+        .None => fail SagaError.InvalidPhase {
+            expected: "valid Compensating state"
+            actual: t.phase
+        }
+    }
+
+    t.compensated_steps.push(move done_step)
+
+    let next_opt: Option<StepId> = try {
+        Option.Some(t.completed_steps.pop()?)
+    } catch {
+        NotFound { .. } => Option.None
+    }
+
+    match move next_opt {
+        .Some(next_step) => {
+            let out = next_step.clone()
+            t.active_compensation = Option.Some(move next_step)
+            SagaCompensationStep.Compensate(move out)
+        }
+        .None => {
+            t.active_compensation = Option.None
+            t.phase = SagaPhase.Compensated
+            SagaCompensationStep.AllCompensated
+        }
+    }
+}
+
+/// Escalate a failed or uncertain compensation step to `CompensationEscalated`.
+/// Preserves `active_compensation` and all remaining `completed_steps` untouched for manual intervention.
+/// Fails with `InvalidPhase`, `CompensationStepMismatch`, or `EmptyReason` without mutating `t`.
+pub fn SagaTracker.escalate_compensation<StepId: Eq>(
+    mut t: SagaTracker<StepId>,
+    step: StepId,
+    reason: str,
+) fails { SagaError } {
+    if !(t.phase is .Compensating) {
+        fail SagaError.InvalidPhase { expected: "Compensating", actual: t.phase }
+    }
+    if has_corrupt_compensating_state(t) {
+        fail SagaError.InvalidPhase { expected: "valid Compensating state", actual: t.phase }
+    }
+    let matches_active = match t.active_compensation {
+        .Some(active) => active == step
+        .None => false
+    }
+    if !matches_active {
+        fail SagaError.CompensationStepMismatch
+    }
+    if is_blank_reason(reason) {
+        fail SagaError.EmptyReason
+    }
+
+    t.phase = SagaPhase.CompensationEscalated
+    t.escalation_reason = reason.clone()
+}
+
+/// Return true if the saga has reached a terminal phase (`Completed`, `Compensated`, or `CompensationEscalated`).
+pub fn SagaTracker.is_terminal<StepId>(t: SagaTracker<StepId>) -> bool {
+    match t.phase {
+        .Completed | .Compensated | .CompensationEscalated => true
+        .Running | .Compensating => false
+    }
+}
+
+/// Return the count of uncompensated steps (`completed_steps.len()` plus `1` if `active_compensation` is `.Some`),
+/// or `0` once the saga is `Completed`.
+pub fn SagaTracker.remaining_compensations<StepId>(t: SagaTracker<StepId>) -> u64 {
+    if t.phase is .Completed {
+        return 0
+    }
+    let active: u64 = if t.active_compensation.is_some() { 1 } else { 0 }
+    std.u64.saturating_add(t.completed_steps.len(), active)
+}
+
+/// Return a clone of the currently active or escalated compensation step, if any.
+pub fn SagaTracker.pending_compensation<StepId: std.Clone>(
+    t: SagaTracker<StepId>,
+) -> Option<StepId> {
+    match t.active_compensation {
+        .Some(step) => Option.Some(step.clone())
+        .None => Option.None
+    }
+}
+
+/// Check all structural and phase invariants of `SagaTracker`, appending any violations to `out`.
+pub fn SagaTracker.check_invariants<StepId: Eq>(
+    t: SagaTracker<StepId>,
+    mut out: Vec<flatline.state.InvariantViolation>,
+) {
+    match t.phase {
+        .Running => {
+            if t.active_compensation.is_some() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "running_has_active_compensation"
+                    detail: "Running saga must not have an active_compensation step"
+                })
+            }
+            if !t.compensated_steps.is_empty() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "running_has_compensated_steps"
+                    detail: "Running saga must not have compensated_steps"
+                })
+            }
+            if !t.failure_reason.is_empty() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "running_has_failure_reason"
+                    detail: "Running saga must not have a failure_reason"
+                })
+            }
+            if !t.escalation_reason.is_empty() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "running_has_escalation_reason"
+                    detail: "Running saga must not have an escalation_reason"
+                })
+            }
+        }
+        .Completed => {
+            if t.active_compensation.is_some() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "completed_has_active_compensation"
+                    detail: "Completed saga must not have an active_compensation step"
+                })
+            }
+            if !t.compensated_steps.is_empty() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "completed_has_compensated_steps"
+                    detail: "Completed saga must not have compensated_steps"
+                })
+            }
+            if !t.failure_reason.is_empty() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "completed_has_failure_reason"
+                    detail: "Completed saga must not have a failure_reason"
+                })
+            }
+            if !t.escalation_reason.is_empty() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "completed_has_escalation_reason"
+                    detail: "Completed saga must not have an escalation_reason"
+                })
+            }
+        }
+        .Compensating => {
+            if t.active_compensation.is_none() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "compensating_missing_active_step"
+                    detail: "Compensating saga must have an active_compensation step"
+                })
+            }
+            if is_blank_reason(t.failure_reason) {
+                out.push(flatline.state.InvariantViolation {
+                    name: "compensating_missing_failure_reason"
+                    detail: "Compensating saga must record a non-empty failure_reason"
+                })
+            }
+            if !t.escalation_reason.is_empty() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "compensating_has_escalation_reason"
+                    detail: "Compensating saga must not have an escalation_reason"
+                })
+            }
+        }
+        .Compensated => {
+            if !t.completed_steps.is_empty() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "compensated_has_uncompensated_steps"
+                    detail: "Compensated saga must have no remaining completed_steps"
+                })
+            }
+            if t.active_compensation.is_some() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "compensated_has_active_compensation"
+                    detail: "Compensated saga must not have an active_compensation step"
+                })
+            }
+            if is_blank_reason(t.failure_reason) {
+                out.push(flatline.state.InvariantViolation {
+                    name: "compensated_missing_failure_reason"
+                    detail: "Compensated saga must record a non-empty failure_reason"
+                })
+            }
+            if !t.escalation_reason.is_empty() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "compensated_has_escalation_reason"
+                    detail: "Compensated saga must not have an escalation_reason"
+                })
+            }
+        }
+        .CompensationEscalated => {
+            if t.active_compensation.is_none() {
+                out.push(flatline.state.InvariantViolation {
+                    name: "escalated_missing_active_step"
+                    detail: "CompensationEscalated saga must preserve the failed active_compensation step"
+                })
+            }
+            if is_blank_reason(t.failure_reason) {
+                out.push(flatline.state.InvariantViolation {
+                    name: "escalated_missing_failure_reason"
+                    detail: "CompensationEscalated saga must preserve a non-empty failure_reason"
+                })
+            }
+            if is_blank_reason(t.escalation_reason) {
+                out.push(flatline.state.InvariantViolation {
+                    name: "escalated_missing_escalation_reason"
+                    detail: "CompensationEscalated saga must record a non-empty escalation_reason"
+                })
+            }
+        }
+    }
+
+    if has_duplicate_step(t.completed_steps) {
+        out.push(flatline.state.InvariantViolation {
+            name: "duplicate_completed_step"
+            detail: "completed_steps contains duplicate step entries"
+        })
+    }
+    if has_duplicate_step(t.compensated_steps) {
+        out.push(flatline.state.InvariantViolation {
+            name: "duplicate_compensated_step"
+            detail: "compensated_steps contains duplicate step entries"
+        })
+    }
+    if has_overlapping_step(t.completed_steps, t.compensated_steps) {
+        out.push(flatline.state.InvariantViolation {
+            name: "step_in_both_completed_and_compensated"
+            detail: "a step appears in both completed_steps and compensated_steps"
+        })
+    }
+    match t.active_compensation {
+        .Some(active) => {
+            if t.completed_steps.contains(active) {
+                out.push(flatline.state.InvariantViolation {
+                    name: "active_step_in_completed"
+                    detail: "active_compensation step also appears in completed_steps"
+                })
+            }
+            if t.compensated_steps.contains(active) {
+                out.push(flatline.state.InvariantViolation {
+                    name: "active_step_in_compensated"
+                    detail: "active_compensation step also appears in compensated_steps"
+                })
+            }
+        }
+        .None => {}
+    }
+}

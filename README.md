@@ -27,18 +27,19 @@ Instead of porting a Rust proc-macro framework (like Statig) or a TypeScript fib
 
 ## Architecture
 
-### Milestone 1 (implemented & verified)
+### Implemented & Verified (Milestones 1–3)
 
 | Package | Path | Capabilities | Responsibility |
 | --- | --- | --- | --- |
 | `flatline.state` | `state/` | `caps: []` | Pure `Machine<S, E, Cmd>` contract, explicit `Transition<S, Cmd>` (`Accepted` / `Ignored` / `Rejected`), pure `run_events` trace runner, and `pkg/verify` + `@derive(verify.Statechart)` Mermaid bridge. Zero I/O, WASM-friendly. |
 | `flatline.workflow` | `workflow/` | `caps: [.Clock]` | Multi-worker durable kernel: versioned `std.json` envelopes & upcasting, business-key deduping, priority queues, heartbeats, monotonic `attempt` fencing vs. resettable `retry_attempt`, sealed `linear struct DispatchTicket`, `UnknownOutcome` recovery + reconciliation, `DeadLetter` replay, atomic outbox signals, durable timers/cron (`schedule.CronSchedule`), leased signals, converging `BatchBarrier`s, `pkg/schedule` retries/budgets, and 29-op `Store` `service` + `Store.Memory`. |
 | `flatline.store.conformance` | `stores/conformance/` | `caps: [.Clock]` | Reusable formal verification package (`IntentProtocolModel`, `verify.Spec.conform`, and effectful `verify_store_conformance` trace-replay harness for SQLite, Postgres, and external SurrealDB adapters). |
+| `flatline.store.sqlite` | `stores/sqlite/` | `caps: [.Fs, .Clock, .Stdio]` | Zero-ops durable 29-op `Store.Sqlite` adapter on `pkg/bsqlite` with verified WAL mode + `synchronous = FULL`, `transaction_immediate` atomicity, order-preserving XOR-biased `u64 <-> i64` SQLite integer codec, full `flatline.store.conformance` verification (memory & disk), and close/reopen durability tests. |
+| `flatline.runner` | `runner/` | `caps: [.Clock, .Scheduler]` | Bounded multi-queue worker runtime over `std.tasks`, `pkg/ratelimit`, and `pkg/schedule`: `ActivityExecutor`/`WorkflowDriver` `shareable service` hooks, linear `ActivityContext`, background lease heartbeating with lease-loss cancellation and `max_execution_ns` capping, pre-claim rate limiting with idle/paused refund, `RetryBudget` support, reaper/timer/signal loops with per-signal error isolation, and graceful mid-flight drain in `run_until_cancelled`. |
+| `flatline.patterns` | `patterns/` | `caps: []` | Pure, JSON-serializable, `pkg/verify`-embeddable workflow patterns: LIFO `SagaTracker<StepId>`, confidence-routed `RouteDecision<Stage>` + `ConfidencePolicy` (`evaluate_confidence_route`), and converging `BatchTracker`, backed by exhaustive `pkg/verify` proofs and end-to-end Legal Document Ingestion Pipeline and Financial Saga reference suites. |
 
-### Planned Milestones (M2–M4)
+### Planned Milestone (M4)
 
-- **Milestone 2:** `flatline.store.sqlite` (`pkg/bsqlite`) + `flatline.runner` (bounded multi-queue worker pools over `std.tasks`, `pkg/ratelimit` backpressure, background heartbeater, reaper, timer/cron sweeper, signal pump).
-- **Milestone 3:** `flatline.patterns` (`caps: []` embeddable `SagaTracker`, `RouteDecision`, `BatchTracker`) + end-to-end Legal Document Ingestion and Financial Wallet/SaaS Sync reference suites.
 - **Milestone 4:** `flatline.store.pg` (`pkg/pg` `FOR UPDATE SKIP LOCKED`), `flatline.telemetry` (`std.Log`/`pkg/metrics`/`pkg/otel`), `flatline.admin` (`pkg/http`), and `flatline.cli` (`cli`/`pkg/tui`).
 
 ## Core safety invariants
@@ -71,6 +72,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --guard=underflow --skip-
 
 - Platform design spec: [docs/superpowers/specs/2026-12-29-flatline-platform-design.md](docs/superpowers/specs/2026-12-29-flatline-platform-design.md)
 - Milestone 1 implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m1-core-plan.md](docs/superpowers/plans/2026-12-29-flatline-m1-core-plan.md)
+- Milestone 2 implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m2-sqlite-runner-plan.md](docs/superpowers/plans/2026-12-29-flatline-m2-sqlite-runner-plan.md)
+- Milestone 3 implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m3-patterns-plan.md](docs/superpowers/plans/2026-12-29-flatline-m3-patterns-plan.md)
 - Blood `0.0.25` ecosystem & constraint notes: [docs/blood-ecosystem.md](docs/blood-ecosystem.md)
 
 ## License
