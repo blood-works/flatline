@@ -1,0 +1,758 @@
+namespace flatline.store.pg
+
+priv fn text_cell(s: str) -> Option<Vec<u8>> {
+    .Some(std.bytes.of_str(s))
+}
+
+priv fn u64_cell(v: u64) -> Option<Vec<u8>> {
+    text_cell("${u64_to_sql_i64(v)}")
+}
+
+priv fn make_query_result(move rows: Vec<Vec<Option<Vec<u8>>>>) -> pg.QueryResult {
+    pg.QueryResult {
+        fields: []
+        rows
+        rows_affected: 0
+        command_tag: ""
+    }
+}
+
+priv fn assert_backend_err<T>(res: Result<T, flatline.workflow.StoreError>) {
+    assert res is .Err(flatline.workflow.StoreError.Backend { .. })
+}
+
+priv fn assert_invalid_state_err<T>(res: Result<T, flatline.workflow.StoreError>) {
+    assert res is .Err(flatline.workflow.StoreError.InvalidState { .. })
+}
+
+test "u64_to_sql_i64 preserves round-trip and unsigned ordering at boundaries" {
+    let vals: Vec<u64> = [
+        0,
+        1,
+        std.i64.MAX.to_u64(),
+        std.i64.MAX.to_u64() + 1,
+        std.u64.MAX - 1,
+        std.u64.MAX,
+    ]
+
+    assert u64_to_sql_i64(0) == std.i64.MIN
+    assert u64_to_sql_i64(std.i64.MAX.to_u64()) == -1
+    assert u64_to_sql_i64(std.i64.MAX.to_u64() + 1) == 0
+    assert u64_to_sql_i64(std.u64.MAX) == std.i64.MAX
+
+    for i in 0..vals.len() {
+        let v = vals[i]
+        let encoded = u64_to_sql_i64(v)
+        assert sql_i64_to_u64(encoded) == v
+        if i > 0 {
+            let prev = vals[i - 1]
+            assert prev < v
+            assert u64_to_sql_i64(prev) < encoded
+        }
+    }
+}
+
+@tag("vm_only")
+test "u64_to_sql_i64 preserves unsigned order across fuzzed pairs" (seed: u64, mut t: std.Tape) {
+    let a = if t.bool() { t.draw<u64>() } else { t.pick_any() }
+    let b = if t.bool() { t.draw<u64>() } else { t.pick_any() }
+    t.show("a", a)
+    t.show("b", b)
+
+    let ea = u64_to_sql_i64(a)
+    let eb = u64_to_sql_i64(b)
+
+    assert sql_i64_to_u64(ea) == a
+    assert sql_i64_to_u64(eb) == b
+    assert (a < b) == (ea < eb)
+    assert (a == b) == (ea == eb)
+}
+
+test "pg schema ddl defines all 8 domain tables, COLLATE C keys, and composite indexes" {
+    assert SCHEMA_VERSION == 1
+    assert SCHEMA_LOCK_KEY != 0
+
+    let required_tokens: Vec<str> = [
+        "CREATE TABLE IF NOT EXISTS schema_meta",
+        "CREATE TABLE IF NOT EXISTS workflows",
+        "CREATE TABLE IF NOT EXISTS intents",
+        "CREATE TABLE IF NOT EXISTS timers",
+        "CREATE TABLE IF NOT EXISTS signals",
+        "CREATE TABLE IF NOT EXISTS barriers",
+        "CREATE TABLE IF NOT EXISTS barrier_children",
+        "CREATE TABLE IF NOT EXISTS queues",
+        "CREATE TABLE IF NOT EXISTS audit_log",
+        "COLLATE \"C\"",
+        "dedupe_key TEXT UNIQUE",
+        "BOOLEAN",
+        "idx_workflows_filter",
+        "idx_intents_queue_due",
+        "idx_intents_inflight_lease",
+        "idx_intents_workflow",
+        "idx_intents_dead_letter",
+        "idx_timers_due",
+        "idx_signals_claim",
+    ]
+    for tok in required_tokens {
+        assert SCHEMA_DDL.contains(tok)
+    }
+
+    assert SCHEMA_DDL.contains(
+        "ON intents (queue, status, priority DESC, next_attempt_at_ns ASC, created_at_ns ASC, idempotency_key ASC)",
+    )
+}
+
+test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL cells" {
+    // 1. Enum round-trips and malformed enum rejection.
+    let activity_statuses: Vec<flatline.workflow.ActivityStatus> = [
+        .Pending,
+        .InFlight,
+        .Succeeded,
+        .Failed,
+        .DeadLetter,
+        .UnknownOutcome,
+    ]
+    for s in activity_statuses {
+        assert activity_status_from_str(activity_status_to_str(s))? == s
+    }
+    assert_backend_err(try activity_status_from_str("Bogus"))
+
+    let timer_statuses: Vec<flatline.workflow.TimerStatus> = [
+        .Scheduled,
+        .Fired,
+        .Cancelled,
+    ]
+    for s in timer_statuses {
+        assert timer_status_from_str(timer_status_to_str(s))? == s
+    }
+    assert_backend_err(try timer_status_from_str("Bogus"))
+
+    let cron_policies: Vec<flatline.workflow.CronMissedPolicy> = [
+        .SkipToNext,
+        .CatchUp,
+    ]
+    for p in cron_policies {
+        assert cron_missed_from_str(cron_missed_to_str(p))? == p
+    }
+    assert_backend_err(try cron_missed_from_str("Bogus"))
+
+    let child_outcomes: Vec<flatline.workflow.ChildOutcome> = [
+        .Succeeded,
+        .Failed,
+        .DeadLettered,
+    ]
+    for o in child_outcomes {
+        assert child_outcome_from_str(child_outcome_to_str(o))? == o
+    }
+    assert_backend_err(try child_outcome_from_str("Bogus"))
+
+    let signal_statuses: Vec<flatline.workflow.SignalStatus> = [
+        .Pending,
+        .InFlight,
+        .Processed,
+    ]
+    for s in signal_statuses {
+        assert signal_status_from_str(signal_status_to_str(s))? == s
+    }
+    assert_backend_err(try signal_status_from_str("Bogus"))
+
+    let audit_kinds: Vec<flatline.workflow.AuditKind> = [
+        .Initialized,
+        .Deduplicated,
+        .TransitionAccepted,
+        .TransitionIgnored,
+        .TransitionRejected,
+        .ActivityScheduled,
+        .ActivityHeartbeated,
+        .ActivityCompleted,
+        .ActivityRetryScheduled,
+        .ActivityFailed,
+        .ActivityDeadLettered,
+        .DeadLetterReplayed,
+        .ActivityUnknownOutcome,
+        .LeaseRecovered,
+        .ActivityReconciled,
+        .TimerScheduled,
+        .TimerFired,
+        .TimerCancelled,
+        .SignalEnqueued,
+        .SignalProcessed,
+        .BarrierCreated,
+        .BarrierUpdated,
+        .BarrierCompleted,
+        .QueuePaused,
+        .QueueResumed,
+    ]
+    for k in audit_kinds {
+        assert audit_kind_from_str(audit_kind_to_str(k))? == k
+    }
+    assert_backend_err(try audit_kind_from_str("Bogus"))
+
+    // 2. Limit clamping and parameter encoders.
+    assert clamp_limit_i64(0) == 0
+    assert clamp_limit_i64(42) == 42
+    assert clamp_limit_i64(std.u64.MAX) == std.i64.MAX
+
+    let p_text = param_text("hello")
+    assert p_text.oid == pg.TEXT
+    assert !p_text.binary
+    assert p_text.bytes == .Some(std.bytes.of_str("hello"))
+
+    let p_null = param_nullable_text("")
+    assert p_null.bytes == .None
+
+    let p_non_null = param_nullable_text("dk-1")
+    assert p_non_null.oid == pg.TEXT
+    assert !p_non_null.binary
+    assert p_non_null.bytes == .Some(std.bytes.of_str("dk-1"))
+
+    let p_i64 = param_i64(-123)
+    assert p_i64.oid == pg.INT8
+    assert !p_i64.binary
+    assert p_i64.bytes == .Some(std.bytes.of_str("-123"))
+
+    let p_u64_zero = param_u64(0)
+    assert p_u64_zero.oid == pg.INT8
+    assert !p_u64_zero.binary
+    assert p_u64_zero.bytes == .Some(std.bytes.of_str("-9223372036854775808"))
+
+    let p_u64_max = param_u64(std.u64.MAX)
+    assert p_u64_max.oid == pg.INT8
+    assert !p_u64_max.binary
+    assert p_u64_max.bytes == .Some(std.bytes.of_str("9223372036854775807"))
+
+    let p_i32 = param_i32(-7)
+    assert p_i32.oid == pg.INT4
+    assert !p_i32.binary
+    assert p_i32.bytes == .Some(std.bytes.of_str("-7"))
+
+    let p_bool_t = param_bool(true)
+    assert p_bool_t.oid == pg.BOOL
+    assert !p_bool_t.binary
+    assert p_bool_t.bytes == .Some(std.bytes.of_str("t"))
+
+    let p_bool_f = param_bool(false)
+    assert p_bool_f.oid == pg.BOOL
+    assert !p_bool_f.binary
+    assert p_bool_f.bytes == .Some(std.bytes.of_str("f"))
+
+    // 3. Column list sanity checks.
+    assert WORKFLOW_COLS.contains("workflow_id") && WORKFLOW_COLS.contains("dedupe_key")
+    assert INTENT_COLS.contains("idempotency_key") && INTENT_COLS.contains("next_attempt_at_ns")
+    assert TIMER_COLS.contains("timer_id") && TIMER_COLS.contains("cron_missed_policy")
+    assert SIGNAL_COLS.contains("signal_id") && SIGNAL_COLS.contains("processed_at_ns")
+    assert BARRIER_COLS.contains("barrier_id") && BARRIER_COLS.contains("completed")
+
+    // 4. Row decoders on constructed pg.QueryResult values.
+    let wf_rs = make_query_result([
+        [
+            text_cell("wf-1"),
+            text_cell("doc.ingest"),
+            text_cell("parent-1"),
+            text_cell("bar-1"),
+            .None,
+            text_cell("Active"),
+            text_cell("2"),
+            u64_cell(7),
+            text_cell(r#"{"ok":true}"#),
+            u64_cell(0),
+            u64_cell(std.u64.MAX),
+        ],
+        [
+            text_cell("wf-2"),
+            text_cell("doc.ingest"),
+            text_cell(""),
+            text_cell(""),
+            text_cell("dk-unique"),
+            text_cell("Done"),
+            text_cell("4294967295"),
+            u64_cell(1),
+            text_cell("{}"),
+            u64_cell(10),
+            u64_cell(20),
+        ],
+    ])
+    let wf = decode_workflow_row(wf_rs, 0)?
+    assert wf == flatline.workflow.SnapshotEnvelope {
+        workflow_id: "wf-1"
+        workflow_type: "doc.ingest"
+        parent_workflow_id: "parent-1"
+        barrier_id: "bar-1"
+        dedupe_key: ""
+        status_tag: "Active"
+        schema_version: 2
+        revision: 7
+        state_json: r#"{"ok":true}"#
+        created_at_ns: 0
+        updated_at_ns: std.u64.MAX
+    }
+    let wf2 = decode_workflow_row(wf_rs, 1)?
+    assert wf2.dedupe_key == "dk-unique"
+    assert wf2.schema_version == std.u32.MAX
+
+    let intent_rs = make_query_result([
+        [
+            text_cell("k-1"),
+            text_cell("wf-1"),
+            u64_cell(3),
+            u64_cell(1),
+            text_cell("high"),
+            text_cell("-5"),
+            text_cell("extract"),
+            text_cell(r#"{"doc":1}"#),
+            text_cell("InFlight"),
+            u64_cell(2),
+            u64_cell(1),
+            text_cell("worker-a"),
+            u64_cell(std.u64.MAX),
+            u64_cell(500),
+            text_cell(r#"{"pct":50}"#),
+            text_cell(""),
+            text_cell("transient"),
+            u64_cell(100),
+            u64_cell(200),
+        ],
+    ])
+    let intent = decode_intent_row(intent_rs, 0)?
+    assert intent == flatline.workflow.ActivityIntent {
+        idempotency_key: "k-1"
+        workflow_id: "wf-1"
+        workflow_revision: 3
+        cmd_index: 1
+        queue: "high"
+        priority: -5
+        activity_name: "extract"
+        payload_json: r#"{"doc":1}"#
+        status: .InFlight
+        attempt: 2
+        retry_attempt: 1
+        lease_owner: "worker-a"
+        lease_expires_at_ns: std.u64.MAX
+        next_attempt_at_ns: 500
+        progress_json: r#"{"pct":50}"#
+        output_json: ""
+        error_detail: "transient"
+        created_at_ns: 100
+        updated_at_ns: 200
+    }
+
+    let timer_rs = make_query_result([
+        [
+            text_cell("t-1"),
+            text_cell("wf-1"),
+            text_cell("tick"),
+            text_cell(r#"{}"#),
+            text_cell("OneShot"),
+            text_cell(""),
+            text_cell(""),
+            u64_cell(std.u64.MAX),
+            text_cell("Scheduled"),
+            u64_cell(10),
+            u64_cell(20),
+        ],
+        [
+            text_cell("t-2"),
+            text_cell("wf-1"),
+            text_cell("cron.tick"),
+            text_cell(r#"{"n":1}"#),
+            text_cell("Cron"),
+            text_cell("*/5 * * * *"),
+            text_cell("CatchUp"),
+            u64_cell(1000),
+            text_cell("Fired"),
+            u64_cell(10),
+            u64_cell(1000),
+        ],
+    ])
+    let t_one = decode_timer_row(timer_rs, 0)?
+    assert t_one == flatline.workflow.TimerRecord {
+        timer_id: "t-1"
+        workflow_id: "wf-1"
+        event_name: "tick"
+        payload_json: r#"{}"#
+        kind: .OneShot
+        fire_at_ns: std.u64.MAX
+        status: .Scheduled
+        created_at_ns: 10
+        updated_at_ns: 20
+    }
+    let t_cron = decode_timer_row(timer_rs, 1)?
+    assert t_cron == flatline.workflow.TimerRecord {
+        timer_id: "t-2"
+        workflow_id: "wf-1"
+        event_name: "cron.tick"
+        payload_json: r#"{"n":1}"#
+        kind: .Cron { expr: "*/5 * * * *", missed: .CatchUp }
+        fire_at_ns: 1000
+        status: .Fired
+        created_at_ns: 10
+        updated_at_ns: 1000
+    }
+
+    let bad_timer_rs = make_query_result([
+        [
+            text_cell("t-bad"),
+            text_cell("wf-1"),
+            text_cell("tick"),
+            text_cell("{}"),
+            text_cell("UnknownKind"),
+            text_cell(""),
+            text_cell(""),
+            u64_cell(100),
+            text_cell("Scheduled"),
+            u64_cell(10),
+            u64_cell(20),
+        ],
+    ])
+    assert_backend_err(try decode_timer_row(bad_timer_rs, 0))
+
+    let sig_rs = make_query_result([
+        [
+            text_cell("s-1"),
+            text_cell("wf-1"),
+            text_cell("activity.succeeded"),
+            text_cell(r#"{"ok":1}"#),
+            text_cell("Processed"),
+            text_cell("w-1"),
+            u64_cell(900),
+            u64_cell(100),
+            u64_cell(std.u64.MAX),
+        ],
+    ])
+    let sig = decode_signal_row(sig_rs, 0)?
+    assert sig == flatline.workflow.SignalRecord {
+        signal_id: "s-1"
+        workflow_id: "wf-1"
+        signal_name: "activity.succeeded"
+        payload_json: r#"{"ok":1}"#
+        status: .Processed
+        lease_owner: "w-1"
+        lease_expires_at_ns: 900
+        created_at_ns: 100
+        processed_at_ns: std.u64.MAX
+    }
+
+    let bar_rs = make_query_result([
+        [
+            text_cell("b-1"),
+            text_cell("parent-1"),
+            text_cell("batch.done"),
+            u64_cell(5),
+            u64_cell(3),
+            u64_cell(1),
+            u64_cell(1),
+            u64_cell(5),
+            text_cell("t"),
+            u64_cell(10),
+            u64_cell(std.u64.MAX),
+        ],
+        [
+            text_cell("b-2"),
+            text_cell("parent-1"),
+            text_cell("batch.done"),
+            u64_cell(5),
+            u64_cell(0),
+            u64_cell(0),
+            u64_cell(0),
+            u64_cell(0),
+            text_cell("f"),
+            u64_cell(10),
+            u64_cell(10),
+        ],
+    ])
+    let bar = decode_barrier_row(bar_rs, 0)?
+    assert bar == flatline.workflow.BatchBarrier {
+        barrier_id: "b-1"
+        parent_workflow_id: "parent-1"
+        completion_event: "batch.done"
+        total: 5
+        succeeded: 3
+        failed: 1
+        dead_lettered: 1
+        revision: 5
+        completed: true
+        created_at_ns: 10
+        updated_at_ns: std.u64.MAX
+    }
+    let bar2 = decode_barrier_row(bar_rs, 1)?
+    assert !bar2.completed
+
+    let audit_rs = make_query_result([
+        [
+            text_cell("wf-1"),
+            u64_cell(1),
+            u64_cell(0),
+            u64_cell(std.u64.MAX),
+            text_cell("Initialized"),
+            text_cell("init"),
+            text_cell("created"),
+            text_cell(""),
+        ],
+    ])
+    let audit = decode_audit_row(audit_rs, 0)?
+    assert audit == flatline.workflow.AuditEntry {
+        seq: 1
+        workflow_id: "wf-1"
+        revision: 0
+        at_ns: std.u64.MAX
+        kind: .Initialized
+        event_name: "init"
+        detail: "created"
+        idempotency_key: ""
+    }
+
+    // 5. Malformed SQL cells fail cleanly with StoreError.Backend.
+    let bad_utf8_rs = make_query_result([[.Some([0xffu8])]])
+    assert_backend_err(try cell_str(bad_utf8_rs, 0, 0, "bad_utf8"))
+    assert_backend_err(try cell_nullable_str(bad_utf8_rs, 0, 0, "bad_utf8_nullable"))
+
+    let null_rs = make_query_result([[.None]])
+    assert_backend_err(try cell_str(null_rs, 0, 0, "non_null"))
+    assert cell_nullable_str(null_rs, 0, 0, "nullable")? == ""
+    assert_backend_err(try cell_str(null_rs, 1, 0, "missing_row"))
+    assert_backend_err(try cell_str(null_rs, 0, 5, "missing_col"))
+
+    let bad_u32_rs = make_query_result([
+        [text_cell("-1"), text_cell("4294967296"), text_cell("not-a-num"), text_cell("0"), text_cell("4294967295")],
+    ])
+    assert_backend_err(try cell_u32(bad_u32_rs, 0, 0, "neg_u32"))
+    assert_backend_err(try cell_u32(bad_u32_rs, 0, 1, "overflow_u32"))
+    assert_backend_err(try cell_u32(bad_u32_rs, 0, 2, "nan_u32"))
+    assert cell_u32(bad_u32_rs, 0, 3, "zero_u32")? == 0
+    assert cell_u32(bad_u32_rs, 0, 4, "max_u32")? == std.u32.MAX
+    assert_backend_err(try cell_i64(bad_u32_rs, 0, 2, "nan_i64"))
+    assert_backend_err(try cell_u64(bad_u32_rs, 0, 2, "nan_u64"))
+
+    let bad_bool_rs = make_query_result([[text_cell("maybe"), text_cell("f"), text_cell("t")]])
+    assert_backend_err(try cell_bool(bad_bool_rs, 0, 0, "bad_bool"))
+    assert !cell_bool(bad_bool_rs, 0, 1, "false_bool")?
+    assert cell_bool(bad_bool_rs, 0, 2, "true_bool")?
+
+    let i32_rs = make_query_result([
+        [text_cell("2147483648"), text_cell("-2147483649"), text_cell("-2147483648"), text_cell("2147483647")],
+    ])
+    assert_backend_err(try cell_i32(i32_rs, 0, 0, "overflow_i32"))
+    assert_backend_err(try cell_i32(i32_rs, 0, 1, "underflow_i32"))
+    assert cell_i32(i32_rs, 0, 2, "min_i32")? == std.i32.MIN
+    assert cell_i32(i32_rs, 0, 3, "max_i32")? == std.i32.MAX
+
+    // 6. Error mapper checks.
+    let pg_err = map_pg_err(pg.Error.Closed)
+    assert pg_err is flatline.workflow.StoreError.Backend { .. }
+
+    let pg_srv_err = map_pg_err(pg.Error.Server(pg.ServerError {
+        severity: "ERROR"
+        code: "23505"
+        message: "duplicate key value violates unique constraint"
+        detail: "Key (dedupe_key)=(dk-1) already exists."
+        constraint: "workflows_dedupe_key_key"
+    }))
+    match pg_srv_err {
+        flatline.workflow.StoreError.Backend { detail } => {
+            assert detail.contains("23505")
+            assert detail.contains("duplicate key")
+            assert detail.contains("workflows_dedupe_key_key")
+        }
+        _ => assert false
+    }
+    assert format_sql_err(sql.Error.UniqueViolation).contains("unique")
+    assert format_sql_err(sql.Error.Syntax { at: 12 }).contains("12")
+}
+
+test "pg validators reject invalid lease, intent, timer, signal, and barrier inputs" {
+    // Lease args.
+    validate_lease_args("worker-1", 1000)?
+    assert_invalid_state_err(try validate_lease_args("", 1000))
+    assert_invalid_state_err(try validate_lease_args("worker-1", 0))
+
+    // Initial intent.
+    let valid_intent = flatline.workflow.ActivityIntent {
+        idempotency_key: "k-1"
+        workflow_id: "wf-1"
+        workflow_revision: 1
+        cmd_index: 0
+        queue: "default"
+        activity_name: "act"
+        payload_json: "{}"
+        status: .Pending
+    }
+    validate_initial_intent(valid_intent)?
+    assert intent_outbox_signal(valid_intent, 10)? == .None
+
+    let succeeded_intent = flatline.workflow.ActivityIntent {
+        idempotency_key: "k-1"
+        workflow_id: "wf-1"
+        workflow_revision: 1
+        cmd_index: 0
+        queue: "default"
+        activity_name: "act"
+        payload_json: "{}"
+        status: .Succeeded
+        attempt: 1
+        output_json: r#"{"done":true}"#
+    }
+    let outbox = intent_outbox_signal(succeeded_intent, 50)?
+    assert outbox is .Some(sig) && sig.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED
+
+    let non_pending_intent = flatline.workflow.ActivityIntent {
+        idempotency_key: "k-1"
+        workflow_id: "wf-1"
+        workflow_revision: 1
+        cmd_index: 0
+        queue: "default"
+        activity_name: "act"
+        payload_json: "{}"
+        status: .InFlight
+    }
+    assert_invalid_state_err(try validate_initial_intent(non_pending_intent))
+
+    let nonzero_attempt_intent = flatline.workflow.ActivityIntent {
+        idempotency_key: "k-1"
+        workflow_id: "wf-1"
+        workflow_revision: 1
+        cmd_index: 0
+        queue: "default"
+        activity_name: "act"
+        payload_json: "{}"
+        status: .Pending
+        attempt: 1
+    }
+    assert_invalid_state_err(try validate_initial_intent(nonzero_attempt_intent))
+
+    let leased_intent = flatline.workflow.ActivityIntent {
+        idempotency_key: "k-1"
+        workflow_id: "wf-1"
+        workflow_revision: 1
+        cmd_index: 0
+        queue: "default"
+        activity_name: "act"
+        payload_json: "{}"
+        status: .Pending
+        lease_owner: "w-1"
+    }
+    assert_invalid_state_err(try validate_initial_intent(leased_intent))
+
+    let empty_queue_intent = flatline.workflow.ActivityIntent {
+        idempotency_key: "k-1"
+        workflow_id: "wf-1"
+        workflow_revision: 1
+        cmd_index: 0
+        queue: ""
+        activity_name: "act"
+        payload_json: "{}"
+        status: .Pending
+    }
+    assert_invalid_state_err(try validate_intent_fields(empty_queue_intent))
+
+    // Timer.
+    let valid_oneshot_max = flatline.workflow.TimerRecord {
+        timer_id: "t-max"
+        workflow_id: "wf-1"
+        event_name: "tick"
+        kind: .OneShot
+        fire_at_ns: std.u64.MAX
+        status: .Scheduled
+    }
+    validate_timer(valid_oneshot_max)?
+
+    let valid_timer = flatline.workflow.TimerRecord {
+        timer_id: "t-1"
+        workflow_id: "wf-1"
+        event_name: "tick"
+        kind: .Cron { expr: "*/5 * * * *", missed: .SkipToNext }
+        fire_at_ns: 60_000_000_000
+        status: .Scheduled
+    }
+    validate_timer(valid_timer)?
+
+    let fired_timer = flatline.workflow.TimerRecord {
+        timer_id: "t-fired"
+        workflow_id: "wf-1"
+        event_name: "tick"
+        kind: .OneShot
+        fire_at_ns: 100
+        status: .Fired
+    }
+    assert_invalid_state_err(try validate_timer(fired_timer))
+
+    let overflow_cron_timer = flatline.workflow.TimerRecord {
+        timer_id: "t-2"
+        workflow_id: "wf-1"
+        event_name: "tick"
+        kind: .Cron { expr: "*/5 * * * *", missed: .SkipToNext }
+        fire_at_ns: std.i64.MAX.to_u64() + 1
+        status: .Scheduled
+    }
+    assert_invalid_state_err(try validate_timer(overflow_cron_timer))
+
+    let bad_cron_timer = flatline.workflow.TimerRecord {
+        timer_id: "t-3"
+        workflow_id: "wf-1"
+        event_name: "tick"
+        kind: .Cron { expr: "not a cron", missed: .SkipToNext }
+        fire_at_ns: 60_000_000_000
+        status: .Scheduled
+    }
+    assert_invalid_state_err(try validate_timer(bad_cron_timer))
+
+    // Signal.
+    let valid_signal = flatline.workflow.SignalRecord {
+        signal_id: "s-1"
+        workflow_id: "wf-1"
+        signal_name: "wake"
+        status: .Pending
+    }
+    validate_initial_signal(valid_signal)?
+
+    let non_pending_signal = flatline.workflow.SignalRecord {
+        signal_id: "s-2"
+        workflow_id: "wf-1"
+        signal_name: "wake"
+        status: .InFlight
+    }
+    assert_invalid_state_err(try validate_initial_signal(non_pending_signal))
+
+    let leased_signal = flatline.workflow.SignalRecord {
+        signal_id: "s-3"
+        workflow_id: "wf-1"
+        signal_name: "wake"
+        status: .Pending
+        lease_owner: "w-1"
+    }
+    assert_invalid_state_err(try validate_initial_signal(leased_signal))
+
+    // Barrier.
+    let valid_barrier = flatline.workflow.BatchBarrier {
+        barrier_id: "b-1"
+        parent_workflow_id: "wf-parent"
+        completion_event: "batch.done"
+        total: 3
+    }
+    validate_barrier(valid_barrier)?
+
+    let zero_total_barrier = flatline.workflow.BatchBarrier {
+        barrier_id: "b-2"
+        parent_workflow_id: "wf-parent"
+        completion_event: "batch.done"
+        total: 0
+    }
+    assert_invalid_state_err(try validate_barrier(zero_total_barrier))
+
+    let nonzero_counter_barrier = flatline.workflow.BatchBarrier {
+        barrier_id: "b-3"
+        parent_workflow_id: "wf-parent"
+        completion_event: "batch.done"
+        total: 3
+        succeeded: 1
+    }
+    assert_invalid_state_err(try validate_barrier(nonzero_counter_barrier))
+
+    let completed_barrier = flatline.workflow.BatchBarrier {
+        barrier_id: "b-4"
+        parent_workflow_id: "wf-parent"
+        completion_event: "batch.done"
+        total: 3
+        completed: true
+    }
+    assert_invalid_state_err(try validate_barrier(completed_barrier))
+}
