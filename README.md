@@ -1,4 +1,14 @@
-# Flatline
+<h1 align="center">
+  <img src="assets/flatline-github.png" width="100%" alt="Flatline — Crash-resilient workflows written in Blood.">
+</h1>
+
+<p align="center">
+  <a href="#why-flatline-exists">Why Flatline</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#core-safety-invariants">Safety invariants</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#license">License</a>
+</p>
 
 **Crash-resilient state machines and durable workflows in native Blood (`0.0.25`).**
 
@@ -62,3 +72,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --guard=underflow --skip-
 - Platform design spec: [docs/superpowers/specs/2026-12-29-flatline-platform-design.md](docs/superpowers/specs/2026-12-29-flatline-platform-design.md)
 - Milestone 1 implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m1-core-plan.md](docs/superpowers/plans/2026-12-29-flatline-m1-core-plan.md)
 - Blood `0.0.25` ecosystem & constraint notes: [docs/blood-ecosystem.md](docs/blood-ecosystem.md)
+
+## License
+
+Dual-licensed under your choice of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
