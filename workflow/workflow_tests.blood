@@ -1,0 +1,3580 @@
+namespace flatline.workflow
+
+@derive(Eq, Show, std.Json)
+priv struct StateV1 {
+    step: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct StateV2 {
+    step: str
+    attempt: u64
+}
+
+test "snapshot envelope round-trips through json" {
+    let encoded = encode_snapshot("wf-1", 1, 7, StateV1 { step: "reading" }, 100, 250)
+    assert encoded.workflow_id == "wf-1"
+    assert encoded.workflow_type == ""
+    assert encoded.parent_workflow_id == ""
+    assert encoded.barrier_id == ""
+    assert encoded.dedupe_key == ""
+    assert encoded.status_tag == ""
+    assert encoded.schema_version == 1
+    assert encoded.revision == 7
+    assert encoded.created_at_ns == 100
+    assert encoded.updated_at_ns == 250
+
+    let full = SnapshotEnvelope {
+        workflow_id: encoded.workflow_id
+        workflow_type: "doc.pipeline"
+        parent_workflow_id: "wf-parent"
+        barrier_id: "bar-1"
+        dedupe_key: "dedupe-doc-1"
+        status_tag: "Reading"
+        schema_version: encoded.schema_version
+        revision: encoded.revision
+        state_json: encoded.state_json
+        created_at_ns: encoded.created_at_ns
+        updated_at_ns: encoded.updated_at_ns
+    }
+
+    let wire = std.json.encode(full)
+    let round_tripped = std.json.decode<SnapshotEnvelope>(wire)?
+    assert round_tripped == full
+    assert !std.text.show(round_tripped).is_empty()
+
+    let minimal_json = r#"{"workflow_id":"wf-min","schema_version":1,"revision":2,"state_json":"{\"step\":\"init\"}"}"#
+    let minimal_env = std.json.decode<SnapshotEnvelope>(minimal_json)?
+    assert minimal_env == SnapshotEnvelope {
+        workflow_id: "wf-min"
+        schema_version: 1
+        revision: 2
+        state_json: r#"{"step":"init"}"#
+    }
+
+    let decoded = decode_snapshot<StateV1>(round_tripped, 1)?
+    assert decoded == StateV1 { step: "reading" }
+
+    let wrong_version = try decode_snapshot<StateV1>(round_tripped, 2)
+    assert wrong_version == .Err(EnvelopeError.UnsupportedVersion { found: 1, expected: 2 })
+
+    let audit_default = AuditEntry {
+        seq: 1
+        workflow_id: "wf-1"
+        revision: 7
+        at_ns: 250
+        kind: AuditKind.TransitionAccepted
+    }
+    assert audit_default.event_name == ""
+    assert audit_default.detail == ""
+    assert audit_default.idempotency_key == ""
+    let audit_round_tripped = std.json.decode<AuditEntry>(std.json.encode(audit_default))?
+    assert audit_round_tripped == audit_default
+
+    let audit_full = AuditEntry {
+        seq: 2
+        workflow_id: "wf-1"
+        revision: 8
+        at_ns: 300
+        kind: AuditKind.ActivityReconciled
+        event_name: "Reconcile"
+        detail: "confirmed succeeded"
+        idempotency_key: "4:wf-1/7/0/7:extract"
+    }
+    let audit_full_round_tripped = std.json.decode<AuditEntry>(std.json.encode(audit_full))?
+    assert audit_full_round_tripped == audit_full
+    assert !std.text.show(audit_full_round_tripped).is_empty()
+}
+
+test "decode_snapshot_with_upcast upgrades v1 payload to v2" {
+    let env = encode_snapshot("wf-upcast", 1, 3, StateV1 { step: "queued" }, 10, 20)
+    let upgraded = decode_snapshot_with_upcast<StateV2>(env, 2, { ver, raw =>
+        if ver != 1 {
+            fail EnvelopeError.UpcastFailed {
+                from: ver
+                to: 2
+                detail: "unexpected source version"
+            }
+        }
+        let v1 = std.json.decode<StateV1>(raw) catch {
+            b => fail EnvelopeError.UpcastFailed {
+                from: ver
+                to: 2
+                detail: b.format()
+            }
+        }
+        std.json.encode(StateV2 { step: v1.step, attempt: 1 })
+    })?
+    assert upgraded == StateV2 { step: "queued", attempt: 1 }
+
+    let env_v2 = encode_snapshot("wf-current", 2, 4, StateV2 { step: "done", attempt: 3 }, 10, 30)
+    let direct = decode_snapshot_with_upcast<StateV2>(env_v2, 2, { ver, _raw =>
+        fail EnvelopeError.UpcastFailed {
+            from: ver
+            to: 2
+            detail: "upcaster should not run when version matches"
+        }
+    })?
+    assert direct == StateV2 { step: "done", attempt: 3 }
+}
+
+test "decode_snapshot_with_upcast rejects future schema version" {
+    let env = encode_snapshot("wf-future", 3, 1, StateV2 { step: "done", attempt: 2 }, 10, 20)
+    let res = try decode_snapshot_with_upcast<StateV2>(env, 2, { ver, _raw =>
+        fail EnvelopeError.UpcastFailed {
+            from: ver
+            to: 2
+            detail: "upcaster should not run on future version"
+        }
+    })
+    assert res == .Err(EnvelopeError.UnsupportedVersion { found: 3, expected: 2 })
+}
+
+test "decode_snapshot maps malformed json to DecodeFailed" {
+    let env = SnapshotEnvelope {
+        workflow_id: "wf-bad"
+        schema_version: 1
+        revision: 1
+        state_json: "{not valid json"
+    }
+    let res = try decode_snapshot<StateV1>(env, 1)
+    match res {
+        .Err(.DecodeFailed { detail }) => assert !detail.is_empty()
+        .Ok(_) | .Err(.UnsupportedVersion { .. }) | .Err(.UpcastFailed { .. }) => assert false
+    }
+
+    let upcast_bad = try decode_snapshot_with_upcast<StateV2>(env, 2, { _ver, _raw => "{still bad" })
+    match upcast_bad {
+        .Err(.DecodeFailed { detail }) => assert !detail.is_empty()
+        .Ok(_) | .Err(.UnsupportedVersion { .. }) | .Err(.UpcastFailed { .. }) => assert false
+    }
+}
+
+test "decode_snapshot_with_upcast propagates UpcastFailed" {
+    let env = encode_snapshot("wf-upcast-err", 1, 2, StateV1 { step: "stuck" }, 10, 20)
+    let res = try decode_snapshot_with_upcast<StateV2>(env, 2, { ver, _raw =>
+        fail EnvelopeError.UpcastFailed {
+            from: ver
+            to: 2
+            detail: "missing migration"
+        }
+    })
+    assert res == .Err(EnvelopeError.UpcastFailed {
+        from: 1
+        to: 2
+        detail: "missing migration"
+    })
+}
+
+@derive(Eq, Show)
+priv struct KeyTuple {
+    wf: str
+    rev: u64
+    idx: u64
+    act: str
+}
+
+priv fn draw_key_segment(mut t: std.Tape) -> str {
+    let mode = t.pick(3)
+    if mode == 0 {
+        let raw = t.ascii(16)
+        if !raw.is_empty() {
+            return raw
+        }
+    }
+    let len = t.pick(12) + 1
+    let out = ""
+    for _ in 0..len {
+        let ch = match t.pick(12) {
+            0 => ":"
+            1 => "/"
+            2 => "0"
+            3 => "1"
+            4 => "2"
+            5 => "9"
+            6 => "a"
+            7 => "b"
+            8 => "-"
+            9 => "_"
+            10 => "10"
+            _ => ":"
+        }
+        out.push(ch)
+    }
+    out
+}
+
+priv fn draw_key_num(mut t: std.Tape) -> u64 {
+    if t.bool() {
+        t.pick(16)
+    } else {
+        t.draw<u64>()
+    }
+}
+
+priv fn draw_key_tuple(mut t: std.Tape) -> KeyTuple {
+    KeyTuple {
+        wf: draw_key_segment(mut t)
+        rev: draw_key_num(mut t)
+        idx: draw_key_num(mut t)
+        act: draw_key_segment(mut t)
+    }
+}
+
+test "make_idempotency_key prevents delimiter collisions" {
+    let k1 = make_idempotency_key("a:1", 2, 0, "b")?
+    let k2 = make_idempotency_key("a", 2, 0, "1:b")?
+    assert k1 != k2
+    assert k1 == "3:a:1/2/0/1:b"
+    assert k2 == "1:a/2/0/3:1:b"
+
+    let k3 = make_idempotency_key("doc/1", 1, 0, "ai")?
+    let k4 = make_idempotency_key("doc", 1, 0, "1/ai")?
+    assert k3 != k4
+    assert k3 == "5:doc/1/1/0/2:ai"
+    assert k4 == "3:doc/1/0/4:1/ai"
+
+    let k5 = make_idempotency_key("a/0", 0, 1, "b")?
+    let k6 = make_idempotency_key("a", 0, 0, "1/b")?
+    assert k5 != k6
+}
+
+test "make_idempotency_key rejects empty workflow_id or activity_name" {
+    let empty_wf = try make_idempotency_key("", 1, 0, "ocr")
+    assert empty_wf == .Err(KeyError.EmptyWorkflowId)
+
+    let empty_act = try make_idempotency_key("wf-1", 1, 0, "")
+    assert empty_act == .Err(KeyError.EmptyActivityName)
+
+    let both_empty = try make_idempotency_key("", 0, 0, "")
+    assert both_empty == .Err(KeyError.EmptyWorkflowId)
+
+    let seg_err = KeyError.EmptySegment { field: "signal_id" }
+    assert seg_err == KeyError.EmptySegment { field: "signal_id" }
+    assert !std.text.show(seg_err).is_empty()
+}
+
+@tag("vm_only")
+test "make_idempotency_key is injective across fuzzed tuples" (seed: u64, mut t: std.Tape) {
+    let a = draw_key_tuple(mut t)
+    let b = draw_key_tuple(mut t)
+    if a == b {
+        b.idx = std.u64.wrapping_add(b.idx, 1)
+    }
+    t.show("a", a)
+    t.show("b", b)
+
+    let k1 = make_idempotency_key(a.wf, a.rev, a.idx, a.act)?
+    let k2 = make_idempotency_key(b.wf, b.rev, b.idx, b.act)?
+    assert k1 != k2
+}
+
+test "retry policy delegates exponential backoff and cap to schedule" {
+    let policy = RetryPolicy.exponential_capped(
+        schedule.ms(100),
+        schedule.ms(250),
+        3,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let now: u64 = 1_000
+
+    let d0 = policy.next_delay(0, now, 42, .None)
+    assert d0 == RetryDecision.RetryAt {
+        delay_ns: schedule.ms(100)
+        next_at_ns: now + schedule.ms(100)
+        next_retry_attempt: 1
+    }
+
+    let d1 = policy.next_delay(1, now, 42, .None)
+    assert d1 == RetryDecision.RetryAt {
+        delay_ns: schedule.ms(200)
+        next_at_ns: now + schedule.ms(200)
+        next_retry_attempt: 2
+    }
+
+    let d2 = policy.next_delay(2, now, 42, .None)
+    assert d2 == RetryDecision.RetryAt {
+        delay_ns: schedule.ms(250)
+        next_at_ns: now + schedule.ms(250)
+        next_retry_attempt: 3
+    }
+
+    let d3 = policy.next_delay(3, now, 42, .None)
+    assert d3 == RetryDecision.Exhausted { reason: ExhaustedReason.ScheduleDone }
+
+    let once_policy = RetryPolicy.from_schedule(schedule.once())
+    assert once_policy.next_delay(0, now, 1, .None) == RetryDecision.RetryAt {
+        delay_ns: 0
+        next_at_ns: now
+        next_retry_attempt: 1
+    }
+    assert once_policy.next_delay(1, now, 1, .None) == RetryDecision.Exhausted {
+        reason: ExhaustedReason.ScheduleDone
+    }
+
+    let bad = try RetryPolicy.exponential_capped(
+        schedule.ms(100),
+        schedule.ms(250),
+        3,
+        .Range { min_bps: 12000, max_bps: 10000 },
+    )
+    assert bad.is_err()
+}
+
+test "retry policy honors delay_hint_ns and saturates timestamp" {
+    let policy = RetryPolicy.exponential_capped(
+        schedule.ms(100),
+        schedule.ms(250),
+        3,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+
+    let hinted = policy.next_delay(0, 500, 7, .Some(schedule.secs(5)))
+    match hinted {
+        .RetryAt { delay_ns, next_at_ns, next_retry_attempt } => {
+            assert delay_ns >= schedule.secs(5)
+            assert next_at_ns == 500 + delay_ns
+            assert next_retry_attempt == 1
+        }
+        .Exhausted { .. } => assert false
+    }
+
+    let near_max = std.u64.MAX - 10
+    let saturated = policy.next_delay(1, near_max, 7, .Some(schedule.secs(5)))
+    match saturated {
+        .RetryAt { delay_ns, next_at_ns, next_retry_attempt } => {
+            assert delay_ns >= schedule.secs(5)
+            assert next_at_ns == std.u64.MAX
+            assert next_retry_attempt == 2
+        }
+        .Exhausted { .. } => assert false
+    }
+
+    assert FailureAction.MarkFailed != FailureAction.SendToDeadLetter
+    assert ExhaustedReason.NonRetryable != ExhaustedReason.ScheduleDone
+    assert !std.text.show(FailureAction.SendToDeadLetter).is_empty()
+    assert !std.text.show(saturated).is_empty()
+}
+
+test "retry policy with RetryBudget returns BudgetEmpty when depleted" {
+    let policy = RetryPolicy.exponential_capped(
+        schedule.ms(100),
+        schedule.ms(250),
+        3,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let budget = schedule.RetryBudget.with_initial(2, 1, 1)
+    defer schedule.RetryBudget.close(move budget)
+
+    let first = policy.next_delay_with_budget(budget, 1, 0, 1_000, 99, .None)
+    assert first == RetryDecision.RetryAt {
+        delay_ns: schedule.ms(100)
+        next_at_ns: 1_000 + schedule.ms(100)
+        next_retry_attempt: 1
+    }
+    assert budget.available() == 0
+
+    let second = policy.next_delay_with_budget(budget, 1, 1, 1_000, 99, .None)
+    assert second == RetryDecision.Exhausted { reason: ExhaustedReason.BudgetEmpty }
+
+    let _ = budget.record_success()
+    assert budget.available() == 1
+    let done = policy.next_delay_with_budget(budget, 1, 3, 1_000, 99, .None)
+    assert done == RetryDecision.Exhausted { reason: ExhaustedReason.ScheduleDone }
+    assert budget.available() == 1
+}
+
+test "dispatch ticket helpers manage lease updates, consumption, and crash drop" {
+    let key = make_idempotency_key("wf-42", 3, 0, "ocr")?
+    let intent = ActivityIntent {
+        idempotency_key: key.clone()
+        workflow_id: "wf-42"
+        workflow_revision: 3
+        cmd_index: 0
+        activity_name: "ocr"
+        payload_json: "{\"doc\":\"a.pdf\"}"
+        status: ActivityStatus.InFlight
+        attempt: 2
+        retry_attempt: 1
+        lease_owner: "worker-a"
+        lease_expires_at_ns: 5_000
+        progress_json: "{\"page\":1}"
+    }
+    assert intent.queue == "default"
+    assert intent.priority == 0
+    assert intent.next_attempt_at_ns == 0
+    assert intent.output_json == ""
+    assert intent.error_detail == ""
+    assert intent.created_at_ns == 0
+    assert intent.updated_at_ns == 0
+
+    let intent_rt = std.json.decode<ActivityIntent>(std.json.encode(intent))?
+    assert intent_rt == intent
+    assert !std.text.show(intent_rt).is_empty()
+
+    let ticket = make_ticket(intent.clone())
+    assert ticket.idempotency_key() == key
+    assert ticket.workflow_id() == "wf-42"
+    assert ticket.queue() == "default"
+    assert ticket.activity_name() == "ocr"
+    assert ticket.payload_json() == "{\"doc\":\"a.pdf\"}"
+    assert ticket.progress_json() == "{\"page\":1}"
+    assert ticket.attempt() == 2
+    assert ticket.retry_attempt() == 1
+    assert ticket.lease_owner() == "worker-a"
+    assert ticket.lease_expires_at_ns() == 5_000
+
+    update_ticket_lease(mut ticket, 9_000, "{\"page\":2}")
+    assert ticket.lease_expires_at_ns() == 9_000
+    assert ticket.progress_json() == "{\"page\":2}"
+
+    let parts = consume_ticket(move ticket)
+    assert parts.idempotency_key == key
+    assert parts.workflow_id == "wf-42"
+    assert parts.queue == "default"
+    assert parts.activity_name == "ocr"
+    assert parts.payload_json == "{\"doc\":\"a.pdf\"}"
+    assert parts.progress_json == "{\"page\":2}"
+    assert parts.attempt == 2
+    assert parts.retry_attempt == 1
+    assert parts.lease_owner == "worker-a"
+    assert parts.lease_expires_at_ns == 9_000
+
+    let crash_ticket = make_ticket(move intent)
+    drop_ticket_for_crash_sim(move crash_ticket)
+
+    let r1 = ReconciliationOutcome.ConfirmedSucceeded { output_json: "{\"ok\":true}" }
+    let r2 = ReconciliationOutcome.ConfirmedNotExecuted
+    let r3 = ReconciliationOutcome.ConfirmedFailed { detail: "rejected" }
+    assert r1 != r2
+    assert r2 != r3
+    assert !std.text.show(r1).is_empty()
+
+    let statuses = [
+        ActivityStatus.Pending,
+        ActivityStatus.InFlight,
+        ActivityStatus.Succeeded,
+        ActivityStatus.Failed,
+        ActivityStatus.DeadLetter,
+        ActivityStatus.UnknownOutcome,
+    ]
+    for st in statuses {
+        assert std.json.decode<ActivityStatus>(std.json.encode(st))? == st
+    }
+}
+
+test "outbox signal ID constructors are injective and reject empty segments" {
+    let i_exact = make_intent_signal_id("wf:1/0", 2, "succeeded")?
+    assert i_exact == "intent:6:wf:1/0/2/9:succeeded"
+
+    let i1 = make_intent_signal_id("a/1", 2, "b")?
+    let i2 = make_intent_signal_id("a", 1, "2/b")?
+    assert i1 != i2
+
+    let i3 = make_intent_signal_id("a:1", 0, "b")?
+    let i4 = make_intent_signal_id("a", 0, "1:b")?
+    assert i3 != i4
+
+    let i5 = make_intent_signal_id("a/0/1:b", 2, "c")?
+    let i6 = make_intent_signal_id("a", 0, "1:b/2/1:c")?
+    assert i5 != i6
+
+    assert make_intent_signal_id("k", 1, "ok")? != make_intent_signal_id("k", 2, "ok")?
+    assert make_intent_signal_id("k", 1, "ok")? != make_intent_signal_id("k", 1, "err")?
+
+    assert (try make_intent_signal_id("", 1, "succeeded"))
+        == .Err(KeyError.EmptySegment { field: "idempotency_key" })
+    assert (try make_intent_signal_id("k", 1, ""))
+        == .Err(KeyError.EmptySegment { field: "outcome_tag" })
+    assert (try make_intent_signal_id("", 0, ""))
+        == .Err(KeyError.EmptySegment { field: "idempotency_key" })
+
+    let t_exact = make_timer_signal_id("t:1", 500)?
+    assert t_exact == "timer:3:t:1/500"
+
+    assert make_timer_signal_id("t/1", 20)? != make_timer_signal_id("t", 120)?
+    assert make_timer_signal_id("t/1", 2)? != make_timer_signal_id("t/1", 3)?
+    assert make_timer_signal_id("1:a", 0)? != make_timer_signal_id("a", 0)?
+    assert (try make_timer_signal_id("", 100))
+        == .Err(KeyError.EmptySegment { field: "timer_id" })
+
+    let b_exact = make_barrier_signal_id("b:1", 4)?
+    assert b_exact == "barrier:3:b:1/rev/4"
+
+    assert make_barrier_signal_id("b/rev/1", 2)? != make_barrier_signal_id("b", 12)?
+    assert make_barrier_signal_id("b/rev", 1)? != make_barrier_signal_id("b", 1)?
+    assert make_barrier_signal_id("b", 1)? != make_barrier_signal_id("b", 2)?
+    assert (try make_barrier_signal_id("", 0))
+        == .Err(KeyError.EmptySegment { field: "barrier_id" })
+
+    let intent_x = make_intent_signal_id("x", 1, "y")?
+    let timer_x = make_timer_signal_id("x", 1)?
+    let barrier_x = make_barrier_signal_id("x", 1)?
+    assert intent_x != timer_x
+    assert timer_x != barrier_x
+    assert intent_x != barrier_x
+}
+
+@tag("vm_only")
+test "outbox signal ID constructors are injective across fuzzed tuples" (seed: u64, mut t: std.Tape) {
+    let k1 = draw_key_segment(mut t)
+    let a1 = draw_key_num(mut t)
+    let tag1 = draw_key_segment(mut t)
+
+    let k2 = draw_key_segment(mut t)
+    let a2 = draw_key_num(mut t)
+    let tag2 = draw_key_segment(mut t)
+    if k1 == k2 && a1 == a2 && tag1 == tag2 {
+        a2 = std.u64.wrapping_add(a2, 1)
+    }
+    t.show("intent_1", "$k1|$a1|$tag1")
+    t.show("intent_2", "$k2|$a2|$tag2")
+
+    let intent_id_1 = make_intent_signal_id(k1, a1, tag1)?
+    let intent_id_2 = make_intent_signal_id(k2, a2, tag2)?
+    assert intent_id_1 != intent_id_2
+
+    let tid1 = draw_key_segment(mut t)
+    let fire1 = draw_key_num(mut t)
+    let tid2 = draw_key_segment(mut t)
+    let fire2 = draw_key_num(mut t)
+    if tid1 == tid2 && fire1 == fire2 {
+        fire2 = std.u64.wrapping_add(fire2, 1)
+    }
+    t.show("timer_1", "$tid1|$fire1")
+    t.show("timer_2", "$tid2|$fire2")
+
+    let timer_id_1 = make_timer_signal_id(tid1, fire1)?
+    let timer_id_2 = make_timer_signal_id(tid2, fire2)?
+    assert timer_id_1 != timer_id_2
+
+    let bid1 = draw_key_segment(mut t)
+    let rev1 = draw_key_num(mut t)
+    let bid2 = draw_key_segment(mut t)
+    let rev2 = draw_key_num(mut t)
+    if bid1 == bid2 && rev1 == rev2 {
+        rev2 = std.u64.wrapping_add(rev2, 1)
+    }
+    t.show("barrier_1", "$bid1|$rev1")
+    t.show("barrier_2", "$bid2|$rev2")
+
+    let barrier_id_1 = make_barrier_signal_id(bid1, rev1)?
+    let barrier_id_2 = make_barrier_signal_id(bid2, rev2)?
+    assert barrier_id_1 != barrier_id_2
+
+    assert intent_id_1 != timer_id_1
+    assert timer_id_1 != barrier_id_1
+    assert intent_id_1 != barrier_id_1
+}
+
+test "compute_next_cron_ns parses cron expression and computes next tick" {
+    let first = compute_next_cron_ns("*/5 * * * *", 0)?
+    assert first == .Some(300_000_000_000)
+
+    let second = compute_next_cron_ns("*/5 * * * *", 300_000_000_000)?
+    assert second == .Some(600_000_000_000)
+
+    let hourly = compute_next_cron_ns("@hourly", 0)?
+    assert hourly == .Some(3_600_000_000_000)
+
+    let at_max = compute_next_cron_ns("*/5 * * * *", std.i64.MAX.to_u64())?
+    assert at_max == .None
+}
+
+test "compute_next_cron_ns rejects invalid cron expression" {
+    let res = try compute_next_cron_ns("not a cron", 0)
+    match res {
+        .Err(.InvalidCron { expr, detail }) => {
+            assert expr == "not a cron"
+            assert !detail.is_empty()
+            assert !std.text.show(CoordinationError.InvalidCron { expr, detail }).is_empty()
+        }
+        .Ok(_) | .Err(.Key(_)) | .Err(.InvalidTimestamp { .. }) => assert false
+    }
+
+    let empty = try compute_next_cron_ns("", 0)
+    assert empty is .Err(.InvalidCron { .. })
+
+    let impossible = try compute_next_cron_ns("0 0 30 2 *", 0)
+    assert impossible is .Err(.InvalidCron { .. })
+
+    let key_err = CoordinationError.Key(KeyError.EmptySegment { field: "timer_id" })
+    assert key_err == CoordinationError.Key(KeyError.EmptySegment { field: "timer_id" })
+    assert !std.text.show(key_err).is_empty()
+}
+
+test "compute_next_cron_ns rejects u64 timestamp exceeding i64 max" {
+    let res = try compute_next_cron_ns("*/5 * * * *", std.u64.MAX)
+    assert res == .Err(CoordinationError.InvalidTimestamp { value_ns: std.u64.MAX })
+
+    let just_over = std.i64.MAX.to_u64() + 1
+    let boundary = try compute_next_cron_ns("*/5 * * * *", just_over)
+    assert boundary == .Err(CoordinationError.InvalidTimestamp { value_ns: just_over })
+    assert !std.text.show(CoordinationError.InvalidTimestamp { value_ns: just_over }).is_empty()
+}
+
+test "next_cron_fire_ns respects SkipToNext vs CatchUp missed-tick policy" {
+    let skip = next_cron_fire_ns("*/5 * * * *", 0, 1_000_000_000_000, CronMissedPolicy.SkipToNext)?
+    assert skip == .Some(1_200_000_000_000)
+
+    let catch_up = next_cron_fire_ns("*/5 * * * *", 0, 1_000_000_000_000, CronMissedPolicy.CatchUp)?
+    assert catch_up == .Some(300_000_000_000)
+
+    let early = next_cron_fire_ns(
+        "*/5 * * * *",
+        600_000_000_000,
+        100_000_000_000,
+        CronMissedPolicy.SkipToNext,
+    )?
+    assert early == .Some(900_000_000_000)
+
+    let bad_skip = try next_cron_fire_ns("*/5 * * * *", 0, std.u64.MAX, CronMissedPolicy.SkipToNext)
+    assert bad_skip == .Err(CoordinationError.InvalidTimestamp { value_ns: std.u64.MAX })
+
+    let catch_up_ignores_now = next_cron_fire_ns("*/5 * * * *", 0, std.u64.MAX, CronMissedPolicy.CatchUp)?
+    assert catch_up_ignores_now == .Some(300_000_000_000)
+
+    let bad_catch_up = try next_cron_fire_ns("*/5 * * * *", std.u64.MAX, 0, CronMissedPolicy.CatchUp)
+    assert bad_catch_up == .Err(CoordinationError.InvalidTimestamp { value_ns: std.u64.MAX })
+
+    let bad_expr = try next_cron_fire_ns("bad expr", 0, 1_000, CronMissedPolicy.SkipToNext)
+    assert bad_expr is .Err(.InvalidCron { .. })
+}
+
+test "coordination records round-trip through json with defaults" {
+    let one_shot_timer = TimerRecord {
+        timer_id: "tmr-1"
+        workflow_id: "wf-1"
+        event_name: "Timeout"
+        kind: TimerKind.OneShot
+        fire_at_ns: 1_000
+    }
+    assert one_shot_timer.payload_json == ""
+    assert one_shot_timer.status == TimerStatus.Scheduled
+    assert one_shot_timer.created_at_ns == 0
+    assert one_shot_timer.updated_at_ns == 0
+    assert std.json.decode<TimerRecord>(std.json.encode(one_shot_timer))? == one_shot_timer
+    assert !std.text.show(one_shot_timer).is_empty()
+
+    let cron_default_kind = TimerKind.Cron { expr: "*/5 * * * *" }
+    assert cron_default_kind == TimerKind.Cron {
+        expr: "*/5 * * * *"
+        missed: CronMissedPolicy.SkipToNext
+    }
+
+    let cron_timer = TimerRecord {
+        timer_id: "tmr-cron"
+        workflow_id: "wf-1"
+        event_name: "Tick"
+        payload_json: "{\"source\":\"cron\"}"
+        kind: TimerKind.Cron { expr: "*/5 * * * *", missed: CronMissedPolicy.CatchUp }
+        fire_at_ns: 300_000_000_000
+        status: TimerStatus.Fired
+        created_at_ns: 10
+        updated_at_ns: 20
+    }
+    assert std.json.decode<TimerRecord>(std.json.encode(cron_timer))? == cron_timer
+    assert !std.text.show(cron_timer).is_empty()
+
+    let one_shot_kind_json = std.json.encode(TimerKind.OneShot)
+    let minimal_timer_json = "{\"timer_id\":\"tmr-min\",\"workflow_id\":\"wf-min\",\"event_name\":\"Wake\",\"kind\":$one_shot_kind_json,\"fire_at_ns\":42}"
+    let minimal_timer = std.json.decode<TimerRecord>(minimal_timer_json)?
+    assert minimal_timer == TimerRecord {
+        timer_id: "tmr-min"
+        workflow_id: "wf-min"
+        event_name: "Wake"
+        kind: TimerKind.OneShot
+        fire_at_ns: 42
+    }
+
+    for pol in [CronMissedPolicy.SkipToNext, CronMissedPolicy.CatchUp] {
+        assert std.json.decode<CronMissedPolicy>(std.json.encode(pol))? == pol
+    }
+    for st in [TimerStatus.Scheduled, TimerStatus.Fired, TimerStatus.Cancelled] {
+        assert std.json.decode<TimerStatus>(std.json.encode(st))? == st
+    }
+
+    let sig_default = SignalRecord {
+        signal_id: "sig-1"
+        workflow_id: "wf-1"
+        signal_name: "ActivityDone"
+    }
+    assert sig_default.payload_json == ""
+    assert sig_default.status == SignalStatus.Pending
+    assert sig_default.lease_owner == ""
+    assert sig_default.lease_expires_at_ns == 0
+    assert sig_default.created_at_ns == 0
+    assert sig_default.processed_at_ns == 0
+    assert std.json.decode<SignalRecord>(std.json.encode(sig_default))? == sig_default
+    assert !std.text.show(sig_default).is_empty()
+
+    let sig_full = SignalRecord {
+        signal_id: "sig-2"
+        workflow_id: "wf-1"
+        signal_name: "TimerFired"
+        payload_json: "{\"ok\":true}"
+        status: SignalStatus.InFlight
+        lease_owner: "worker-1"
+        lease_expires_at_ns: 9_000
+        created_at_ns: 100
+        processed_at_ns: 200
+    }
+    assert std.json.decode<SignalRecord>(std.json.encode(sig_full))? == sig_full
+    let minimal_sig_json = r#"{"signal_id":"sig-min","workflow_id":"wf-min","signal_name":"Wake"}"#
+    assert std.json.decode<SignalRecord>(minimal_sig_json)? == SignalRecord {
+        signal_id: "sig-min"
+        workflow_id: "wf-min"
+        signal_name: "Wake"
+    }
+    for st in [SignalStatus.Pending, SignalStatus.InFlight, SignalStatus.Processed] {
+        assert std.json.decode<SignalStatus>(std.json.encode(st))? == st
+    }
+
+    let barrier_default = BatchBarrier {
+        barrier_id: "bar-1"
+        parent_workflow_id: "wf-parent"
+        completion_event: "BatchDone"
+        total: 10
+    }
+    assert barrier_default.succeeded == 0
+    assert barrier_default.failed == 0
+    assert barrier_default.dead_lettered == 0
+    assert barrier_default.revision == 0
+    assert !barrier_default.completed
+    assert barrier_default.created_at_ns == 0
+    assert barrier_default.updated_at_ns == 0
+    assert std.json.decode<BatchBarrier>(std.json.encode(barrier_default))? == barrier_default
+    assert !std.text.show(barrier_default).is_empty()
+
+    let barrier_full = BatchBarrier {
+        barrier_id: "bar-2"
+        parent_workflow_id: "wf-parent"
+        completion_event: "BatchDone"
+        total: 10
+        succeeded: 8
+        failed: 1
+        dead_lettered: 1
+        revision: 3
+        completed: true
+        created_at_ns: 50
+        updated_at_ns: 150
+    }
+    assert std.json.decode<BatchBarrier>(std.json.encode(barrier_full))? == barrier_full
+    let minimal_barrier_json = r#"{"barrier_id":"bar-min","parent_workflow_id":"wf-p","completion_event":"Done","total":4}"#
+    assert std.json.decode<BatchBarrier>(minimal_barrier_json)? == BatchBarrier {
+        barrier_id: "bar-min"
+        parent_workflow_id: "wf-p"
+        completion_event: "Done"
+        total: 4
+    }
+    for out in [ChildOutcome.Succeeded, ChildOutcome.Failed, ChildOutcome.DeadLettered] {
+        assert std.json.decode<ChildOutcome>(std.json.encode(out))? == out
+        assert !std.text.show(out).is_empty()
+    }
+}
+
+priv fn make_test_audit(
+    workflow_id: str,
+    revision: u64,
+    at_ns: u64,
+    kind: AuditKind,
+    detail: str,
+) -> AuditEntry {
+    AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision
+        at_ns
+        kind
+        detail: detail.clone()
+    }
+}
+
+priv fn make_test_intent(
+    workflow_id: str,
+    revision: u64,
+    cmd_index: u64,
+    queue: str,
+    priority: i32,
+    activity_name: str,
+    next_attempt_at_ns: u64,
+    created_at_ns: u64,
+) -> ActivityIntent fails { KeyError } {
+    let key = make_idempotency_key(workflow_id, revision, cmd_index, activity_name)?
+    ActivityIntent {
+        idempotency_key: key
+        workflow_id: workflow_id.clone()
+        workflow_revision: revision
+        cmd_index
+        queue: queue.clone()
+        priority
+        activity_name: activity_name.clone()
+        payload_json: "{\"step\":1}"
+        status: ActivityStatus.Pending
+        next_attempt_at_ns
+        created_at_ns
+        updated_at_ns: created_at_ns
+    }
+}
+
+test "memory store dedupes create_workflow by dedupe_key" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let env1 = SnapshotEnvelope {
+            workflow_id: "wf-1"
+            workflow_type: "doc.ingest"
+            parent_workflow_id: "wf-batch"
+            dedupe_key: "doc-sha-1"
+            status_tag: "Running"
+            schema_version: 1
+            revision: 0
+            state_json: "{\"step\":\"start\"}"
+            created_at_ns: 100
+            updated_at_ns: 100
+        }
+        let created = Store.create_workflow(
+            env1,
+            .Some("doc-sha-1"),
+            make_test_audit("wf-1", 0, 100, AuditKind.Initialized, "init"),
+        )?
+        assert created == CreateWorkflowResult.Created(env1.clone())
+        assert Store.load_workflow("wf-1")? == env1
+        assert Store.find_by_dedupe_key("doc-sha-1")? == .Some("wf-1")
+        assert Store.find_by_dedupe_key("missing")? == .None
+
+        let env2 = SnapshotEnvelope {
+            workflow_id: "wf-2"
+            workflow_type: "doc.ingest"
+            dedupe_key: "doc-sha-1"
+            status_tag: "Other"
+            schema_version: 1
+            revision: 0
+            state_json: "{\"step\":\"overwrite\"}"
+            created_at_ns: 200
+            updated_at_ns: 200
+        }
+        let deduped = Store.create_workflow(
+            env2,
+            .Some("doc-sha-1"),
+            make_test_audit("wf-2", 0, 200, AuditKind.Initialized, "dup"),
+        )?
+        assert deduped == CreateWorkflowResult.Deduplicated {
+            existing_workflow_id: "wf-1"
+            envelope: env1.clone()
+        }
+        assert Store.load_workflow("wf-1")? == env1
+        assert (try Store.load_workflow("wf-2")) == .Err(StoreError.NotFound { key: "wf-2" })
+
+        let env1_no_dedupe = SnapshotEnvelope {
+            workflow_id: "wf-1"
+            workflow_type: "doc.ingest"
+            parent_workflow_id: "wf-batch"
+            status_tag: "Running"
+            schema_version: 1
+            revision: 0
+            state_json: "{\"step\":\"start\"}"
+            created_at_ns: 100
+            updated_at_ns: 100
+        }
+        let dup_id = try Store.create_workflow(
+            env1_no_dedupe,
+            .None,
+            make_test_audit("wf-1", 0, 300, AuditKind.Initialized, "dup-id"),
+        )
+        assert dup_id == .Err(StoreError.AlreadyExists { key: "wf-1" })
+
+        // Non-empty env.dedupe_key with None argument fails InvalidState
+        assert (try Store.create_workflow(
+            env1,
+            .None,
+            make_test_audit("wf-1", 0, 300, AuditKind.Initialized, "none-with-dk"),
+        )) is .Err(.InvalidState { .. })
+
+        // Mismatched env.dedupe_key vs Some(dk) fails InvalidState
+        assert (try Store.create_workflow(
+            env1,
+            .Some("doc-sha-other"),
+            make_test_audit("wf-1", 0, 300, AuditKind.Initialized, "mismatch-dk"),
+        )) is .Err(.InvalidState { .. })
+
+        // Empty env.dedupe_key with Some(dk) normalizes stored and returned envelope
+        let env_norm_in = SnapshotEnvelope {
+            workflow_id: "wf-norm"
+            workflow_type: "ledger.sync"
+            status_tag: "Pending"
+            schema_version: 1
+            revision: 0
+            state_json: "{\"step\":\"norm\"}"
+            created_at_ns: 250
+            updated_at_ns: 250
+        }
+        let norm_created = Store.create_workflow(
+            env_norm_in,
+            .Some("doc-sha-norm"),
+            make_test_audit("wf-norm", 0, 250, AuditKind.Initialized, "norm"),
+        )?
+        match norm_created {
+            .Created(env) => assert env.dedupe_key == "doc-sha-norm"
+            .Deduplicated { .. } => assert false
+        }
+        assert Store.load_workflow("wf-norm")?.dedupe_key == "doc-sha-norm"
+
+        let env3 = SnapshotEnvelope {
+            workflow_id: "wf-3"
+            workflow_type: "ledger.sync"
+            parent_workflow_id: "wf-batch"
+            status_tag: "Done"
+            schema_version: 1
+            revision: 0
+            state_json: "{\"step\":\"done\"}"
+            created_at_ns: 300
+            updated_at_ns: 300
+        }
+        let _ = Store.create_workflow(
+            env3,
+            .None,
+            make_test_audit("wf-3", 0, 300, AuditKind.Initialized, "init"),
+        )?
+
+        let by_type = Store.list_workflows(WorkflowFilter {
+            workflow_type: .Some("doc.ingest")
+        })?
+        assert by_type == [env1.clone()]
+
+        let by_parent = Store.list_workflows(WorkflowFilter {
+            parent_workflow_id: .Some("wf-batch")
+            limit: 1
+        })?
+        assert by_parent.len() == 1
+        assert by_parent[0] == env1
+
+        let by_status = Store.list_workflows(WorkflowFilter {
+            status_tag: .Some("Done")
+        })?
+        assert by_status == [env3]
+    }
+}
+
+test "memory store enforces optimistic concurrency and atomic ack/cancel on commit_transition" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-tx", 1, 0, StateV1 { step: "waiting" }, 100, 100)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-tx", 0, 100, AuditKind.Initialized, "init"),
+        )?
+
+        let sla_timer = TimerRecord {
+            timer_id: "tmr-sla"
+            workflow_id: "wf-tx"
+            event_name: "SlaExpired"
+            kind: TimerKind.OneShot
+            fire_at_ns: 500
+            created_at_ns: 100
+            updated_at_ns: 100
+        }
+        Store.schedule_timer(sla_timer)?
+
+        let enqueued = Store.enqueue_signal(SignalRecord {
+            signal_id: "sig-webhook"
+            workflow_id: "wf-tx"
+            signal_name: "WebhookArrived"
+            payload_json: "{\"ok\":true}"
+            created_at_ns: 150
+        })?
+        assert enqueued
+        let claimed_sigs = Store.claim_pending_signals(.Some("wf-tx"), "w1", 200, 100, 10)?
+        assert claimed_sigs.len() == 1
+
+        let env1 = encode_snapshot("wf-tx", 1, 1, StateV1 { step: "processing" }, 100, 250)
+        let intent = make_test_intent("wf-tx", 1, 0, "default", 0, "enrich", 250, 250)?
+        let next_timer = TimerRecord {
+            timer_id: "tmr-next"
+            workflow_id: "wf-tx"
+            event_name: "NextStep"
+            kind: TimerKind.OneShot
+            fire_at_ns: 900
+            created_at_ns: 250
+            updated_at_ns: 250
+        }
+        let barrier = BatchBarrier {
+            barrier_id: "bar-tx"
+            parent_workflow_id: "wf-tx"
+            completion_event: "ChildrenDone"
+            total: 2
+            created_at_ns: 250
+            updated_at_ns: 250
+        }
+
+        let stale_req = CommitTransitionRequest {
+            expected_revision: 5
+            next: env1.clone()
+            intents: [intent.clone()]
+            timers: [next_timer.clone()]
+            cancel_timer_ids: ["tmr-sla"]
+            barrier: .Some(barrier.clone())
+            ack_signal_id: .Some("sig-webhook")
+            audit: make_test_audit("wf-tx", 1, 250, AuditKind.TransitionAccepted, "stale")
+        }
+        let stale_res = try Store.commit_transition(stale_req)
+        assert stale_res == .Err(StoreError.Conflict { expected_revision: 5, actual_revision: 0 })
+
+        assert Store.load_workflow("wf-tx")? == env0
+        assert Store.list_intents("wf-tx")?.is_empty()
+        assert (try Store.load_barrier("bar-tx")) == .Err(StoreError.NotFound { key: "bar-tx" })
+        assert Store.audit_log("wf-tx")?.len() == 1
+
+        let valid_req = CommitTransitionRequest {
+            expected_revision: 0
+            next: env1.clone()
+            intents: [intent.clone()]
+            timers: [next_timer.clone()]
+            cancel_timer_ids: ["tmr-sla"]
+            barrier: .Some(barrier.clone())
+            ack_signal_id: .Some("sig-webhook")
+            audit: make_test_audit("wf-tx", 1, 250, AuditKind.TransitionAccepted, "ok")
+        }
+        Store.commit_transition(valid_req)?
+
+        assert Store.load_workflow("wf-tx")? == env1
+        assert Store.load_intent(intent.idempotency_key)? == intent
+        assert Store.list_intents("wf-tx")? == [intent]
+        assert Store.load_barrier("bar-tx")? == barrier
+
+        assert !Store.cancel_timer("tmr-sla", 300)?
+        let fired_at_600 = Store.claim_due_timers(600, 10)?
+        assert fired_at_600.is_empty()
+        let fired_at_900 = Store.claim_due_timers(900, 10)?
+        assert fired_at_900.len() == 1
+        assert fired_at_900[0].timer_id == "tmr-next"
+
+        let reclaimed_after_ack = Store.claim_pending_signals(.Some("wf-tx"), "w2", 500, 100, 10)?
+        for sig in reclaimed_after_ack {
+            assert sig.signal_id != "sig-webhook"
+        }
+
+        Store.append_audit(
+            "wf-tx",
+            make_test_audit("wf-tx", 1, 300, AuditKind.TransitionIgnored, "extra"),
+        )?
+        let log = Store.audit_log("wf-tx")?
+        assert log.len() == 4
+        assert log[0].seq == 1
+        assert log[1].seq == 2
+        assert log[2].seq == 3
+        assert log[3].seq == 4
+        assert log[0].kind == AuditKind.Initialized
+        assert log[1].kind == AuditKind.TransitionAccepted
+        assert log[2].kind == AuditKind.TimerFired
+        assert log[2].revision == 1
+        assert log[3].kind == AuditKind.TransitionIgnored
+    }
+}
+
+test "memory store claim_next_due respects priority, readiness, and queue pause" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-q", 1, 0, StateV1 { step: "queued" }, 10, 10)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-q", 0, 10, AuditKind.Initialized, "init"),
+        )?
+
+        let i_low = make_test_intent("wf-q", 1, 0, "ocr", 1, "low", 100, 10)?
+        let i_high_first = make_test_intent("wf-q", 1, 1, "ocr", 10, "high_a", 100, 20)?
+        let i_high_second = make_test_intent("wf-q", 1, 2, "ocr", 10, "high_b", 100, 30)?
+        let i_future = make_test_intent("wf-q", 1, 3, "ocr", 50, "future", 500, 5)?
+
+        let env1 = encode_snapshot("wf-q", 1, 1, StateV1 { step: "dispatched" }, 10, 50)
+        Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: env1
+            intents: [i_low.clone(), i_high_first.clone(), i_high_second.clone(), i_future.clone()]
+            audit: make_test_audit("wf-q", 1, 50, AuditKind.TransitionAccepted, "emit")
+        })?
+
+        let c1 = Store.claim_next_due("ocr", "w1", 200, 1_000)?
+        let .Some(first) = c1 else { assert false; return }
+        assert first.idempotency_key == i_high_first.idempotency_key
+        assert first.status == ActivityStatus.InFlight
+        assert first.attempt == 1
+        assert first.retry_attempt == 0
+        assert first.lease_owner == "w1"
+        assert first.lease_expires_at_ns == 1_200
+
+        let c2 = Store.claim_next_due("ocr", "w2", 200, 1_000)?
+        let .Some(second) = c2 else { assert false; return }
+        assert second.idempotency_key == i_high_second.idempotency_key
+
+        assert !Store.is_queue_paused("ocr")?
+        Store.set_queue_paused("ocr", true, 250)?
+        assert Store.is_queue_paused("ocr")?
+
+        assert Store.claim_next_due("ocr", "w3", 250, 1_000)? == .None
+        assert (try Store.claim_intent(i_low.idempotency_key, "w3", 250, 1_000))
+            == .Err(StoreError.QueuePaused { queue: "ocr" })
+
+        Store.set_queue_paused("ocr", false, 300)?
+        assert !Store.is_queue_paused("ocr")?
+
+        assert (try Store.claim_intent(i_low.idempotency_key, "w3", 300, 0))
+            is .Err(.InvalidState { .. })
+        assert (try Store.claim_next_due("ocr", "w3", 300, 0))
+            is .Err(.InvalidState { .. })
+        assert (try Store.claim_intent(i_future.idempotency_key, "w3", 300, 1_000))
+            == .Err(StoreError.NotReady {
+                idempotency_key: i_future.idempotency_key.clone()
+                next_attempt_at_ns: 500
+            })
+
+        let claimed_low = Store.claim_intent(i_low.idempotency_key, "w3", 300, 1_000)?
+        assert claimed_low.attempt == 1
+        assert (try Store.claim_intent(i_low.idempotency_key, "w4", 300, 1_000))
+            == .Err(StoreError.NotClaimable {
+                idempotency_key: i_low.idempotency_key.clone()
+                status: ActivityStatus.InFlight
+            })
+
+        assert Store.claim_next_due("ocr", "w4", 300, 1_000)? == .None
+        let c_future = Store.claim_next_due("ocr", "w4", 500, 1_000)?
+        let .Some(future_claimed) = c_future else { assert false; return }
+        assert future_claimed.idempotency_key == i_future.idempotency_key
+    }
+}
+
+test "memory store heartbeat_intent extends lease, updates progress, and fences stale attempt/owner" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-hb", 1, 0, StateV1 { step: "start" }, 10, 10)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-hb", 0, 10, AuditKind.Initialized, "init"),
+        )?
+        let intent = make_test_intent("wf-hb", 1, 0, "ocr", 0, "scan", 10, 10)?
+        Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: encode_snapshot("wf-hb", 1, 1, StateV1 { step: "ocr" }, 10, 20)
+            intents: [intent.clone()]
+            audit: make_test_audit("wf-hb", 1, 20, AuditKind.TransitionAccepted, "emit")
+        })?
+
+        let claimed = Store.claim_intent(intent.idempotency_key, "w1", 100, 500)?
+        assert claimed.attempt == 1
+        assert claimed.lease_expires_at_ns == 600
+
+        let hb1 = Store.heartbeat_intent(
+            intent.idempotency_key,
+            1,
+            "w1",
+            400,
+            500,
+            .Some("{\"page\":4}"),
+        )?
+        assert hb1.lease_expires_at_ns == 900
+        assert hb1.progress_json == "{\"page\":4}"
+        assert hb1.attempt == 1
+
+        let hb2 = Store.heartbeat_intent(intent.idempotency_key, 1, "w1", 700, 500, .None)?
+        assert hb2.lease_expires_at_ns == 1_200
+        assert hb2.progress_json == "{\"page\":4}"
+
+        let stale_attempt = try Store.heartbeat_intent(
+            intent.idempotency_key,
+            2,
+            "w1",
+            800,
+            500,
+            .Some("{\"page\":99}"),
+        )
+        assert stale_attempt == .Err(StoreError.StaleAttempt {
+            expected_attempt: 2
+            actual_attempt: 1
+        })
+
+        let wrong_owner = try Store.heartbeat_intent(
+            intent.idempotency_key,
+            1,
+            "w2",
+            800,
+            500,
+            .Some("{\"page\":99}"),
+        )
+        assert wrong_owner == .Err(StoreError.WrongLeaseOwner {
+            expected_owner: "w2"
+            actual_owner: "w1"
+        })
+
+        let zero_ttl = try Store.heartbeat_intent(intent.idempotency_key, 1, "w1", 800, 0, .None)
+        assert zero_ttl is .Err(.InvalidState { .. })
+
+        let loaded = Store.load_intent(intent.idempotency_key)?
+        assert loaded.lease_expires_at_ns == 1_200
+        assert loaded.progress_json == "{\"page\":4}"
+    }
+}
+
+test "memory store terminal update_intent, recover_expired, and reconcile enqueue atomic outbox signals" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-outbox", 1, 0, StateV1 { step: "init" }, 10, 10)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-outbox", 0, 10, AuditKind.Initialized, "init"),
+        )?
+
+        let i_ok = make_test_intent("wf-outbox", 1, 0, "default", 0, "ok_act", 10, 10)?
+        let i_fail = make_test_intent("wf-outbox", 1, 1, "default", 0, "fail_act", 10, 10)?
+        let i_dlq = make_test_intent("wf-outbox", 1, 2, "default", 0, "dlq_act", 10, 10)?
+        let i_unk = make_test_intent("wf-outbox", 1, 3, "default", 0, "unk_act", 10, 10)?
+        let i_exp = make_test_intent("wf-outbox", 1, 4, "default", 0, "exp_act", 10, 10)?
+
+        Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: encode_snapshot("wf-outbox", 1, 1, StateV1 { step: "running" }, 10, 20)
+            intents: [
+                i_ok.clone(),
+                i_fail.clone(),
+                i_dlq.clone(),
+                i_unk.clone(),
+                i_exp.clone(),
+            ]
+            audit: make_test_audit("wf-outbox", 1, 20, AuditKind.TransitionAccepted, "emit")
+        })?
+
+        let c_ok = Store.claim_intent(i_ok.idempotency_key, "w1", 100, 500)?
+        c_ok.status = ActivityStatus.Succeeded
+        c_ok.output_json = "{\"v\":1}"
+        c_ok.lease_owner = ""
+        c_ok.lease_expires_at_ns = 0
+        c_ok.updated_at_ns = 110
+        Store.update_intent(
+            1,
+            "w1",
+            c_ok,
+            make_test_audit("wf-outbox", 1, 110, AuditKind.ActivityCompleted, "ok"),
+        )?
+
+        let c_fail = Store.claim_intent(i_fail.idempotency_key, "w1", 100, 500)?
+        c_fail.status = ActivityStatus.Failed
+        c_fail.error_detail = "bad input"
+        c_fail.lease_owner = ""
+        c_fail.lease_expires_at_ns = 0
+        c_fail.updated_at_ns = 120
+        Store.update_intent(
+            1,
+            "w1",
+            c_fail,
+            make_test_audit("wf-outbox", 1, 120, AuditKind.ActivityFailed, "fail"),
+        )?
+
+        let c_dlq = Store.claim_intent(i_dlq.idempotency_key, "w1", 100, 500)?
+        c_dlq.status = ActivityStatus.DeadLetter
+        c_dlq.error_detail = "poison"
+        c_dlq.lease_owner = ""
+        c_dlq.lease_expires_at_ns = 0
+        c_dlq.updated_at_ns = 130
+        Store.update_intent(
+            1,
+            "w1",
+            c_dlq,
+            make_test_audit("wf-outbox", 1, 130, AuditKind.ActivityDeadLettered, "dlq"),
+        )?
+
+        let c_unk = Store.claim_intent(i_unk.idempotency_key, "w1", 100, 500)?
+        c_unk.status = ActivityStatus.UnknownOutcome
+        c_unk.error_detail = "timeout"
+        c_unk.lease_owner = ""
+        c_unk.lease_expires_at_ns = 0
+        c_unk.updated_at_ns = 140
+        Store.update_intent(
+            1,
+            "w1",
+            c_unk,
+            make_test_audit("wf-outbox", 1, 140, AuditKind.ActivityUnknownOutcome, "unk"),
+        )?
+
+        let _ = Store.claim_intent(i_exp.idempotency_key, "w1", 100, 50)?
+        let recovered = Store.recover_expired(.Some("wf-outbox"), 150, 10)?
+        assert recovered.len() == 1
+        assert recovered[0].idempotency_key == i_exp.idempotency_key
+        assert recovered[0].status == ActivityStatus.UnknownOutcome
+        assert (try Store.claim_intent(i_exp.idempotency_key, "w2", 160, 100))
+            == .Err(StoreError.NotClaimable {
+                idempotency_key: i_exp.idempotency_key.clone()
+                status: ActivityStatus.UnknownOutcome
+            })
+
+        let rec_ok = Store.reconcile_intent_record(
+            i_unk.idempotency_key,
+            ReconciliationOutcome.ConfirmedSucceeded { output_json: "{\"reconciled\":true}" },
+            200,
+        )?
+        assert rec_ok.status == ActivityStatus.Succeeded
+        assert rec_ok.output_json == "{\"reconciled\":true}"
+        assert (try Store.reconcile_intent_record(
+            i_unk.idempotency_key,
+            ReconciliationOutcome.ConfirmedNotExecuted,
+            210,
+        )) is .Err(.InvalidState { .. })
+
+        let rec_retry = Store.reconcile_intent_record(
+            i_exp.idempotency_key,
+            ReconciliationOutcome.ConfirmedNotExecuted,
+            210,
+        )?
+        assert rec_retry.status == ActivityStatus.Pending
+        assert rec_retry.attempt == 1
+        assert rec_retry.retry_attempt == 0
+        assert rec_retry.next_attempt_at_ns == 210
+
+        let exp_reclaimed = Store.claim_intent(i_exp.idempotency_key, "w2", 210, 40)?
+        assert exp_reclaimed.attempt == 2
+        assert exp_reclaimed.retry_attempt == 0
+        let recovered2 = Store.recover_expired(.None, 260, 10)?
+        assert recovered2.len() == 1
+        assert recovered2[0].attempt == 2
+
+        let rec_fail = Store.reconcile_intent_record(
+            i_exp.idempotency_key,
+            ReconciliationOutcome.ConfirmedFailed { detail: "provider rejected" },
+            300,
+        )?
+        assert rec_fail.status == ActivityStatus.Failed
+        assert rec_fail.error_detail == "provider rejected"
+
+        let signals = Store.claim_pending_signals(.Some("wf-outbox"), "pump", 350, 500, 20)?
+        let sig_ids: Vec<str> = []
+        for s in signals {
+            sig_ids.push(s.signal_id.clone())
+        }
+
+        let expected_ids = [
+            make_intent_signal_id(i_ok.idempotency_key, 1, "succeeded")?,
+            make_intent_signal_id(i_fail.idempotency_key, 1, "failed")?,
+            make_intent_signal_id(i_dlq.idempotency_key, 1, "dead_letter")?,
+            make_intent_signal_id(i_unk.idempotency_key, 1, "unknown_outcome")?,
+            make_intent_signal_id(i_unk.idempotency_key, 1, "succeeded")?,
+            make_intent_signal_id(i_exp.idempotency_key, 1, "unknown_outcome")?,
+            make_intent_signal_id(i_exp.idempotency_key, 2, "unknown_outcome")?,
+            make_intent_signal_id(i_exp.idempotency_key, 2, "failed")?,
+        ]
+        assert sig_ids.len() == expected_ids.len()
+        for eid in expected_ids {
+            assert sig_ids.contains(eid)
+        }
+    }
+}
+
+test "memory store replay_dead_letter resets retry_attempt while keeping monotonic attempt fencing" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-dlq", 1, 0, StateV1 { step: "start" }, 10, 10)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-dlq", 0, 10, AuditKind.Initialized, "init"),
+        )?
+        let intent = make_test_intent("wf-dlq", 1, 0, "llm", 0, "enrich", 10, 10)?
+        Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: encode_snapshot("wf-dlq", 1, 1, StateV1 { step: "llm" }, 10, 20)
+            intents: [intent.clone()]
+            audit: make_test_audit("wf-dlq", 1, 20, AuditKind.TransitionAccepted, "emit")
+        })?
+
+        let a1 = Store.claim_intent(intent.idempotency_key, "w1", 100, 200)?
+        assert a1.attempt == 1
+        a1.status = ActivityStatus.Pending
+        a1.retry_attempt = 1
+        a1.next_attempt_at_ns = 150
+        a1.lease_owner = ""
+        a1.lease_expires_at_ns = 0
+        a1.updated_at_ns = 120
+        Store.update_intent(
+            1,
+            "w1",
+            a1,
+            make_test_audit("wf-dlq", 1, 120, AuditKind.ActivityRetryScheduled, "retry 1"),
+        )?
+
+        let a2 = Store.claim_intent(intent.idempotency_key, "w1", 200, 200)?
+        assert a2.attempt == 2
+        assert a2.retry_attempt == 1
+        a2.status = ActivityStatus.Pending
+        a2.retry_attempt = 2
+        a2.next_attempt_at_ns = 250
+        a2.lease_owner = ""
+        a2.lease_expires_at_ns = 0
+        a2.updated_at_ns = 220
+        Store.update_intent(
+            2,
+            "w1",
+            a2,
+            make_test_audit("wf-dlq", 1, 220, AuditKind.ActivityRetryScheduled, "retry 2"),
+        )?
+
+        let a3 = Store.claim_intent(intent.idempotency_key, "w-old", 300, 200)?
+        assert a3.attempt == 3
+        assert a3.retry_attempt == 2
+        a3.status = ActivityStatus.DeadLetter
+        a3.retry_attempt = 3
+        a3.error_detail = "exhausted"
+        a3.lease_owner = ""
+        a3.lease_expires_at_ns = 0
+        a3.updated_at_ns = 320
+        Store.update_intent(
+            3,
+            "w-old",
+            a3,
+            make_test_audit("wf-dlq", 1, 320, AuditKind.ActivityDeadLettered, "dlq"),
+        )?
+
+        let dlqs = Store.list_dead_letters(.Some("llm"), 10)?
+        assert dlqs.len() == 1
+        assert dlqs[0].idempotency_key == intent.idempotency_key
+        assert Store.list_dead_letters(.Some("other"), 10)?.is_empty()
+
+        let replayed = Store.replay_dead_letter(intent.idempotency_key, 1_000, "quota restored")?
+        assert replayed.status == ActivityStatus.Pending
+        assert replayed.attempt == 3
+        assert replayed.retry_attempt == 0
+        assert replayed.lease_owner == ""
+        assert replayed.lease_expires_at_ns == 0
+        assert replayed.next_attempt_at_ns == 1_000
+
+        assert (try Store.replay_dead_letter(intent.idempotency_key, 1_010, "again"))
+            is .Err(.InvalidState { .. })
+
+        let claimed = Store.claim_intent(intent.idempotency_key, "w-new", 1_000, 500)?
+        assert claimed.attempt == 4
+        assert claimed.retry_attempt == 0
+        assert claimed.lease_owner == "w-new"
+
+        let stale_done = claimed.clone()
+        stale_done.status = ActivityStatus.Succeeded
+        let stale_update = try Store.update_intent(
+            3,
+            "w-old",
+            stale_done,
+            make_test_audit("wf-dlq", 1, 1_050, AuditKind.ActivityCompleted, "stale"),
+        )
+        assert stale_update == .Err(StoreError.StaleAttempt {
+            expected_attempt: 3
+            actual_attempt: 4
+        })
+
+        let wrong_owner_update = try Store.update_intent(
+            4,
+            "w-old",
+            stale_done,
+            make_test_audit("wf-dlq", 1, 1_060, AuditKind.ActivityCompleted, "wrong owner"),
+        )
+        assert wrong_owner_update == .Err(StoreError.WrongLeaseOwner {
+            expected_owner: "w-old"
+            actual_owner: "w-new"
+        })
+
+        let signals_before_complete = Store.claim_pending_signals(.Some("wf-dlq"), "p1", 1_070, 500, 10)?
+        assert signals_before_complete.len() == 1
+        assert signals_before_complete[0].signal_id
+            == make_intent_signal_id(intent.idempotency_key, 3, "dead_letter")?
+
+        let log = Store.audit_log("wf-dlq")?
+        let saw_replay = false
+        for entry in log {
+            if entry.kind == AuditKind.DeadLetterReplayed && entry.detail == "quota restored" {
+                saw_replay = true
+            }
+        }
+        assert saw_replay
+    }
+}
+
+test "memory store claim_due_timers fires OneShot and advances Cron atomically with outbox signals" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let one_shot = TimerRecord {
+            timer_id: "tmr-once"
+            workflow_id: "wf-tmr"
+            event_name: "SlaTimeout"
+            payload_json: "{\"sla\":true}"
+            kind: TimerKind.OneShot
+            fire_at_ns: 100
+            created_at_ns: 10
+            updated_at_ns: 10
+        }
+        let cron_skip = TimerRecord {
+            timer_id: "tmr-skip"
+            workflow_id: "wf-tmr"
+            event_name: "SkipTick"
+            payload_json: "{\"mode\":\"skip\"}"
+            kind: TimerKind.Cron { expr: "*/5 * * * *", missed: CronMissedPolicy.SkipToNext }
+            fire_at_ns: 300_000_000_000
+            created_at_ns: 10
+            updated_at_ns: 10
+        }
+        let cron_catch = TimerRecord {
+            timer_id: "tmr-catch"
+            workflow_id: "wf-tmr"
+            event_name: "CatchTick"
+            payload_json: "{\"mode\":\"catch\"}"
+            kind: TimerKind.Cron { expr: "*/5 * * * *", missed: CronMissedPolicy.CatchUp }
+            fire_at_ns: 300_000_000_000
+            created_at_ns: 10
+            updated_at_ns: 10
+        }
+
+        Store.schedule_timer(one_shot)?
+        assert (try Store.schedule_timer(one_shot)) == .Err(StoreError.AlreadyExists { key: "tmr-once" })
+        Store.schedule_timer(cron_skip)?
+        Store.schedule_timer(cron_catch)?
+
+        let fired1 = Store.claim_due_timers(1_000_000_000_000, 10)?
+        assert fired1.len() == 3
+        assert fired1[0].timer_id == "tmr-once"
+        assert fired1[0].status == TimerStatus.Fired
+        assert fired1[1].timer_id == "tmr-catch"
+        assert fired1[1].status == TimerStatus.Scheduled
+        assert fired1[1].fire_at_ns == 600_000_000_000
+        assert fired1[2].timer_id == "tmr-skip"
+        assert fired1[2].status == TimerStatus.Scheduled
+        assert fired1[2].fire_at_ns == 1_200_000_000_000
+
+        let sigs1 = Store.claim_pending_signals(.Some("wf-tmr"), "w1", 1_000_000_000_000, 500, 10)?
+        assert sigs1.len() == 3
+        let ids1: Vec<str> = []
+        for s in sigs1 {
+            ids1.push(s.signal_id.clone())
+        }
+        assert ids1.contains(make_timer_signal_id("tmr-once", 100)?)
+        assert ids1.contains(make_timer_signal_id("tmr-skip", 300_000_000_000)?)
+        assert ids1.contains(make_timer_signal_id("tmr-catch", 300_000_000_000)?)
+
+        let fired2 = Store.claim_due_timers(1_000_000_000_000, 10)?
+        assert fired2.len() == 1
+        assert fired2[0].timer_id == "tmr-catch"
+        assert fired2[0].fire_at_ns == 900_000_000_000
+
+        let sigs2 = Store.claim_pending_signals(.Some("wf-tmr"), "w1", 1_000_000_000_001, 500, 10)?
+        assert sigs2.len() == 1
+        assert sigs2[0].signal_id == make_timer_signal_id("tmr-catch", 600_000_000_000)?
+        assert sigs2[0].signal_name == "CatchTick"
+    }
+}
+
+test "memory store claim_pending_signals leases signals and reclaims after lease expiry" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let sig = SignalRecord {
+            signal_id: "sig-1"
+            workflow_id: "wf-sig"
+            signal_name: "Settlement"
+            payload_json: "{\"tx\":1}"
+            created_at_ns: 100
+        }
+        assert Store.enqueue_signal(sig)?
+        assert !Store.enqueue_signal(sig)?
+
+        let claimed1 = Store.claim_pending_signals(.Some("wf-sig"), "w1", 100, 500, 10)?
+        assert claimed1.len() == 1
+        assert claimed1[0].signal_id == "sig-1"
+        assert claimed1[0].status == SignalStatus.InFlight
+        assert claimed1[0].lease_owner == "w1"
+        assert claimed1[0].lease_expires_at_ns == 600
+
+        let before_expiry = Store.claim_pending_signals(.Some("wf-sig"), "w2", 599, 500, 10)?
+        assert before_expiry.is_empty()
+
+        assert (try Store.claim_pending_signals(.Some("wf-sig"), "w2", 600, 0, 10))
+            is .Err(.InvalidState { .. })
+
+        let reclaimed = Store.claim_pending_signals(.Some("wf-sig"), "w2", 600, 500, 10)?
+        assert reclaimed.len() == 1
+        assert reclaimed[0].signal_id == "sig-1"
+        assert reclaimed[0].status == SignalStatus.InFlight
+        assert reclaimed[0].lease_owner == "w2"
+        assert reclaimed[0].lease_expires_at_ns == 1_100
+
+        Store.ack_signal("sig-1", 650)?
+        let after_ack = Store.claim_pending_signals(.Some("wf-sig"), "w3", 5_000, 500, 10)?
+        assert after_ack.is_empty()
+        assert !Store.enqueue_signal(sig)?
+    }
+}
+
+test "memory store record_child_outcome converges DeadLettered to Succeeded and keeps Succeeded immutable" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let barrier = BatchBarrier {
+            barrier_id: "bar-1"
+            parent_workflow_id: "wf-parent"
+            completion_event: "BatchDone"
+            total: 2
+            created_at_ns: 50
+            updated_at_ns: 50
+        }
+        Store.create_barrier(barrier)?
+        assert (try Store.create_barrier(barrier)) == .Err(StoreError.AlreadyExists { key: "bar-1" })
+
+        let b1 = Store.record_child_outcome("bar-1", "child-1", ChildOutcome.Succeeded, 100)?
+        assert b1.succeeded == 1
+        assert b1.failed == 0
+        assert b1.dead_lettered == 0
+        assert !b1.completed
+        assert b1.revision == 0
+        assert Store.claim_pending_signals(.Some("wf-parent"), "w1", 100, 500, 10)?.is_empty()
+
+        let b2 = Store.record_child_outcome("bar-1", "child-2", ChildOutcome.DeadLettered, 200)?
+        assert b2.succeeded == 1
+        assert b2.failed == 0
+        assert b2.dead_lettered == 1
+        assert b2.completed
+        assert b2.revision == 1
+
+        let sigs1 = Store.claim_pending_signals(.Some("wf-parent"), "w1", 200, 500, 10)?
+        assert sigs1.len() == 1
+        assert sigs1[0].signal_id == make_barrier_signal_id("bar-1", 1)?
+        assert sigs1[0].signal_name == "BatchDone"
+        Store.ack_signal(sigs1[0].signal_id, 210)?
+
+        let dup = Store.record_child_outcome("bar-1", "child-2", ChildOutcome.DeadLettered, 250)?
+        assert dup == b2
+        assert Store.claim_pending_signals(.Some("wf-parent"), "w1", 250, 500, 10)?.is_empty()
+
+        let b3 = Store.record_child_outcome("bar-1", "child-2", ChildOutcome.Succeeded, 300)?
+        assert b3.succeeded == 2
+        assert b3.failed == 0
+        assert b3.dead_lettered == 0
+        assert b3.completed
+        assert b3.revision == 2
+        assert Store.load_barrier("bar-1")? == b3
+
+        let sigs2 = Store.claim_pending_signals(.Some("wf-parent"), "w1", 300, 500, 10)?
+        assert sigs2.len() == 1
+        assert sigs2[0].signal_id == make_barrier_signal_id("bar-1", 2)?
+        assert sigs2[0].signal_name == "BatchDone"
+
+        assert (try Store.record_child_outcome("bar-1", "child-1", ChildOutcome.Failed, 400))
+            is .Err(.InvalidState { .. })
+        assert (try Store.record_child_outcome("bar-1", "child-2", ChildOutcome.DeadLettered, 400))
+            is .Err(.InvalidState { .. })
+        assert Store.load_barrier("bar-1")? == b3
+    }
+}
+
+test "memory store fail_next injects one-shot fault without mutating state" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-fault", 1, 0, StateV1 { step: "start" }, 10, 10)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-fault", 0, 10, AuditKind.Initialized, "init"),
+        )?
+
+        let intent = make_test_intent("wf-fault", 1, 0, "default", 0, "call_api", 20, 20)?
+        let req = CommitTransitionRequest {
+            expected_revision: 0
+            next: encode_snapshot("wf-fault", 1, 1, StateV1 { step: "running" }, 10, 20)
+            intents: [intent.clone()]
+            audit: make_test_audit("wf-fault", 1, 20, AuditKind.TransitionAccepted, "go")
+        }
+
+        store.fail_next("commit_transition")
+        let injected = try Store.commit_transition(req)
+        assert injected == .Err(StoreError.FaultInjected { op: "commit_transition" })
+
+        assert Store.load_workflow("wf-fault")? == env0
+        assert Store.list_intents("wf-fault")?.is_empty()
+        assert Store.audit_log("wf-fault")?.len() == 1
+
+        Store.commit_transition(req)?
+        assert Store.load_workflow("wf-fault")?.revision == 1
+        assert Store.load_intent(intent.idempotency_key)? == intent
+        assert Store.audit_log("wf-fault")?.len() == 2
+    }
+}
+
+test "memory store rejects cross-workflow ack_signal_id and cancel_timer_ids on commit_transition" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let env_a = encode_snapshot("wf-a", 1, 0, StateV1 { step: "a0" }, 10, 10)
+        let env_b = encode_snapshot("wf-b", 1, 0, StateV1 { step: "b0" }, 10, 10)
+        let _ = Store.create_workflow(
+            env_a,
+            .None,
+            make_test_audit("wf-a", 0, 10, AuditKind.Initialized, "init a"),
+        )?
+        let _ = Store.create_workflow(
+            env_b,
+            .None,
+            make_test_audit("wf-b", 0, 10, AuditKind.Initialized, "init b"),
+        )?
+
+        assert Store.enqueue_signal(SignalRecord {
+            signal_id: "sig-for-b"
+            workflow_id: "wf-b"
+            signal_name: "WakeB"
+            created_at_ns: 20
+        })?
+        Store.schedule_timer(TimerRecord {
+            timer_id: "tmr-for-b"
+            workflow_id: "wf-b"
+            event_name: "TimeoutB"
+            kind: TimerKind.OneShot
+            fire_at_ns: 500
+            created_at_ns: 20
+            updated_at_ns: 20
+        })?
+
+        let next_a = encode_snapshot("wf-a", 1, 1, StateV1 { step: "a1" }, 10, 50)
+        let bad_ack = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: next_a.clone()
+            ack_signal_id: .Some("sig-for-b")
+            audit: make_test_audit("wf-a", 1, 50, AuditKind.TransitionAccepted, "cross-ack")
+        })
+        assert bad_ack is .Err(.InvalidState { .. })
+        assert Store.load_workflow("wf-a")? == env_a
+        assert Store.audit_log("wf-a")?.len() == 1
+
+        let bad_cancel = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: next_a
+            cancel_timer_ids: ["tmr-for-b"]
+            audit: make_test_audit("wf-a", 1, 60, AuditKind.TransitionAccepted, "cross-cancel")
+        })
+        assert bad_cancel is .Err(.InvalidState { .. })
+        assert Store.load_workflow("wf-a")? == env_a
+        assert Store.audit_log("wf-a")?.len() == 1
+
+        let sigs_b = Store.claim_pending_signals(.Some("wf-b"), "w1", 100, 500, 10)?
+        assert sigs_b.len() == 1
+        assert sigs_b[0].signal_id == "sig-for-b"
+
+        let fired_b = Store.claim_due_timers(500, 10)?
+        assert fired_b.len() == 1
+        assert fired_b[0].timer_id == "tmr-for-b"
+    }
+}
+
+test "memory store rejects invalid barrier creation with zero total or pre-populated counters" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-bar", 1, 0, StateV1 { step: "init" }, 10, 10)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-bar", 0, 10, AuditKind.Initialized, "init"),
+        )?
+
+        let zero_total = BatchBarrier {
+            barrier_id: "bar-zero"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 0
+        }
+        assert (try Store.create_barrier(zero_total)) is .Err(.InvalidState { .. })
+        assert (try Store.load_barrier("bar-zero")) == .Err(StoreError.NotFound { key: "bar-zero" })
+
+        let pre_succeeded = BatchBarrier {
+            barrier_id: "bar-succ"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 2
+            succeeded: 1
+        }
+        assert (try Store.create_barrier(pre_succeeded)) is .Err(.InvalidState { .. })
+
+        let pre_failed = BatchBarrier {
+            barrier_id: "bar-fail"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 2
+            failed: 1
+        }
+        assert (try Store.create_barrier(pre_failed)) is .Err(.InvalidState { .. })
+
+        let pre_dlq = BatchBarrier {
+            barrier_id: "bar-dlq"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 2
+            dead_lettered: 1
+        }
+        assert (try Store.create_barrier(pre_dlq)) is .Err(.InvalidState { .. })
+
+        let pre_rev = BatchBarrier {
+            barrier_id: "bar-rev"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 2
+            revision: 1
+        }
+        assert (try Store.create_barrier(pre_rev)) is .Err(.InvalidState { .. })
+
+        let pre_completed = BatchBarrier {
+            barrier_id: "bar-done"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 2
+            completed: true
+        }
+        assert (try Store.create_barrier(pre_completed)) is .Err(.InvalidState { .. })
+
+        let bad_commit = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: encode_snapshot("wf-bar", 1, 1, StateV1 { step: "fanout" }, 10, 20)
+            barrier: .Some(zero_total)
+            audit: make_test_audit("wf-bar", 1, 20, AuditKind.TransitionAccepted, "bad barrier")
+        })
+        assert bad_commit is .Err(.InvalidState { .. })
+        assert Store.load_workflow("wf-bar")? == env0
+        assert Store.audit_log("wf-bar")?.len() == 1
+    }
+}
+
+test "memory store enforces strict revision advance and initial intent invariants on commit_transition" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { Store.Memory(store.handle()) } {
+        let env1 = encode_snapshot("wf-strict", 1, 1, StateV1 { step: "v1" }, 10, 10)
+        let _ = Store.create_workflow(
+            env1,
+            .None,
+            make_test_audit("wf-strict", 1, 10, AuditKind.Initialized, "init"),
+        )?
+
+        let same_rev = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: encode_snapshot("wf-strict", 1, 1, StateV1 { step: "mutated" }, 10, 20)
+            audit: make_test_audit("wf-strict", 1, 20, AuditKind.TransitionAccepted, "same-rev")
+        })
+        assert same_rev is .Err(.InvalidState { .. })
+
+        let lower_rev = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: encode_snapshot("wf-strict", 1, 0, StateV1 { step: "backwards" }, 10, 20)
+            audit: make_test_audit("wf-strict", 0, 20, AuditKind.TransitionAccepted, "lower-rev")
+        })
+        assert lower_rev is .Err(.InvalidState { .. })
+
+        let next2 = encode_snapshot("wf-strict", 1, 2, StateV1 { step: "v2" }, 10, 30)
+
+        let empty_queue_intent = make_test_intent("wf-strict", 2, 0, "", 0, "work", 30, 30)?
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [empty_queue_intent]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "empty-q")
+        })) is .Err(.InvalidState { .. })
+
+        let inflight_intent = make_test_intent("wf-strict", 2, 1, "default", 0, "work", 30, 30)?
+        inflight_intent.status = ActivityStatus.InFlight
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [inflight_intent]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "inflight")
+        })) is .Err(.InvalidState { .. })
+
+        let nonzero_attempt = make_test_intent("wf-strict", 2, 2, "default", 0, "work", 30, 30)?
+        nonzero_attempt.attempt = 1
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [nonzero_attempt]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "attempt")
+        })) is .Err(.InvalidState { .. })
+
+        let nonzero_retry = make_test_intent("wf-strict", 2, 3, "default", 0, "work", 30, 30)?
+        nonzero_retry.retry_attempt = 1
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [nonzero_retry]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "retry")
+        })) is .Err(.InvalidState { .. })
+
+        let pre_leased_owner = make_test_intent("wf-strict", 2, 4, "default", 0, "work", 30, 30)?
+        pre_leased_owner.lease_owner = "w1"
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [pre_leased_owner]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "owner")
+        })) is .Err(.InvalidState { .. })
+
+        let pre_leased_exp = make_test_intent("wf-strict", 2, 5, "default", 0, "work", 30, 30)?
+        pre_leased_exp.lease_expires_at_ns = 999
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [pre_leased_exp]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "exp")
+        })) is .Err(.InvalidState { .. })
+
+        assert Store.load_workflow("wf-strict")? == env1
+        assert Store.list_intents("wf-strict")?.is_empty()
+        assert Store.audit_log("wf-strict")?.len() == 1
+
+        let valid_intent = make_test_intent("wf-strict", 2, 6, "default", 0, "work", 30, 30)?
+        Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2
+            intents: [valid_intent.clone()]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "ok")
+        })?
+
+        let claimed = Store.claim_intent(valid_intent.idempotency_key, "w1", 40, 500)?
+        let bad_update = claimed.clone()
+        bad_update.queue = ""
+        bad_update.status = ActivityStatus.Succeeded
+        assert (try Store.update_intent(
+            1,
+            "w1",
+            bad_update,
+            make_test_audit("wf-strict", 2, 50, AuditKind.ActivityCompleted, "bad-q"),
+        )) is .Err(.InvalidState { .. })
+        assert Store.load_intent(valid_intent.idempotency_key)?.status == ActivityStatus.InFlight
+    }
+}
+
+test "memory store into_state snapshots non-destructively when another handle is live" {
+    let store = MemoryStore.new()
+    let env = encode_snapshot("wf-shared-snap", 1, 0, StateV1 { step: "init" }, 10, 10)
+    let audit = make_test_audit("wf-shared-snap", 0, 10, AuditKind.Initialized, "init")
+    let shared_handle = store.handle()
+    provide { Store.Memory(move shared_handle) } {
+        let created = try Store.create_workflow(env, .None, audit)
+        let snap = MemoryStore.into_state(move store)
+        assert created.is_ok()
+        // Live handle inside `provide` must still observe the workflow intact.
+        assert Store.load_workflow("wf-shared-snap")? == env
+
+        // Returned snapshot must also contain the persisted workflow.
+        let cloned_store = MemoryStore.from_state(move snap)
+        defer MemoryStore.close(move cloned_store)
+        provide { Store.Memory(cloned_store.handle()) } {
+            assert Store.load_workflow("wf-shared-snap")? == env
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum DocWfState {
+    Queued
+    Reading
+    Review
+    Completed
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+priv enum DocWfEvent {
+    Start
+    Extracted
+    Approve
+    Cancel
+}
+
+@derive(Copy, Eq, Show)
+priv enum DocWfCmd {
+    RunOcr
+    NotifyReview
+}
+
+@derive(Copy, Eq, Show)
+priv struct DocWfMachine {}
+
+impl flatline.state.Machine<DocWfState, DocWfEvent, DocWfCmd> for DocWfMachine {
+    fn initial(_m: DocWfMachine) -> DocWfState {
+        DocWfState.Queued
+    }
+
+    fn step(_m: DocWfMachine, s: DocWfState, e: DocWfEvent) -> flatline.state.Transition<DocWfState, DocWfCmd> {
+        match s {
+            .Queued => match e {
+                .Start => flatline.state.accept(DocWfState.Reading, [DocWfCmd.RunOcr])
+                .Cancel => flatline.state.accept_quiet(DocWfState.Cancelled)
+                .Extracted => flatline.state.reject(DocWfState.Queued, "cannot extract while queued")
+                .Approve => flatline.state.reject(DocWfState.Queued, "cannot approve while queued")
+            }
+            .Reading => match e {
+                .Extracted => flatline.state.accept(DocWfState.Review, [DocWfCmd.NotifyReview])
+                .Cancel => flatline.state.accept_quiet(DocWfState.Cancelled)
+                .Start => flatline.state.reject(DocWfState.Reading, "already reading")
+                .Approve => flatline.state.reject(DocWfState.Reading, "cannot approve while reading")
+            }
+            .Review => match e {
+                .Approve => flatline.state.accept_quiet(DocWfState.Completed)
+                .Cancel => flatline.state.accept_quiet(DocWfState.Cancelled)
+                .Extracted => flatline.state.ignore(DocWfState.Review, "duplicate extraction")
+                .Start => flatline.state.reject(DocWfState.Review, "already extracted")
+            }
+            .Completed => match e {
+                .Start | .Extracted | .Approve | .Cancel => {
+                    flatline.state.reject(DocWfState.Completed, "workflow already completed")
+                }
+            }
+            .Cancelled => match e {
+                .Extracted => flatline.state.ignore(DocWfState.Cancelled, "late extraction after cancel")
+                .Cancel => flatline.state.ignore(DocWfState.Cancelled, "already cancelled")
+                .Start | .Approve => flatline.state.reject(DocWfState.Cancelled, "workflow cancelled")
+            }
+        }
+    }
+
+    fn events(_m: DocWfMachine, s: DocWfState, mut out: Vec<DocWfEvent>) {
+        match s {
+            .Queued => {
+                out.push(DocWfEvent.Start)
+                out.push(DocWfEvent.Cancel)
+            }
+            .Reading => {
+                out.push(DocWfEvent.Extracted)
+                out.push(DocWfEvent.Cancel)
+            }
+            .Review => {
+                out.push(DocWfEvent.Approve)
+                out.push(DocWfEvent.Cancel)
+            }
+            .Completed | .Cancelled => {}
+        }
+    }
+
+    fn event_name(_m: DocWfMachine, e: DocWfEvent) -> str {
+        match e {
+            .Start => "Start"
+            .Extracted => "Extracted"
+            .Approve => "Approve"
+            .Cancel => "Cancel"
+        }
+    }
+}
+
+priv fn encode_doc_cmd(cmd: DocWfCmd) -> CommandSpec {
+    match cmd {
+        .RunOcr => CommandSpec {
+            queue: "ocr"
+            priority: 10
+            activity_name: "extract_ocr"
+            payload_json: "{\"doc\":\"a.pdf\"}"
+        }
+        .NotifyReview => CommandSpec {
+            queue: "notify"
+            priority: 5
+            activity_name: "notify_review"
+            payload_json: "{\"channel\":\"legal\"}"
+        }
+    }
+}
+
+test "happy path applies event, claims from queue, heartbeats, and completes with outbox signal" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+
+        let created = init_workflow_deduped(
+            DocWfMachine {},
+            "wf-1",
+            1,
+            InitWorkflowOptions {
+                workflow_type: "doc.pipeline"
+                parent_workflow_id: "wf-batch"
+                barrier_id: "bar-doc"
+                dedupe_key: .Some("doc-hash-1")
+                status_tag: "Queued"
+            },
+        )?
+        match created {
+            .Created(env) => {
+                assert env.workflow_id == "wf-1"
+                assert env.workflow_type == "doc.pipeline"
+                assert env.parent_workflow_id == "wf-batch"
+                assert env.barrier_id == "bar-doc"
+                assert env.dedupe_key == "doc-hash-1"
+                assert env.status_tag == "Queued"
+                assert env.revision == 0
+                assert env.schema_version == 1
+            }
+            .Deduplicated { .. } => assert false
+        }
+
+        let dup = init_workflow_deduped(
+            DocWfMachine {},
+            "wf-1-dup",
+            1,
+            InitWorkflowOptions {
+                workflow_type: "doc.pipeline"
+                dedupe_key: .Some("doc-hash-1")
+                status_tag: "Queued"
+            },
+        )?
+        match dup {
+            .Deduplicated { existing_workflow_id, envelope } => {
+                assert existing_workflow_id == "wf-1"
+                assert envelope.workflow_id == "wf-1"
+            }
+            .Created(_) => assert false
+        }
+
+        let (rev0, st0) = load_state<DocWfState>("wf-1", 1, { _v, raw => raw.clone() })?
+        assert rev0 == 0
+        assert st0 == DocWfState.Queued
+
+        let sla_timer = TimerRecord {
+            timer_id: "tmr-sla-1"
+            workflow_id: "wf-1"
+            event_name: "SlaTimeout"
+            kind: TimerKind.OneShot
+            fire_at_ns: wall_now_ns() + 60_000_000_000
+        }
+        let applied1 = apply_event(
+            DocWfMachine {},
+            "wf-1",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {
+                status_tag: "Reading"
+                timers: [sla_timer]
+            },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert applied1.revision == 1
+        assert applied1.transition.is_accepted()
+        assert applied1.scheduled_keys.len() == 1
+        let ocr_key = applied1.scheduled_keys[0].clone()
+        assert Store.load_workflow("wf-1")?.status_tag == "Reading"
+
+        Store.set_queue_paused("ocr", true, wall_now_ns())?
+        let paused_claim = claim_next_activity("ocr", "worker-1", 5_000_000_000)?
+        match move paused_claim {
+            .None => {}
+            .Some(t) => {
+                drop_ticket_for_crash_sim(move t)
+                assert false
+            }
+        }
+        let paused_res = try begin_activity(ocr_key, "worker-1", 5_000_000_000)
+        match move paused_res {
+            .Ok(t) => {
+                drop_ticket_for_crash_sim(move t)
+                assert false
+            }
+            .Err(err) => assert err == WorkflowError.QueuePaused { queue: "ocr" }
+        }
+        Store.set_queue_paused("ocr", false, wall_now_ns())?
+
+        let maybe_ticket = claim_next_activity("ocr", "worker-1", 5_000_000_000)?
+        let .Some(ticket) = move maybe_ticket else {
+            assert false
+            return
+        }
+        assert ticket.idempotency_key() == ocr_key
+        assert ticket.queue() == "ocr"
+        assert ticket.attempt() == 1
+        assert ticket.retry_attempt() == 0
+
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let hb_res = try heartbeat_activity(mut ticket, 5_000_000_000, .Some("{\"page\":2}"))
+        match move hb_res {
+            .Ok(hb) => {
+                assert hb.progress_json == "{\"page\":2}"
+                assert hb.lease_expires_at_ns == wall_now_ns() + 5_000_000_000
+                assert ticket.progress_json() == "{\"page\":2}"
+                assert ticket.lease_expires_at_ns() == hb.lease_expires_at_ns
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move ticket)
+                fail err
+            }
+        }
+
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let hb2_res = try heartbeat_activity(mut ticket, 5_000_000_000, .None)
+        match move hb2_res {
+            .Ok(hb2) => {
+                assert hb2.progress_json == "{\"page\":2}"
+                assert hb2.lease_expires_at_ns == wall_now_ns() + 5_000_000_000
+                assert ticket.progress_json() == "{\"page\":2}"
+                assert ticket.lease_expires_at_ns() == hb2.lease_expires_at_ns
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move ticket)
+                fail err
+            }
+        }
+
+        // Only progress-checkpoint heartbeats append ActivityHeartbeated (keepalive .None does not bloat audit_log)
+        let hb_log_res = try Store.audit_log("wf-1")
+        match move hb_log_res {
+            .Ok(entries) => {
+                let hb_audits: u64 = 0
+                for e in entries {
+                    if e.kind == AuditKind.ActivityHeartbeated {
+                        hb_audits += 1
+                    }
+                }
+                assert hb_audits == 1
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move ticket)
+                fail err
+            }
+        }
+
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let completed = complete_activity(move ticket, "{\"pages\":4}")?
+        assert completed.status == ActivityStatus.Succeeded
+        assert completed.output_json == "{\"pages\":4}"
+        assert completed.progress_json == "{\"page\":2}"
+
+        let sigs = claim_signals(.Some("wf-1"), "pump-1", 5_000_000_000, 10)?
+        assert sigs.len() == 1
+        assert sigs[0].signal_id == make_intent_signal_id(ocr_key, 1, "succeeded")?
+        assert sigs[0].signal_name == "activity.succeeded"
+
+        let applied2 = apply_event(
+            DocWfMachine {},
+            "wf-1",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions {
+                status_tag: "Review"
+                ack_signal_id: .Some(sigs[0].signal_id.clone())
+                cancel_timer_ids: ["tmr-sla-1"]
+            },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert applied2.revision == 2
+        assert applied2.transition.state_cloned() == DocWfState.Review
+        assert applied2.scheduled_keys.len() == 1
+        assert !cancel_timer("tmr-sla-1")?
+
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        assert claim_signals(.Some("wf-1"), "pump-2", 5_000_000_000, 10)?.is_empty()
+
+        let standalone_timer = TimerRecord {
+            timer_id: "tmr-manual"
+            workflow_id: "wf-1"
+            event_name: "ManualWake"
+            kind: TimerKind.OneShot
+            fire_at_ns: wall_now_ns() + 2_000_000_000
+        }
+        schedule_timer(standalone_timer)?
+        let cancelled_timer = TimerRecord {
+            timer_id: "tmr-cancel-me"
+            workflow_id: "wf-1"
+            event_name: "NeverFire"
+            kind: TimerKind.OneShot
+            fire_at_ns: wall_now_ns() + 2_000_000_000
+        }
+        schedule_timer(cancelled_timer)?
+        assert cancel_timer("tmr-cancel-me")?
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        let fired = poll_due_timers(10)?
+        assert fired.len() == 1
+        assert fired[0].timer_id == "tmr-manual"
+
+        assert send_signal("sig-manual", "wf-1", "Ping", "{\"ok\":true}")?
+        assert !send_signal("sig-manual", "wf-1", "Ping", "{\"ok\":true}")?
+        let manual_sigs = claim_signals(.Some("wf-1"), "pump-3", 5_000_000_000, 10)?
+        assert manual_sigs.len() == 2
+        for s in manual_sigs {
+            ack_signal(s.signal_id)?
+        }
+
+        let (rev_v2, st_v2) = load_state<DocWfState>("wf-1", 2, { ver, raw =>
+            if ver != 1 {
+                fail EnvelopeError.UpcastFailed {
+                    from: ver
+                    to: 2
+                    detail: "unexpected version"
+                }
+            }
+            raw.clone()
+        })?
+        assert rev_v2 == 2
+        assert st_v2 == DocWfState.Review
+
+        let env_future_err = try load_state<DocWfState>("wf-1", 0, { _v, raw => raw.clone() })
+        assert env_future_err == .Err(WorkflowError.Envelope(EnvelopeError.UnsupportedVersion {
+            found: 1
+            expected: 0
+        }))
+
+        let decode_bad_err = try load_state<DocWfState>("wf-1", 2, { _v, _raw => "{bad json" })
+        assert decode_bad_err is .Err(WorkflowError.Envelope(EnvelopeError.DecodeFailed { .. }))
+
+        let upcast_err = try load_state<DocWfState>("wf-1", 2, { ver, _raw =>
+            fail WorkflowError.Envelope(EnvelopeError.UpcastFailed {
+                from: ver
+                to: 2
+                detail: "simulated migration error"
+            })
+        })
+        assert upcast_err == .Err(WorkflowError.Envelope(EnvelopeError.UpcastFailed {
+            from: 1
+            to: 2
+            detail: "simulated migration error"
+        }))
+
+        let caught_raw_env: Option<EnvelopeError> = .None
+        let _ = load_state<DocWfState>("wf-1", 2, { ver, _raw =>
+            fail EnvelopeError.UpcastFailed {
+                from: ver
+                to: 2
+                detail: "raw envelope upcast error"
+            }
+        }) catch {
+            EnvelopeError.UpcastFailed { from, to, detail } => {
+                caught_raw_env = .Some(EnvelopeError.UpcastFailed { from, to, detail })
+                (0u64, DocWfState.Queued)
+            }
+            EnvelopeError.UnsupportedVersion { .. } | EnvelopeError.DecodeFailed { .. } => {
+                assert false
+                (0u64, DocWfState.Queued)
+            }
+            WorkflowError.Store(_)
+            | WorkflowError.Envelope(_)
+            | WorkflowError.Key(_)
+            | WorkflowError.Coordination(_)
+            | WorkflowError.IntentNotReady { .. }
+            | WorkflowError.IntentNotClaimable { .. }
+            | WorkflowError.QueuePaused { .. } => {
+                assert false
+                (0u64, DocWfState.Queued)
+            }
+        }
+        assert caught_raw_env == .Some(EnvelopeError.UpcastFailed {
+            from: 1
+            to: 2
+            detail: "raw envelope upcast error"
+        })
+
+        let applied_v2 = apply_event(
+            DocWfMachine {},
+            "wf-1",
+            2,
+            DocWfEvent.Approve,
+            ApplyEventOptions { status_tag: "Completed" },
+            { _ver, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert applied_v2.revision == 3
+        assert applied_v2.transition.state_cloned() == DocWfState.Completed
+        let saved_v2 = Store.load_workflow("wf-1")?
+        assert saved_v2.schema_version == 2
+        assert saved_v2.status_tag == "Completed"
+    }
+}
+
+test "rejected and ignored events audit without bumping revision or scheduling intents" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let init_env = init_workflow(DocWfMachine {}, "wf-rej", 1)?
+        assert init_env.revision == 0
+
+        assert send_signal("sig-bad-extract", "wf-rej", "Extracted", "{}")?
+        let claimed1 = claim_signals(.Some("wf-rej"), "pump", 2_000_000_000, 10)?
+        assert claimed1.len() == 1
+
+        let rejected = apply_event(
+            DocWfMachine {},
+            "wf-rej",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions {
+                ack_signal_id: .Some("sig-bad-extract")
+            },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert rejected.revision == 0
+        assert rejected.transition.is_rejected()
+        assert rejected.scheduled_keys.is_empty()
+        assert Store.load_workflow("wf-rej")?.revision == 0
+        assert Store.list_intents("wf-rej")?.is_empty()
+
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        assert claim_signals(.Some("wf-rej"), "pump-2", 2_000_000_000, 10)?.is_empty()
+
+        let cancelled = apply_event(
+            DocWfMachine {},
+            "wf-rej",
+            1,
+            DocWfEvent.Cancel,
+            ApplyEventOptions { status_tag: "Cancelled" },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert cancelled.revision == 1
+        assert Store.list_intents("wf-rej")?.is_empty()
+
+        assert send_signal("sig-late-extract", "wf-rej", "Extracted", "{}")?
+        let claimed2 = claim_signals(.Some("wf-rej"), "pump", 2_000_000_000, 10)?
+        assert claimed2.len() == 1
+
+        let ignored = apply_event(
+            DocWfMachine {},
+            "wf-rej",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions {
+                ack_signal_id: .Some("sig-late-extract")
+            },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert ignored.revision == 1
+        assert ignored.transition.is_ignored()
+        assert ignored.scheduled_keys.is_empty()
+        assert Store.load_workflow("wf-rej")?.revision == 1
+        assert Store.list_intents("wf-rej")?.is_empty()
+
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        assert claim_signals(.Some("wf-rej"), "pump-3", 2_000_000_000, 10)?.is_empty()
+
+        let log = Store.audit_log("wf-rej")?
+        assert log.len() == 4
+        assert log[0].kind == AuditKind.Initialized
+        assert log[1].kind == AuditKind.TransitionRejected
+        assert log[1].revision == 0
+        assert log[1].event_name == "Extracted"
+        assert !log[1].detail.is_empty()
+        assert log[2].kind == AuditKind.TransitionAccepted
+        assert log[2].revision == 1
+        assert log[3].kind == AuditKind.TransitionIgnored
+        assert log[3].revision == 1
+        assert log[3].event_name == "Extracted"
+        assert !log[3].detail.is_empty()
+
+        let _ = init_workflow(DocWfMachine {}, "wf-bad-cmd", 1)?
+        let key_err = try apply_event(
+            DocWfMachine {},
+            "wf-bad-cmd",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { _cmd => CommandSpec { activity_name: "", payload_json: "{}" } },
+        )
+        assert key_err == .Err(WorkflowError.Key(KeyError.EmptyActivityName))
+    }
+}
+
+@tag("vm_only")
+test "mid-flight crash recovers to UnknownOutcome, emits signal, and blocks silent retry" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Store.Memory(store.handle()) } {
+        let _ = init_workflow(DocWfMachine {}, "wf-1", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-1",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions { status_tag: "Reading" },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+
+        let maybe_ticket = claim_next_activity("ocr", "worker-crash", 5_000_000_000)?
+        let .Some(ticket) = move maybe_ticket else {
+            assert false
+            return
+        }
+        drop_ticket_for_crash_sim(move ticket)
+
+        scope {
+            let s = fork {
+                std.tasks.sleep(std.time.seconds(6))?
+            }
+            std.tasks.Task.join(move s)?
+        }
+
+        let recovered = recover_expired_intents(.Some("wf-1"), 16)?
+        assert recovered.len() == 1
+        assert recovered[0].idempotency_key == key
+        assert recovered[0].status == ActivityStatus.UnknownOutcome
+
+        let retry_attempt = try begin_activity(key, "worker-2", 5_000_000_000)
+        match move retry_attempt {
+            .Ok(t) => {
+                drop_ticket_for_crash_sim(move t)
+                assert false
+            }
+            .Err(err) => {
+                assert err == WorkflowError.IntentNotClaimable {
+                    idempotency_key: key.clone()
+                    status: ActivityStatus.UnknownOutcome
+                }
+            }
+        }
+
+        let unk_sigs = claim_signals(.Some("wf-1"), "pump", 5_000_000_000, 10)?
+        assert unk_sigs.len() == 1
+        assert unk_sigs[0].signal_id == make_intent_signal_id(key, 1, "unknown_outcome")?
+
+        let reconciled = reconcile_intent(
+            key,
+            ReconciliationOutcome.ConfirmedSucceeded { output_json: "{\"pages\":4}" },
+        )?
+        assert reconciled.status == ActivityStatus.Succeeded
+        assert reconciled.output_json == "{\"pages\":4}"
+
+        let rec_sigs = claim_signals(.Some("wf-1"), "pump", 5_000_000_000, 10)?
+        assert rec_sigs.len() == 1
+        assert rec_sigs[0].signal_id == make_intent_signal_id(key, 1, "succeeded")?
+
+        let _ = init_workflow(DocWfMachine {}, "wf-explicit-unk", 1)?
+        let applied2 = apply_event(
+            DocWfMachine {},
+            "wf-explicit-unk",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key2 = applied2.scheduled_keys[0].clone()
+        let ticket2 = begin_activity(key2, "worker-u", 5_000_000_000)?
+        let marked = mark_unknown_outcome(move ticket2, "socket reset after POST")?
+        assert marked.status == ActivityStatus.UnknownOutcome
+        assert marked.error_detail == "socket reset after POST"
+        let rec_failed = reconcile_intent(
+            key2,
+            ReconciliationOutcome.ConfirmedFailed { detail: "provider rejected" },
+        )?
+        assert rec_failed.status == ActivityStatus.Failed
+    }
+}
+
+test "reconcile ConfirmedNotExecuted preserves retry_attempt and fences stale worker" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-cne", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-cne",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+
+        let ticket_a = begin_activity(key, "worker-a", 5_000_000_000)?
+        assert ticket_a.attempt() == 1
+        assert ticket_a.retry_attempt() == 0
+        drop_ticket_for_crash_sim(move ticket_a)
+
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        let recovered = recover_expired_intents(.Some("wf-cne"), 16)?
+        assert recovered.len() == 1
+        assert recovered[0].status == ActivityStatus.UnknownOutcome
+
+        let reconciled = reconcile_intent(key, ReconciliationOutcome.ConfirmedNotExecuted)?
+        assert reconciled.status == ActivityStatus.Pending
+        assert reconciled.attempt == 1
+        assert reconciled.retry_attempt == 0
+
+        let ticket_b = begin_activity(key, "worker-b", 5_000_000_000)?
+        assert ticket_b.attempt() == 2
+        assert ticket_b.retry_attempt() == 0
+
+        let loaded_res = try Store.load_intent(key)
+        match move loaded_res {
+            .Ok(stale_payload) => {
+                stale_payload.status = ActivityStatus.Succeeded
+                stale_payload.attempt = 1
+                let stale_res = try Store.update_intent(
+                    1,
+                    "worker-a",
+                    stale_payload,
+                    make_test_audit("wf-cne", 1, wall_now_ns(), AuditKind.ActivityCompleted, "stale"),
+                )
+                assert stale_res == .Err(StoreError.StaleAttempt {
+                    expected_attempt: 1
+                    actual_attempt: 2
+                })
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move ticket_b)
+                fail err
+            }
+        }
+
+        let completed = complete_activity(move ticket_b, "{\"ok\":true}")?
+        assert completed.status == ActivityStatus.Succeeded
+        assert completed.attempt == 2
+        assert completed.retry_attempt == 0
+    }
+}
+
+test "DLQ replay grants fresh retry schedule while keeping stale attempt fenced" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-dlq-e2e", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-dlq-e2e",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+        let policy = RetryPolicy.exponential_capped(
+            schedule.ms(500),
+            schedule.secs(2),
+            1,
+            .Range { min_bps: 10000, max_bps: 10000 },
+        )?
+
+        let t1 = begin_activity(key, "worker-1", 5_000_000_000)?
+        assert t1.attempt() == 1
+        assert t1.retry_attempt() == 0
+        let f1 = fail_activity(
+            move t1,
+            policy,
+            true,
+            FailureAction.SendToDeadLetter,
+            "rate limited",
+            7,
+            .None,
+        )?
+        assert f1.status == ActivityStatus.Pending
+        assert f1.retry_attempt == 1
+        assert f1.next_attempt_at_ns == wall_now_ns() + schedule.ms(500)
+
+        std.sys.Clock.Test.advance(std.time.millis(500))
+        let t2 = begin_activity(key, "worker-old", 5_000_000_000)?
+        assert t2.attempt() == 2
+        assert t2.retry_attempt() == 1
+        let f2 = fail_activity(
+            move t2,
+            policy,
+            true,
+            FailureAction.SendToDeadLetter,
+            "still down",
+            7,
+            .None,
+        )?
+        assert f2.status == ActivityStatus.DeadLetter
+        assert f2.attempt == 2
+
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let replayed = replay_dead_letter(key, "upstream restored")?
+        assert replayed.status == ActivityStatus.Pending
+        assert replayed.attempt == 2
+        assert replayed.retry_attempt == 0
+
+        let maybe_t3 = claim_next_activity("ocr", "worker-new", 5_000_000_000)?
+        let .Some(t3) = move maybe_t3 else {
+            assert false
+            return
+        }
+        assert t3.attempt() == 3
+        assert t3.retry_attempt() == 0
+
+        let loaded_res = try Store.load_intent(key)
+        match move loaded_res {
+            .Ok(stale_payload) => {
+                stale_payload.status = ActivityStatus.Succeeded
+                stale_payload.attempt = 2
+                let stale = try Store.update_intent(
+                    2,
+                    "worker-old",
+                    stale_payload,
+                    make_test_audit("wf-dlq-e2e", 1, wall_now_ns(), AuditKind.ActivityCompleted, "stale"),
+                )
+                assert stale == .Err(StoreError.StaleAttempt {
+                    expected_attempt: 2
+                    actual_attempt: 3
+                })
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t3)
+                fail err
+            }
+        }
+
+        let f3 = fail_activity(
+            move t3,
+            policy,
+            true,
+            FailureAction.SendToDeadLetter,
+            "transient after replay",
+            9,
+            .None,
+        )?
+        assert f3.status == ActivityStatus.Pending
+        assert f3.attempt == 3
+        assert f3.retry_attempt == 1
+        assert f3.next_attempt_at_ns == wall_now_ns() + schedule.ms(500)
+
+        std.sys.Clock.Test.advance(std.time.millis(500))
+        let t4 = begin_activity(key, "worker-new", 5_000_000_000)?
+        let manual_dlq = dead_letter_activity(move t4, "manual poison triage")?
+        assert manual_dlq.status == ActivityStatus.DeadLetter
+        assert manual_dlq.error_detail == "manual poison triage"
+
+        let replayed2 = replay_dead_letter(key, "fixed payload")?
+        assert replayed2.attempt == 4
+        assert replayed2.retry_attempt == 0
+        let t5 = begin_activity(key, "worker-final", 5_000_000_000)?
+        assert t5.attempt() == 5
+        let done = complete_activity(move t5, "{\"ok\":true}")?
+        assert done.status == ActivityStatus.Succeeded
+    }
+}
+
+test "receipt write fault injection surfaces error and recovers safely" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-fault-e2e", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-fault-e2e",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+
+        let ticket = begin_activity(key, "worker-1", 5_000_000_000)?
+        store.fail_next("update_intent")
+        let res = try complete_activity(move ticket, "{\"pages\":3}")
+        assert res == .Err(WorkflowError.Store(StoreError.FaultInjected { op: "update_intent" }))
+
+        let still_inflight = Store.load_intent(key)?
+        assert still_inflight.status == ActivityStatus.InFlight
+        assert still_inflight.attempt == 1
+
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        let recovered = recover_expired_intents(.Some("wf-fault-e2e"), 16)?
+        assert recovered.len() == 1
+        assert recovered[0].status == ActivityStatus.UnknownOutcome
+    }
+}
+
+test "retry backoff and RetryBudget enforce readiness and exhaustion" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-retry-e2e", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-retry-e2e",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+        let policy = RetryPolicy.exponential_capped(
+            schedule.secs(2),
+            schedule.secs(10),
+            4,
+            .Range { min_bps: 10000, max_bps: 10000 },
+        )?
+        let budget = schedule.RetryBudget.with_initial(2, 1, 1)
+        defer schedule.RetryBudget.close(move budget)
+
+        let t1 = begin_activity(key, "w1", 5_000_000_000)?
+        let now1 = wall_now_ns()
+        let f1 = fail_activity_with_budget(
+            move t1,
+            policy,
+            budget,
+            1,
+            true,
+            FailureAction.MarkFailed,
+            "temporary 503",
+            11,
+            .None,
+        )?
+        assert f1.status == ActivityStatus.Pending
+        assert f1.retry_attempt == 1
+        assert f1.next_attempt_at_ns == now1 + schedule.secs(2)
+        assert budget.available() == 0
+
+        let premature = try begin_activity(key, "w1", 5_000_000_000)
+        match move premature {
+            .Ok(t) => {
+                drop_ticket_for_crash_sim(move t)
+                assert false
+            }
+            .Err(err) => {
+                assert err == WorkflowError.IntentNotReady {
+                    idempotency_key: key.clone()
+                    next_attempt_at_ns: now1 + schedule.secs(2)
+                }
+            }
+        }
+
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let t2 = begin_activity(key, "w1", 5_000_000_000)?
+        let f2 = fail_activity_with_budget(
+            move t2,
+            policy,
+            budget,
+            1,
+            true,
+            FailureAction.MarkFailed,
+            "still 503",
+            11,
+            .None,
+        )?
+        assert f2.status == ActivityStatus.Failed
+        assert f2.error_detail == "still 503"
+
+        let sigs = claim_signals(.Some("wf-retry-e2e"), "pump", 5_000_000_000, 10)?
+        assert sigs.len() == 1
+        assert sigs[0].signal_id == make_intent_signal_id(key, 2, "failed")?
+
+        let _ = init_workflow(DocWfMachine {}, "wf-nonretry", 1)?
+        let applied2 = apply_event(
+            DocWfMachine {},
+            "wf-nonretry",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key2 = applied2.scheduled_keys[0].clone()
+        let _ = budget.record_success()
+        assert budget.available() == 1
+        let t3 = begin_activity(key2, "w1", 5_000_000_000)?
+        let f3 = fail_activity_with_budget(
+            move t3,
+            policy,
+            budget,
+            1,
+            false,
+            FailureAction.MarkFailed,
+            "400 bad request",
+            11,
+            .None,
+        )?
+        assert f3.status == ActivityStatus.Failed
+        assert budget.available() == 1
+    }
+}
+
+test "parent-child batch barrier converges after DLQ child replay" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-parent", 1)?
+
+        let barrier = BatchBarrier {
+            barrier_id: "bar-e2e"
+            parent_workflow_id: "wf-parent"
+            completion_event: "BatchDone"
+            total: 2
+        }
+        create_batch_barrier(barrier)?
+
+        let b1 = complete_child_workflow("bar-e2e", "child-1", ChildOutcome.Succeeded)?
+        assert b1.succeeded == 1
+        assert b1.dead_lettered == 0
+        assert !b1.completed
+        assert b1.revision == 0
+
+        let b2 = complete_child_workflow("bar-e2e", "child-2", ChildOutcome.DeadLettered)?
+        assert b2.succeeded == 1
+        assert b2.failed == 0
+        assert b2.dead_lettered == 1
+        assert b2.completed
+        assert b2.revision == 1
+
+        let sigs1 = claim_signals(.Some("wf-parent"), "pump", 5_000_000_000, 10)?
+        assert sigs1.len() == 1
+        assert sigs1[0].signal_id == make_barrier_signal_id("bar-e2e", 1)?
+        assert sigs1[0].signal_name == "BatchDone"
+        ack_signal(sigs1[0].signal_id)?
+
+        let b3 = complete_child_workflow("bar-e2e", "child-2", ChildOutcome.Succeeded)?
+        assert b3.succeeded == 2
+        assert b3.failed == 0
+        assert b3.dead_lettered == 0
+        assert b3.completed
+        assert b3.revision == 2
+
+        let sigs2 = claim_signals(.Some("wf-parent"), "pump", 5_000_000_000, 10)?
+        assert sigs2.len() == 1
+        assert sigs2[0].signal_id == make_barrier_signal_id("bar-e2e", 2)?
+        assert sigs2[0].signal_name == "BatchDone"
+        ack_signal(sigs2[0].signal_id)?
+
+        let coord_err = WorkflowError.Coordination(CoordinationError.InvalidTimestamp {
+            value_ns: std.u64.MAX
+        })
+        assert coord_err == WorkflowError.Coordination(CoordinationError.InvalidTimestamp {
+            value_ns: std.u64.MAX
+        })
+        assert !std.text.show(coord_err).is_empty()
+    }
+}
+
+@tag("vm_only")
+test "concurrent workers racing to claim same queued intent produce single winner" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Store.Memory(store.handle()) } {
+        let _ = init_workflow(DocWfMachine {}, "wf-race-q", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-race-q",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+
+        let w1_won = false
+        let w2_won = false
+        scope {
+            let t1 = fork {
+                let claimed = claim_next_activity("ocr", "worker-1", 5_000_000_000)?
+                match move claimed {
+                    .Some(ticket) => {
+                        let sleep_res = try std.tasks.sleep(std.time.millis(1))
+                        let _ = complete_activity(move ticket, "{\"by\":\"w1\"}")?
+                        assert sleep_res.is_ok()
+                        true
+                    }
+                    .None => false
+                }
+            }
+            let t2 = fork {
+                let claimed = claim_next_activity("ocr", "worker-2", 5_000_000_000)?
+                match move claimed {
+                    .Some(ticket) => {
+                        let sleep_res = try std.tasks.sleep(std.time.millis(1))
+                        let _ = complete_activity(move ticket, "{\"by\":\"w2\"}")?
+                        assert sleep_res.is_ok()
+                        true
+                    }
+                    .None => false
+                }
+            }
+            let r1 = std.tasks.Task.join(move t1)
+            let r2 = std.tasks.Task.join(move t2)
+            w1_won = r1?
+            w2_won = r2?
+        }
+
+        assert w1_won != w2_won
+        let final_intent = Store.load_intent(key)?
+        assert final_intent.status == ActivityStatus.Succeeded
+        assert final_intent.attempt == 1
+    }
+}
+
+@tag("vm_only")
+test "concurrent workers racing on begin_activity produce single winner" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Store.Memory(store.handle()) } {
+        let _ = init_workflow(DocWfMachine {}, "wf-race-k", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-race-k",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+        let key1 = key.clone()
+        let key2 = key.clone()
+
+        let w1_won = false
+        let w2_won = false
+        scope {
+            let t1 = fork {
+                let res = try begin_activity(key1, "worker-1", 5_000_000_000)
+                match move res {
+                    .Ok(ticket) => {
+                        let sleep_res = try std.tasks.sleep(std.time.millis(1))
+                        let _ = complete_activity(move ticket, "{\"by\":\"w1\"}")?
+                        assert sleep_res.is_ok()
+                        true
+                    }
+                    .Err(.IntentNotClaimable { idempotency_key, status }) => {
+                        assert idempotency_key == key1
+                        assert status == ActivityStatus.InFlight
+                        false
+                    }
+                    .Err(other) => fail other
+                }
+            }
+            let t2 = fork {
+                let res = try begin_activity(key2, "worker-2", 5_000_000_000)
+                match move res {
+                    .Ok(ticket) => {
+                        let sleep_res = try std.tasks.sleep(std.time.millis(1))
+                        let _ = complete_activity(move ticket, "{\"by\":\"w2\"}")?
+                        assert sleep_res.is_ok()
+                        true
+                    }
+                    .Err(.IntentNotClaimable { idempotency_key, status }) => {
+                        assert idempotency_key == key2
+                        assert status == ActivityStatus.InFlight
+                        false
+                    }
+                    .Err(other) => fail other
+                }
+            }
+            let r1 = std.tasks.Task.join(move t1)
+            let r2 = std.tasks.Task.join(move t2)
+            w1_won = r1?
+            w2_won = r2?
+        }
+
+        assert w1_won != w2_won
+        let final_intent = Store.load_intent(key)?
+        assert final_intent.status == ActivityStatus.Succeeded
+        assert final_intent.attempt == 1
+    }
+}
+
+test "make_intent_outbox_signal builds canonical wire-format signals for terminal and unknown statuses" {
+    assert SIGNAL_ACTIVITY_SUCCEEDED == "activity.succeeded"
+    assert SIGNAL_ACTIVITY_FAILED == "activity.failed"
+    assert SIGNAL_ACTIVITY_DEAD_LETTER == "activity.dead_letter"
+    assert SIGNAL_ACTIVITY_UNKNOWN_OUTCOME == "activity.unknown_outcome"
+
+    let base = ActivityIntent {
+        idempotency_key: "4:wf-1/1/0/3:ocr"
+        workflow_id: "wf-1"
+        workflow_revision: 1
+        cmd_index: 0
+        queue: "ocr"
+        activity_name: "ocr"
+        payload_json: r#"{"doc":"a"}"#
+        status: ActivityStatus.Pending
+        attempt: 2
+    }
+    assert make_intent_outbox_signal(base, 500)? == .None
+
+    let inflight = base.clone()
+    inflight.status = ActivityStatus.InFlight
+    assert make_intent_outbox_signal(inflight, 500)? == .None
+
+    let succeeded = base.clone()
+    succeeded.status = ActivityStatus.Succeeded
+    succeeded.output_json = r#"{"pages":3}"#
+    let .Some(sig_ok) = make_intent_outbox_signal(succeeded, 501)? else {
+        assert false
+        return
+    }
+    assert sig_ok.signal_id == make_intent_signal_id(base.idempotency_key, 2, "succeeded")?
+    assert sig_ok.workflow_id == "wf-1"
+    assert sig_ok.signal_name == SIGNAL_ACTIVITY_SUCCEEDED
+    assert sig_ok.status == SignalStatus.Pending
+    assert sig_ok.created_at_ns == 501
+    assert std.json.decode<ActivityIntent>(sig_ok.payload_json)? == succeeded
+
+    let failed = base.clone()
+    failed.status = ActivityStatus.Failed
+    failed.error_detail = "bad input"
+    let .Some(sig_fail) = make_intent_outbox_signal(failed, 502)? else {
+        assert false
+        return
+    }
+    assert sig_fail.signal_id == make_intent_signal_id(base.idempotency_key, 2, "failed")?
+    assert sig_fail.signal_name == SIGNAL_ACTIVITY_FAILED
+    assert std.json.decode<ActivityIntent>(sig_fail.payload_json)? == failed
+
+    let dlq = base.clone()
+    dlq.status = ActivityStatus.DeadLetter
+    dlq.error_detail = "exhausted"
+    let .Some(sig_dlq) = make_intent_outbox_signal(dlq, 503)? else {
+        assert false
+        return
+    }
+    assert sig_dlq.signal_id == make_intent_signal_id(base.idempotency_key, 2, "dead_letter")?
+    assert sig_dlq.signal_name == SIGNAL_ACTIVITY_DEAD_LETTER
+    assert std.json.decode<ActivityIntent>(sig_dlq.payload_json)? == dlq
+
+    let unk = base.clone()
+    unk.status = ActivityStatus.UnknownOutcome
+    unk.error_detail = "lease expired"
+    let .Some(sig_unk) = make_intent_outbox_signal(unk, 504)? else {
+        assert false
+        return
+    }
+    assert sig_unk.signal_id == make_intent_signal_id(base.idempotency_key, 2, "unknown_outcome")?
+    assert sig_unk.signal_name == SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+    assert std.json.decode<ActivityIntent>(sig_unk.payload_json)? == unk
+
+    let empty_key = succeeded.clone()
+    empty_key.idempotency_key = ""
+    assert (try make_intent_outbox_signal(empty_key, 505))
+        == .Err(KeyError.EmptySegment { field: "idempotency_key" })
+
+    let empty_wf = succeeded.clone()
+    empty_wf.workflow_id = ""
+    assert (try make_intent_outbox_signal(empty_wf, 505))
+        == .Err(KeyError.EmptyWorkflowId)
+}
+
+priv layer DivergentClock(mono_ns: u64, wall_ns: i64): std.sys.Clock {
+    fn now() -> u64 {
+        mono_ns
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: wall_ns }
+    }
+
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0
+    }
+
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "engine uses UTC wall clock instead of monotonic clock for durable timestamps, leases, and timers" {
+    let mono_ns: u64 = 1_000
+    let wall_ns: i64 = 1_767_000_000_000_000_000
+    let wall_u64: u64 = 1_767_000_000_000_000_000
+    let lease_ttl: u64 = 5_000_000_000
+
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { DivergentClock(mono_ns, wall_ns), Store.Memory(store.handle()) } {
+        assert std.sys.Clock.now() == mono_ns
+        assert std.sys.Clock.wall().ns == wall_ns
+
+        let init_env = init_workflow(DocWfMachine {}, "wf-wall", 1)?
+        assert init_env.created_at_ns == wall_u64
+        assert init_env.updated_at_ns == wall_u64
+
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-wall",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions { status_tag: "Reading" },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+        let saved_wf = Store.load_workflow("wf-wall")?
+        assert saved_wf.updated_at_ns == wall_u64
+        let saved_intent = Store.load_intent(key)?
+        assert saved_intent.created_at_ns == wall_u64
+        assert saved_intent.next_attempt_at_ns == wall_u64
+
+        let ticket = begin_activity(key, "w-wall", lease_ttl)?
+        assert ticket.lease_expires_at_ns() == wall_u64 + lease_ttl
+
+        let hb_res = try heartbeat_activity(mut ticket, 10_000_000_000, .Some(r#"{"pct":50}"#))
+        match move hb_res {
+            .Ok(hb) => {
+                assert hb.updated_at_ns == wall_u64
+                assert hb.lease_expires_at_ns == wall_u64 + 10_000_000_000
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move ticket)
+                fail err
+            }
+        }
+
+        let completed = complete_activity(move ticket, r#"{"ok":true}"#)?
+        assert completed.updated_at_ns == wall_u64
+
+        // Timer due at wall_u64 (way past mono_ns = 1_000) must fire under poll_due_timers
+        schedule_timer(TimerRecord {
+            timer_id: "tmr-due-wall"
+            workflow_id: "wf-wall"
+            event_name: "WallDue"
+            kind: TimerKind.OneShot
+            fire_at_ns: wall_u64
+            created_at_ns: wall_u64
+            updated_at_ns: wall_u64
+        })?
+        schedule_timer(TimerRecord {
+            timer_id: "tmr-future-wall"
+            workflow_id: "wf-wall"
+            event_name: "WallFuture"
+            kind: TimerKind.OneShot
+            fire_at_ns: wall_u64 + 60_000_000_000
+            created_at_ns: wall_u64
+            updated_at_ns: wall_u64
+        })?
+        // Cron timer (SkipToNext) due at wall_u64 - 600s must advance relative to wall_u64, not mono_ns
+        schedule_timer(TimerRecord {
+            timer_id: "tmr-cron-wall"
+            workflow_id: "wf-wall"
+            event_name: "WallCronTick"
+            kind: TimerKind.Cron { expr: "*/5 * * * *", missed: CronMissedPolicy.SkipToNext }
+            fire_at_ns: wall_u64 - 600_000_000_000
+            created_at_ns: wall_u64 - 600_000_000_000
+            updated_at_ns: wall_u64 - 600_000_000_000
+        })?
+        let fired = poll_due_timers(10)?
+        assert fired.len() == 2
+        assert fired[0].timer_id == "tmr-cron-wall"
+        assert fired[0].status == TimerStatus.Scheduled
+        assert fired[0].fire_at_ns > wall_u64
+        assert fired[0].updated_at_ns == wall_u64
+        assert fired[1].timer_id == "tmr-due-wall"
+        assert fired[1].updated_at_ns == wall_u64
+
+        let log = Store.audit_log("wf-wall")?
+        for entry in log {
+            assert entry.at_ns == wall_u64
+        }
+    }
+
+    // Negative pre-epoch wall clock clamps safely to 0 without wrapping
+    provide { DivergentClock(999, -500), Store.Memory(store.handle()) } {
+        let neg_env = init_workflow(DocWfMachine {}, "wf-neg-wall", 1)?
+        assert neg_env.created_at_ns == 0
+        assert neg_env.updated_at_ns == 0
+    }
+}
+
+test "commit_noop_transition enforces OCC, workflow scoping, AlreadyProcessed, and atomic rollback" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-noop-a", 1)?
+        let _ = init_workflow(DocWfMachine {}, "wf-noop-b", 1)?
+
+        assert send_signal("sig-a-1", "wf-noop-a", "Extracted", "{}")?
+        assert send_signal("sig-a-2", "wf-noop-a", "Extracted", "{}")?
+        assert send_signal("sig-b-1", "wf-noop-b", "Extracted", "{}")?
+
+        let claimed_a = claim_signals(.Some("wf-noop-a"), "pump", 2_000_000_000, 10)?
+        assert claimed_a.len() == 2
+
+        // Direct store Conflict rolls back cleanly without acking sig-a-1 or appending audit
+        let conflict = try Store.commit_noop_transition(
+            "wf-noop-a",
+            5,
+            .Some("sig-a-1"),
+            make_test_audit("wf-noop-a", 0, 1_000_000_000, AuditKind.TransitionRejected, "stale"),
+            1_000_000_000,
+        )
+        assert conflict == .Err(StoreError.Conflict { expected_revision: 5, actual_revision: 0 })
+        assert Store.audit_log("wf-noop-a")?.len() == 1
+
+        // Cross-workflow ack_signal_id via apply_event (Rejected) fails InvalidState & rolls back
+        let xwf_rej = try apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal_id: .Some("sig-b-1") },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )
+        assert xwf_rej is .Err(WorkflowError.Store(StoreError.InvalidState { .. }))
+        assert Store.audit_log("wf-noop-a")?.len() == 1
+
+        // Fault injection on commit_noop_transition rolls back both audit and signal ack
+        store.fail_next("commit_noop_transition")
+        let faulted = try apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal_id: .Some("sig-a-1") },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )
+        assert faulted == .Err(WorkflowError.Store(StoreError.FaultInjected {
+            op: "commit_noop_transition"
+        }))
+        assert Store.audit_log("wf-noop-a")?.len() == 1
+
+        // Retry after fault succeeds atomically
+        let rej_ok = apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal_id: .Some("sig-a-1") },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert rej_ok.revision == 0
+        assert rej_ok.transition.is_rejected()
+        assert Store.audit_log("wf-noop-a")?.len() == 2
+
+        // Re-acking already-Processed sig-a-1 via apply_event fails AlreadyProcessed without adding audit
+        let replay_rej = try apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal_id: .Some("sig-a-1") },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )
+        assert replay_rej == .Err(WorkflowError.Store(StoreError.AlreadyProcessed {
+            key: "sig-a-1"
+        }))
+        assert Store.audit_log("wf-noop-a")?.len() == 2
+
+        // Move wf-noop-a to Cancelled so Extracted is Ignored, then verify AlreadyProcessed on Ignored path too
+        let _ = apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Cancel,
+            ApplyEventOptions { status_tag: "Cancelled" },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let ign_ok = apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal_id: .Some("sig-a-2") },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert ign_ok.revision == 1
+        assert ign_ok.transition.is_ignored()
+        let audit_count_after_ign = Store.audit_log("wf-noop-a")?.len()
+        assert audit_count_after_ign == 4
+
+        let replay_ign = try apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal_id: .Some("sig-a-2") },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )
+        assert replay_ign == .Err(WorkflowError.Store(StoreError.AlreadyProcessed {
+            key: "sig-a-2"
+        }))
+        assert Store.audit_log("wf-noop-a")?.len() == audit_count_after_ign
+
+        // wf-noop-b's signal was never touched
+        let claimed_b = claim_signals(.Some("wf-noop-b"), "pump-b", 2_000_000_000, 10)?
+        assert claimed_b.len() == 1
+        assert claimed_b[0].signal_id == "sig-b-1"
+    }
+}
+
+test "activity transitions preserve newer out-of-band progress_json checkpoints" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let policy = RetryPolicy.exponential_capped(
+            schedule.ms(100),
+            schedule.secs(1),
+            3,
+            .Range { min_bps: 10000, max_bps: 10000 },
+        )?
+
+        // 1. fail_activity and complete_activity preserve newer out-of-band Store.heartbeat_intent checkpoint
+        let _ = init_workflow(DocWfMachine {}, "wf-prog-1", 1)?
+        let app1 = apply_event(
+            DocWfMachine {},
+            "wf-prog-1",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key1 = app1.scheduled_keys[0].clone()
+
+        let t1 = begin_activity(key1, "w1", 5_000_000_000)?
+        let hb1_res = try heartbeat_activity(mut t1, 5_000_000_000, .Some(r#"{"page":1}"#))
+        match move hb1_res {
+            .Ok(_) => assert t1.progress_json() == r#"{"page":1}"#
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t1)
+                fail err
+            }
+        }
+        // Advance progress_json out-of-band directly in Store while t1 still holds {"page":1}
+        let oob1 = try Store.heartbeat_intent(
+            key1,
+            t1.attempt(),
+            t1.lease_owner(),
+            wall_now_ns(),
+            5_000_000_000,
+            .Some(r#"{"page":7}"#),
+        )
+        match move oob1 {
+            .Ok(intent) => assert intent.progress_json == r#"{"page":7}"#
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t1)
+                fail err
+            }
+        }
+        let failed_retry = fail_activity(
+            move t1,
+            policy,
+            true,
+            FailureAction.SendToDeadLetter,
+            "transient",
+            1,
+            .None,
+        )?
+        assert failed_retry.progress_json == r#"{"page":7}"#
+        assert Store.load_intent(key1)?.progress_json == r#"{"page":7}"#
+
+        std.sys.Clock.Test.advance(std.time.millis(200))
+        let t2 = begin_activity(key1, "w2", 5_000_000_000)?
+        assert t2.progress_json() == r#"{"page":7}"#
+        let oob2 = try Store.heartbeat_intent(
+            key1,
+            t2.attempt(),
+            t2.lease_owner(),
+            wall_now_ns(),
+            5_000_000_000,
+            .Some(r#"{"page":10}"#),
+        )
+        match move oob2 {
+            .Ok(intent) => assert intent.progress_json == r#"{"page":10}"#
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t2)
+                fail err
+            }
+        }
+        let completed = complete_activity(move t2, r#"{"done":true}"#)?
+        assert completed.progress_json == r#"{"page":10}"#
+        assert Store.load_intent(key1)?.progress_json == r#"{"page":10}"#
+
+        // 2. dead_letter_activity preserves newer out-of-band checkpoint
+        let _ = init_workflow(DocWfMachine {}, "wf-prog-dlq", 1)?
+        let app2 = apply_event(
+            DocWfMachine {},
+            "wf-prog-dlq",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key2 = app2.scheduled_keys[0].clone()
+        let t_dlq = begin_activity(key2, "w-dlq", 5_000_000_000)?
+        let hb_dlq = try heartbeat_activity(mut t_dlq, 5_000_000_000, .Some(r#"{"page":2}"#))
+        match move hb_dlq {
+            .Ok(_) => {}
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t_dlq)
+                fail err
+            }
+        }
+        let oob_dlq = try Store.heartbeat_intent(
+            key2,
+            t_dlq.attempt(),
+            t_dlq.lease_owner(),
+            wall_now_ns(),
+            5_000_000_000,
+            .Some(r#"{"page":8}"#),
+        )
+        match move oob_dlq {
+            .Ok(_) => {}
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t_dlq)
+                fail err
+            }
+        }
+        let dlq_res = dead_letter_activity(move t_dlq, "poison")?
+        assert dlq_res.progress_json == r#"{"page":8}"#
+        assert Store.load_intent(key2)?.progress_json == r#"{"page":8}"#
+
+        // 3. mark_unknown_outcome preserves newer out-of-band checkpoint
+        let _ = init_workflow(DocWfMachine {}, "wf-prog-unk", 1)?
+        let app3 = apply_event(
+            DocWfMachine {},
+            "wf-prog-unk",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key3 = app3.scheduled_keys[0].clone()
+        let t_unk = begin_activity(key3, "w-unk", 5_000_000_000)?
+        let hb_unk = try heartbeat_activity(mut t_unk, 5_000_000_000, .Some(r#"{"page":3}"#))
+        match move hb_unk {
+            .Ok(_) => {}
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t_unk)
+                fail err
+            }
+        }
+        let oob_unk = try Store.heartbeat_intent(
+            key3,
+            t_unk.attempt(),
+            t_unk.lease_owner(),
+            wall_now_ns(),
+            5_000_000_000,
+            .Some(r#"{"page":9}"#),
+        )
+        match move oob_unk {
+            .Ok(_) => {}
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t_unk)
+                fail err
+            }
+        }
+        let unk_res = mark_unknown_outcome(move t_unk, "timeout")?
+        assert unk_res.progress_json == r#"{"page":9}"#
+        assert Store.load_intent(key3)?.progress_json == r#"{"page":9}"#
+    }
+}

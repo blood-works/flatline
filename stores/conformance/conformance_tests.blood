@@ -1,0 +1,183 @@
+namespace flatline.store.conformance.tests
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TransitionCheckedState {
+    proto: flatline.store.conformance.ProtoState
+    violated_unknown_claim: bool
+    violated_attempt_monotonic: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct SilentUnknownRetryMutant {
+    inner: flatline.store.conformance.IntentProtocolModel
+    inject_unknown_claim_bug: bool
+}
+
+impl verify.Model<TransitionCheckedState, flatline.store.conformance.ProtoAction> for SilentUnknownRetryMutant {
+    fn init(m: SilentUnknownRetryMutant, mut out: Vec<TransitionCheckedState>) {
+        let base: Vec<flatline.store.conformance.ProtoState> = []
+        m.inner.init(mut base)
+        for s in base {
+            out.push(TransitionCheckedState {
+                proto: s
+                violated_unknown_claim: false
+                violated_attempt_monotonic: false
+            })
+        }
+    }
+
+    fn actions(
+        m: SilentUnknownRetryMutant,
+        s: TransitionCheckedState,
+        mut out: Vec<flatline.store.conformance.ProtoAction>,
+    ) {
+        m.inner.actions(s.proto, mut out)
+    }
+
+    fn step(
+        m: SilentUnknownRetryMutant,
+        s: TransitionCheckedState,
+        a: flatline.store.conformance.ProtoAction,
+    ) -> Option<TransitionCheckedState> {
+        let next_opt: Option<flatline.store.conformance.ProtoState> = if m.inject_unknown_claim_bug
+            && s.proto.status == flatline.store.conformance.ProtoStatus.UnknownOutcome
+            && a == flatline.store.conformance.ProtoAction.ClaimA
+            && s.proto.attempt < m.inner.max_attempts
+        {
+            .Some(flatline.store.conformance.ProtoState {
+                status: flatline.store.conformance.ProtoStatus.InFlight
+                attempt: std.u64.saturating_add(s.proto.attempt, 1)
+                retry_attempt: s.proto.retry_attempt
+                paused: s.proto.paused
+                lease_expired: false
+                outbox_count: s.proto.outbox_count
+            })
+        } else {
+            m.inner.step(s.proto, a)
+        }
+        let .Some(next_proto) = next_opt else {
+            return .None
+        }
+        let broken: Vec<verify.FailureId> = []
+        flatline.store.conformance.check_protocol_transition(s.proto, a, next_proto, mut broken)
+        let saw_unknown_claim = s.violated_unknown_claim
+        let saw_monotonic = s.violated_attempt_monotonic
+        for err in broken {
+            if err.kind == verify.FailureKind.Custom("no_claim_from_unknown") {
+                saw_unknown_claim = true
+            }
+            if err.kind == verify.FailureKind.Custom("attempt_monotonic") {
+                saw_monotonic = true
+            }
+        }
+        .Some(TransitionCheckedState {
+            proto: next_proto
+            violated_unknown_claim: saw_unknown_claim
+            violated_attempt_monotonic: saw_monotonic
+        })
+    }
+
+    fn check(
+        m: SilentUnknownRetryMutant,
+        s: TransitionCheckedState,
+        mut broken: Vec<verify.FailureId>,
+    ) {
+        m.inner.check(s.proto, mut broken)
+        if s.violated_unknown_claim {
+            broken.push(
+                verify.FailureId.invariant(
+                    "no_claim_from_unknown",
+                    verify.FailureKind.Custom("no_claim_from_unknown"),
+                )
+            )
+        }
+        if s.violated_attempt_monotonic {
+            broken.push(
+                verify.FailureId.invariant(
+                    "attempt_monotonic",
+                    verify.FailureKind.Custom("attempt_monotonic"),
+                )
+            )
+        }
+    }
+}
+
+impl verify.Named<flatline.store.conformance.ProtoAction> for SilentUnknownRetryMutant {
+    fn action_name(
+        m: SilentUnknownRetryMutant,
+        a: flatline.store.conformance.ProtoAction,
+    ) -> str {
+        m.inner.action_name(a)
+    }
+}
+
+test "intent protocol model explores exhaustively and renders statechart" {
+    let sp = flatline.store.conformance.protocol_spec(3)
+    let found = sp.try_explore(.{ name: "intent_protocol", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    assert found.space.states_len() == 50
+    assert found.space.generated_edges() > 0
+
+    let diagram = verify.Spec.render_statechart(sp.model, "intent_protocol", found)
+    assert diagram.starts_with("stateDiagram-v2\n")
+    assert diagram.contains("[*] --> Pending")
+    assert diagram.contains("Pending --> InFlight")
+    assert diagram.contains("InFlight --> Succeeded")
+    assert diagram.contains("InFlight --> DeadLetter")
+    assert diagram.contains("InFlight --> UnknownOutcome")
+    assert diagram.contains("DeadLetter --> Pending")
+    assert diagram.contains("UnknownOutcome --> Pending")
+    assert diagram.contains("UnknownOutcome --> Succeeded")
+    assert diagram.contains("UnknownOutcome --> Failed")
+    assert diagram.contains("Succeeded --> [*]")
+    assert diagram.contains("Failed --> [*]")
+    assert !diagram.contains("NOT A PROOF")
+}
+
+test "intent protocol mutation gate catches silent UnknownOutcome retry bug" {
+    let clean_sp = verify.spec<
+        SilentUnknownRetryMutant,
+        TransitionCheckedState,
+        flatline.store.conformance.ProtoAction,
+    >(SilentUnknownRetryMutant {
+        inner: flatline.store.conformance.IntentProtocolModel { max_attempts: 3 }
+        inject_unknown_claim_bug: false
+    })
+    let clean_found = clean_sp.try_explore(.{ name: "clean_protocol_transitions", deadlock: false })
+    clean_found.verdict.assert_proved()
+    assert clean_found.space.is_exhausted()
+    assert clean_found.space.states_len() > 1
+    assert clean_found.space.generated_edges() > 0
+
+    let mutant_sp = verify.spec<
+        SilentUnknownRetryMutant,
+        TransitionCheckedState,
+        flatline.store.conformance.ProtoAction,
+    >(SilentUnknownRetryMutant {
+        inner: flatline.store.conformance.IntentProtocolModel { max_attempts: 3 }
+        inject_unknown_claim_bug: true
+    })
+    let mutant_found = mutant_sp.try_explore(.{ name: "mutant_unknown_claim", deadlock: false })
+    verify.breaks("silent_unknown_outcome_retry", mutant_found.verdict, .{
+        op: .Some("no_claim_from_unknown")
+        kind: .Some(verify.FailureKind.Custom("no_claim_from_unknown"))
+    }).assert_caught()
+}
+
+test "pure Spec.conform proves Store.Memory matches intent protocol model" {
+    flatline.store.conformance.verify_memory_store_conforms()
+}
+
+test "effectful verify_store_conformance passes against Store.Memory" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide {
+        std.sys.Clock.Test
+        flatline.workflow.Store.Memory(store.handle())
+    } {
+        flatline.store.conformance.verify_store_conformance({ =>
+            store.clear()
+        })
+    }
+}

@@ -1,0 +1,64 @@
+# Flatline
+
+**Crash-resilient state machines and durable workflows in native Blood (`0.0.25`).**
+
+Flatline is a native Blood library for modelling long-running, side-effecting lifecycles — such as document ingestion and paid AI processing pipelines — where a process crash, network drop, or duplicate message must never corrupt state or silently double-execute external work.
+
+## Why Flatline exists
+
+Instead of porting a Rust proc-macro framework (like Statig) or a TypeScript fiber runtime (like Effect TS), Flatline is designed from first principles around what **Blood `0.0.25`** already gives you natively:
+
+- **Typed enums + exhaustive `match`** for explicit states, events, and commands — adding an unhandled event fails at compile time, and nested Blood enums model hierarchical sub-states without macros.
+- **Scoped `service` / `layer` (`needs` / `provide`) and typed `fails` rows** for swappable storage, clocks, and fault injection without building a custom effect monad.
+- **Linear types (`linear struct DispatchTicket`)** so an in-flight external activity cannot be silently dropped on an early return or error path — the compiler forces every path to record success, failure, or `UnknownOutcome`.
+- **First-party `pkg/verify`** for bounded exhaustive state-space exploration (`explore`), temporal `liveness` under fairness, fail-first mutation gates (`verify.breaks`), and `@derive(verify.Statechart)` Mermaid `stateDiagram-v2` generation.
+- **First-party `pkg/schedule`** for composable exponential backoff, jitter (`Full`, `Equal`, `Decorrelated`), and `RetryBudget` gating.
+- **Blood's deterministic test VM (`std.tasks.Tasks.Deterministic` + `SimClock`)** for reproducible crash, lease-expiry, and dual-worker race simulation.
+
+## Architecture
+
+### Milestone 1 (implemented & verified)
+
+| Package | Path | Capabilities | Responsibility |
+| --- | --- | --- | --- |
+| `flatline.state` | `state/` | `caps: []` | Pure `Machine<S, E, Cmd>` contract, explicit `Transition<S, Cmd>` (`Accepted` / `Ignored` / `Rejected`), pure `run_events` trace runner, and `pkg/verify` + `@derive(verify.Statechart)` Mermaid bridge. Zero I/O, WASM-friendly. |
+| `flatline.workflow` | `workflow/` | `caps: [.Clock]` | Multi-worker durable kernel: versioned `std.json` envelopes & upcasting, business-key deduping, priority queues, heartbeats, monotonic `attempt` fencing vs. resettable `retry_attempt`, sealed `linear struct DispatchTicket`, `UnknownOutcome` recovery + reconciliation, `DeadLetter` replay, atomic outbox signals, durable timers/cron (`schedule.CronSchedule`), leased signals, converging `BatchBarrier`s, `pkg/schedule` retries/budgets, and 29-op `Store` `service` + `Store.Memory`. |
+| `flatline.store.conformance` | `stores/conformance/` | `caps: [.Clock]` | Reusable formal verification package (`IntentProtocolModel`, `verify.Spec.conform`, and effectful `verify_store_conformance` trace-replay harness for SQLite, Postgres, and external SurrealDB adapters). |
+
+### Planned Milestones (M2–M4)
+
+- **Milestone 2:** `flatline.store.sqlite` (`pkg/bsqlite`) + `flatline.runner` (bounded multi-queue worker pools over `std.tasks`, `pkg/ratelimit` backpressure, background heartbeater, reaper, timer/cron sweeper, signal pump).
+- **Milestone 3:** `flatline.patterns` (`caps: []` embeddable `SagaTracker`, `RouteDecision`, `BatchTracker`) + end-to-end Legal Document Ingestion and Financial Wallet/SaaS Sync reference suites.
+- **Milestone 4:** `flatline.store.pg` (`pkg/pg` `FOR UPDATE SKIP LOCKED`), `flatline.telemetry` (`std.Log`/`pkg/metrics`/`pkg/otel`), `flatline.admin` (`pkg/http`), and `flatline.cli` (`cli`/`pkg/tui`).
+
+## Core safety invariants
+
+1. **Intent before dispatch:** Activity intents, durable timers, barriers, and state snapshots persist atomically in one `Store` transaction before any external side effect runs.
+2. **Never silently retry `UnknownOutcome`:** Crashed or lease-expired `InFlight` activities transition to `UnknownOutcome` and enqueue an atomic outbox signal — blocking re-dispatch until explicit `reconcile_intent` (`ConfirmedSucceeded`, `ConfirmedNotExecuted`, or `ConfirmedFailed`).
+3. **Compile-time ticket accounting:** `DispatchTicket` is `linear` and sealed to `flatline.workflow`, so code holding an active dispatch cannot return without consuming it.
+4. **Fencing, optimistic concurrency & UTC wall time:** Transitions check `expected_revision` (including atomic `commit_noop_transition` for `Ignored`/`Rejected` and `AlreadyProcessed` protection against duplicate signal application); heartbeats and intent updates fence on monotonic `attempt` and `lease_owner`; all durable timestamps use UTC `std.sys.Clock.wall()`.
+
+## Status & maturity note
+
+Flatline targets **Blood `0.0.25`** (early pre-alpha; no backwards compatibility before 1.0, and Blood's crypto/TLS packages are unaudited). Flatline's core packages are transport-agnostic and use zero unaudited crypto/TLS; keep production external HTTPS termination on established runtimes/sidecars until Blood matures.
+
+## Commands
+
+Run from the repository root:
+
+```sh
+blood --frozen check
+blood --frozen lint
+blood --frozen lint --dead
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test
+BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:100
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm state/state_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --guard=underflow --skip-tag vm_only
+```
+
+## Documentation
+
+- Platform design spec: [docs/superpowers/specs/2026-12-29-flatline-platform-design.md](docs/superpowers/specs/2026-12-29-flatline-platform-design.md)
+- Milestone 1 implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m1-core-plan.md](docs/superpowers/plans/2026-12-29-flatline-m1-core-plan.md)
+- Blood `0.0.25` ecosystem & constraint notes: [docs/blood-ecosystem.md](docs/blood-ecosystem.md)

@@ -1,0 +1,198 @@
+namespace flatline.workflow
+
+/// Errors returned while constructing coordination keys or evaluating cron schedules.
+@derive(Eq, Show)
+pub enum CoordinationError {
+    Key(KeyError)
+    InvalidCron { expr: str, detail: str }
+    InvalidTimestamp { value_ns: u64 }
+}
+
+/// Policy governing how missed cron ticks are handled after worker or store downtime.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CronMissedPolicy {
+    SkipToNext
+    CatchUp
+}
+
+/// Schedule shape for a durable workflow timer.
+@derive(Eq, Show, std.Json)
+pub enum TimerKind {
+    OneShot
+    Cron { expr: str, missed: CronMissedPolicy = .SkipToNext }
+}
+
+/// Durable lifecycle status of a `TimerRecord`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TimerStatus {
+    Scheduled
+    Fired
+    Cancelled
+}
+
+/// Durable one-shot or cron timer persisted by a `Store`.
+@derive(Eq, Show, std.Json)
+pub struct TimerRecord {
+    pub timer_id: str
+    pub workflow_id: str
+    pub event_name: str
+    pub payload_json: str = ""
+    pub kind: TimerKind
+    pub fire_at_ns: u64
+    pub status: TimerStatus = .Scheduled
+    pub created_at_ns: u64 = 0
+    pub updated_at_ns: u64 = 0
+}
+
+/// Durable lease and delivery status of a `SignalRecord`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SignalStatus {
+    Pending
+    InFlight
+    Processed
+}
+
+/// Durable idempotent signal delivered to wake or notify a workflow.
+@derive(Eq, Show, std.Json)
+pub struct SignalRecord {
+    pub signal_id: str
+    pub workflow_id: str
+    pub signal_name: str
+    pub payload_json: str = ""
+    pub status: SignalStatus = .Pending
+    pub lease_owner: str = ""
+    pub lease_expires_at_ns: u64 = 0
+    pub created_at_ns: u64 = 0
+    pub processed_at_ns: u64 = 0
+}
+
+/// Converging terminal or dead-letter outcome reported by a child workflow to a `BatchBarrier`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChildOutcome {
+    Succeeded
+    Failed
+    DeadLettered
+}
+
+/// Durable fan-out/fan-in barrier tracking converging child workflow outcomes.
+@derive(Eq, Show, std.Json)
+pub struct BatchBarrier {
+    pub barrier_id: str
+    pub parent_workflow_id: str
+    pub completion_event: str
+    pub total: u64
+    pub succeeded: u64 = 0
+    pub failed: u64 = 0
+    pub dead_lettered: u64 = 0
+    pub revision: u64 = 0
+    pub completed: bool = false
+    pub created_at_ns: u64 = 0
+    pub updated_at_ns: u64 = 0
+}
+
+/// Canonical outbox signal name emitted when an activity intent completes with `ActivityStatus.Succeeded`.
+pub const SIGNAL_ACTIVITY_SUCCEEDED: str = "activity.succeeded"
+/// Canonical outbox signal name emitted when an activity intent completes with `ActivityStatus.Failed`.
+pub const SIGNAL_ACTIVITY_FAILED: str = "activity.failed"
+/// Canonical outbox signal name emitted when an activity intent moves to `ActivityStatus.DeadLetter`.
+pub const SIGNAL_ACTIVITY_DEAD_LETTER: str = "activity.dead_letter"
+/// Canonical outbox signal name emitted when an activity intent enters `ActivityStatus.UnknownOutcome`.
+pub const SIGNAL_ACTIVITY_UNKNOWN_OUTCOME: str = "activity.unknown_outcome"
+
+/// Construct a deterministic, length-prefixed outbox signal ID for an activity intent outcome.
+pub fn make_intent_signal_id(
+    idempotency_key: str,
+    attempt: u64,
+    outcome_tag: str,
+) -> str fails { KeyError } {
+    if idempotency_key.is_empty() {
+        fail KeyError.EmptySegment { field: "idempotency_key" }
+    }
+    if outcome_tag.is_empty() {
+        fail KeyError.EmptySegment { field: "outcome_tag" }
+    }
+    "intent:${idempotency_key.len()}:$idempotency_key/$attempt/${outcome_tag.len()}:$outcome_tag"
+}
+
+/// Construct the canonical outbox `SignalRecord` for a `Succeeded`, `Failed`, `DeadLetter`, or `UnknownOutcome` activity intent, or `.None` for `Pending`/`InFlight`.
+pub fn make_intent_outbox_signal(
+    intent: ActivityIntent,
+    created_at_ns: u64,
+) -> Option<SignalRecord> fails { KeyError } {
+    let outcome_tag = match intent.status {
+        .Succeeded => "succeeded"
+        .Failed => "failed"
+        .DeadLetter => "dead_letter"
+        .UnknownOutcome => "unknown_outcome"
+        .Pending | .InFlight => return .None
+    }
+    let signal_name = match intent.status {
+        .Succeeded => SIGNAL_ACTIVITY_SUCCEEDED
+        .Failed => SIGNAL_ACTIVITY_FAILED
+        .DeadLetter => SIGNAL_ACTIVITY_DEAD_LETTER
+        .UnknownOutcome => SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+        .Pending | .InFlight => return .None
+    }
+    if intent.workflow_id.is_empty() {
+        fail KeyError.EmptyWorkflowId
+    }
+    let signal_id = make_intent_signal_id(intent.idempotency_key, intent.attempt, outcome_tag)?
+    .Some(SignalRecord {
+        signal_id
+        workflow_id: intent.workflow_id.clone()
+        signal_name
+        payload_json: std.json.encode(intent)
+        status: SignalStatus.Pending
+        created_at_ns
+    })
+}
+
+/// Construct a deterministic, length-prefixed outbox signal ID for a fired durable timer.
+pub fn make_timer_signal_id(timer_id: str, fire_at_ns: u64) -> str fails { KeyError } {
+    if timer_id.is_empty() {
+        fail KeyError.EmptySegment { field: "timer_id" }
+    }
+    "timer:${timer_id.len()}:$timer_id/$fire_at_ns"
+}
+
+/// Construct a deterministic, length-prefixed outbox signal ID for a `BatchBarrier` revision update.
+pub fn make_barrier_signal_id(barrier_id: str, revision: u64) -> str fails { KeyError } {
+    if barrier_id.is_empty() {
+        fail KeyError.EmptySegment { field: "barrier_id" }
+    }
+    "barrier:${barrier_id.len()}:$barrier_id/rev/$revision"
+}
+
+/// Parse a UTC cron expression and compute the earliest firing timestamp strictly after `after_ns`.
+pub fn compute_next_cron_ns(expr: str, after_ns: u64) -> Option<u64> fails { CoordinationError } {
+    if after_ns > std.i64.MAX.to_u64() {
+        fail CoordinationError.InvalidTimestamp { value_ns: after_ns }
+    }
+    let sched = schedule.CronSchedule.parse(expr) catch {
+        err => fail CoordinationError.InvalidCron {
+            expr: expr.clone()
+            detail: std.text.show(err)
+        }
+    }
+    let .Some(next_i64) = sched.next_after_utc(after_ns.to_i64()) else {
+        return .None
+    }
+    if next_i64 < 0 {
+        return .None
+    }
+    .Some(next_i64.to_u64())
+}
+
+/// Compute the next UTC cron firing timestamp applying `missed` tick policy relative to `prev_fire_at_ns` and `now_ns`.
+pub fn next_cron_fire_ns(
+    expr: str,
+    prev_fire_at_ns: u64,
+    now_ns: u64,
+    missed: CronMissedPolicy,
+) -> Option<u64> fails { CoordinationError } {
+    let anchor = match missed {
+        .SkipToNext => std.num.max(prev_fire_at_ns, now_ns)
+        .CatchUp => prev_fire_at_ns
+    }
+    compute_next_cron_ns(expr, anchor)?
+}
