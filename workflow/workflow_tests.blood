@@ -3578,3 +3578,134 @@ test "activity transitions preserve newer out-of-band progress_json checkpoints"
         assert Store.load_intent(key3)?.progress_json == r#"{"page":9}"#
     }
 }
+
+test "memory store commit_transition preserves immutable dedupe_key and rejects diverging non-empty dedupe_key" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        let t0: u64 = 1_700_000_000_000_000_000
+        let init_env = SnapshotEnvelope {
+            workflow_id: "wf-mem-dedupe"
+            workflow_type: "doc.ingest"
+            dedupe_key: "sha256:immutable"
+            status_tag: "Init"
+            schema_version: 1
+            revision: 0
+            state_json: r#"{"step":0}"#
+            created_at_ns: t0
+            updated_at_ns: t0
+        }
+        let created = Store.create_workflow(
+            init_env,
+            .Some("sha256:immutable"),
+            AuditEntry {
+                seq: 0
+                workflow_id: "wf-mem-dedupe"
+                revision: 0
+                at_ns: t0
+                kind: AuditKind.Initialized
+            },
+        )?
+        assert created is .Created(_)
+
+        // 1. Omitting dedupe_key ("") preserves stored dedupe_key on SnapshotEnvelope and index
+        Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: SnapshotEnvelope {
+                workflow_id: "wf-mem-dedupe"
+                workflow_type: "doc.ingest"
+                dedupe_key: ""
+                status_tag: "Step1"
+                schema_version: 1
+                revision: 1
+                state_json: r#"{"step":1}"#
+                created_at_ns: t0
+                updated_at_ns: t0 + 1
+            }
+            audit: AuditEntry {
+                seq: 0
+                workflow_id: "wf-mem-dedupe"
+                revision: 1
+                at_ns: t0 + 1
+                kind: AuditKind.TransitionAccepted
+            }
+        })?
+        let after_empty = Store.load_workflow("wf-mem-dedupe")?
+        assert after_empty.revision == 1
+        assert after_empty.dedupe_key == "sha256:immutable"
+        assert Store.find_by_dedupe_key("sha256:immutable")? == .Some("wf-mem-dedupe")
+
+        // 2. Diverging non-empty dedupe_key fails atomically with InvalidState
+        let div_res = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: SnapshotEnvelope {
+                workflow_id: "wf-mem-dedupe"
+                workflow_type: "doc.ingest"
+                dedupe_key: "sha256:changed"
+                status_tag: "Step2"
+                schema_version: 1
+                revision: 2
+                state_json: r#"{"step":2}"#
+                created_at_ns: t0
+                updated_at_ns: t0 + 2
+            }
+            audit: AuditEntry {
+                seq: 0
+                workflow_id: "wf-mem-dedupe"
+                revision: 2
+                at_ns: t0 + 2
+                kind: AuditKind.TransitionAccepted
+            }
+        })
+        assert div_res is .Err(.InvalidState { .. })
+        let after_div = Store.load_workflow("wf-mem-dedupe")?
+        assert after_div.revision == 1
+        assert after_div.dedupe_key == "sha256:immutable"
+
+        // 3. Attaching non-empty dedupe_key to workflow created with .None also fails with InvalidState
+        let _ = Store.create_workflow(
+            SnapshotEnvelope {
+                workflow_id: "wf-mem-nodedupe"
+                workflow_type: "doc.ingest"
+                status_tag: "Init"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{"step":0}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            },
+            .None,
+            AuditEntry {
+                seq: 0
+                workflow_id: "wf-mem-nodedupe"
+                revision: 0
+                at_ns: t0
+                kind: AuditKind.Initialized
+            },
+        )?
+        let attach_res = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: SnapshotEnvelope {
+                workflow_id: "wf-mem-nodedupe"
+                workflow_type: "doc.ingest"
+                dedupe_key: "sha256:late"
+                status_tag: "Step1"
+                schema_version: 1
+                revision: 1
+                state_json: r#"{"step":1}"#
+                created_at_ns: t0
+                updated_at_ns: t0 + 1
+            }
+            audit: AuditEntry {
+                seq: 0
+                workflow_id: "wf-mem-nodedupe"
+                revision: 1
+                at_ns: t0 + 1
+                kind: AuditKind.TransitionAccepted
+            }
+        })
+        assert attach_res is .Err(.InvalidState { .. })
+        assert Store.load_workflow("wf-mem-nodedupe")?.revision == 0
+    }
+}
