@@ -1,0 +1,2181 @@
+namespace flatline.store.sqlite.tests
+
+test "u64_to_sql_i64 preserves round-trip and unsigned ordering at boundaries" {
+    let vals: Vec<u64> = [
+        0,
+        1,
+        std.i64.MAX.to_u64(),
+        std.i64.MAX.to_u64() + 1,
+        std.u64.MAX - 1,
+        std.u64.MAX,
+    ]
+
+    assert flatline.store.sqlite.u64_to_sql_i64(0) == std.i64.MIN
+    assert flatline.store.sqlite.u64_to_sql_i64(std.i64.MAX.to_u64()) == -1
+    assert flatline.store.sqlite.u64_to_sql_i64(std.i64.MAX.to_u64() + 1) == 0
+    assert flatline.store.sqlite.u64_to_sql_i64(std.u64.MAX) == std.i64.MAX
+
+    for i in 0..vals.len() {
+        let v = vals[i]
+        let encoded = flatline.store.sqlite.u64_to_sql_i64(v)
+        assert flatline.store.sqlite.sql_i64_to_u64(encoded) == v
+        if i > 0 {
+            let prev = vals[i - 1]
+            assert prev < v
+            assert flatline.store.sqlite.u64_to_sql_i64(prev) < encoded
+        }
+    }
+}
+
+@tag("vm_only")
+test "u64_to_sql_i64 preserves unsigned order across fuzzed pairs" (seed: u64, mut t: std.Tape) {
+    let a = if t.bool() { t.draw<u64>() } else { t.pick_any() }
+    let b = if t.bool() { t.draw<u64>() } else { t.pick_any() }
+    t.show("a", a)
+    t.show("b", b)
+
+    let ea = flatline.store.sqlite.u64_to_sql_i64(a)
+    let eb = flatline.store.sqlite.u64_to_sql_i64(b)
+
+    assert flatline.store.sqlite.sql_i64_to_u64(ea) == a
+    assert flatline.store.sqlite.sql_i64_to_u64(eb) == b
+    assert (a < b) == (ea < eb)
+    assert (a == b) == (ea == eb)
+}
+
+test "init_schema creates all 8 tables idempotently and sorts u64.MAX after 0 in SQL" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+
+        // Idempotent initialization.
+        flatline.store.sqlite.init_schema(mut db)?
+        flatline.store.sqlite.init_schema(mut db)?
+
+        // Verify schema_meta records SCHEMA_VERSION.
+        let meta = db.query("SELECT value FROM schema_meta WHERE key = 'schema_version'")?
+        assert meta.len() == 1
+        assert meta.cell(0, 0) is .Some(v) && v.as_str() == .Some("${flatline.store.sqlite.SCHEMA_VERSION}")
+
+        // Verify all 8 domain tables plus schema_meta exist.
+        let expected_tables: Vec<str> = [
+            "schema_meta",
+            "workflows",
+            "intents",
+            "timers",
+            "signals",
+            "barriers",
+            "barrier_children",
+            "queues",
+            "audit_log",
+        ]
+        for table in expected_tables {
+            let rs = db.query_params(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?",
+                [bsqlite.OwnedVal.text(table)],
+            )?
+            assert rs.len() == 1
+        }
+
+        // Verify all 5 required composite indexes exist.
+        let expected_indexes: Vec<str> = [
+            "idx_intents_queue_due",
+            "idx_intents_inflight_lease",
+            "idx_timers_due",
+            "idx_signals_claim",
+            "idx_workflows_filter",
+        ]
+        for idx in expected_indexes {
+            let rs = db.query_params(
+                "SELECT name FROM sqlite_schema WHERE type = 'index' AND name = ?",
+                [bsqlite.OwnedVal.text(idx)],
+            )?
+            assert rs.len() == 1
+        }
+
+        // Verify nullable workflows.dedupe_key UNIQUE allows multiple NULLs and rejects duplicates.
+        let zero_i64 = flatline.store.sqlite.u64_to_sql_i64(0)
+        let _ = db.exec_params(
+            "INSERT INTO workflows (workflow_id, dedupe_key, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text("wf-null-1"),
+                bsqlite.OwnedVal.Null,
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO workflows (workflow_id, dedupe_key, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text("wf-null-2"),
+                bsqlite.OwnedVal.Null,
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO workflows (workflow_id, dedupe_key, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text("wf-dk-1"),
+                bsqlite.OwnedVal.text("dk-same"),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )?
+        let dup_dk = try db.exec_params(
+            "INSERT INTO workflows (workflow_id, dedupe_key, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text("wf-dk-2"),
+                bsqlite.OwnedVal.text("dk-same"),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )
+        assert dup_dk == .Err(bsqlite.Error.Constraint)
+        assert db.last_constraint_kind() == .Some(bsqlite.ConstraintKind.Unique)
+
+        // Insert intents with next_attempt_at_ns = 0 and std.u64.MAX and verify SQL ordering + WHERE <= 1000.
+        let insert_intent_sql = "INSERT INTO intents (idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        let _ = db.exec_params(
+            insert_intent_sql,
+            [
+                bsqlite.OwnedVal.text("k-max"),
+                bsqlite.OwnedVal.text("wf-null-1"),
+                bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(1)),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text("default"),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.text("act"),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.text("Pending"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(std.u64.MAX)),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )?
+        let _ = db.exec_params(
+            insert_intent_sql,
+            [
+                bsqlite.OwnedVal.text("k-zero"),
+                bsqlite.OwnedVal.text("wf-null-1"),
+                bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(1)),
+                bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(1)),
+                bsqlite.OwnedVal.text("default"),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.text("act"),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.text("Pending"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )?
+
+        let due = db.query_params(
+            "SELECT idempotency_key, next_attempt_at_ns FROM intents WHERE next_attempt_at_ns <= ? ORDER BY next_attempt_at_ns ASC",
+            [bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(1000))],
+        )?
+        assert due.len() == 1
+        assert due.cell(0, 0) is .Some(k) && k.as_str() == .Some("k-zero")
+        assert due.cell(0, 1) is .Some(ts) && ts.as_i64() is .Some(raw) && flatline.store.sqlite.sql_i64_to_u64(raw) == 0
+
+        let ordered = db.query(
+            "SELECT idempotency_key, next_attempt_at_ns FROM intents ORDER BY next_attempt_at_ns ASC",
+        )?
+        assert ordered.len() == 2
+        assert ordered.cell(0, 0) is .Some(k0) && k0.as_str() == .Some("k-zero")
+        assert ordered.cell(0, 1) is .Some(t0) && t0.as_i64() is .Some(r0) && flatline.store.sqlite.sql_i64_to_u64(r0) == 0
+        assert ordered.cell(1, 0) is .Some(k1) && k1.as_str() == .Some("k-max")
+        assert ordered.cell(1, 1) is .Some(t1) && t1.as_i64() is .Some(r1) && flatline.store.sqlite.sql_i64_to_u64(r1) == std.u64.MAX
+    }
+}
+
+test "sqlite store create_workflow dedupes and list_workflows filters with limit" {
+    provide { std.sys.MemFs } {
+        let store = flatline.store.sqlite.SqliteStore.open_memory()?
+        defer flatline.store.sqlite.SqliteStore.close(move store)
+
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let t0: u64 = 1_000_000_000
+            let wf1_in = flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-1"
+                workflow_type: "doc.ingest"
+                parent_workflow_id: "parent-a"
+                status_tag: "Queued"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{"step":"queued"}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let wf1_norm = flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-1"
+                workflow_type: "doc.ingest"
+                parent_workflow_id: "parent-a"
+                dedupe_key: "dk-1"
+                status_tag: "Queued"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{"step":"queued"}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let audit1 = flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-1"
+                revision: 0
+                at_ns: t0
+                kind: flatline.workflow.AuditKind.Initialized
+            }
+
+            // Empty env.dedupe_key with Some(dk) normalizes persisted SnapshotEnvelope.dedupe_key == dk.
+            let c1 = flatline.workflow.Store.create_workflow(wf1_in, .Some("dk-1"), audit1)?
+            assert c1 == flatline.workflow.CreateWorkflowResult.Created(wf1_norm.clone())
+            assert flatline.workflow.Store.load_workflow("wf-1")? == wf1_norm
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-1")? == .Some("wf-1")
+            assert flatline.workflow.Store.find_by_dedupe_key("missing")? == .None
+            assert flatline.workflow.Store.find_by_dedupe_key("")? == .None
+
+            // Duplicate dedupe_key deduplicates to existing workflow without creating a second row.
+            let wf1_dup = flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-1-dup"
+                workflow_type: "doc.ingest"
+                dedupe_key: "dk-1"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{"step":"dup"}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let c_dup = flatline.workflow.Store.create_workflow(wf1_dup, .Some("dk-1"), audit1)?
+            assert c_dup == flatline.workflow.CreateWorkflowResult.Deduplicated {
+                existing_workflow_id: "wf-1"
+                envelope: wf1_norm.clone()
+            }
+            assert (try flatline.workflow.Store.load_workflow("wf-1-dup"))
+                == .Err(flatline.workflow.StoreError.NotFound { key: "wf-1-dup" })
+
+            // Invalid dedupe combinations are rejected with InvalidState.
+            assert (try flatline.workflow.Store.create_workflow(wf1_in, .Some(""), audit1))
+                is .Err(.InvalidState { .. })
+            assert (try flatline.workflow.Store.create_workflow(wf1_norm, .None, audit1))
+                is .Err(.InvalidState { .. })
+            let bad_mismatch = flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-mismatch"
+                workflow_type: "doc.ingest"
+                dedupe_key: "dk-other"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            assert (try flatline.workflow.Store.create_workflow(bad_mismatch, .Some("dk-1"), audit1))
+                is .Err(.InvalidState { .. })
+
+            // Multiple workflows with dedupe_key = None (SQLite NULL) coexist without UNIQUE collision.
+            let extra_wfs: Vec<flatline.workflow.SnapshotEnvelope> = [
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-2"
+                    workflow_type: "doc.ingest"
+                    parent_workflow_id: "parent-a"
+                    status_tag: "Queued"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"id":2}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-3"
+                    workflow_type: "doc.ingest"
+                    parent_workflow_id: "parent-a"
+                    status_tag: "Done"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"id":3}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-4"
+                    workflow_type: "billing.sync"
+                    parent_workflow_id: "parent-a"
+                    status_tag: "Queued"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"id":4}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-5"
+                    workflow_type: "doc.ingest"
+                    parent_workflow_id: "parent-b"
+                    status_tag: "Queued"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"id":5}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+            ]
+            for wf in extra_wfs {
+                let _ = flatline.workflow.Store.create_workflow(
+                    wf.clone(),
+                    .None,
+                    flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: wf.workflow_id.clone()
+                        revision: 0
+                        at_ns: t0
+                        kind: flatline.workflow.AuditKind.Initialized
+                    },
+                )?
+            }
+
+            // Duplicate workflow_id with dedupe_key = None fails AlreadyExists.
+            assert (try flatline.workflow.Store.create_workflow(extra_wfs[0], .None, audit1))
+                == .Err(flatline.workflow.StoreError.AlreadyExists { key: "wf-2" })
+
+            // list_workflows filters by workflow_type, status_tag, parent_workflow_id, orders by workflow_id, and honors limit.
+            let matched = flatline.workflow.Store.list_workflows(flatline.workflow.WorkflowFilter {
+                workflow_type: .Some("doc.ingest")
+                status_tag: .Some("Queued")
+                parent_workflow_id: .Some("parent-a")
+                limit: 10
+            })?
+            assert matched.len() == 2
+            assert matched[0].workflow_id == "wf-1"
+            assert matched[1].workflow_id == "wf-2"
+
+            let capped = flatline.workflow.Store.list_workflows(flatline.workflow.WorkflowFilter {
+                workflow_type: .Some("doc.ingest")
+                status_tag: .Some("Queued")
+                parent_workflow_id: .Some("parent-a")
+                limit: 1
+            })?
+            assert capped.len() == 1
+            assert capped[0].workflow_id == "wf-1"
+
+            assert flatline.workflow.Store.list_workflows(flatline.workflow.WorkflowFilter {
+                limit: 0
+            })? == []
+
+            // append_audit rejects missing workflow and assigns contiguous 1-based seq.
+            assert (try flatline.workflow.Store.append_audit(
+                "wf-missing",
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-missing"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.TransitionIgnored
+                },
+            )) == .Err(flatline.workflow.StoreError.NotFound { key: "wf-missing" })
+
+            flatline.workflow.Store.append_audit(
+                "wf-1",
+                flatline.workflow.AuditEntry {
+                    seq: 99
+                    workflow_id: "ignored-overwrite"
+                    revision: 0
+                    at_ns: t0 + 1
+                    kind: flatline.workflow.AuditKind.TransitionIgnored
+                    detail: "noop"
+                },
+            )?
+            let log = flatline.workflow.Store.audit_log("wf-1")?
+            assert log.len() == 2
+            assert log[0].seq == 1
+            assert log[0].kind == flatline.workflow.AuditKind.Initialized
+            assert log[1].seq == 2
+            assert log[1].workflow_id == "wf-1"
+            assert log[1].kind == flatline.workflow.AuditKind.TransitionIgnored
+        }
+
+        // Verify file-backed SqliteStore.open preserves workflow + dedupe_key across close and reopen.
+        let path = "/flatline-task2-reopen.db"
+        let reopened_env = flatline.workflow.SnapshotEnvelope {
+            workflow_id: "wf-disk"
+            workflow_type: "doc.ingest"
+            dedupe_key: "dk-disk"
+            status_tag: "Queued"
+            schema_version: 1
+            revision: 0
+            state_json: r#"{"persisted":true}"#
+            created_at_ns: 1_000_000_000
+            updated_at_ns: 1_000_000_000
+        }
+        {
+            let s1 = flatline.store.sqlite.SqliteStore.open(path)?
+            defer flatline.store.sqlite.SqliteStore.close(move s1)
+            provide { flatline.store.sqlite.Store.Sqlite(s1.handle()) } {
+                let created = flatline.workflow.Store.create_workflow(
+                    reopened_env,
+                    .Some("dk-disk"),
+                    flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-disk"
+                        revision: 0
+                        at_ns: 1_000_000_000
+                        kind: flatline.workflow.AuditKind.Initialized
+                    },
+                )?
+                assert created == flatline.workflow.CreateWorkflowResult.Created(reopened_env.clone())
+            }
+        }
+
+        let s2 = flatline.store.sqlite.SqliteStore.open(path)?
+        defer flatline.store.sqlite.SqliteStore.close(move s2)
+        provide { flatline.store.sqlite.Store.Sqlite(s2.handle()) } {
+            assert flatline.workflow.Store.load_workflow("wf-disk")? == reopened_env
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-disk")? == .Some("wf-disk")
+            assert flatline.workflow.Store.audit_log("wf-disk")?.len() == 1
+        }
+    }
+}
+
+test "sqlite store commit_transition and commit_noop_transition roll back atomically on conflict" {
+    provide { std.sys.MemFs } {
+        let store = flatline.store.sqlite.SqliteStore.open_memory()?
+        defer flatline.store.sqlite.SqliteStore.close(move store)
+
+        let t0: u64 = 2_000_000_000
+        let wf0 = flatline.workflow.SnapshotEnvelope {
+            workflow_id: "wf-rb"
+            workflow_type: "rb.test"
+            status_tag: "Init"
+            schema_version: 1
+            revision: 0
+            state_json: r#"{"v":0}"#
+            created_at_ns: t0
+            updated_at_ns: t0
+        }
+
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let _ = flatline.workflow.Store.create_workflow(
+                wf0,
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-rb"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            let _ = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-other"
+                    workflow_type: "rb.test"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-other"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+        }
+
+        // Seed existing timer and signals directly in SQLite to test cancel_timer_ids and ack_signal_id atomicity.
+        let seed_handle = store.handle()
+        defer std.sync.Shared.release_mutex_with(move seed_handle) { move db =>
+            bsqlite.Database.close(move db)
+        }
+        let enc_t0 = flatline.store.sqlite.u64_to_sql_i64(t0)
+        let enc_zero = flatline.store.sqlite.u64_to_sql_i64(0)
+        let enc_exp = flatline.store.sqlite.u64_to_sql_i64(t0 + 10_000_000_000)
+        std.sync.Shared.with_mutex(seed_handle) { mut db =>
+            let _ = db.exec_params(
+                "INSERT INTO timers (timer_id, workflow_id, event_name, payload_json, kind, cron_expr, cron_missed_policy, fire_at_ns, status, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    bsqlite.OwnedVal.text("tmr-keep"),
+                    bsqlite.OwnedVal.text("wf-rb"),
+                    bsqlite.OwnedVal.text("Keep"),
+                    bsqlite.OwnedVal.text(""),
+                    bsqlite.OwnedVal.text("OneShot"),
+                    bsqlite.OwnedVal.text(""),
+                    bsqlite.OwnedVal.text(""),
+                    bsqlite.OwnedVal.Int(enc_exp),
+                    bsqlite.OwnedVal.text("Scheduled"),
+                    bsqlite.OwnedVal.Int(enc_t0),
+                    bsqlite.OwnedVal.Int(enc_t0),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO signals (signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    bsqlite.OwnedVal.text("sig-keep"),
+                    bsqlite.OwnedVal.text("wf-rb"),
+                    bsqlite.OwnedVal.text("Wake"),
+                    bsqlite.OwnedVal.text("{}"),
+                    bsqlite.OwnedVal.text("InFlight"),
+                    bsqlite.OwnedVal.text("w1"),
+                    bsqlite.OwnedVal.Int(enc_exp),
+                    bsqlite.OwnedVal.Int(enc_t0),
+                    bsqlite.OwnedVal.Int(enc_zero),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO signals (signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    bsqlite.OwnedVal.text("sig-commit"),
+                    bsqlite.OwnedVal.text("wf-rb"),
+                    bsqlite.OwnedVal.text("Advance"),
+                    bsqlite.OwnedVal.text("{}"),
+                    bsqlite.OwnedVal.text("InFlight"),
+                    bsqlite.OwnedVal.text("w1"),
+                    bsqlite.OwnedVal.Int(enc_exp),
+                    bsqlite.OwnedVal.Int(enc_t0),
+                    bsqlite.OwnedVal.Int(enc_zero),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO signals (signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    bsqlite.OwnedVal.text("sig-other"),
+                    bsqlite.OwnedVal.text("wf-other"),
+                    bsqlite.OwnedVal.text("Other"),
+                    bsqlite.OwnedVal.text("{}"),
+                    bsqlite.OwnedVal.text("Pending"),
+                    bsqlite.OwnedVal.text(""),
+                    bsqlite.OwnedVal.Int(enc_zero),
+                    bsqlite.OwnedVal.Int(enc_t0),
+                    bsqlite.OwnedVal.Int(enc_zero),
+                ],
+            )?
+        }
+
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let wf1 = flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-rb"
+                workflow_type: "rb.test"
+                status_tag: "Running"
+                schema_version: 1
+                revision: 1
+                state_json: r#"{"v":1}"#
+                created_at_ns: t0
+                updated_at_ns: t0 + 10
+            }
+            let intent1 = flatline.workflow.ActivityIntent {
+                idempotency_key: "5:wf-rb/1/0/3:job"
+                workflow_id: "wf-rb"
+                workflow_revision: 1
+                cmd_index: 0
+                queue: "default"
+                activity_name: "job"
+                payload_json: r#"{}"#
+                status: flatline.workflow.ActivityStatus.Pending
+                next_attempt_at_ns: t0
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let timer1 = flatline.workflow.TimerRecord {
+                timer_id: "tmr-new"
+                workflow_id: "wf-rb"
+                event_name: "Timeout"
+                kind: flatline.workflow.TimerKind.OneShot
+                fire_at_ns: t0 + 5_000_000_000
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let barrier1 = flatline.workflow.BatchBarrier {
+                barrier_id: "bar-new"
+                parent_workflow_id: "wf-rb"
+                completion_event: "Done"
+                total: 2
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let audit_commit = flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-rb"
+                revision: 1
+                at_ns: t0 + 10
+                kind: flatline.workflow.AuditKind.TransitionAccepted
+                event_name: "Go"
+            }
+
+            // 1. Stale expected_revision causes Conflict and rolls back all 5 channels + snapshot + audit.
+            let stale_res = try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 5
+                    next: wf1.clone()
+                    intents: [intent1.clone()]
+                    timers: [timer1.clone()]
+                    cancel_timer_ids: ["tmr-keep"]
+                    barrier: .Some(barrier1.clone())
+                    ack_signal_id: .Some("sig-keep")
+                    audit: audit_commit.clone()
+                },
+            )
+            assert stale_res == .Err(flatline.workflow.StoreError.Conflict {
+                expected_revision: 5
+                actual_revision: 0
+            })
+            assert flatline.workflow.Store.load_workflow("wf-rb")? == wf0
+            assert flatline.workflow.Store.list_intents("wf-rb")? == []
+            assert flatline.workflow.Store.audit_log("wf-rb")?.len() == 1
+
+            // 1b. Cross-workflow ack_signal_id, duplicate intent_id, invalid timer, and invalid barrier roll back atomically.
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf1.clone()
+                    intents: [intent1.clone()]
+                    timers: [timer1.clone()]
+                    cancel_timer_ids: ["tmr-keep"]
+                    barrier: .Some(barrier1.clone())
+                    ack_signal_id: .Some("sig-other")
+                    audit: audit_commit.clone()
+                },
+            )) is .Err(.InvalidState { .. })
+
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf1.clone()
+                    intents: [intent1.clone(), intent1.clone()]
+                    timers: [timer1.clone()]
+                    cancel_timer_ids: ["tmr-keep"]
+                    barrier: .Some(barrier1.clone())
+                    ack_signal_id: .Some("sig-keep")
+                    audit: audit_commit.clone()
+                },
+            )) == .Err(flatline.workflow.StoreError.AlreadyExists { key: "5:wf-rb/1/0/3:job" })
+
+            let bad_timer = flatline.workflow.TimerRecord {
+                timer_id: "tmr-bad"
+                workflow_id: "wf-rb"
+                event_name: "Bad"
+                kind: flatline.workflow.TimerKind.OneShot
+                fire_at_ns: t0
+                status: flatline.workflow.TimerStatus.Fired
+            }
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf1.clone()
+                    intents: [intent1.clone()]
+                    timers: [bad_timer]
+                    cancel_timer_ids: ["tmr-keep"]
+                    ack_signal_id: .Some("sig-keep")
+                    audit: audit_commit.clone()
+                },
+            )) is .Err(.InvalidState { .. })
+
+            let bad_barrier = flatline.workflow.BatchBarrier {
+                barrier_id: "bar-bad"
+                parent_workflow_id: "wf-rb"
+                completion_event: "Bad"
+                total: 0
+            }
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf1
+                    intents: [intent1]
+                    timers: [timer1]
+                    cancel_timer_ids: ["tmr-keep"]
+                    barrier: .Some(bad_barrier)
+                    ack_signal_id: .Some("sig-keep")
+                    audit: audit_commit
+                },
+            )) is .Err(.InvalidState { .. })
+            assert flatline.workflow.Store.load_workflow("wf-rb")? == wf0
+            assert flatline.workflow.Store.list_intents("wf-rb")? == []
+            assert flatline.workflow.Store.audit_log("wf-rb")?.len() == 1
+
+            // 2. Stale commit_noop_transition leaves signal and audit untouched.
+            let noop_conflict = try flatline.workflow.Store.commit_noop_transition(
+                "wf-rb",
+                9,
+                .Some("sig-keep"),
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-rb"
+                    revision: 0
+                    at_ns: t0 + 20
+                    kind: flatline.workflow.AuditKind.TransitionIgnored
+                },
+                t0 + 20,
+            )
+            assert noop_conflict == .Err(flatline.workflow.StoreError.Conflict {
+                expected_revision: 9
+                actual_revision: 0
+            })
+            assert flatline.workflow.Store.audit_log("wf-rb")?.len() == 1
+
+            // 3. Cross-workflow ack_signal_id in commit_noop_transition fails InvalidState.
+            assert (try flatline.workflow.Store.commit_noop_transition(
+                "wf-rb",
+                0,
+                .Some("sig-other"),
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-rb"
+                    revision: 0
+                    at_ns: t0 + 20
+                    kind: flatline.workflow.AuditKind.TransitionRejected
+                },
+                t0 + 20,
+            )) is .Err(.InvalidState { .. })
+            assert flatline.workflow.Store.audit_log("wf-rb")?.len() == 1
+        }
+
+        // Inspect SQLite directly to prove timers, barriers, and signals were untouched on Conflict.
+        std.sync.Shared.with_mutex(seed_handle) { mut db =>
+            let rs_new_tmr = db.query("SELECT timer_id FROM timers WHERE timer_id = 'tmr-new'")?
+            assert rs_new_tmr.len() == 0
+            let rs_keep_tmr = db.query("SELECT status FROM timers WHERE timer_id = 'tmr-keep'")?
+            assert rs_keep_tmr.len() == 1
+            assert rs_keep_tmr.cell(0, 0) is .Some(v) && v.as_str() == .Some("Scheduled")
+            let rs_bar = db.query("SELECT barrier_id FROM barriers WHERE barrier_id = 'bar-new'")?
+            assert rs_bar.len() == 0
+            let rs_sig = db.query("SELECT status, lease_owner FROM signals WHERE signal_id = 'sig-keep'")?
+            assert rs_sig.len() == 1
+            assert rs_sig.cell(0, 0) is .Some(v) && v.as_str() == .Some("InFlight")
+            assert rs_sig.cell(0, 1) is .Some(v) && v.as_str() == .Some("w1")
+        }
+
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            // 4. Valid commit_noop_transition acks sig-keep and pins audit.revision to cur.revision (0).
+            flatline.workflow.Store.commit_noop_transition(
+                "wf-rb",
+                0,
+                .Some("sig-keep"),
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-rb"
+                    revision: 99
+                    at_ns: t0 + 30
+                    kind: flatline.workflow.AuditKind.TransitionIgnored
+                    detail: "late"
+                },
+                t0 + 30,
+            )?
+            assert flatline.workflow.Store.load_workflow("wf-rb")?.revision == 0
+            let log_after_noop = flatline.workflow.Store.audit_log("wf-rb")?
+            assert log_after_noop.len() == 2
+            assert log_after_noop[1].revision == 0
+
+            // Re-acking processed sig-keep fails AlreadyProcessed without appending audit.
+            assert (try flatline.workflow.Store.commit_noop_transition(
+                "wf-rb",
+                0,
+                .Some("sig-keep"),
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-rb"
+                    revision: 0
+                    at_ns: t0 + 31
+                    kind: flatline.workflow.AuditKind.TransitionIgnored
+                },
+                t0 + 31,
+            )) == .Err(flatline.workflow.StoreError.AlreadyProcessed { key: "sig-keep" })
+            assert flatline.workflow.Store.audit_log("wf-rb")?.len() == 2
+
+            // 5. Valid commit_transition applies all 5 channels atomically.
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0
+                next: flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-rb"
+                    workflow_type: "rb.test"
+                    status_tag: "Running"
+                    schema_version: 1
+                    revision: 1
+                    state_json: r#"{"v":1}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0 + 40
+                }
+                intents: [flatline.workflow.ActivityIntent {
+                    idempotency_key: "5:wf-rb/1/0/3:job"
+                    workflow_id: "wf-rb"
+                    workflow_revision: 1
+                    cmd_index: 0
+                    queue: "default"
+                    activity_name: "job"
+                    payload_json: r#"{}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }]
+                timers: [flatline.workflow.TimerRecord {
+                    timer_id: "tmr-new"
+                    workflow_id: "wf-rb"
+                    event_name: "Timeout"
+                    kind: flatline.workflow.TimerKind.OneShot
+                    fire_at_ns: t0 + 5_000_000_000
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }]
+                cancel_timer_ids: ["tmr-keep"]
+                barrier: .Some(flatline.workflow.BatchBarrier {
+                    barrier_id: "bar-new"
+                    parent_workflow_id: "wf-rb"
+                    completion_event: "Done"
+                    total: 2
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                })
+                ack_signal_id: .Some("sig-commit")
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-rb"
+                    revision: 1
+                    at_ns: t0 + 40
+                    kind: flatline.workflow.AuditKind.TransitionAccepted
+                    event_name: "Go"
+                }
+            })?
+            assert flatline.workflow.Store.load_workflow("wf-rb")?.revision == 1
+            assert flatline.workflow.Store.list_intents("wf-rb")?.len() == 1
+
+            // 6. Colliding duplicate intent_id against existing DB row rolls back cleanly without bumping revision.
+            assert (try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 1
+                next: flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-rb"
+                    workflow_type: "rb.test"
+                    status_tag: "RolledBack"
+                    schema_version: 1
+                    revision: 2
+                    state_json: r#"{"v":2}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0 + 50
+                }
+                intents: [flatline.workflow.ActivityIntent {
+                    idempotency_key: "5:wf-rb/1/0/3:job"
+                    workflow_id: "wf-rb"
+                    workflow_revision: 2
+                    cmd_index: 0
+                    queue: "default"
+                    activity_name: "job"
+                    payload_json: r#"{}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }]
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-rb"
+                    revision: 2
+                    at_ns: t0 + 50
+                    kind: flatline.workflow.AuditKind.TransitionAccepted
+                    event_name: "Dup"
+                }
+            })) == .Err(flatline.workflow.StoreError.AlreadyExists { key: "5:wf-rb/1/0/3:job" })
+            assert flatline.workflow.Store.load_workflow("wf-rb")?.revision == 1
+            assert flatline.workflow.Store.audit_log("wf-rb")?.len() == 3
+        }
+
+        // Verify all 5 channels persisted cleanly, then verify clear() resets all 8 tables while preserving schema_meta.
+        std.sync.Shared.with_mutex(seed_handle) { mut db =>
+            let rs_keep = db.query("SELECT status FROM timers WHERE timer_id = 'tmr-keep'")?
+            assert rs_keep.cell(0, 0) is .Some(v) && v.as_str() == .Some("Cancelled")
+            let rs_new = db.query("SELECT status FROM timers WHERE timer_id = 'tmr-new'")?
+            assert rs_new.cell(0, 0) is .Some(v) && v.as_str() == .Some("Scheduled")
+            let rs_bar = db.query("SELECT barrier_id FROM barriers WHERE barrier_id = 'bar-new'")?
+            assert rs_bar.len() == 1
+            let rs_sig = db.query("SELECT status, lease_owner FROM signals WHERE signal_id = 'sig-commit'")?
+            assert rs_sig.cell(0, 0) is .Some(v) && v.as_str() == .Some("Processed")
+            assert rs_sig.cell(0, 1) is .Some(v) && v.as_str() == .Some("")
+        }
+
+        store.clear()?
+        std.sync.Shared.with_mutex(seed_handle) { mut db =>
+            let meta = db.query("SELECT value FROM schema_meta WHERE key = 'schema_version'")?
+            assert meta.len() == 1
+            let wfs = db.query("SELECT workflow_id FROM workflows")?
+            assert wfs.len() == 0
+            let ints = db.query("SELECT idempotency_key FROM intents")?
+            assert ints.len() == 0
+            let tmrs = db.query("SELECT timer_id FROM timers")?
+            assert tmrs.len() == 0
+            let sigs = db.query("SELECT signal_id FROM signals")?
+            assert sigs.len() == 0
+            let bars = db.query("SELECT barrier_id FROM barriers")?
+            assert bars.len() == 0
+            let auds = db.query("SELECT seq FROM audit_log")?
+            assert auds.len() == 0
+        }
+    }
+}
+
+test "sqlite store claim_next_due orders by priority DESC then FIFO and respects queue pause and u64.MAX" {
+    provide { std.sys.MemFs } {
+        let store = flatline.store.sqlite.SqliteStore.open_memory()?
+        defer flatline.store.sqlite.SqliteStore.close(move store)
+
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let t0: u64 = 1_000_000_000
+            let _ = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-q"
+                    workflow_type: "queue.test"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-q"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+
+            let intents: Vec<flatline.workflow.ActivityIntent> = [
+                flatline.workflow.ActivityIntent {
+                    idempotency_key: "4:wf-q/1/0/3:max"
+                    workflow_id: "wf-q"
+                    workflow_revision: 1
+                    cmd_index: 0
+                    queue: "work"
+                    priority: 999
+                    activity_name: "max"
+                    payload_json: r#"{}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: std.u64.MAX
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                flatline.workflow.ActivityIntent {
+                    idempotency_key: "4:wf-q/1/1/3:neg"
+                    workflow_id: "wf-q"
+                    workflow_revision: 1
+                    cmd_index: 1
+                    queue: "work"
+                    priority: -5
+                    activity_name: "neg"
+                    payload_json: r#"{}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                flatline.workflow.ActivityIntent {
+                    idempotency_key: "4:wf-q/1/2/2:hi"
+                    workflow_id: "wf-q"
+                    workflow_revision: 1
+                    cmd_index: 2
+                    queue: "work"
+                    priority: 10
+                    activity_name: "hi"
+                    payload_json: r#"{}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0 + 200
+                    created_at_ns: t0 + 200
+                    updated_at_ns: t0
+                },
+                flatline.workflow.ActivityIntent {
+                    idempotency_key: "4:wf-q/1/3/5:tie_b"
+                    workflow_id: "wf-q"
+                    workflow_revision: 1
+                    cmd_index: 3
+                    queue: "work"
+                    priority: 5
+                    activity_name: "tie_b"
+                    payload_json: r#"{}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0 + 150
+                    created_at_ns: t0 + 200
+                    updated_at_ns: t0
+                },
+                flatline.workflow.ActivityIntent {
+                    idempotency_key: "4:wf-q/1/4/5:early"
+                    workflow_id: "wf-q"
+                    workflow_revision: 1
+                    cmd_index: 4
+                    queue: "work"
+                    priority: 5
+                    activity_name: "early"
+                    payload_json: r#"{}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0 + 100
+                    created_at_ns: t0 + 500
+                    updated_at_ns: t0
+                },
+                flatline.workflow.ActivityIntent {
+                    idempotency_key: "4:wf-q/1/5/5:older"
+                    workflow_id: "wf-q"
+                    workflow_revision: 1
+                    cmd_index: 5
+                    queue: "work"
+                    priority: 5
+                    activity_name: "older"
+                    payload_json: r#"{}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0 + 150
+                    created_at_ns: t0 + 100
+                    updated_at_ns: t0
+                },
+                flatline.workflow.ActivityIntent {
+                    idempotency_key: "4:wf-q/1/2/5:tie_a"
+                    workflow_id: "wf-q"
+                    workflow_revision: 1
+                    cmd_index: 6
+                    queue: "work"
+                    priority: 5
+                    activity_name: "tie_a"
+                    payload_json: r#"{}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0 + 150
+                    created_at_ns: t0 + 200
+                    updated_at_ns: t0
+                },
+            ]
+
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0
+                next: flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-q"
+                    workflow_type: "queue.test"
+                    schema_version: 1
+                    revision: 1
+                    state_json: r#"{"queued":7}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }
+                intents
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-q"
+                    revision: 1
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.TransitionAccepted
+                }
+            })?
+
+            let now_ns = t0 + 1_000
+            let ttl_ns: u64 = 5_000_000_000
+
+            // Pause queue blocks both claim_next_due and claim_intent.
+            assert !flatline.workflow.Store.is_queue_paused("work")?
+            flatline.workflow.Store.set_queue_paused("work", true, now_ns)?
+            assert flatline.workflow.Store.is_queue_paused("work")?
+            assert flatline.workflow.Store.claim_next_due("work", "w1", now_ns, ttl_ns)? == .None
+            assert (try flatline.workflow.Store.claim_intent("4:wf-q/1/2/2:hi", "w1", now_ns, ttl_ns))
+                == .Err(flatline.workflow.StoreError.QueuePaused { queue: "work" })
+
+            // Resume queue and verify u64.MAX is not ready.
+            flatline.workflow.Store.set_queue_paused("work", false, now_ns)?
+            assert !flatline.workflow.Store.is_queue_paused("work")?
+            assert (try flatline.workflow.Store.claim_intent("4:wf-q/1/0/3:max", "w1", now_ns, ttl_ns))
+                == .Err(flatline.workflow.StoreError.NotReady {
+                    idempotency_key: "4:wf-q/1/0/3:max"
+                    next_attempt_at_ns: std.u64.MAX
+                })
+
+            let expected_order: Vec<str> = [
+                "4:wf-q/1/2/2:hi",
+                "4:wf-q/1/4/5:early",
+                "4:wf-q/1/5/5:older",
+                "4:wf-q/1/2/5:tie_a",
+                "4:wf-q/1/3/5:tie_b",
+                "4:wf-q/1/1/3:neg",
+            ]
+            for expected_key in expected_order {
+                let claimed = flatline.workflow.Store.claim_next_due("work", "w1", now_ns, ttl_ns)?
+                assert claimed is .Some(it) && it.idempotency_key == expected_key
+            }
+
+            // Remaining intent has next_attempt_at_ns = std.u64.MAX and must not be claimed.
+            assert flatline.workflow.Store.claim_next_due("work", "w1", now_ns, ttl_ns)? == .None
+        }
+    }
+}
+
+test "sqlite store heartbeat, update_intent, recover_expired, reconcile, and replay_dead_letter uphold fencing and outbox signals" {
+    provide { std.sys.MemFs } {
+        let store = flatline.store.sqlite.SqliteStore.open_memory()?
+        defer flatline.store.sqlite.SqliteStore.close(move store)
+
+        let inspect_handle = store.handle()
+        defer std.sync.Shared.release_mutex_with(move inspect_handle) { move db =>
+            bsqlite.Database.close(move db)
+        }
+
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let t0: u64 = 1_000_000_000
+            let key = "7:wf-life/1/0/6:charge"
+            let key_max = "7:wf-life/1/1/8:long_run"
+            let _ = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-life"
+                    workflow_type: "life.test"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-life"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0
+                next: flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-life"
+                    workflow_type: "life.test"
+                    schema_version: 1
+                    revision: 1
+                    state_json: r#"{"running":true}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }
+                intents: [
+                    flatline.workflow.ActivityIntent {
+                        idempotency_key: key.clone()
+                        workflow_id: "wf-life"
+                        workflow_revision: 1
+                        cmd_index: 0
+                        queue: "payments"
+                        activity_name: "charge"
+                        payload_json: r#"{"cents":500}"#
+                        status: flatline.workflow.ActivityStatus.Pending
+                        next_attempt_at_ns: t0
+                        created_at_ns: t0
+                        updated_at_ns: t0
+                    },
+                    flatline.workflow.ActivityIntent {
+                        idempotency_key: key_max.clone()
+                        workflow_id: "wf-life"
+                        workflow_revision: 1
+                        cmd_index: 1
+                        queue: "payments"
+                        activity_name: "long_run"
+                        payload_json: r#"{}"#
+                        status: flatline.workflow.ActivityStatus.Pending
+                        next_attempt_at_ns: t0
+                        created_at_ns: t0
+                        updated_at_ns: t0
+                    },
+                ]
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-life"
+                    revision: 1
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.TransitionAccepted
+                }
+            })?
+
+            // Claim attempt 1 and saturate lease on key_max to std.u64.MAX.
+            let c1 = flatline.workflow.Store.claim_intent(key, "worker-a", t0, 5_000_000_000)?
+            assert c1.attempt == 1
+            assert c1.retry_attempt == 0
+            assert c1.lease_expires_at_ns == t0 + 5_000_000_000
+            let c_max = flatline.workflow.Store.claim_intent(key_max, "worker-a", t0, std.u64.MAX)?
+            assert c_max.lease_expires_at_ns == std.u64.MAX
+
+            // Keepalive heartbeat (.None) extends lease without appending an audit entry.
+            let audit_before_hb = flatline.workflow.Store.audit_log("wf-life")?.len()
+            let hb_keep = flatline.workflow.Store.heartbeat_intent(
+                key,
+                1,
+                "worker-a",
+                t0 + 1_000_000_000,
+                5_000_000_000,
+                .None,
+            )?
+            assert hb_keep.lease_expires_at_ns == t0 + 6_000_000_000
+            assert flatline.workflow.Store.audit_log("wf-life")?.len() == audit_before_hb
+
+            // Progress checkpoint heartbeat (.Some) updates progress_json and appends ActivityHeartbeated.
+            let hb_prog = flatline.workflow.Store.heartbeat_intent(
+                key,
+                1,
+                "worker-a",
+                t0 + 2_000_000_000,
+                5_000_000_000,
+                .Some(r#"{"pct":40}"#),
+            )?
+            assert hb_prog.progress_json == r#"{"pct":40}"#
+            let log_after_prog = flatline.workflow.Store.audit_log("wf-life")?
+            assert log_after_prog.len() == audit_before_hb + 1
+            assert log_after_prog[log_after_prog.len() - 1].kind
+                == flatline.workflow.AuditKind.ActivityHeartbeated
+
+            // Fencing rejects stale attempt and wrong lease owner.
+            assert (try flatline.workflow.Store.heartbeat_intent(
+                key,
+                0,
+                "worker-a",
+                t0 + 2_000_000_000,
+                5_000_000_000,
+                .None,
+            )) == .Err(flatline.workflow.StoreError.StaleAttempt {
+                expected_attempt: 0
+                actual_attempt: 1
+            })
+            assert (try flatline.workflow.Store.heartbeat_intent(
+                key,
+                1,
+                "worker-b",
+                t0 + 2_000_000_000,
+                5_000_000_000,
+                .None,
+            )) == .Err(flatline.workflow.StoreError.WrongLeaseOwner {
+                expected_owner: "worker-b"
+                actual_owner: "worker-a"
+            })
+
+            // Retry back to Pending with retry_attempt = 2, then re-claim as attempt 2.
+            let retry_next = hb_prog.clone()
+            retry_next.status = flatline.workflow.ActivityStatus.Pending
+            retry_next.retry_attempt = 2
+            retry_next.next_attempt_at_ns = t0 + 3_000_000_000
+            retry_next.error_detail = "transient"
+            retry_next.updated_at_ns = t0 + 3_000_000_000
+            flatline.workflow.Store.update_intent(
+                1,
+                "worker-a",
+                retry_next,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-life"
+                    revision: 1
+                    at_ns: t0 + 3_000_000_000
+                    kind: flatline.workflow.AuditKind.ActivityRetryScheduled
+                    idempotency_key: key.clone()
+                },
+            )?
+            let c2 = flatline.workflow.Store.claim_intent(
+                key,
+                "worker-b",
+                t0 + 3_000_000_000,
+                5_000_000_000,
+            )?
+            assert c2.attempt == 2
+            assert c2.retry_attempt == 2
+
+            // Expire c2 lease and recover; key_max (lease_expires_at_ns = u64.MAX) must stay InFlight.
+            let t_exp = t0 + 10_000_000_000
+            let recovered = flatline.workflow.Store.recover_expired(.Some("wf-life"), t_exp, 10)?
+            assert recovered.len() == 1
+            assert recovered[0].idempotency_key == key
+            assert recovered[0].status == flatline.workflow.ActivityStatus.UnknownOutcome
+            assert recovered[0].attempt == 2
+            assert recovered[0].retry_attempt == 2
+            assert flatline.workflow.Store.load_intent(key_max)?.status
+                == flatline.workflow.ActivityStatus.InFlight
+            assert (try flatline.workflow.Store.claim_intent(key, "worker-c", t_exp, 5_000_000_000))
+                == .Err(flatline.workflow.StoreError.NotClaimable {
+                    idempotency_key: key.clone()
+                    status: flatline.workflow.ActivityStatus.UnknownOutcome
+                })
+
+            // ConfirmedNotExecuted returns to Pending preserving attempt == 2 and retry_attempt == 2.
+            let rec_not_exec = flatline.workflow.Store.reconcile_intent_record(
+                key,
+                flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,
+                t_exp + 1,
+            )?
+            assert rec_not_exec.status == flatline.workflow.ActivityStatus.Pending
+            assert rec_not_exec.attempt == 2
+            assert rec_not_exec.retry_attempt == 2
+
+            // Claim attempt 3 -> DeadLetter -> list_dead_letters -> replay_dead_letter resets retry_attempt = 0 preserving attempt == 3.
+            let c3 = flatline.workflow.Store.claim_intent(key, "worker-c", t_exp + 2, 5_000_000_000)?
+            assert c3.attempt == 3
+            assert c3.retry_attempt == 2
+            let dlq_next = c3.clone()
+            dlq_next.status = flatline.workflow.ActivityStatus.DeadLetter
+            dlq_next.error_detail = "exhausted"
+            dlq_next.updated_at_ns = t_exp + 3
+            flatline.workflow.Store.update_intent(
+                3,
+                "worker-c",
+                dlq_next,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-life"
+                    revision: 1
+                    at_ns: t_exp + 3
+                    kind: flatline.workflow.AuditKind.ActivityDeadLettered
+                    idempotency_key: key.clone()
+                },
+            )?
+            let dlqs = flatline.workflow.Store.list_dead_letters(.Some("payments"), 10)?
+            assert dlqs.len() == 1
+            assert dlqs[0].idempotency_key == key
+            assert flatline.workflow.Store.list_dead_letters(.None, 10)?.len() == 1
+            assert flatline.workflow.Store.list_dead_letters(.None, 0)? == []
+
+            let replayed = flatline.workflow.Store.replay_dead_letter(key, t_exp + 4, "ops replay")?
+            assert replayed.status == flatline.workflow.ActivityStatus.Pending
+            assert replayed.attempt == 3
+            assert replayed.retry_attempt == 0
+
+            // Final attempt 4 -> expire -> global recover_expired(.None, ...) -> reconcile ConfirmedSucceeded emits canonical outbox signal.
+            let c4 = flatline.workflow.Store.claim_intent(key, "worker-d", t_exp + 5, 1_000_000_000)?
+            assert c4.attempt == 4
+            assert c4.retry_attempt == 0
+            assert flatline.workflow.Store.recover_expired(.None, t_exp + 2_000_000_000, 0)? == []
+            let rec_global = flatline.workflow.Store.recover_expired(.None, t_exp + 2_000_000_000, 10)?
+            assert rec_global.len() == 1
+            assert rec_global[0].idempotency_key == key
+            let final_ok = flatline.workflow.Store.reconcile_intent_record(
+                key,
+                flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
+                    output_json: r#"{"paid":true}"#
+                },
+                t_exp + 2_000_000_001,
+            )?
+            assert final_ok.status == flatline.workflow.ActivityStatus.Succeeded
+            assert final_ok.output_json == r#"{"paid":true}"#
+        }
+
+        // Verify canonical outbox signals were persisted in SQLite signals table for UnknownOutcome (attempt 2 & 4), DeadLetter (attempt 3), and Succeeded (attempt 4).
+        let sig_unk_2 = flatline.workflow.make_intent_signal_id(
+            "7:wf-life/1/0/6:charge",
+            2,
+            "unknown_outcome",
+        )?
+        let sig_dlq_3 = flatline.workflow.make_intent_signal_id(
+            "7:wf-life/1/0/6:charge",
+            3,
+            "dead_letter",
+        )?
+        let sig_ok_4 = flatline.workflow.make_intent_signal_id(
+            "7:wf-life/1/0/6:charge",
+            4,
+            "succeeded",
+        )?
+        std.sync.Shared.with_mutex(inspect_handle) { mut db =>
+            let rs_unk = db.query_params(
+                "SELECT signal_name, payload_json FROM signals WHERE signal_id = ?",
+                [bsqlite.OwnedVal.text(sig_unk_2)],
+            )?
+            assert rs_unk.len() == 1
+            assert rs_unk.cell(0, 0) is .Some(n)
+                && n.as_str() == .Some(flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME)
+            let rs_dlq = db.query_params(
+                "SELECT signal_name FROM signals WHERE signal_id = ?",
+                [bsqlite.OwnedVal.text(sig_dlq_3)],
+            )?
+            assert rs_dlq.len() == 1
+            assert rs_dlq.cell(0, 0) is .Some(n)
+                && n.as_str() == .Some(flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER)
+            let rs_ok = db.query_params(
+                "SELECT signal_name, payload_json FROM signals WHERE signal_id = ?",
+                [bsqlite.OwnedVal.text(sig_ok_4)],
+            )?
+            assert rs_ok.len() == 1
+            assert rs_ok.cell(0, 0) is .Some(n)
+                && n.as_str() == .Some(flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED)
+            assert rs_ok.cell(0, 1) is .Some(p) && p.as_str() is .Some(raw)
+                && (try std.json.decode<flatline.workflow.ActivityIntent>(raw)) is .Ok(dec)
+                && dec.status == flatline.workflow.ActivityStatus.Succeeded
+                && dec.attempt == 4
+        }
+    }
+}
+
+test "sqlite memory store passes full flatline.store.conformance suite" {
+    provide { std.sys.MemFs } {
+        let store = flatline.store.sqlite.SqliteStore.open_memory()?
+        defer flatline.store.sqlite.SqliteStore.close(move store)
+        provide {
+            std.sys.Clock.Test
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+        } {
+            flatline.store.conformance.verify_store_conformance({ =>
+                assert (try store.clear()).is_ok()
+            })
+        }
+    }
+}
+
+test "sqlite file-backed store passes full flatline.store.conformance suite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("flatline-sqlite-conf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("conformance.db")?
+        let store = flatline.store.sqlite.SqliteStore.open(db_path)?
+        defer flatline.store.sqlite.SqliteStore.close(move store)
+        provide {
+            std.sys.Clock.Test
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+        } {
+            flatline.store.conformance.verify_store_conformance({ =>
+                assert (try store.clear()).is_ok()
+            })
+        }
+    }
+}
+
+test "sqlite file-backed store survives close and reopen across workflows, progress, UnknownOutcome, cron, signals, and barriers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("flatline-sqlite-restart")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("restart.db")?
+
+        let t0: u64 = 1_000_000_000
+        let t_hb: u64 = 2_000_000_000
+        let t_restart: u64 = 1_000_000_000_000
+        let sig_lease_ttl: u64 = 1_500_000_000_000
+        let t_sig_lease_exp: u64 = t0 + sig_lease_ttl
+        let key_progress = flatline.workflow.make_idempotency_key("wf-restart", 1, 0, "fetch")?
+        let key_expire = flatline.workflow.make_idempotency_key("wf-restart", 1, 1, "charge")?
+
+        // Phase 1: open file-backed DB, populate all durable entities, then close completely.
+        {
+            let store = flatline.store.sqlite.SqliteStore.open(db_path)?
+            defer flatline.store.sqlite.SqliteStore.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                let wf_init = flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-restart"
+                    workflow_type: "order.process"
+                    status_tag: "Pending"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"stage":"init"}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }
+                let created = flatline.workflow.Store.create_workflow(
+                    wf_init,
+                    .Some("dk-restart"),
+                    flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-restart"
+                        revision: 0
+                        at_ns: t0
+                        kind: flatline.workflow.AuditKind.Initialized
+                    },
+                )?
+                assert created is .Created(_)
+
+                let intent_progress = flatline.workflow.ActivityIntent {
+                    idempotency_key: key_progress.clone()
+                    workflow_id: "wf-restart"
+                    workflow_revision: 1
+                    cmd_index: 0
+                    queue: "default"
+                    priority: 5
+                    activity_name: "fetch"
+                    payload_json: r#"{"url":"https://example.test"}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }
+                let intent_expire = flatline.workflow.ActivityIntent {
+                    idempotency_key: key_expire.clone()
+                    workflow_id: "wf-restart"
+                    workflow_revision: 1
+                    cmd_index: 1
+                    queue: "payments"
+                    priority: 10
+                    activity_name: "charge"
+                    payload_json: r#"{"cents":2500}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }
+                let wf_active = flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-restart"
+                    workflow_type: "order.process"
+                    dedupe_key: "dk-restart"
+                    status_tag: "Running"
+                    schema_version: 1
+                    revision: 1
+                    state_json: r#"{"stage":"active"}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }
+                flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf_active
+                    intents: [intent_progress, intent_expire]
+                    audit: flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-restart"
+                        revision: 1
+                        at_ns: t0
+                        kind: flatline.workflow.AuditKind.TransitionAccepted
+                        event_name: "Start"
+                    }
+                })?
+
+                // Claim intent 1 with long lease and checkpoint progress_json = "{\"page\":42}".
+                let c_prog = flatline.workflow.Store.claim_intent(
+                    key_progress,
+                    "worker-1",
+                    t0,
+                    2_000_000_000_000,
+                )?
+                assert c_prog.attempt == 1
+                let hb = flatline.workflow.Store.heartbeat_intent(
+                    key_progress,
+                    1,
+                    "worker-1",
+                    t_hb,
+                    2_000_000_000_000,
+                    .Some(r#"{"page":42}"#),
+                )?
+                assert hb.progress_json == r#"{"page":42}"#
+
+                // Claim intent 2 with short 5s lease and leave it InFlight past lease expiry.
+                let c_exp = flatline.workflow.Store.claim_intent(
+                    key_expire,
+                    "worker-2",
+                    t0,
+                    5_000_000_000,
+                )?
+                assert c_exp.attempt == 1
+
+                // Schedule a Cron timer (due at 300s) and a u64.MAX OneShot sentinel timer.
+                flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+                    timer_id: "tmr-cron-restart"
+                    workflow_id: "wf-restart"
+                    event_name: "CronTick"
+                    payload_json: r#"{"cron":true}"#
+                    kind: flatline.workflow.TimerKind.Cron {
+                        expr: "*/5 * * * *"
+                        missed: flatline.workflow.CronMissedPolicy.SkipToNext
+                    }
+                    fire_at_ns: 300_000_000_000
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                })?
+                flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+                    timer_id: "tmr-max-restart"
+                    workflow_id: "wf-restart"
+                    event_name: "NeverDue"
+                    kind: flatline.workflow.TimerKind.OneShot
+                    fire_at_ns: std.u64.MAX
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                })?
+
+                // Enqueue and claim an InFlight signal whose lease expires after t_restart.
+                let enqueued_leased = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                    signal_id: "sig-inflight-restart"
+                    workflow_id: "wf-restart"
+                    signal_name: "LeasedPing"
+                    payload_json: r#"{"leased":true}"#
+                    created_at_ns: t0
+                })?
+                assert enqueued_leased
+                let leased_pre = flatline.workflow.Store.claim_pending_signals(
+                    .Some("wf-restart"),
+                    "pre-restart-owner",
+                    t0,
+                    sig_lease_ttl,
+                    10,
+                )?
+                assert leased_pre.len() == 1
+                assert leased_pre[0].signal_id == "sig-inflight-restart"
+                assert leased_pre[0].status == flatline.workflow.SignalStatus.InFlight
+                assert leased_pre[0].lease_owner == "pre-restart-owner"
+                assert leased_pre[0].lease_expires_at_ns == t_sig_lease_exp
+
+                // Enqueue an external Pending signal.
+                let enqueued = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                    signal_id: "sig-ext-restart"
+                    workflow_id: "wf-restart"
+                    signal_name: "ExternalPing"
+                    payload_json: r#"{"seq":7}"#
+                    created_at_ns: t0
+                })?
+                assert enqueued
+
+                // Create a 2-child BatchBarrier and record child-1 as DeadLettered before restart.
+                flatline.workflow.Store.create_barrier(flatline.workflow.BatchBarrier {
+                    barrier_id: "bar-restart"
+                    parent_workflow_id: "wf-restart"
+                    completion_event: "BatchDone"
+                    total: 2
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                })?
+                let b_pre = flatline.workflow.Store.record_child_outcome(
+                    "bar-restart",
+                    "child-1",
+                    flatline.workflow.ChildOutcome.DeadLettered,
+                    t0,
+                )?
+                assert b_pre.dead_lettered == 1
+                assert !b_pre.completed
+                assert b_pre.revision == 0
+            }
+        }
+
+        // Phase 2: reopen the same file DB path fresh and verify full durable recovery.
+        let store2 = flatline.store.sqlite.SqliteStore.open(db_path)?
+        defer flatline.store.sqlite.SqliteStore.close(move store2)
+        provide { flatline.store.sqlite.Store.Sqlite(store2.handle()) } {
+            // 1. Workflow snapshot & dedupe_key survived restart.
+            let wf = flatline.workflow.Store.load_workflow("wf-restart")?
+            assert wf.revision == 1
+            assert wf.dedupe_key == "dk-restart"
+            assert wf.status_tag == "Running"
+            assert wf.state_json == r#"{"stage":"active"}"#
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-restart")? == .Some("wf-restart")
+
+            // 2. Heartbeated progress_json survived restart and remains InFlight.
+            let prog = flatline.workflow.Store.load_intent(key_progress)?
+            assert prog.status == flatline.workflow.ActivityStatus.InFlight
+            assert prog.attempt == 1
+            assert prog.lease_owner == "worker-1"
+            assert prog.progress_json == r#"{"page":42}"#
+
+            // 3. Expired InFlight intent recovers to UnknownOutcome + canonical outbox signal.
+            let recovered = flatline.workflow.Store.recover_expired(
+                .Some("wf-restart"),
+                t_restart,
+                10,
+            )?
+            assert recovered.len() == 1
+            assert recovered[0].idempotency_key == key_expire
+            assert recovered[0].status == flatline.workflow.ActivityStatus.UnknownOutcome
+            assert recovered[0].attempt == 1
+            assert flatline.workflow.Store.load_intent(key_progress)?.status
+                == flatline.workflow.ActivityStatus.InFlight
+
+            // 4. Due Cron timer fires and advances per SkipToNext (300s -> 1200s at 1000s);
+            //    positively verify u64.MAX timer survived close/reopen Scheduled and cancels cleanly.
+            let fired = flatline.workflow.Store.claim_due_timers(t_restart, 10)?
+            assert fired.len() == 1
+            assert fired[0].timer_id == "tmr-cron-restart"
+            assert fired[0].status == flatline.workflow.TimerStatus.Scheduled
+            assert fired[0].fire_at_ns == 1_200_000_000_000
+            assert flatline.workflow.Store.claim_due_timers(t_restart, 10)? == []
+
+            let h_check = store2.handle()
+            defer std.sync.Shared.release_mutex_with(move h_check) { move db =>
+                bsqlite.Database.close(move db)
+            }
+            std.sync.Shared.with_mutex(h_check) { mut db =>
+                let max_rs = db.query_params(
+                    "SELECT status, fire_at_ns FROM timers WHERE timer_id = ?",
+                    [bsqlite.OwnedVal.text("tmr-max-restart")],
+                )?
+                assert max_rs.len() == 1
+                assert max_rs.cell(0, 0) is .Some(st_v) && st_v.as_str() == .Some("Scheduled")
+                assert max_rs.cell(0, 1) is .Some(f_v)
+                    && f_v.as_i64() is .Some(raw_fire)
+                    && flatline.store.sqlite.sql_i64_to_u64(raw_fire) == std.u64.MAX
+
+                let sig_rs = db.query_params(
+                    "SELECT status, lease_owner, lease_expires_at_ns FROM signals WHERE signal_id = ?",
+                    [bsqlite.OwnedVal.text("sig-inflight-restart")],
+                )?
+                assert sig_rs.len() == 1
+                assert sig_rs.cell(0, 0) is .Some(ss_v) && ss_v.as_str() == .Some("InFlight")
+                assert sig_rs.cell(0, 1) is .Some(lo_v) && lo_v.as_str() == .Some("pre-restart-owner")
+                assert sig_rs.cell(0, 2) is .Some(le_v)
+                    && le_v.as_i64() is .Some(raw_exp)
+                    && flatline.store.sqlite.sql_i64_to_u64(raw_exp) == t_sig_lease_exp
+            }
+            assert flatline.workflow.Store.cancel_timer("tmr-max-restart", t_restart)?
+            assert !flatline.workflow.Store.cancel_timer("tmr-max-restart", t_restart)?
+
+            // 5. Pending signals include the pre-restart external signal, UnknownOutcome outbox signal,
+            //    and cron outbox signal; persisted InFlight signal is NOT re-claimed before lease expiry.
+            let expected_unk_sig = flatline.workflow.make_intent_signal_id(
+                key_expire,
+                1,
+                "unknown_outcome",
+            )?
+            let expected_cron_sig = flatline.workflow.make_timer_signal_id(
+                "tmr-cron-restart",
+                300_000_000_000,
+            )?
+            let claimed_sigs = flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-restart"),
+                "restart-worker",
+                t_restart,
+                10_000_000_000,
+                10,
+            )?
+            assert claimed_sigs.len() == 3
+            let sig_ids: Vec<str> = []
+            for s in claimed_sigs {
+                sig_ids.push(s.signal_id.clone())
+                if s.signal_id == "sig-ext-restart" {
+                    assert s.signal_name == "ExternalPing"
+                    assert s.payload_json == r#"{"seq":7}"#
+                } else if s.signal_id == expected_unk_sig {
+                    assert s.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+                } else if s.signal_id == expected_cron_sig {
+                    assert s.signal_name == "CronTick"
+                    assert s.payload_json == r#"{"cron":true}"#
+                } else {
+                    assert false
+                }
+                flatline.workflow.Store.ack_signal(s.signal_id, t_restart)?
+            }
+            assert sig_ids.contains("sig-ext-restart")
+            assert sig_ids.contains(expected_unk_sig)
+            assert sig_ids.contains(expected_cron_sig)
+
+            // 6. BatchBarrier persisted DeadLettered child-1, completes on child-2, and converges DeadLettered -> Succeeded.
+            let b_loaded = flatline.workflow.Store.load_barrier("bar-restart")?
+            assert b_loaded.dead_lettered == 1
+            assert b_loaded.succeeded == 0
+            assert !b_loaded.completed
+            assert b_loaded.revision == 0
+
+            let b_done = flatline.workflow.Store.record_child_outcome(
+                "bar-restart",
+                "child-2",
+                flatline.workflow.ChildOutcome.Succeeded,
+                t_restart,
+            )?
+            assert b_done.succeeded == 1
+            assert b_done.dead_lettered == 1
+            assert b_done.completed
+            assert b_done.revision == 1
+
+            let b_conv = flatline.workflow.Store.record_child_outcome(
+                "bar-restart",
+                "child-1",
+                flatline.workflow.ChildOutcome.Succeeded,
+                t_restart + 1,
+            )?
+            assert b_conv.succeeded == 2
+            assert b_conv.failed == 0
+            assert b_conv.dead_lettered == 0
+            assert b_conv.completed
+            assert b_conv.revision == 2
+
+            // Terminal converged outcome is immutable.
+            assert (try flatline.workflow.Store.record_child_outcome(
+                "bar-restart",
+                "child-1",
+                flatline.workflow.ChildOutcome.Failed,
+                t_restart + 2,
+            )) is .Err(.InvalidState { .. })
+
+            // Both rev-1 and rev-2 barrier signals were atomically enqueued and decode cleanly.
+            let expected_bar1 = flatline.workflow.make_barrier_signal_id("bar-restart", 1)?
+            let expected_bar2 = flatline.workflow.make_barrier_signal_id("bar-restart", 2)?
+            let bar_sigs = flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-restart"),
+                "restart-worker",
+                t_restart + 2,
+                10_000_000_000,
+                10,
+            )?
+            assert bar_sigs.len() == 2
+            assert bar_sigs[0].signal_id == expected_bar1
+            assert bar_sigs[1].signal_id == expected_bar2
+            let decoded_bar2 = std.json.decode<flatline.workflow.BatchBarrier>(bar_sigs[1].payload_json)?
+            assert decoded_bar2 == b_conv
+            flatline.workflow.Store.ack_signal(expected_bar1, t_restart + 2)?
+            flatline.workflow.Store.ack_signal(expected_bar2, t_restart + 2)?
+
+            // 7. Persisted InFlight signal stays leased until t_sig_lease_exp, then re-claims with new owner and acks cleanly.
+            assert flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-restart"),
+                "too-early-owner",
+                t_sig_lease_exp - 1,
+                10_000_000_000,
+                10,
+            )? == []
+            let reclaimed_sigs = flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-restart"),
+                "post-restart-owner",
+                t_sig_lease_exp,
+                10_000_000_000,
+                10,
+            )?
+            assert reclaimed_sigs.len() == 1
+            assert reclaimed_sigs[0].signal_id == "sig-inflight-restart"
+            assert reclaimed_sigs[0].signal_name == "LeasedPing"
+            assert reclaimed_sigs[0].payload_json == r#"{"leased":true}"#
+            assert reclaimed_sigs[0].status == flatline.workflow.SignalStatus.InFlight
+            assert reclaimed_sigs[0].lease_owner == "post-restart-owner"
+            assert reclaimed_sigs[0].lease_expires_at_ns == t_sig_lease_exp + 10_000_000_000
+            flatline.workflow.Store.ack_signal("sig-inflight-restart", t_sig_lease_exp)?
+            assert flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-restart"),
+                "post-restart-owner-2",
+                t_sig_lease_exp + 20_000_000_000,
+                10_000_000_000,
+                10,
+            )? == []
+
+            // Audit log maintains contiguous 1-based seq across close and reopen.
+            let audit = flatline.workflow.Store.audit_log("wf-restart")?
+            assert audit.len() == 8
+            for i in 0..audit.len() {
+                assert audit[i].seq == i + 1
+            }
+            assert audit[0].kind == flatline.workflow.AuditKind.Initialized
+            assert audit[1].kind == flatline.workflow.AuditKind.TransitionAccepted
+            assert audit[2].kind == flatline.workflow.AuditKind.ActivityHeartbeated
+            assert audit[3].kind == flatline.workflow.AuditKind.LeaseRecovered
+            assert audit[4].kind == flatline.workflow.AuditKind.TimerFired
+            assert audit[5].kind == flatline.workflow.AuditKind.TimerCancelled
+            assert audit[6].kind == flatline.workflow.AuditKind.BarrierCompleted
+            assert audit[7].kind == flatline.workflow.AuditKind.BarrierUpdated
+        }
+    }
+}
+
+test "sqlite commit_transition preserves immutable dedupe_key and rejects diverging non-empty dedupe_key" {
+    provide { std.sys.MemFs } {
+        let store = flatline.store.sqlite.SqliteStore.open_memory()?
+        defer flatline.store.sqlite.SqliteStore.close(move store)
+
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let t0: u64 = 1_000_000_000
+            let created = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-imm"
+                    workflow_type: "order.process"
+                    status_tag: "Init"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"step":0}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .Some("dk-imm"),
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-imm"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            assert created is .Created(_)
+
+            // (a) Omitting dedupe_key ("") on commit_transition preserves workflows.dedupe_key.
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0
+                next: flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-imm"
+                    workflow_type: "order.process"
+                    dedupe_key: ""
+                    status_tag: "Step1"
+                    schema_version: 1
+                    revision: 1
+                    state_json: r#"{"step":1}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0 + 1
+                }
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-imm"
+                    revision: 1
+                    at_ns: t0 + 1
+                    kind: flatline.workflow.AuditKind.TransitionAccepted
+                    event_name: "Advance1"
+                }
+            })?
+            let wf1 = flatline.workflow.Store.load_workflow("wf-imm")?
+            assert wf1.revision == 1
+            assert wf1.dedupe_key == "dk-imm"
+            assert wf1.status_tag == "Step1"
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-imm")? == .Some("wf-imm")
+
+            // (b) Passing matching dedupe_key == cur succeeds and preserves dedupe_key.
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 1
+                next: flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-imm"
+                    workflow_type: "order.process"
+                    dedupe_key: "dk-imm"
+                    status_tag: "Step2"
+                    schema_version: 1
+                    revision: 2
+                    state_json: r#"{"step":2}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0 + 2
+                }
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-imm"
+                    revision: 2
+                    at_ns: t0 + 2
+                    kind: flatline.workflow.AuditKind.TransitionAccepted
+                    event_name: "Advance2"
+                }
+            })?
+            let wf2 = flatline.workflow.Store.load_workflow("wf-imm")?
+            assert wf2.revision == 2
+            assert wf2.dedupe_key == "dk-imm"
+            assert wf2.status_tag == "Step2"
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-imm")? == .Some("wf-imm")
+
+            // (c) Passing a diverging non-empty dedupe_key fails atomically with StoreError.InvalidState.
+            let bad_key = flatline.workflow.make_idempotency_key("wf-imm", 3, 0, "never")?
+            let diverge_res = try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 2
+                    next: flatline.workflow.SnapshotEnvelope {
+                        workflow_id: "wf-imm"
+                        workflow_type: "order.process"
+                        dedupe_key: "dk-hijack"
+                        status_tag: "Hijacked"
+                        schema_version: 1
+                        revision: 3
+                        state_json: r#"{"step":3}"#
+                        created_at_ns: t0
+                        updated_at_ns: t0 + 3
+                    }
+                    intents: [flatline.workflow.ActivityIntent {
+                        idempotency_key: bad_key.clone()
+                        workflow_id: "wf-imm"
+                        workflow_revision: 3
+                        cmd_index: 0
+                        queue: "default"
+                        activity_name: "never"
+                        payload_json: "{}"
+                        status: flatline.workflow.ActivityStatus.Pending
+                        next_attempt_at_ns: t0
+                        created_at_ns: t0 + 3
+                        updated_at_ns: t0 + 3
+                    }]
+                    timers: [flatline.workflow.TimerRecord {
+                        timer_id: "tmr-never"
+                        workflow_id: "wf-imm"
+                        event_name: "Never"
+                        kind: flatline.workflow.TimerKind.OneShot
+                        fire_at_ns: t0
+                        created_at_ns: t0 + 3
+                        updated_at_ns: t0 + 3
+                    }]
+                    audit: flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-imm"
+                        revision: 3
+                        at_ns: t0 + 3
+                        kind: flatline.workflow.AuditKind.TransitionAccepted
+                        event_name: "Hijack"
+                    }
+                }
+            )
+            assert diverge_res is .Err(.InvalidState { .. })
+
+            // Workflow, dedupe index, intents, timers, and audit log remain completely untouched.
+            let wf_after = flatline.workflow.Store.load_workflow("wf-imm")?
+            assert wf_after == wf2
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-imm")? == .Some("wf-imm")
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-hijack")? == .None
+            assert flatline.workflow.Store.list_intents("wf-imm")? == []
+            assert flatline.workflow.Store.claim_due_timers(t0 + 100, 10)? == []
+            assert flatline.workflow.Store.audit_log("wf-imm")?.len() == 3
+
+            // (d) Workflow created without dedupe_key rejects attaching a non-empty dedupe_key later.
+            let created_no_dk = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-no-dk"
+                    workflow_type: "order.process"
+                    status_tag: "Init"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "{}"
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-no-dk"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            assert created_no_dk is .Created(_)
+            let attach_res = try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: flatline.workflow.SnapshotEnvelope {
+                        workflow_id: "wf-no-dk"
+                        workflow_type: "order.process"
+                        dedupe_key: "dk-late"
+                        status_tag: "Step1"
+                        schema_version: 1
+                        revision: 1
+                        state_json: "{}"
+                        created_at_ns: t0
+                        updated_at_ns: t0 + 1
+                    }
+                    audit: flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-no-dk"
+                        revision: 1
+                        at_ns: t0 + 1
+                        kind: flatline.workflow.AuditKind.TransitionAccepted
+                        event_name: "Attach"
+                    }
+                }
+            )
+            assert attach_res is .Err(.InvalidState { .. })
+            let no_dk_after = flatline.workflow.Store.load_workflow("wf-no-dk")?
+            assert no_dk_after.revision == 0
+            assert no_dk_after.dedupe_key == ""
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-late")? == .None
+        }
+    }
+}
+
+test "sqlite open activates WAL, preserves synchronous FULL across reopen, and closes cleanly on WAL failure" {
+    // 1. Verify on real disk (SystemFs) that fresh open and reopen both activate WAL and keep synchronous = FULL (2).
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("flatline-sqlite-pragmas")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("pragmas.db")?
+
+        {
+            let store = flatline.store.sqlite.SqliteStore.open(db_path)?
+            defer flatline.store.sqlite.SqliteStore.close(move store)
+            let h = store.handle()
+            defer std.sync.Shared.release_mutex_with(move h) { move db =>
+                bsqlite.Database.close(move db)
+            }
+            std.sync.Shared.with_mutex(h) { mut db =>
+                let jm = db.query("PRAGMA journal_mode")?
+                assert jm.len() == 1
+                assert jm.cell(0, 0) is .Some(v) && v.as_str() == .Some("wal")
+
+                let sync = db.query("PRAGMA synchronous")?
+                assert sync.len() == 1
+                assert sync.cell(0, 0) is .Some(v) && v.as_i64() == .Some(2)
+
+                let bt = db.query("PRAGMA busy_timeout")?
+                assert bt.len() == 1
+                assert bt.cell(0, 0) is .Some(v) && v.as_i64() == .Some(5000)
+            }
+
+            // Persist a workflow so reopening exercises an existing populated WAL database.
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                let created = flatline.workflow.Store.create_workflow(
+                    flatline.workflow.SnapshotEnvelope {
+                        workflow_id: "wf-pragma"
+                        workflow_type: "pragma.test"
+                        status_tag: "Active"
+                        schema_version: 1
+                        revision: 0
+                        state_json: r#"{"ok":true}"#
+                        created_at_ns: 1_000
+                        updated_at_ns: 1_000
+                    },
+                    .None,
+                    flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-pragma"
+                        revision: 0
+                        at_ns: 1_000
+                        kind: flatline.workflow.AuditKind.Initialized
+                    },
+                )?
+                assert created is .Created(_)
+            }
+        }
+
+        // Reopen existing WAL DB fresh: synchronous must remain FULL (2), not Apple's WAL default (1).
+        let store2 = flatline.store.sqlite.SqliteStore.open(db_path)?
+        defer flatline.store.sqlite.SqliteStore.close(move store2)
+        let h2 = store2.handle()
+        defer std.sync.Shared.release_mutex_with(move h2) { move db =>
+            bsqlite.Database.close(move db)
+        }
+        std.sync.Shared.with_mutex(h2) { mut db =>
+            let jm = db.query("PRAGMA journal_mode")?
+            assert jm.len() == 1
+            assert jm.cell(0, 0) is .Some(v) && v.as_str() == .Some("wal")
+
+            let sync = db.query("PRAGMA synchronous")?
+            assert sync.len() == 1
+            assert sync.cell(0, 0) is .Some(v) && v.as_i64() == .Some(2)
+        }
+        provide { flatline.store.sqlite.Store.Sqlite(store2.handle()) } {
+            let wf = flatline.workflow.Store.load_workflow("wf-pragma")?
+            assert wf.status_tag == "Active"
+        }
+    }
+
+    // 2. Verify WAL activation failure fails with StoreError.Backend and closes the DB handle cleanly.
+    provide { std.sys.MemFs } {
+        let blocked_path = "/wal-blocked.db"
+        {
+            let seed = bsqlite.Database.open_rw(blocked_path)?
+            defer bsqlite.Database.close(move seed)
+            let _ = seed.exec("CREATE TABLE probe (id INTEGER PRIMARY KEY);")?
+        }
+        std.sys.Fs.make_dir_all("/wal-blocked.db-wal")?
+        let open_res = try flatline.store.sqlite.SqliteStore.open(blocked_path)
+        match move open_res {
+            .Ok(s) => {
+                flatline.store.sqlite.SqliteStore.close(move s)
+                assert false
+            }
+            .Err(err) => assert err is .Backend { .. }
+        }
+
+        // After clearing the blocking directory, reopening succeeds cleanly (proving the failed open closed its handle).
+        std.sys.Fs.remove_tree("/wal-blocked.db-wal")?
+        let recovered = flatline.store.sqlite.SqliteStore.open(blocked_path)?
+        defer flatline.store.sqlite.SqliteStore.close(move recovered)
+        let hr = recovered.handle()
+        defer std.sync.Shared.release_mutex_with(move hr) { move db =>
+            bsqlite.Database.close(move db)
+        }
+        std.sync.Shared.with_mutex(hr) { mut db =>
+            let jm = db.query("PRAGMA journal_mode")?
+            assert jm.len() == 1
+            assert jm.cell(0, 0) is .Some(v) && v.as_str() == .Some("wal")
+            let sync = db.query("PRAGMA synchronous")?
+            assert sync.len() == 1
+            assert sync.cell(0, 0) is .Some(v) && v.as_i64() == .Some(2)
+        }
+    }
+}

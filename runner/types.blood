@@ -1,0 +1,288 @@
+namespace flatline.runner
+
+/// Errors returned by runner configuration validation and workflow execution.
+@derive(Eq, Show)
+pub enum RunnerError {
+    InvalidConfig { detail: str }
+    Workflow(flatline.workflow.WorkflowError)
+}
+
+/// Outcome returned by an `ActivityExecutor` handler for a claimed activity.
+@derive(Eq, Show)
+pub enum ActivityOutcome {
+    Succeeded { output_json: str }
+    RetryableFailure { detail: str, delay_hint_ns: Option<u64> = .None }
+    TerminalFailure { detail: str }
+    DeadLetter { detail: str }
+    UnknownOutcome { reason: str }
+}
+
+/// Execution context passed to an `ActivityExecutor` while the runner owns `DispatchTicket`.
+///
+/// Transitively linear via its shared progress mutex and cancellation source; construct with
+/// `make_activity_context` and release with `close_activity_context`.
+pub struct ActivityContext {
+    pub idempotency_key: str
+    pub workflow_id: str
+    pub queue: str
+    pub activity_name: str
+    pub payload_json: str
+    pub initial_progress_json: str
+    pub attempt: u64
+    pub retry_attempt: u64
+    pub lease_owner: str
+    priv progress: std.sync.Shared<std.sync.Mutex<str>>
+    priv cancel: std.tasks.CancelSource
+}
+
+/// Update the latest JSON progress checkpoint observed by the background heartbeater.
+pub fn ActivityContext.report_progress(ctx: ActivityContext, json: str) {
+    std.sync.Shared.with_mutex(ctx.progress) { mut current =>
+        current = json.clone()
+    }
+}
+
+/// Read the latest JSON progress checkpoint recorded on this context.
+pub fn ActivityContext.current_progress(ctx: ActivityContext) -> str {
+    std.sync.Shared.with_mutex(ctx.progress) { mut current =>
+        current.clone()
+    }
+}
+
+/// Return whether the runner has cancelled this activity due to lease loss or `max_execution_ns`
+/// expiry. Graceful runner shutdown drains active handlers to completion without cancelling `ctx`.
+pub fn ActivityContext.is_cancelled(ctx: ActivityContext) -> bool {
+    ctx.cancel.is_cancelled()
+}
+
+/// Borrow a cancellation token tied to the lifetime of `ctx`.
+pub fn ActivityContext.cancel_token(ctx: ActivityContext) -> std.tasks.CancelToken from { ctx } {
+    ctx.cancel.token()
+}
+
+priv struct ActivityContextInit {
+    idempotency_key: str
+    workflow_id: str
+    queue: str
+    activity_name: str
+    payload_json: str
+    initial_progress_json: str
+    attempt: u64
+    retry_attempt: u64
+    lease_owner: str
+}
+
+priv fn make_activity_context(
+    move init: ActivityContextInit,
+    move progress: std.sync.Shared<std.sync.Mutex<str>>,
+    move cancel: std.tasks.CancelSource,
+) -> ActivityContext {
+    ActivityContext {
+        idempotency_key: init.idempotency_key
+        workflow_id: init.workflow_id
+        queue: init.queue
+        activity_name: init.activity_name
+        payload_json: init.payload_json
+        initial_progress_json: init.initial_progress_json
+        attempt: init.attempt
+        retry_attempt: init.retry_attempt
+        lease_owner: init.lease_owner
+        progress
+        cancel
+    }
+}
+
+priv fn close_activity_context(move ctx: ActivityContext) {
+    let ActivityContext { progress, cancel, .. } = move ctx
+    std.sync.Shared.release_mutex(move progress)
+    std.tasks.CancelSource.close(move cancel)
+}
+
+/// Host-provided activity execution hook invoked by runner workers.
+pub shareable service ActivityExecutor {
+    fn execute(ctx: ActivityContext) -> ActivityOutcome
+}
+
+/// Host-provided workflow signal dispatch hook invoked by the runner signal pump.
+pub shareable service WorkflowDriver {
+    fn deliver_signal(
+        workflow_id: str,
+        workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) fails { flatline.workflow.WorkflowError }
+}
+
+/// Configuration for a per-queue `schedule.RetryBudget`.
+@derive(Copy, Eq, Show)
+pub struct RetryBudgetConfig {
+    pub capacity: u64
+    pub initial: u64
+    pub reward: u64
+    pub cost: u64 = 1
+}
+
+/// Configuration for a single work queue hosted by the runner.
+@derive(Eq, Show)
+pub struct QueueConfig {
+    pub queue: str
+    pub max_concurrency: u64 = 4
+    pub lease_ttl_ns: u64 = 30_000_000_000
+    pub heartbeat_interval_ns: u64 = 10_000_000_000
+    pub max_execution_ns: u64 = 0
+    pub retry_policy: flatline.workflow.RetryPolicy
+    /// Action applied when a `RetryableFailure` exhausts its retry policy or retry budget.
+    /// Explicit `ActivityOutcome.TerminalFailure` always transitions to `ActivityStatus.Failed`,
+    /// and `ActivityOutcome.DeadLetter` always transitions to `ActivityStatus.DeadLetter`.
+    pub failure_action: flatline.workflow.FailureAction = .SendToDeadLetter
+    pub rate_limit: Option<ratelimit.Config> = .None
+    pub retry_budget: Option<RetryBudgetConfig> = .None
+    pub poll_interval_ns: u64 = 100_000_000
+}
+
+/// Multi-queue worker runtime configuration.
+@derive(Eq, Show)
+pub struct RunnerConfig {
+    pub worker_id: str
+    pub queues: Vec<QueueConfig>
+    pub reaper_interval_ns: u64 = 5_000_000_000
+    pub reaper_batch_limit: u64 = 64
+    pub timer_interval_ns: u64 = 1_000_000_000
+    pub timer_batch_limit: u64 = 64
+    pub signal_interval_ns: u64 = 100_000_000
+    pub signal_lease_ttl_ns: u64 = 30_000_000_000
+    pub signal_batch_limit: u64 = 64
+}
+
+/// Cumulative counters emitted by runner polling and maintenance loops.
+@derive(Eq, Show)
+pub struct RunnerStats {
+    pub claimed: u64 = 0
+    pub succeeded: u64 = 0
+    pub retried: u64 = 0
+    pub failed: u64 = 0
+    pub dead_lettered: u64 = 0
+    pub unknown_outcomes: u64 = 0
+    pub heartbeats: u64 = 0
+    pub lease_losses: u64 = 0
+    pub rate_limited: u64 = 0
+    pub reaped: u64 = 0
+    pub timers_fired: u64 = 0
+    pub signals_delivered: u64 = 0
+    pub signal_errors: u64 = 0
+}
+
+/// Validate a `RunnerConfig` and all of its `QueueConfig` entries fail-fast.
+pub fn validate_runner_config(config: RunnerConfig) fails { RunnerError } {
+    if config.worker_id.is_empty() {
+        fail RunnerError.InvalidConfig { detail: "worker_id must not be empty" }
+    }
+    if config.queues.is_empty() {
+        fail RunnerError.InvalidConfig { detail: "queues must contain at least one queue" }
+    }
+    if config.reaper_interval_ns == 0 {
+        fail RunnerError.InvalidConfig { detail: "reaper_interval_ns must be > 0" }
+    }
+    if config.reaper_batch_limit == 0 {
+        fail RunnerError.InvalidConfig { detail: "reaper_batch_limit must be > 0" }
+    }
+    if config.timer_interval_ns == 0 {
+        fail RunnerError.InvalidConfig { detail: "timer_interval_ns must be > 0" }
+    }
+    if config.timer_batch_limit == 0 {
+        fail RunnerError.InvalidConfig { detail: "timer_batch_limit must be > 0" }
+    }
+    if config.signal_interval_ns == 0 {
+        fail RunnerError.InvalidConfig { detail: "signal_interval_ns must be > 0" }
+    }
+    if config.signal_lease_ttl_ns == 0 {
+        fail RunnerError.InvalidConfig { detail: "signal_lease_ttl_ns must be > 0" }
+    }
+    if config.signal_batch_limit == 0 {
+        fail RunnerError.InvalidConfig { detail: "signal_batch_limit must be > 0" }
+    }
+
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for q in config.queues {
+        if q.queue.is_empty() {
+            fail RunnerError.InvalidConfig { detail: "queue name must not be empty" }
+        }
+        if seen.contains(q.queue) {
+            fail RunnerError.InvalidConfig { detail: "duplicate queue config: ${q.queue}" }
+        }
+        seen.insert(q.queue.clone(), true)
+
+        if q.max_concurrency == 0 {
+            fail RunnerError.InvalidConfig {
+                detail: "queue '${q.queue}': max_concurrency must be > 0"
+            }
+        }
+        if q.lease_ttl_ns == 0 {
+            fail RunnerError.InvalidConfig {
+                detail: "queue '${q.queue}': lease_ttl_ns must be > 0"
+            }
+        }
+        if q.heartbeat_interval_ns == 0 || q.heartbeat_interval_ns >= q.lease_ttl_ns {
+            fail RunnerError.InvalidConfig {
+                detail: "queue '${q.queue}': heartbeat_interval_ns must be > 0 and < lease_ttl_ns"
+            }
+        }
+        if q.poll_interval_ns == 0 {
+            fail RunnerError.InvalidConfig {
+                detail: "queue '${q.queue}': poll_interval_ns must be > 0"
+            }
+        }
+        if q.rate_limit is .Some(rl) {
+            if !rl.rate.is_unlimited() {
+                if rl.rate.is_zero() {
+                    fail RunnerError.InvalidConfig {
+                        detail: "queue '${q.queue}': rate_limit.rate must not be zero"
+                    }
+                }
+                if rl.burst == 0 {
+                    fail RunnerError.InvalidConfig {
+                        detail: "queue '${q.queue}': rate_limit.burst must be > 0"
+                    }
+                }
+            }
+        }
+        if q.retry_budget is .Some(b) {
+            if b.capacity == 0 {
+                fail RunnerError.InvalidConfig {
+                    detail: "queue '${q.queue}': retry_budget.capacity must be > 0"
+                }
+            }
+            if b.initial > b.capacity {
+                fail RunnerError.InvalidConfig {
+                    detail: "queue '${q.queue}': retry_budget.initial must be <= capacity"
+                }
+            }
+            if b.cost == 0 {
+                fail RunnerError.InvalidConfig {
+                    detail: "queue '${q.queue}': retry_budget.cost must be > 0"
+                }
+            }
+            if b.cost > b.capacity {
+                fail RunnerError.InvalidConfig {
+                    detail: "queue '${q.queue}': retry_budget.cost must be <= capacity"
+                }
+            }
+        }
+    }
+}
+
+/// Accumulate all counter fields from `src` into `dst` using saturating addition.
+pub fn RunnerStats.merge(mut dst: RunnerStats, src: RunnerStats) {
+    dst.claimed = std.u64.saturating_add(dst.claimed, src.claimed)
+    dst.succeeded = std.u64.saturating_add(dst.succeeded, src.succeeded)
+    dst.retried = std.u64.saturating_add(dst.retried, src.retried)
+    dst.failed = std.u64.saturating_add(dst.failed, src.failed)
+    dst.dead_lettered = std.u64.saturating_add(dst.dead_lettered, src.dead_lettered)
+    dst.unknown_outcomes = std.u64.saturating_add(dst.unknown_outcomes, src.unknown_outcomes)
+    dst.heartbeats = std.u64.saturating_add(dst.heartbeats, src.heartbeats)
+    dst.lease_losses = std.u64.saturating_add(dst.lease_losses, src.lease_losses)
+    dst.rate_limited = std.u64.saturating_add(dst.rate_limited, src.rate_limited)
+    dst.reaped = std.u64.saturating_add(dst.reaped, src.reaped)
+    dst.timers_fired = std.u64.saturating_add(dst.timers_fired, src.timers_fired)
+    dst.signals_delivered = std.u64.saturating_add(dst.signals_delivered, src.signals_delivered)
+    dst.signal_errors = std.u64.saturating_add(dst.signal_errors, src.signal_errors)
+}

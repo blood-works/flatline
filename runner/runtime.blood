@@ -1,0 +1,488 @@
+namespace flatline.runner
+
+priv struct RuntimeSharedState {
+    stats: RunnerStats = RunnerStats {}
+    first_error: Option<RunnerError> = .None
+}
+
+@overflow(wrap)
+priv fn derive_worker_entropy(queue_idx: u64, worker_slot: u64, iter: u64) -> u64 {
+    let x = (queue_idx + 1) * 0x9e37_79b9_7f4a_7c15
+    let y = (worker_slot + 1) * 0xbf58_476d_1ce4_e5b9
+    let z = iter * 0x94d0_49bb_1331_11eb
+    x ^ y ^ z
+}
+
+priv fn record_stats(
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeSharedState>>,
+    delta: RunnerStats,
+) {
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        st.stats.merge(delta)
+    }
+}
+
+priv fn record_fatal_error(
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeSharedState>>,
+    err: RunnerError,
+    stop: std.tasks.CancelSource,
+) {
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        if st.first_error.is_none() {
+            st.first_error = .Some(err.clone())
+        }
+    }
+    stop.cancel()
+}
+
+priv fn close_optional_limiter(
+    move opt: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>>,
+) {
+    match move opt {
+        .Some(h) => std.sync.Shared.release_mutex(move h)
+        .None => {}
+    }
+}
+
+priv fn close_optional_budget(move opt: Option<std.sync.Shared<schedule.RetryBudget>>) {
+    match move opt {
+        .Some(h) => std.sync.Shared.release_with(move h) { move b =>
+            schedule.RetryBudget.close(move b)
+        }
+        .None => {}
+    }
+}
+
+priv fn share_optional_limiter(
+    opt: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>>,
+) -> Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>> {
+    match opt {
+        .Some(h) => .Some(h.share())
+        .None => .None
+    }
+}
+
+priv fn share_optional_budget(
+    opt: Option<std.sync.Shared<schedule.RetryBudget>>,
+) -> Option<std.sync.Shared<schedule.RetryBudget>> {
+    match opt {
+        .Some(h) => .Some(h.share())
+        .None => .None
+    }
+}
+
+priv fn refund_limiter_reservation(
+    limiter: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>>,
+    reservation: Option<ratelimit.Reservation>,
+) {
+    match limiter {
+        .Some(lim_shared) => match reservation {
+            .Some(r) => {
+                // Cancel at `r.ready_at_ns` rather than a later wall timestamp: for immediate
+                // `max_wait_ns = 0` reservations (`ready_at_ns == issued_at_ns`), `Limiter.cancel`
+                // treats any `now_ns > ready_at_ns` as a no-op even if the store poll took >0ns.
+                std.sync.Shared.with_mutex(lim_shared) { mut lim =>
+                    lim.cancel(r.ready_at_ns, r)
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+}
+
+priv fn poll_queue_once_with_limiter(
+    queue_config: QueueConfig,
+    worker_owner: str,
+    limiter: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>>,
+    budget: Option<view schedule.RetryBudget>,
+    entropy: u64,
+) -> RunnerStats needs {
+    flatline.workflow.Store,
+    ActivityExecutor,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { RunnerError } {
+    validate_poll_inputs(queue_config, worker_owner)?
+
+    let reservation: Option<ratelimit.Reservation> = match limiter {
+        .Some(lim_shared) => {
+            let reserve_now_ns = wall_now_ns()
+            let decision = std.sync.Shared.with_mutex(lim_shared) { mut lim =>
+                lim.reserve(reserve_now_ns, 0)
+            }
+            match decision {
+                .Reserved(r) => .Some(r)
+                .Denied { .. } | .ExceedsBurst => {
+                    return RunnerStats { rate_limited: 1 }
+                }
+            }
+        }
+        .None => .None
+    }
+
+    let claim_res = try flatline.workflow.claim_next_activity(
+        queue_config.queue,
+        worker_owner,
+        queue_config.lease_ttl_ns,
+    )
+    let ticket = match move claim_res {
+        .Ok(.Some(t)) => t
+        .Ok(.None) => {
+            refund_limiter_reservation(limiter, reservation)
+            return RunnerStats {}
+        }
+        .Err(err) => {
+            refund_limiter_reservation(limiter, reservation)
+            fail RunnerError.Workflow(err)
+        }
+    }
+
+    let report = execute_claimed_ticket(move ticket, queue_config, budget, entropy)?
+    stats_from_report(report)
+}
+
+priv fn poll_queue_with_shared(
+    queue_config: QueueConfig,
+    worker_owner: str,
+    limiter: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>>,
+    budget: Option<std.sync.Shared<schedule.RetryBudget>>,
+    entropy: u64,
+) -> RunnerStats needs {
+    flatline.workflow.Store,
+    ActivityExecutor,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { RunnerError } {
+    let res = match budget {
+        .Some(b_shared) => std.sync.Shared.with(b_shared) { b =>
+            try poll_queue_once_with_limiter(queue_config, worker_owner, limiter, .Some(b), entropy)
+        }
+        .None => try poll_queue_once_with_limiter(queue_config, worker_owner, limiter, .None, entropy)
+    }
+    res?
+}
+
+priv fn run_worker_loop(
+    queue_idx: u64,
+    worker_slot: u64,
+    queue_config: QueueConfig,
+    worker_owner: str,
+    limiter: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>>,
+    budget: Option<std.sync.Shared<schedule.RetryBudget>>,
+    stop: std.tasks.CancelSource,
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeSharedState>>,
+) needs {
+    flatline.workflow.Store,
+    ActivityExecutor,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let stop_tok = stop.token()
+    let iter: u64 = 0
+    loop {
+        if stop_tok.is_cancelled() {
+            break
+        }
+        iter = std.u64.saturating_add(iter, 1)
+        let entropy = derive_worker_entropy(queue_idx, worker_slot, iter)
+        let poll_res = try poll_queue_with_shared(
+            queue_config,
+            worker_owner,
+            limiter,
+            budget,
+            entropy,
+        )
+        match move poll_res {
+            .Ok(step_stats) => {
+                let claimed = step_stats.claimed
+                record_stats(shared, step_stats)
+                if claimed > 0 {
+                    continue
+                }
+                let _ = stop_tok.wait_timeout(queue_config.poll_interval_ns)
+            }
+            .Err(err) => {
+                record_fatal_error(shared, err, stop)
+                break
+            }
+        }
+    }
+}
+
+priv fn run_queue_coordinator(
+    queue_idx: u64,
+    queue_config: QueueConfig,
+    worker_id: str,
+    stop: std.tasks.CancelSource,
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeSharedState>>,
+) needs {
+    flatline.workflow.Store,
+    ActivityExecutor,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let limiter_shared: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>> =
+        match queue_config.rate_limit {
+            .Some(rl_cfg) => .Some(std.sync.Shared.new_mutex(ratelimit.Limiter.new(rl_cfg)))
+            .None => .None
+        }
+    defer close_optional_limiter(move limiter_shared)
+
+    let budget_shared: Option<std.sync.Shared<schedule.RetryBudget>> =
+        match queue_config.retry_budget {
+            .Some(rb_cfg) => .Some(std.sync.Shared.new(
+                schedule.RetryBudget.with_initial(
+                    rb_cfg.capacity,
+                    rb_cfg.initial,
+                    rb_cfg.reward,
+                )
+            ))
+            .None => .None
+        }
+    defer close_optional_budget(move budget_shared)
+
+    let worker_count = queue_config.max_concurrency
+    scope {
+        let worker_tasks = Vec.new_linear()
+        for slot in 0u64..worker_count {
+            let task = fork {
+                let w_stop = stop.share()
+                defer std.tasks.CancelSource.close(move w_stop)
+                let w_shared = shared.share()
+                defer std.sync.Shared.release_mutex(move w_shared)
+                let w_limiter = share_optional_limiter(limiter_shared)
+                defer close_optional_limiter(move w_limiter)
+                let w_budget = share_optional_budget(budget_shared)
+                defer close_optional_budget(move w_budget)
+
+                let w_config = queue_config.clone()
+                let w_owner = "$worker_id:${w_config.queue}:$slot"
+                run_worker_loop(
+                    queue_idx,
+                    slot,
+                    w_config,
+                    w_owner,
+                    w_limiter,
+                    w_budget,
+                    w_stop,
+                    w_shared,
+                )
+            }
+            worker_tasks.push_linear(move task)
+        }
+        Vec.drain_with(move worker_tasks) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+priv fn run_reaper_loop(
+    interval_ns: u64,
+    batch_limit: u64,
+    stop: std.tasks.CancelSource,
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeSharedState>>,
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let stop_tok = stop.token()
+    loop {
+        if stop_tok.is_cancelled() {
+            break
+        }
+        let res = try run_reaper_once(batch_limit)
+        match res {
+            .Ok(count) => {
+                if count > 0 {
+                    record_stats(shared, RunnerStats { reaped: count })
+                }
+                if count >= batch_limit {
+                    continue
+                }
+                let _ = stop_tok.wait_timeout(interval_ns)
+            }
+            .Err(err) => {
+                record_fatal_error(shared, err, stop)
+                break
+            }
+        }
+    }
+}
+
+priv fn run_timer_loop(
+    interval_ns: u64,
+    batch_limit: u64,
+    stop: std.tasks.CancelSource,
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeSharedState>>,
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let stop_tok = stop.token()
+    loop {
+        if stop_tok.is_cancelled() {
+            break
+        }
+        let res = try run_timer_sweep_once(batch_limit)
+        match res {
+            .Ok(count) => {
+                if count > 0 {
+                    record_stats(shared, RunnerStats { timers_fired: count })
+                }
+                if count >= batch_limit {
+                    continue
+                }
+                let _ = stop_tok.wait_timeout(interval_ns)
+            }
+            .Err(err) => {
+                record_fatal_error(shared, err, stop)
+                break
+            }
+        }
+    }
+}
+
+priv fn run_signal_loop(
+    owner: str,
+    interval_ns: u64,
+    lease_ttl_ns: u64,
+    batch_limit: u64,
+    stop: std.tasks.CancelSource,
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeSharedState>>,
+) needs {
+    flatline.workflow.Store,
+    WorkflowDriver,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let stop_tok = stop.token()
+    loop {
+        if stop_tok.is_cancelled() {
+            break
+        }
+        let res = try run_signal_pump_once(owner, lease_ttl_ns, batch_limit)
+        match res {
+            .Ok(pump_res) => {
+                if pump_res.delivered > 0 || pump_res.failed > 0 {
+                    record_stats(
+                        shared,
+                        RunnerStats {
+                            signals_delivered: pump_res.delivered
+                            signal_errors: pump_res.failed
+                        },
+                    )
+                }
+                if pump_res.claimed >= batch_limit && pump_res.failed == 0 {
+                    continue
+                }
+                let _ = stop_tok.wait_timeout(interval_ns)
+            }
+            .Err(err) => {
+                record_fatal_error(shared, err, stop)
+                break
+            }
+        }
+    }
+}
+
+/// Run bounded multi-queue activity workers together with lease-reaper, timer/cron-sweeper,
+/// and signal-pump loops until `shutdown` is cancelled or a fatal `RunnerError` occurs.
+///
+/// Validates `config` fail-fast before spawning any fibers and drains all in-flight activity
+/// handlers to completion on graceful shutdown without cancelling their `ActivityContext`.
+/// If any fiber encounters a fatal `RunnerError`, the runner cancels the provided `shutdown`
+/// `CancelSource` to stop sibling loops promptly; callers needing cancellation isolation should
+/// pass a runner-dedicated `CancelSource`.
+pub fn run_until_cancelled(
+    config: RunnerConfig,
+    shutdown: std.tasks.CancelSource,
+) -> RunnerStats needs {
+    flatline.workflow.Store,
+    ActivityExecutor,
+    WorkflowDriver,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { RunnerError } {
+    validate_runner_config(config)?
+
+    let shared_state = std.sync.Shared.new_mutex(RuntimeSharedState {})
+    defer std.sync.Shared.release_mutex(move shared_state)
+
+    let stop = shutdown.share()
+    defer std.tasks.CancelSource.close(move stop)
+
+    let queue_count = config.queues.len()
+    let reaper_interval_ns = config.reaper_interval_ns
+    let reaper_batch_limit = config.reaper_batch_limit
+    let timer_interval_ns = config.timer_interval_ns
+    let timer_batch_limit = config.timer_batch_limit
+    let signal_interval_ns = config.signal_interval_ns
+    let signal_lease_ttl_ns = config.signal_lease_ttl_ns
+    let signal_batch_limit = config.signal_batch_limit
+
+    scope {
+        let queue_tasks = Vec.new_linear()
+        for q_idx in 0u64..queue_count {
+            let task = fork {
+                let q_stop = stop.share()
+                defer std.tasks.CancelSource.close(move q_stop)
+                let q_shared = shared_state.share()
+                defer std.sync.Shared.release_mutex(move q_shared)
+                let q_config = config.queues[q_idx].clone()
+                let q_worker_id = config.worker_id.clone()
+                run_queue_coordinator(q_idx, q_config, q_worker_id, q_stop, q_shared)
+            }
+            queue_tasks.push_linear(move task)
+        }
+
+        let reaper_task = fork {
+            let r_stop = stop.share()
+            defer std.tasks.CancelSource.close(move r_stop)
+            let r_shared = shared_state.share()
+            defer std.sync.Shared.release_mutex(move r_shared)
+            run_reaper_loop(reaper_interval_ns, reaper_batch_limit, r_stop, r_shared)
+        }
+
+        let timer_task = fork {
+            let t_stop = stop.share()
+            defer std.tasks.CancelSource.close(move t_stop)
+            let t_shared = shared_state.share()
+            defer std.sync.Shared.release_mutex(move t_shared)
+            run_timer_loop(timer_interval_ns, timer_batch_limit, t_stop, t_shared)
+        }
+
+        let signal_task = fork {
+            let s_stop = stop.share()
+            defer std.tasks.CancelSource.close(move s_stop)
+            let s_shared = shared_state.share()
+            defer std.sync.Shared.release_mutex(move s_shared)
+            let signal_owner = "${config.worker_id}:signal_pump"
+            run_signal_loop(
+                signal_owner,
+                signal_interval_ns,
+                signal_lease_ttl_ns,
+                signal_batch_limit,
+                s_stop,
+                s_shared,
+            )
+        }
+
+        Vec.drain_with(move queue_tasks) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+        std.tasks.Task.join_ok(move reaper_task)
+        std.tasks.Task.join_ok(move timer_task)
+        std.tasks.Task.join_ok(move signal_task)
+    }
+
+    let (final_stats, fatal_err) = std.sync.Shared.with_mutex(shared_state) { mut st =>
+        (st.stats.clone(), st.first_error.clone())
+    }
+    if fatal_err is .Some(err) {
+        fail err
+    }
+    final_stats
+}
