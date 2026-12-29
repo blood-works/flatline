@@ -1,0 +1,163 @@
+namespace flatline.store.sqlite
+
+/// Current durable SQLite schema version initialized by `init_schema`.
+pub const SCHEMA_VERSION: u32 = 1
+
+/// Sign-bit flip mask mapping unsigned `u64` `0..=u64.MAX` bijectively and
+/// order-preservingly onto signed SQLite `INTEGER` `i64.MIN..=i64.MAX`.
+priv const U64_SIGN_BIAS: u64 = 0x8000_0000_0000_0000
+
+/// Encode an unsigned `u64` into a signed SQLite `INTEGER` while preserving
+/// full-range unsigned ordering (`0 -> i64.MIN`, `u64.MAX -> i64.MAX`).
+pub fn u64_to_sql_i64(v: u64) -> i64 {
+    (v ^ U64_SIGN_BIAS).to_i64()
+}
+
+/// Decode a signed-bias SQLite `INTEGER` produced by `u64_to_sql_i64` back into
+/// the exact original unsigned `u64`.
+pub fn sql_i64_to_u64(v: i64) -> u64 {
+    v.to_u64() ^ U64_SIGN_BIAS
+}
+
+priv const SCHEMA_DDL: str = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflows (
+    workflow_id TEXT PRIMARY KEY NOT NULL,
+    workflow_type TEXT NOT NULL DEFAULT '',
+    parent_workflow_id TEXT NOT NULL DEFAULT '',
+    barrier_id TEXT NOT NULL DEFAULT '',
+    dedupe_key TEXT UNIQUE,
+    status_tag TEXT NOT NULL DEFAULT '',
+    schema_version INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    state_json TEXT NOT NULL,
+    created_at_ns INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS intents (
+    idempotency_key TEXT PRIMARY KEY NOT NULL,
+    workflow_id TEXT NOT NULL,
+    workflow_revision INTEGER NOT NULL,
+    cmd_index INTEGER NOT NULL,
+    queue TEXT NOT NULL DEFAULT 'default',
+    priority INTEGER NOT NULL DEFAULT 0,
+    activity_name TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    retry_attempt INTEGER NOT NULL,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns INTEGER NOT NULL,
+    next_attempt_at_ns INTEGER NOT NULL,
+    progress_json TEXT NOT NULL DEFAULT '',
+    output_json TEXT NOT NULL DEFAULT '',
+    error_detail TEXT NOT NULL DEFAULT '',
+    created_at_ns INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS timers (
+    timer_id TEXT PRIMARY KEY NOT NULL,
+    workflow_id TEXT NOT NULL,
+    event_name TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    cron_expr TEXT NOT NULL DEFAULT '',
+    cron_missed_policy TEXT NOT NULL DEFAULT '',
+    fire_at_ns INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    created_at_ns INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS signals (
+    signal_id TEXT PRIMARY KEY NOT NULL,
+    workflow_id TEXT NOT NULL,
+    signal_name TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns INTEGER NOT NULL,
+    created_at_ns INTEGER NOT NULL,
+    processed_at_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS barriers (
+    barrier_id TEXT PRIMARY KEY NOT NULL,
+    parent_workflow_id TEXT NOT NULL,
+    completion_event TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    succeeded INTEGER NOT NULL,
+    failed INTEGER NOT NULL,
+    dead_lettered INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    completed INTEGER NOT NULL DEFAULT 0,
+    created_at_ns INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS barrier_children (
+    barrier_id TEXT NOT NULL,
+    child_workflow_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    updated_at_ns INTEGER NOT NULL,
+    PRIMARY KEY (barrier_id, child_workflow_id)
+);
+
+CREATE TABLE IF NOT EXISTS queues (
+    queue TEXT PRIMARY KEY NOT NULL,
+    paused INTEGER NOT NULL DEFAULT 0,
+    updated_at_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    workflow_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    at_ns INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    event_name TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (workflow_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflows_filter
+    ON workflows (workflow_type, status_tag, parent_workflow_id, workflow_id);
+
+CREATE INDEX IF NOT EXISTS idx_intents_queue_due
+    ON intents (queue, status, next_attempt_at_ns, priority DESC, created_at_ns, idempotency_key);
+
+CREATE INDEX IF NOT EXISTS idx_intents_inflight_lease
+    ON intents (status, lease_expires_at_ns, workflow_id, idempotency_key);
+
+CREATE INDEX IF NOT EXISTS idx_intents_workflow
+    ON intents (workflow_id, workflow_revision, cmd_index, idempotency_key);
+
+CREATE INDEX IF NOT EXISTS idx_intents_dead_letter
+    ON intents (status, queue, updated_at_ns, idempotency_key);
+
+CREATE INDEX IF NOT EXISTS idx_timers_due
+    ON timers (status, fire_at_ns, timer_id);
+
+CREATE INDEX IF NOT EXISTS idx_signals_claim
+    ON signals (status, workflow_id, lease_expires_at_ns, created_at_ns, signal_id);
+"""
+
+/// Idempotently initialize the Flatline SQLite schema (`schema_meta`, all 8
+/// domain tables, uniqueness constraints, and composite indexes) inside an
+/// immediate transaction.
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let _ = tx.exec(SCHEMA_DDL)?
+        let _ = tx.exec_params(
+            "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+            [bsqlite.OwnedVal.text("${SCHEMA_VERSION}")],
+        )?
+    }?
+}
