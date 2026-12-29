@@ -606,6 +606,34 @@ priv fn create_workflow_tx(
     dedupe_key: Option<str>,
     audit: flatline.workflow.AuditEntry,
 ) -> flatline.workflow.CreateWorkflowResult needs { std.sys.Net, std.sys.Poll } fails { flatline.workflow.StoreError } {
+    if dedupe_key is .Some(dk) {
+        let existing = pg_query(
+            mut tx,
+            "SELECT $WORKFLOW_COLS FROM workflows WHERE dedupe_key = $1",
+            [param_text(dk)],
+            STMT_LOAD_WORKFLOW_BY_DEDUPE,
+            pg.PrepareMode.Auto,
+        )?
+        if !existing.rows.is_empty() {
+            let existing_env = decode_workflow_row(existing, 0)?
+            return flatline.workflow.CreateWorkflowResult.Deduplicated {
+                existing_workflow_id: existing_env.workflow_id.clone()
+                envelope: existing_env
+            }
+        }
+    }
+
+    let dup_wf = pg_query(
+        mut tx,
+        "SELECT 1 FROM workflows WHERE workflow_id = $1",
+        [param_text(env.workflow_id)],
+        STMT_WORKFLOW_EXISTS,
+        pg.PrepareMode.Auto,
+    )?
+    if !dup_wf.rows.is_empty() {
+        fail flatline.workflow.StoreError.AlreadyExists { key: env.workflow_id.clone() }
+    }
+
     let normalized = env.clone()
     if dedupe_key is .Some(dk) {
         normalized.dedupe_key = dk.clone()
@@ -1285,14 +1313,6 @@ priv fn recover_expired_tx(
         plans.push(PlannedRecovery { intent: move next, signal: move sig })
     }
 
-    let sorted_wfs: Vec<str> = []
-    lock_wf_set.for_each { wf_id, _ =>
-        sorted_wfs.push(wf_id.clone())
-    }
-    for wf_id in sorted_wfs {
-        lock_workflow_audit_tx(mut tx, wf_id)?
-    }
-
     let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(plans.len())
     for plan in move plans {
         let PlannedRecovery { intent, signal } = move plan
@@ -1311,6 +1331,19 @@ priv fn recover_expired_tx(
             pg.PrepareMode.Auto,
         )?
         let _ = insert_signal_ignore_tx(mut tx, signal)?
+        out.push(move intent)
+    }
+
+    // Acquire per-workflow audit locks strictly as leaf locks (after all table DML) in sorted order.
+    let sorted_wfs: Vec<str> = []
+    lock_wf_set.for_each { wf_id, _ =>
+        sorted_wfs.push(wf_id.clone())
+    }
+    for wf_id in sorted_wfs {
+        lock_workflow_audit_tx(mut tx, wf_id)?
+    }
+
+    for intent in out {
         push_audit_locked_tx(
             mut tx,
             intent.workflow_id,
@@ -1324,7 +1357,6 @@ priv fn recover_expired_tx(
                 idempotency_key: intent.idempotency_key.clone()
             },
         )?
-        out.push(move intent)
     }
     out
 }
@@ -1439,15 +1471,8 @@ priv fn claim_due_timers_tx(
         plans.push(PlannedTimerFire { updated: move timer, signal: move sig, fired_at_ns })
     }
 
-    let sorted_wfs: Vec<str> = []
-    lock_wf_set.for_each { wf_id, _ =>
-        sorted_wfs.push(wf_id.clone())
-    }
-    for wf_id in sorted_wfs {
-        lock_workflow_audit_tx(mut tx, wf_id)?
-    }
-
     let out: Vec<flatline.workflow.TimerRecord> = Vec.with_capacity(plans.len())
+    let fired_at_list: Vec<u64> = Vec.with_capacity(plans.len())
     for plan in move plans {
         let PlannedTimerFire { updated, signal, fired_at_ns } = move plan
         let _ = pg_exec(
@@ -1463,6 +1488,22 @@ priv fn claim_due_timers_tx(
             pg.PrepareMode.Auto,
         )?
         let _ = insert_signal_ignore_tx(mut tx, signal)?
+        fired_at_list.push(fired_at_ns)
+        out.push(move updated)
+    }
+
+    // Acquire per-workflow audit locks strictly as leaf locks (after all table DML) in sorted order.
+    let sorted_wfs: Vec<str> = []
+    lock_wf_set.for_each { wf_id, _ =>
+        sorted_wfs.push(wf_id.clone())
+    }
+    for wf_id in sorted_wfs {
+        lock_workflow_audit_tx(mut tx, wf_id)?
+    }
+
+    for i in 0..out.len() {
+        let .Some(updated) = out.get_view(i) else { break }
+        let .Some(fired_at_ns) = fired_at_list.get_view(i) else { break }
         let wf_rev = workflow_revision_or_zero_tx(mut tx, updated.workflow_id)?
         push_audit_locked_tx(
             mut tx,
@@ -1474,10 +1515,9 @@ priv fn claim_due_timers_tx(
                 at_ns: now_ns
                 kind: flatline.workflow.AuditKind.TimerFired
                 event_name: updated.event_name.clone()
-                detail: "${updated.timer_id}@${fired_at_ns}"
+                detail: "${updated.timer_id}@${fired_at_ns.to_owned()}"
             },
         )?
-        out.push(move updated)
     }
     out
 }
