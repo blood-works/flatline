@@ -10,6 +10,8 @@ priv fn make_sample_live_snapshot(backend: BackendKind) -> LiveSnapshot {
         virtual_now_ns: 1_700_000_042_000_000_000
         total_workflows: 38
         target_workflows: 40
+        total_transitions: 184
+        rate_limited: 3
         payments: FlowCounters {
             submitted: 11
             active: 2
@@ -44,9 +46,13 @@ priv fn make_sample_live_snapshot(backend: BackendKind) -> LiveSnapshot {
         }
         bank_total: INITIAL_BANK_TOTAL
         bank_pending_clearing: 1_250
+        bank_accounts: [104_500, 96_250, 101_000, 98_500, 100_000, 99_500, 102_000, 97_000]
         stock_available: 210
         stock_reserved: 12
         stock_shipped: 18
+        sku_available: [35, 34, 36, 35, 33, 37]
+        sku_reserved: [2, 3, 1, 2, 3, 1]
+        sku_shipped: [3, 3, 3, 3, 4, 2]
         double_executions: 0
         unknown_outcomes_pending: 1
         unknown_outcomes_reconciled: 4
@@ -55,6 +61,16 @@ priv fn make_sample_live_snapshot(backend: BackendKind) -> LiveSnapshot {
         disk_crashes_survived: 2
         queue_pause_storm_active: false
         last_event: "reconciled \x1b[31mcharge_card\r\nSPOOF_EVENT\x1b[0m"
+        tick_transitions_history: [0, 2, 5, 3, 8, 12, 6, 4, 9, 15, 7, 11, 5, 3, 10, 14]
+        tick_workflows_history: [1, 3, 5, 6, 8, 9, 7, 8, 10, 11, 9, 8, 7, 6, 8, 8]
+        recent_events: [
+            "[SPIKE] +10x burst wave #1 injected"
+            "[CRASH] worker fault -> UnknownOutcome (2 intent(s))"
+            "[RECONCILE] verified & resumed \x1b[31m2\r\nSPOOF\x1b[0m intent(s)"
+            "[DLQ] replayed 1 dead-letter intent(s) back to Pending"
+            "[PAUSE] queue pause storm toggled OFF"
+            "[POWER CUT] SimFs WAL crash #2 -> reopened cleanly"
+        ]
         violations: []
     }
 }
@@ -853,6 +869,148 @@ test "headless execute_run_command runs real TempDir sqlite, rejects zero ticks/
         let sq_fail_err = std.sys.Stdio.Capture.stderr_text()?
         assert sq_fail_err.contains("error:")
         assert sq_fail_err.contains("replay: flatline-sim run --seed 5 --profile steady --store sqlite")
+    }
+}
+
+test "render_dashboard renders rounded adaptive cockpit cleanly at 80x24 and 120x36 with sparklines, conservation bars, event feed, and zero term hazards" {
+    let cfg = Config.for_profile(7, TrafficProfile.Combined, BackendKind.SimFs)
+    let state = UiState.new(cfg, DEFAULT_TICK_MS)
+    state.snapshot = make_sample_live_snapshot(BackendKind.SimFs)
+    state.status_banner = "Chaos\x1b[31m\r\nSPOOF_BANNER\x1b[0m"
+
+    // 1. Compact 80x24 checks.
+    let compact = render_dashboard(state, 80, 24)
+    assert compact.contains("╭")
+    assert compact.contains("╰")
+    assert compact.contains("ALL 6 INVARIANTS OK")
+    assert compact.contains("A0")
+    assert compact.contains("A7")
+    assert compact.contains("S0")
+    assert compact.contains("S5")
+    assert compact.contains("█")
+    assert compact.contains("▁") || compact.contains("▂") || compact.contains("▄")
+    assert compact.contains("[POWER CUT]")
+    assert !compact.contains("\x1b")
+    assert !compact.contains("[31m")
+    assert !compact.contains("\r")
+
+    let app80 = tui.TestApp.new<UiMsg>(80, 24)
+    let _ = app80.draw { mut v => draw_dashboard(state, mut v) }
+    for r in 0u64..24u64 {
+        assert !terminal.has_term_hazard(app80.row(r))
+    }
+
+    // 2. Wide 120x36 checks (full labeled account bars, stacked SKU meters, multi-line event feed, dual sparklines).
+    let wide = render_dashboard(state, 120, 36)
+    assert wide.contains("╭")
+    assert wide.contains("╰")
+    assert wide.contains("FLATLINE // DURABLE WORKFLOW VOPR")
+    assert wide.contains("ALL 6 INVARIANTS OK")
+    assert wide.contains("BANK CONSERVATION VAULT")
+    assert wide.contains("INVENTORY CONSERVATION VAULT")
+    assert wide.contains("A0")
+    assert wide.contains("A7")
+    assert wide.contains("104,500")
+    assert wide.contains("S0")
+    assert wide.contains("S5")
+    assert wide.contains("[SPIKE]")
+    assert wide.contains("[CRASH]")
+    assert wide.contains("[RECONCILE]")
+    assert wide.contains("[DLQ]")
+    assert wide.contains("[PAUSE]")
+    assert wide.contains("[POWER CUT]")
+    assert !wide.contains("\x1b")
+    assert !wide.contains("[31m")
+    assert !wide.contains("\r")
+
+    let app120 = tui.TestApp.new<UiMsg>(120, 36)
+    let _ = app120.draw { mut v => draw_dashboard(state, mut v) }
+    for r in 0u64..36u64 {
+        assert !terminal.has_term_hazard(app120.row(r))
+    }
+
+    // 3. Violation & failed states at 120x36 remain sanitized with zero hazards.
+    state.snapshot.violations.push(InvariantViolation {
+        invariant_name: "money_conserved"
+        workflow_id: "wf-7"
+        tick: 42
+        detail: "drift\x1b[31m\r\nBAD\x1b[0m"
+    })
+    let wide_viol = render_dashboard(state, 120, 36)
+    assert wide_viol.contains("INVARIANT VIOLATION")
+    assert !wide_viol.contains("ALL 6 INVARIANTS OK")
+    assert !wide_viol.contains("\x1b")
+    let _ = app120.draw { mut v => draw_dashboard(state, mut v) }
+    for r in 0u64..36u64 {
+        assert !terminal.has_term_hazard(app120.row(r))
+    }
+}
+
+test "live Session populates real bank accounts, SKU conservation vectors, sparkline histories, and chaos event feed" {
+    let cfg = Config.for_profile(9, TrafficProfile.Combined, BackendKind.Memory)
+    cfg.total_ticks = 20
+    cfg.target_workflows = 12
+
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+
+    let session = Session.new(cfg)?
+    defer Session.close(move session)
+
+    provide { std.sim.SimClockStore(), std.tasks.PoolTasks } {
+        provide { std.sim.SimClock, flatline.workflow.Store.Memory(mem.handle()) } {
+            provide {
+                Executor(session.world_handle(), session.faults_handle()),
+                Driver(session.world_handle()),
+            } {
+                std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+                std.sim.ClockCtrl.set_step(0)
+
+                session.inject_traffic_spike()
+                session.inject_crash_wave()
+                for _ in 0u64..10u64 {
+                    let _ = session.step_tick(false, .None)?
+                    let _ = refresh_cached_counters(mut session)?
+                }
+                session.toggle_queue_pause_storm()?
+                session.toggle_queue_pause_storm()?
+                session.record_disk_crash()
+                session.run_reconcile_and_replay_wave()?
+
+                let snap = session.live_snapshot()
+                assert snap.bank_accounts.len() == BANK_ACCOUNT_COUNT
+                let acct_sum: u64 = 0
+                for bal in snap.bank_accounts {
+                    acct_sum = std.u64.saturating_add(acct_sum, bal)
+                }
+                assert std.u64.saturating_add(acct_sum, snap.bank_pending_clearing) == INITIAL_BANK_TOTAL
+
+                assert snap.sku_available.len() == SKU_COUNT
+                assert snap.sku_reserved.len() == SKU_COUNT
+                assert snap.sku_shipped.len() == SKU_COUNT
+                for idx in 0u64..SKU_COUNT {
+                    let sku_total = std.u64.saturating_add(
+                        std.u64.saturating_add(snap.sku_available[idx], snap.sku_reserved[idx]),
+                        snap.sku_shipped[idx],
+                    )
+                    assert sku_total == INITIAL_SKU_STOCK
+                }
+
+                assert snap.tick_transitions_history.len() == 10
+                assert snap.tick_workflows_history.len() == 10
+                assert snap.total_transitions > 0
+                assert !snap.recent_events.is_empty()
+                assert snap.recent_events.len() <= MAX_RECENT_EVENTS
+
+                let saw_power_cut = false
+                for ev in snap.recent_events {
+                    if ev.contains("[POWER CUT]") {
+                        saw_power_cut = true
+                    }
+                }
+                assert saw_power_cut
+            }
+        }
     }
 }
 

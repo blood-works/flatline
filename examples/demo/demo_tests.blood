@@ -1219,3 +1219,83 @@ test "demo target_status_tag_for_event matches OrderMachine phase transitions" {
     }
     assert target_status_tag_for_event(e_comp_fail) == order_phase_tag(d_esc.next.phase)
 }
+
+test "demo api serves dark-mode live web control room at GET / without route conflicts" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline-demo-ui-test" },
+        41,
+    )?
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let charts = flatline.admin.StatechartRegistry.new()
+    defer flatline.admin.StatechartRegistry.close(move charts)
+    charts.register(WORKFLOW_TYPE, render_order_statechart())
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        flatline.workflow.Store.Memory(store.handle())
+        flatline.telemetry.Store.Instrumented(recorder)
+        Api.Live(recorder, charts)
+        Api.Http.App
+        http.Call.Loopback
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(700))
+
+        // GET / returns 200 HTML with no-store cache policy and all real API bindings.
+        let root_resp = http.call(http.Method.Get, "/")
+        assert root_resp.status == 200
+        assert root_resp.content_type.contains("text/html; charset=utf-8")
+        let body = response_body_text(root_resp)
+        assert body.contains("<!DOCTYPE html>")
+        assert body.contains("Flatline")
+        assert body.contains("/admin/v1/workflows")
+        assert body.contains("/admin/v1/intents/reconcile")
+        assert body.contains("/admin/v1/intents/unknown-outcomes")
+        assert body.contains("/admin/v1/intents/dead-letters")
+        assert body.contains("/admin/v1/intents/replay")
+        assert body.contains("/admin/v1/statecharts/order.fulfillment")
+        assert body.contains("/admin/v1/queues/")
+        assert body.contains("/metrics")
+        assert body.contains("/orders")
+        assert body.contains("/health")
+
+        // Strict XSS safety: zero unsafe HTML-injection sinks anywhere in the served page.
+        assert !body.contains("innerHTML")
+        assert !body.contains("outerHTML")
+        assert !body.contains("insertAdjacentHTML")
+        assert !body.contains("document.write")
+
+        let demo_client = Api.Http.Client { base: "http://local" }
+        let idx_with = demo_client.index()?
+        assert idx_with.status == 200
+        assert idx_with.header("Content-Type") == .Some("text/html; charset=utf-8")
+        assert idx_with.header("Cache-Control") == .Some("no-store")
+        assert idx_with.body == body
+
+        // Verify zero route conflicts with /health, /metrics, POST /orders, and /admin/v1/*.
+        assert http.call(http.Method.Get, "/health").status == 200
+        assert http.call(http.Method.Get, "/metrics").status == 200
+        let post_resp = http.call(
+            http.Method.Post,
+            "/orders",
+            "Content-Type: application/json",
+            std.json.encode(CreateOrderRequest {
+                order_id: "ord-ui-route-1"
+                customer_id: "cust-ui"
+                amount_cents: 2500
+                simulate_crash_on_charge: false
+            }),
+        )
+        assert post_resp.status == 201
+        let admin_wfs = http.call(http.Method.Get, "/admin/v1/workflows")
+        assert admin_wfs.status == 200
+        assert response_body_text(admin_wfs).contains("order:ord-ui-route-1")
+        let admin_sc = http.call(http.Method.Get, "/admin/v1/statecharts/order.fulfillment")
+        assert admin_sc.status == 200
+        assert response_body_text(admin_sc).contains("stateDiagram-v2")
+    }
+}

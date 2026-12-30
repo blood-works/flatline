@@ -5,6 +5,8 @@ priv const SIM_SIGNAL_LEASE_NS: u64 = 5_000_000_000
 priv const SIM_HARD_CRASH_LEASE_NS: u64 = 5_000_000_000
 priv const SIM_LIST_LIMIT: u64 = 100_000
 priv const MAX_RECENT_SUBMISSIONS: u64 = 12
+priv const MAX_SPARKLINE_HISTORY: u64 = 32
+priv const MAX_RECENT_EVENTS: u64 = 8
 priv const MAX_DRAIN_ROUNDS: u64 = 256
 priv const MAX_FAULT_RETRY_ATTEMPTS: u64 = 8
 priv const SIMFS_DB_PATH: str = "/flatline-sim.db"
@@ -79,9 +81,58 @@ pub linear struct Session {
     priv store_faults_injected: u64
     priv disk_crashes_survived: u64
     priv spikes_injected: u64
+    priv prev_total_transitions: u64
+    priv prev_executor_crashes: u64
+    priv last_history_tick: u64
+    priv tick_transitions_history: Vec<u64>
+    priv tick_workflows_history: Vec<u64>
+    priv recent_events: Vec<str>
     priv last_event: str
     priv cached: CachedCounters
     priv violations: Vec<InvariantViolation>
+}
+
+priv fn push_u64_history(mut hist: Vec<u64>, val: u64, cap: u64) {
+    if cap == 0 {
+        return
+    }
+    if hist.len() < cap {
+        hist.push(val)
+        return
+    }
+    let last = hist.len() - 1
+    for idx in 0u64..last {
+        hist[idx] = hist[idx + 1]
+    }
+    hist[last] = val
+}
+
+priv fn push_recent_event(mut events: Vec<str>, move entry: str, cap: u64) {
+    if cap == 0 {
+        return
+    }
+    if events.len() < cap {
+        events.push(move entry)
+        return
+    }
+    let trimmed: Vec<str> = Vec.with_capacity(cap)
+    for idx in 1u64..events.len() {
+        trimmed.push(events[idx].clone())
+    }
+    trimmed.push(move entry)
+    events = trimmed
+}
+
+priv fn record_chaos_event(mut s: Session, entry: str) {
+    s.last_event = entry.clone()
+    push_recent_event(mut s.recent_events, entry.clone(), MAX_RECENT_EVENTS)
+}
+
+priv fn active_workflows_count(c: CachedCounters) -> u64 {
+    std.u64.saturating_add(
+        std.u64.saturating_add(c.payments.active, c.orders.active),
+        std.u64.saturating_add(c.docs.active, c.batches.active),
+    )
 }
 
 priv fn is_store_fault_injected(err: flatline.workflow.StoreError) -> bool {
@@ -417,7 +468,7 @@ priv fn arm_transient_store_fault(
     }
     mem.fail_next(op)
     s.store_faults_injected = std.u64.saturating_add(s.store_faults_injected, 1)
-    s.last_event = "injected transient store fault: $op"
+    record_chaos_event(mut s, "[FAULT] transient store fault on $op")
 }
 
 priv fn set_queue_paused_tolerant(
@@ -463,7 +514,7 @@ priv fn step_queue_pause_storm(
 ) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
     if s.auto_unpause_at_tick > 0 && s.tick >= s.auto_unpause_at_tick {
         resume_all_queues(mut s)?
-        s.last_event = "queue pause storm resumed"
+        record_chaos_event(mut s, "[PAUSE] queue pause storm resumed")
         return
     }
     if s.pause_storm_active || s.config.fault_config.queue_pause_pct == 0 {
@@ -481,7 +532,7 @@ priv fn step_queue_pause_storm(
     s.paused_queues = [queues[idx1].clone(), queues[idx2].clone()]
     s.pause_storm_active = true
     s.auto_unpause_at_tick = std.u64.saturating_add(s.tick, 2 + s.rng.range(3))
-    s.last_event = "paused queues [${queues[idx1]}, ${queues[idx2]}]"
+    record_chaos_event(mut s, "[PAUSE] paused queues [${queues[idx1]}, ${queues[idx2]}]")
 }
 
 priv fn simulate_hard_sigkill_crash_with_ttl(
@@ -529,9 +580,15 @@ priv fn simulate_hard_sigkill_crash_with_ttl(
                         intent.activity_name,
                         intent.payload_json,
                     )
-                    s.last_event = "SIGKILL after effect on ${intent.activity_name} (lease will expire)"
+                    record_chaos_event(
+                        mut s,
+                        "[CRASH] SIGKILL after effect on ${intent.activity_name} -> UnknownOutcome",
+                    )
                 } else {
-                    s.last_event = "SIGKILL before effect on ${intent.activity_name} (lease will expire)"
+                    record_chaos_event(
+                        mut s,
+                        "[CRASH] SIGKILL before effect on ${intent.activity_name} -> lease expire",
+                    )
                 }
                 return
             }
@@ -965,6 +1022,8 @@ priv fn reconcile_and_replay_once(
     mut s: Session,
 ) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
     let actions: u64 = 0
+    let reconciled_now: u64 = 0
+    let dlq_replayed_now: u64 = 0
     let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
         limit: SIM_LIST_LIMIT
     }) catch {
@@ -1008,8 +1067,8 @@ priv fn reconcile_and_replay_once(
             match rec_res {
                 .Ok(_) => {
                     s.reconciliations = std.u64.saturating_add(s.reconciliations, 1)
+                    reconciled_now = std.u64.saturating_add(reconciled_now, 1)
                     actions = std.u64.saturating_add(actions, 1)
-                    s.last_event = "reconciled ${intent.activity_name}"
                 }
                 .Err(err) => {
                     if is_workflow_fault_injected(err) {
@@ -1020,6 +1079,13 @@ priv fn reconcile_and_replay_once(
                 }
             }
         }
+    }
+
+    if reconciled_now > 0 {
+        record_chaos_event(
+            mut s,
+            "[RECONCILE] verified & resumed $reconciled_now intent(s) from world truth",
+        )
     }
 
     let dlqs = match try flatline.workflow.Store.list_dead_letters(.None, 128) {
@@ -1039,8 +1105,8 @@ priv fn reconcile_and_replay_once(
         match rep_res {
             .Ok(_) => {
                 s.dlq_replays = std.u64.saturating_add(s.dlq_replays, 1)
+                dlq_replayed_now = std.u64.saturating_add(dlq_replayed_now, 1)
                 actions = std.u64.saturating_add(actions, 1)
-                s.last_event = "replayed DLQ ${dlq.activity_name}"
             }
             .Err(err) => {
                 if is_workflow_fault_injected(err) {
@@ -1050,6 +1116,13 @@ priv fn reconcile_and_replay_once(
                 }
             }
         }
+    }
+
+    if dlq_replayed_now > 0 {
+        record_chaos_event(
+            mut s,
+            "[DLQ] replayed $dlq_replayed_now dead-letter intent(s) back to Pending",
+        )
     }
 
     actions
@@ -1164,6 +1237,17 @@ priv fn refresh_cached_counters(
     }
 
     s.cached = next
+    if s.tick > s.last_history_tick {
+        let delta_tx = std.u64.saturating_sub(s.cached.total_transitions, s.prev_total_transitions)
+        push_u64_history(mut s.tick_transitions_history, delta_tx, MAX_SPARKLINE_HISTORY)
+        push_u64_history(
+            mut s.tick_workflows_history,
+            active_workflows_count(s.cached),
+            MAX_SPARKLINE_HISTORY,
+        )
+        s.prev_total_transitions = s.cached.total_transitions
+        s.last_history_tick = s.tick
+    }
     (all_terminal, active_intents)
 }
 
@@ -1219,6 +1303,12 @@ pub fn Session.new(config: Config) -> Session fails { Error } {
         store_faults_injected: 0
         disk_crashes_survived: 0
         spikes_injected: 0
+        prev_total_transitions: 0
+        prev_executor_crashes: 0
+        last_history_tick: 0
+        tick_transitions_history: []
+        tick_workflows_history: []
+        recent_events: ["[INIT] seed=${config.seed} continuous 6-invariant oracle armed"]
         last_event: "initialized"
         cached: CachedCounters {}
         violations: []
@@ -1238,21 +1328,27 @@ pub fn Session.faults_handle(s: Session) -> FaultInjector {
 /// Record a survived simulated disk crash / power-cut restart (used by `SimFs` crash harnesses).
 pub fn Session.record_disk_crash(mut s: Session) {
     s.disk_crashes_survived = std.u64.saturating_add(s.disk_crashes_survived, 1)
-    s.last_event = "survived disk crash #${s.disk_crashes_survived}"
+    record_chaos_event(
+        mut s,
+        "[POWER CUT] SimFs WAL crash #${s.disk_crashes_survived} -> reopened cleanly",
+    )
 }
 
 /// Queue an interactive burst spike of new workflows to be submitted on upcoming ticks.
 pub fn Session.inject_traffic_spike(mut s: Session) {
     s.pending_spike_burst = std.u64.saturating_add(s.pending_spike_burst, 6)
     s.spikes_injected = std.u64.saturating_add(s.spikes_injected, 1)
-    s.last_event = "traffic spike #${s.spikes_injected} injected"
+    record_chaos_event(
+        mut s,
+        "[SPIKE] +10x burst wave #${s.spikes_injected} injected",
+    )
 }
 
 /// Queue an interactive crash wave injecting both `UnknownOutcome` and abandoned-lease crashes.
 pub fn Session.inject_crash_wave(mut s: Session) {
     s.faults.trigger_crash_wave(4)
     s.pending_hard_crashes = std.u64.saturating_add(s.pending_hard_crashes, 2)
-    s.last_event = "crash wave injected"
+    record_chaos_event(mut s, "[CRASH] worker kill wave -> UnknownOutcome")
 }
 
 /// Immediately run an operator reconciliation (`UnknownOutcome` -> `ExternalWorld` truth) and DLQ replay wave.
@@ -1260,7 +1356,11 @@ pub fn Session.run_reconcile_and_replay_wave(
     mut s: Session,
 ) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
     let actions = reconcile_and_replay_once(mut s)?
-    s.last_event = "operator wave resolved $actions item(s)"
+    if actions == 0 {
+        record_chaos_event(mut s, "[RECONCILE] operator sweep: 0 pending intents")
+    } else {
+        s.last_event = "[RECONCILE] operator wave resolved $actions item(s)"
+    }
 }
 
 /// Toggle an interactive queue pause storm across all simulation queues.
@@ -1269,7 +1369,7 @@ pub fn Session.toggle_queue_pause_storm(
 ) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
     if s.pause_storm_active {
         resume_all_queues(mut s)?
-        s.last_event = "queue pause storm cleared"
+        record_chaos_event(mut s, "[PAUSE] queue pause storm toggled OFF")
     } else {
         let now_ns = wall_now_ns()
         let queues = all_sim_queues()
@@ -1279,7 +1379,7 @@ pub fn Session.toggle_queue_pause_storm(
         s.paused_queues = queues
         s.pause_storm_active = true
         s.auto_unpause_at_tick = 0
-        s.last_event = "queue pause storm active"
+        record_chaos_event(mut s, "[PAUSE] queue pause storm toggled ON")
     }
 }
 
@@ -1313,11 +1413,15 @@ pub fn Session.step_tick(
     retry_pending_submissions(mut s)?
 
     // 2. Submit new workflows and optional duplicate POST retries.
+    let had_interactive_spike = s.pending_spike_burst > 0
     let to_submit = compute_tick_submission_budget(mut s)
     if allow_store_faults {
         if mem_store is .Some(mem) {
             arm_transient_store_fault(mut s, mem, to_submit > 0)
         }
+    }
+    if to_submit >= 3 && !had_interactive_spike {
+        record_chaos_event(mut s, "[SPIKE] burst wave submitting $to_submit workflows")
     }
     for _ in 0u64..to_submit {
         let sub = make_next_submission(mut s)
@@ -1342,6 +1446,15 @@ pub fn Session.step_tick(
         s.config.worker_concurrency,
         "sim-w",
     )?
+    let fstats_now = s.faults.stats()
+    if fstats_now.crashes_injected > s.prev_executor_crashes {
+        let delta_crashes = fstats_now.crashes_injected - s.prev_executor_crashes
+        s.prev_executor_crashes = fstats_now.crashes_injected
+        record_chaos_event(
+            mut s,
+            "[CRASH] worker fault -> UnknownOutcome ($delta_crashes intent(s))",
+        )
+    }
 
     // 5. Deliver external settlement and human-review webhooks (including duplicates/out-of-order).
     let _ = drive_external_webhooks(mut s)?
@@ -1359,7 +1472,7 @@ pub fn Session.step_tick(
             for v in move found {
                 s.violations.push(move v)
             }
-            s.last_event = "invariant violation detected at tick ${s.tick}"
+            record_chaos_event(mut s, "[VIOLATION] invariant breach at tick ${s.tick}")
             return false
         }
     }
@@ -1473,7 +1586,17 @@ priv fn build_report_from_session(
     let snap = s.world.snapshot()
     let fstats = s.faults.stats()
     let drained = s.violations.is_empty()
-    s.last_event = if drained { "drained and verified" } else { "drain verification failed" }
+    if drained {
+        record_chaos_event(
+            mut s,
+            "[DRAINED] verified ${s.cached.total_workflows} workflows, 0 violations",
+        )
+    } else {
+        record_chaos_event(
+            mut s,
+            "[VIOLATION] drain verification failed (${s.violations.len()} violation(s))",
+        )
+    }
 
     Report {
         seed: s.config.seed
@@ -1521,6 +1644,14 @@ pub fn Session.live_snapshot(s: Session) -> LiveSnapshot {
         if SIM_WALL_BASE_NS < 0 { 0 } else { SIM_WALL_BASE_NS.to_u64() },
         std.u64.saturating_mul(s.tick, effective_tick_advance_ns(s.config)),
     )
+    let sku_available: Vec<u64> = Vec.with_capacity(snap.skus.len())
+    let sku_reserved: Vec<u64> = Vec.with_capacity(snap.skus.len())
+    let sku_shipped: Vec<u64> = Vec.with_capacity(snap.skus.len())
+    for sku in snap.skus {
+        sku_available.push(sku.available)
+        sku_reserved.push(sku.reserved)
+        sku_shipped.push(sku.shipped)
+    }
     LiveSnapshot {
         seed: s.config.seed
         profile: s.config.profile
@@ -1530,15 +1661,21 @@ pub fn Session.live_snapshot(s: Session) -> LiveSnapshot {
         virtual_now_ns: virtual_now
         total_workflows: s.cached.total_workflows
         target_workflows: s.config.target_workflows
+        total_transitions: s.cached.total_transitions
+        rate_limited: s.rate_limited
         payments: s.cached.payments
         orders: s.cached.orders
         docs: s.cached.docs
         batches: s.cached.batches
         bank_total: snap.bank_total
         bank_pending_clearing: snap.pending_clearing
+        bank_accounts: snap.accounts
         stock_available: snap.stock_available
         stock_reserved: snap.stock_reserved
         stock_shipped: snap.stock_shipped
+        sku_available
+        sku_reserved
+        sku_shipped
         double_executions: snap.double_executions
         unknown_outcomes_pending: s.cached.unknown_pending
         unknown_outcomes_reconciled: s.reconciliations
@@ -1547,6 +1684,9 @@ pub fn Session.live_snapshot(s: Session) -> LiveSnapshot {
         disk_crashes_survived: s.disk_crashes_survived
         queue_pause_storm_active: s.pause_storm_active
         last_event: s.last_event.clone()
+        tick_transitions_history: s.tick_transitions_history.clone()
+        tick_workflows_history: s.tick_workflows_history.clone()
+        recent_events: s.recent_events.clone()
         violations: s.violations.clone()
     }
 }
