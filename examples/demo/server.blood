@@ -79,6 +79,7 @@ priv fn apply_order_submit(
     workflow_id: str,
     req: CreateOrderRequest,
 ) -> str from {} needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.admin.Error } {
+    let pending_tag = order_phase_tag(OrderPhase.Pending)
     let next_tag = order_phase_tag(OrderPhase.Reserving)
     let applied = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
         OrderMachine {},
@@ -94,6 +95,17 @@ priv fn apply_order_submit(
         identity_upcast,
         encode_order_cmd,
     ) catch {
+        flatline.workflow.WorkflowError.Store(flatline.workflow.StoreError.Conflict { .. }) => {
+            let current = flatline.workflow.Store.load_workflow(workflow_id) catch {
+                err => fail map_workflow_error(flatline.workflow.WorkflowError.Store(err))
+            }
+            if current.revision > 0 && current.status_tag != pending_tag {
+                return current.status_tag.clone()
+            }
+            fail flatline.admin.Error.Conflict {
+                detail: "concurrent transition conflict while submitting $workflow_id"
+            }
+        }
         err => fail map_workflow_error(err)
     }
     match applied.transition {
@@ -108,6 +120,9 @@ priv fn submit_order_workflow(
 ) -> CreateOrderResponse needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.admin.Error } {
     if is_blank_text(req.order_id) {
         fail flatline.admin.Error.BadRequest { detail: "order_id must not be empty" }
+    }
+    if req.order_id.contains("/") {
+        fail flatline.admin.Error.BadRequest { detail: "order_id must not contain '/'" }
     }
     if is_blank_text(req.customer_id) {
         fail flatline.admin.Error.BadRequest { detail: "customer_id must not be empty" }
@@ -142,20 +157,7 @@ priv fn submit_order_workflow(
         }
         .Deduplicated { existing_workflow_id, envelope } => {
             let status_tag: str = if envelope.revision == 0 || envelope.status_tag == pending_tag {
-                apply_order_submit(existing_workflow_id, req) catch {
-                    flatline.admin.Error.Conflict { .. } => {
-                        let current = flatline.workflow.Store.load_workflow(existing_workflow_id) catch {
-                            err => fail map_workflow_error(flatline.workflow.WorkflowError.Store(err))
-                        }
-                        if current.revision == 0 || current.status_tag == pending_tag {
-                            fail flatline.admin.Error.Conflict {
-                                detail: "concurrent transition conflict while submitting $existing_workflow_id"
-                            }
-                        }
-                        current.status_tag.clone()
-                    }
-                    err => fail err
-                }
+                apply_order_submit(existing_workflow_id, req)?
             } else {
                 envelope.status_tag.clone()
             }
@@ -275,6 +277,25 @@ pub layer DemoExecutor: flatline.runner.ActivityExecutor {
     }
 }
 
+priv fn target_status_tag_for_event(event: OrderEvent) -> str {
+    match event {
+        .Submit { .. } => order_phase_tag(OrderPhase.Reserving)
+        .InventoryReserved { .. } => order_phase_tag(OrderPhase.Charging)
+        .InventoryFailed { .. } => order_phase_tag(OrderPhase.Compensated)
+        .PaymentOutcomeUnknown { .. } => order_phase_tag(OrderPhase.Charging)
+        .PaymentCharged { .. } => order_phase_tag(OrderPhase.Shipping)
+        .PaymentFailed { .. } => order_phase_tag(OrderPhase.Compensating)
+        .OrderShipped { .. } => order_phase_tag(OrderPhase.Completed)
+        .ShippingFailed { .. } => order_phase_tag(OrderPhase.Compensating)
+        .CompensationSucceeded { step } => match step {
+            .ChargePayment => order_phase_tag(OrderPhase.Compensating)
+            .ReserveInventory => order_phase_tag(OrderPhase.Compensated)
+            .ShipOrder => ""
+        }
+        .CompensationFailed { .. } => order_phase_tag(OrderPhase.Escalated)
+    }
+}
+
 /// Demo `WorkflowDriver` advancing `OrderMachine` from durable activity outbox signals.
 pub layer DemoDriver: flatline.runner.WorkflowDriver needs { flatline.workflow.Store, std.sys.Clock } {
     fn deliver_signal(
@@ -350,18 +371,7 @@ pub layer DemoDriver: flatline.runner.WorkflowDriver needs { flatline.workflow.S
             return
         }
 
-        let (_, cur_state) = flatline.workflow.load_state<OrderState>(
-            workflow_id,
-            ORDER_SCHEMA_VERSION,
-            identity_upcast,
-        )?
-        let preview = OrderMachine {}.step(cur_state, event)
-        let next_tag = match preview {
-            .Accepted(decision) => order_phase_tag(decision.next.phase)
-            .Ignored { state, .. } => order_phase_tag(state.phase)
-            .Rejected { state, .. } => order_phase_tag(state.phase)
-        }
-
+        let next_tag = target_status_tag_for_event(event)
         let _ = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
             OrderMachine {},
             workflow_id,
