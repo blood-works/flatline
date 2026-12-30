@@ -34,7 +34,7 @@ Zero-allocation composable retry/repeat schedules (only `run.blood` needs `Clock
   - `std.sys.Clock.now() -> u64`, `std.time.{nanos, millis, seconds}`
   - Native fake clock: `std.sys.Clock.Test` + `Clock.Test.advance(d)` / `Clock.Fixed`
   - Deterministic VM fibers (`blood test --engine vm`): `std.tasks.Tasks.Deterministic` (seeded per `verify.simulate` trial in `0.0.28`) + `std.tasks.SimClock` + `std.tasks.sleep` + `scope` / `fork` / `CancelToken`
-  - Deterministic host/disk/network fault simulation (`std.sim`): `std.sim.SimHost`, `std.sim.SimClock`, `std.sim.SimDisk`, `std.sys.SimFs`, and `std.sim.sim_fs_cut_sweep()` (`CutSweepTarget`).
+  - Deterministic host/disk/network fault simulation (`std.sim`): `std.sim.SimHost`, `std.sim.SimClock`, `std.sim.SimDisk`, `std.sys.SimFs`, `std.sim.SimOp.{Cut, CutState, CutCrash}`, `std.sim.SimFsFaults`, and `std.sim.sim_fs_cut_sweep()` (`CutSweepTarget`).
 
 ## Blood `0.0.28` constraints shaping Flatline
 
@@ -43,4 +43,4 @@ Zero-allocation composable retry/repeat schedules (only `run.blood` needs `Clock
 - **`requires` / `ensures` are mostly runtime contracts**, not a general static theorem prover — rely on `pkg/verify` for exhaustive model checking.
 - **`PoolTasks` uses OS threads natively and runs inline on `wasm32`** (`Tasks.width() == 1`; `Channel.recv` waiting on another task never returns on WASM). Keep `flatline.state` pure and `caps: []` for WASM portability; use bounded worker pools (not 1-actor-per-document threads) in `flatline.runner`.
 - **No guaranteed tail-call elimination:** use `loop` + `continue(...)` rather than recursive state loops.
-- **Pre-alpha crypto & TLS:** `std.crypto`, `pkg/tls`, `pkg/crypto.awslc`, and `pkg/tls.awslc` remain early pre-alpha and unaudited; keep 8 of 12 workspace packages (including core `state`, `workflow`, `patterns`, `runner`, `stores/sqlite`, `stores/conformance`, `ops/telemetry`, and `bench`) free of crypto/TLS deps (idempotency keys use deterministic length-prefixed strings instead of hashes).
+- **Pre-alpha crypto & TLS:** `std.crypto`, `pkg/tls`, `pkg/crypto.awslc`, and `pkg/tls.awslc` remain early pre-alpha and unaudited; keep **8 of 13** workspace packages (`state`, `workflow`, `patterns`, `runner`, `stores/sqlite`, `stores/conformance`, `ops/telemetry`, and `bench`) completely free of crypto, TLS, HTTP, and TUI deps (idempotency keys use deterministic length-prefixed strings instead of hashes), while the 5 optional packages (`stores/pg`, `ops/admin`, `ops/cli`, `examples/demo`, and `sim`) isolate `pkg/pg`, `pkg/http`, `pkg/tui`/`pkg/terminal`, and root `main()` AWS-LC wiring.
