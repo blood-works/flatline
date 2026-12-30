@@ -24,6 +24,21 @@ import {
   SPARK_POOL_CAPACITY,
   SHIELD_POOL_CAPACITY,
   PROBE_POOL_CAPACITY,
+  HOP_EMITTER_TO_HUB,
+  HOP_HUB_TO_RELAY,
+  HOP_RELAY_TO_CONSUMER,
+  HOP_RETURN_ACK,
+  CONDUIT_STATE_ACTIVE,
+  CONDUIT_STATE_DOWN,
+  CONDUIT_STATE_RECOVERING,
+  PACKET_SPEED_HOP1,
+  PACKET_SPEED_HOP2,
+  PACKET_SPEED_HOP3,
+  PACKET_SPEED_RETURN,
+  computeHeldStopT,
+  computeStaggeredReleaseDelay,
+  resolveConduitState,
+  advancePathwayPacket,
 } from "../src/scene/coordinates.ts";
 
 function assertFiniteVec3(v, label) {
@@ -242,6 +257,115 @@ for (let i = 0; i < ringPts.length; i += 3) {
 }
 assert.ok(minClearance >= 0.079, `expected clearance >= 0.08, got ${minClearance}`);
 
+// 8. Non-crossing left-to-right relay fan geometry across time (zero 360° spaghetti).
+for (const tSec of [0, 15, 60, 180]) {
+  let prevZ = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < RELAY_PODS.length; i++) {
+    const p = { x: 0, y: 0, z: 0 };
+    getPodWorldPosition(i, tSec, p);
+    assert.ok(
+      p.x > VAULT_META.position.x + 8 && p.x < CONSUMERS[i].position.x - 8,
+      `relay-${i} must stay between Hub and Endpoint at t=${tSec} (got x=${p.x})`,
+    );
+    assert.ok(
+      p.z > prevZ + 4,
+      `relay-${i} must remain strictly ordered along Z at t=${tSec} (prev=${prevZ}, cur=${p.z})`,
+    );
+    prevZ = p.z;
+  }
+}
+
+// 9. Calm readable leg speeds (~1.2–1.8s per leg).
+for (const [label, sp] of [
+  ["hop1", PACKET_SPEED_HOP1],
+  ["hop2", PACKET_SPEED_HOP2],
+  ["hop3", PACKET_SPEED_HOP3],
+  ["return", PACKET_SPEED_RETURN],
+]) {
+  const sec = 1 / sp;
+  assert.ok(sec >= 1.2 && sec <= 1.8, `${label} duration ${sec.toFixed(2)}s must stay within 1.2–1.8s`);
+}
+
+// 10. Relay outage packet holding, queue spacing, endpoint backoff, hub power-cut freeze,
+//     and staggered lossless FIFO recovery.
+assert.equal(computeHeldStopT(0), 0.88);
+assert.ok(computeHeldStopT(1) < computeHeldStopT(0));
+assert.ok(computeHeldStopT(2) < computeHeldStopT(1));
+assert.ok(computeHeldStopT(10) >= 0.16);
+assert.equal(computeStaggeredReleaseDelay(0), 0);
+assert.ok(Math.abs(computeStaggeredReleaseDelay(1) - 0.12) < 1e-9);
+assert.ok(Math.abs(computeStaggeredReleaseDelay(3) - 0.36) < 1e-9);
+
+// Conduit color-state precedence
+assert.equal(resolveConduitState(false, false, false, false), CONDUIT_STATE_ACTIVE);
+assert.equal(resolveConduitState(false, true, false, false), CONDUIT_STATE_RECOVERING);
+assert.equal(resolveConduitState(false, false, false, true), CONDUIT_STATE_RECOVERING);
+assert.equal(resolveConduitState(false, false, false, false, false, true), CONDUIT_STATE_RECOVERING);
+assert.equal(resolveConduitState(true, true, false, false), CONDUIT_STATE_DOWN);
+assert.equal(resolveConduitState(false, true, true, false), CONDUIT_STATE_DOWN);
+assert.equal(resolveConduitState(false, false, false, true, true, false), CONDUIT_STATE_DOWN);
+
+const step = { t: 0, delaySec: 0, held: 0, completed: 0, resuming: 0 };
+
+// 10a. Hop 2 packet stops neatly at its queue slot when Relay is down (never dropped!).
+let pktT = 0.2;
+let pktHeld = 0;
+for (let f = 0; f < 40; f++) {
+  advancePathwayPacket(pktT, PACKET_SPEED_HOP2, 0, HOP_HUB_TO_RELAY, pktHeld, 0, 0, true, false, 0.05, step);
+  pktT = step.t;
+  pktHeld = step.held;
+  assert.equal(step.completed, 0, "Hop 2 packet must never drop/complete while relay is down");
+}
+assert.equal(pktHeld, 1, "Hop 2 packet must hold once reaching queue slot 0");
+assert.ok(Math.abs(pktT - computeHeldStopT(0)) < 1e-9, `expected stop at 0.88, got ${pktT}`);
+
+// Second packet behind it queues at slot 1 without overlapping slot 0.
+advancePathwayPacket(0.8, PACKET_SPEED_HOP2, 0, HOP_HUB_TO_RELAY, 0, 0, 1, true, false, 0.05, step);
+assert.equal(step.held, 1, "packet already past slot 1 stops cleanly instead of advancing through broken link");
+assert.equal(step.completed, 0);
+advancePathwayPacket(0.4, PACKET_SPEED_HOP2, 0, HOP_HUB_TO_RELAY, 0, 0, 1, true, false, 1.0, step);
+assert.ok(Math.abs(step.t - computeHeldStopT(1)) < 1e-9, `expected slot 1 stop at 0.74, got ${step.t}`);
+assert.equal(step.held, 1);
+
+// 10b. Hop 3 freezes in place during a Relay outage, and queues on Leg 3 during an Endpoint outage.
+advancePathwayPacket(0.42, PACKET_SPEED_HOP3, 0, HOP_RELAY_TO_CONSUMER, 0, 0, 0, true, false, 0.5, step, false);
+assert.equal(step.t, 0.42, "Hop 3 must freeze at current t when its Relay is down");
+assert.equal(step.held, 1);
+assert.equal(step.completed, 0);
+
+advancePathwayPacket(0.3, PACKET_SPEED_HOP3, 0, HOP_RELAY_TO_CONSUMER, 0, 0, 1, false, false, 2.0, step, true);
+assert.ok(Math.abs(step.t - computeHeldStopT(1)) < 1e-9, "Hop 3 must park at queue slot 1 when Endpoint is down");
+assert.equal(step.held, 1);
+assert.equal(step.completed, 0);
+
+// 10c. Hop 1 ingress still delivers into the WAL Hub during a Relay outage.
+advancePathwayPacket(0.9, PACKET_SPEED_HOP1, 0, HOP_EMITTER_TO_HUB, 0, 0, 0, true, false, 0.3, step);
+assert.equal(step.completed, 1, "Hop 1 ingress must continue into Hub WAL during single relay outage");
+
+// 10d. Hub power cut freezes ALL hop kinds in place with zero loss.
+for (const hop of [HOP_EMITTER_TO_HUB, HOP_HUB_TO_RELAY, HOP_RELAY_TO_CONSUMER, HOP_RETURN_ACK]) {
+  advancePathwayPacket(0.51, 0.7, 0, hop, 0, 0, 0, false, true, 0.5, step);
+  assert.equal(step.t, 0.51, `hop ${hop} must freeze on Hub power cut`);
+  assert.equal(step.held, 1);
+  assert.equal(step.completed, 0);
+}
+
+// 10e. Staggered recovery holds during delaySec, then drains to completed=1 with resuming=1.
+const stagger = computeStaggeredReleaseDelay(2); // 0.24s
+advancePathwayPacket(0.6, PACKET_SPEED_HOP2, stagger, HOP_HUB_TO_RELAY, 1, 1, 2, false, false, 0.1, step);
+assert.equal(step.t, 0.6, "staggered packet must wait until its release delay elapses");
+assert.equal(step.held, 1);
+assert.equal(step.resuming, 1);
+assert.ok(Math.abs(step.delaySec - 0.14) < 1e-9);
+
+advancePathwayPacket(step.t, PACKET_SPEED_HOP2, step.delaySec, HOP_HUB_TO_RELAY, step.held, step.resuming, 2, false, false, 0.2, step);
+assert.equal(step.delaySec, 0);
+assert.equal(step.held, 1, "packet begins moving on the frame after delay clears");
+
+advancePathwayPacket(step.t, PACKET_SPEED_HOP2, 0, HOP_HUB_TO_RELAY, 0, 1, 2, false, false, 1.0, step);
+assert.equal(step.completed, 1, "recovered packet drains cleanly to completion with zero loss");
+assert.equal(step.resuming, 1);
+
 console.log(
-  `PASS: test-scene-math (4 emitters, 4 pods, 4 consumers, 8 bases, 6 depots, ${pairs.length} two-way Bezier pairs, zero-size guard, ${totalBursts}-event ring-pool wrap, azimuth ring clearance=${minClearance.toFixed(3)})`,
+  `PASS: test-scene-math (4 emitters, 4 non-crossing relays, 4 endpoints, 8 bases, 6 depots, ${pairs.length} two-way Bezier pairs, zero-size guard, ${totalBursts}-event ring-pool wrap, outage hold & stagger recovery, azimuth ring clearance=${minClearance.toFixed(3)})`,
 );

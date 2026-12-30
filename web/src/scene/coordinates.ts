@@ -30,9 +30,12 @@ export interface RelayPodMeta {
   readonly id: string;
   readonly index: 0 | 1 | 2 | 3;
   readonly name: string;
+  readonly shortName: string;
   readonly queue: string;
   readonly workerAlias: string;
   readonly colorHex: number;
+  readonly anchorX: number;
+  readonly anchorZ: number;
   readonly baseAngle: number;
   readonly orbitRadius: number;
   readonly baseY: number;
@@ -148,8 +151,8 @@ export const EMITTERS: readonly EmitterMeta[] = [
   {
     id: "emitter-0",
     index: 0,
-    label: "Recon Team Alpha",
-    shortLabel: "RECON ALPHA",
+    label: "Team Alpha Comms",
+    shortLabel: "TEAM ALPHA COMMS",
     family: "payment",
     familyIdx: 0,
     colorHex: FAMILY_COLORS[0],
@@ -158,8 +161,8 @@ export const EMITTERS: readonly EmitterMeta[] = [
   {
     id: "emitter-1",
     index: 1,
-    label: "1st Armour Div",
-    shortLabel: "1ST ARMOUR",
+    label: "1st Armour Comms",
+    shortLabel: "1ST ARMOUR COMMS",
     family: "order",
     familyIdx: 1,
     colorHex: FAMILY_COLORS[1],
@@ -168,8 +171,8 @@ export const EMITTERS: readonly EmitterMeta[] = [
   {
     id: "emitter-2",
     index: 2,
-    label: "Embedded Team Bravo",
-    shortLabel: "BRAVO TEAM",
+    label: "Team Bravo Comms",
+    shortLabel: "TEAM BRAVO COMMS",
     family: "doc",
     familyIdx: 2,
     colorHex: FAMILY_COLORS[2],
@@ -178,8 +181,8 @@ export const EMITTERS: readonly EmitterMeta[] = [
   {
     id: "emitter-3",
     index: 3,
-    label: "Sector HQ",
-    shortLabel: "SECTOR HQ",
+    label: "Sector HQ Comms",
+    shortLabel: "SECTOR HQ COMMS",
     family: "batch",
     familyIdx: 3,
     colorHex: FAMILY_COLORS[3],
@@ -191,56 +194,71 @@ const VAULT_GROUND_Y = sampleTerrainHeight(0, 0);
 
 export const VAULT_META: VaultMeta = {
   id: "vault",
-  label: "Command Vault · WAL",
-  shortLabel: "COMMAND VAULT",
+  label: "Comms Hub · WAL Data Centre",
+  shortLabel: "COMMS HUB · WAL DATA CENTRE",
   colorHex: PALETTE.cyan,
   position: { x: 0, y: VAULT_GROUND_Y + 0.85, z: 0 },
   deckY: VAULT_GROUND_Y + 4.2,
 };
 
+const RELAY_X = 12.2;
+const RELAY_Z: readonly [number, number, number, number] = [-12.0, -4.0, 4.0, 12.0];
+
 export const RELAY_PODS: readonly RelayPodMeta[] = [
   {
     id: "pod-0",
     index: 0,
-    name: "RELAY-ALPHA",
+    name: "RELAY 1 · LOGISTICS",
+    shortName: "RELAY 1",
     queue: "sim.payments",
     workerAlias: "worker-alpha",
     colorHex: FAMILY_COLORS[0],
-    baseAngle: -Math.PI * 0.72,
-    orbitRadius: 9.4,
+    anchorX: RELAY_X,
+    anchorZ: RELAY_Z[0],
+    baseAngle: Math.atan2(RELAY_Z[0], RELAY_X),
+    orbitRadius: Math.hypot(RELAY_X, RELAY_Z[0]),
     baseY: 2.85,
   },
   {
     id: "pod-1",
     index: 1,
-    name: "RELAY-BRAVO",
+    name: "RELAY 2 · DEPOTS",
+    shortName: "RELAY 2",
     queue: "sim.orders",
     workerAlias: "worker-beta",
     colorHex: FAMILY_COLORS[1],
-    baseAngle: -Math.PI * 0.28,
-    orbitRadius: 9.4,
+    anchorX: RELAY_X,
+    anchorZ: RELAY_Z[1],
+    baseAngle: Math.atan2(RELAY_Z[1], RELAY_X),
+    orbitRadius: Math.hypot(RELAY_X, RELAY_Z[1]),
     baseY: 2.85,
   },
   {
     id: "pod-2",
     index: 2,
-    name: "RELAY-CHARLIE",
+    name: "RELAY 3 · CAS",
+    shortName: "RELAY 3",
     queue: "sim.docs",
     workerAlias: "worker-charlie",
     colorHex: FAMILY_COLORS[2],
-    baseAngle: Math.PI * 0.28,
-    orbitRadius: 9.4,
+    anchorX: RELAY_X,
+    anchorZ: RELAY_Z[2],
+    baseAngle: Math.atan2(RELAY_Z[2], RELAY_X),
+    orbitRadius: Math.hypot(RELAY_X, RELAY_Z[2]),
     baseY: 2.85,
   },
   {
     id: "pod-3",
     index: 3,
-    name: "RELAY-DELTA",
+    name: "RELAY 4 · SECTOR",
+    shortName: "RELAY 4",
     queue: "sim.batch.parent",
     workerAlias: "worker-delta",
     colorHex: FAMILY_COLORS[3],
-    baseAngle: Math.PI * 0.72,
-    orbitRadius: 9.4,
+    anchorX: RELAY_X,
+    anchorZ: RELAY_Z[3],
+    baseAngle: Math.atan2(RELAY_Z[3], RELAY_X),
+    orbitRadius: Math.hypot(RELAY_X, RELAY_Z[3]),
     baseY: 2.85,
   },
 ];
@@ -249,8 +267,8 @@ export const CONSUMERS: readonly ConsumerMeta[] = [
   {
     id: "consumer-0",
     index: 0,
-    label: "Logistics Bases",
-    shortLabel: "LOGISTICS · 800K",
+    label: "Logistics Data Centre",
+    shortLabel: "LOGISTICS DATA CENTRE",
     kind: "logistics",
     colorHex: FAMILY_COLORS[0],
     position: { x: CONSUMER_X, y: sampleTerrainHeight(CONSUMER_X, LANE_Z[0]) + 0.45, z: LANE_Z[0] },
@@ -258,8 +276,8 @@ export const CONSUMERS: readonly ConsumerMeta[] = [
   {
     id: "consumer-1",
     index: 1,
-    label: "Supply & Ammo Depots",
-    shortLabel: "DEPOTS · 240",
+    label: "Supply Data Centre",
+    shortLabel: "SUPPLY DATA CENTRE",
     kind: "depots",
     colorHex: FAMILY_COLORS[1],
     position: { x: CONSUMER_X, y: sampleTerrainHeight(CONSUMER_X, LANE_Z[1]) + 0.45, z: LANE_Z[1] },
@@ -267,8 +285,8 @@ export const CONSUMERS: readonly ConsumerMeta[] = [
   {
     id: "consumer-2",
     index: 2,
-    label: "CAS Airfield & HQ",
-    shortLabel: "CAS AIRFIELD",
+    label: "CAS Command Centre",
+    shortLabel: "CAS COMMAND CENTRE",
     kind: "airfield",
     colorHex: FAMILY_COLORS[2],
     position: { x: CONSUMER_X, y: sampleTerrainHeight(CONSUMER_X, LANE_Z[2]) + 0.45, z: LANE_Z[2] },
@@ -276,8 +294,8 @@ export const CONSUMERS: readonly ConsumerMeta[] = [
   {
     id: "consumer-3",
     index: 3,
-    label: "Joint Sector Cmd Bus",
-    shortLabel: "SECTOR BUS",
+    label: "Sector Data Centre",
+    shortLabel: "SECTOR DATA CENTRE",
     kind: "bus",
     colorHex: FAMILY_COLORS[3],
     position: { x: CONSUMER_X, y: sampleTerrainHeight(CONSUMER_X, LANE_Z[3]) + 0.45, z: LANE_Z[3] },
@@ -301,16 +319,17 @@ export const DEPOT_RACK_POSITIONS: readonly Vec3Like[] = Array.from({ length: 6 
 });
 
 /**
- * Computes the deterministic world position of an orbiting Field Relay Pod at elapsed time `tSec`.
+ * Computes the deterministic world position of a hovering Relay Node at elapsed time `tSec`.
+ * Positioned in a non-crossing left-to-right fan between the Comms Hub and Destination Data Centres.
  * Writes directly into `out` to avoid per-frame allocations.
  */
 export function getPodWorldPosition(podIdx: number, elapsedSec: number, out: Vec3Like): Vec3Like {
   const safeIdx = ((podIdx | 0) % 4 + 4) % 4;
   const meta = RELAY_PODS[safeIdx];
-  const angle = meta.baseAngle + elapsedSec * 0.045;
-  out.x = Math.cos(angle) * meta.orbitRadius;
-  out.z = Math.sin(angle) * meta.orbitRadius;
-  out.y = meta.baseY + Math.sin(elapsedSec * 1.35 + safeIdx * 1.57) * 0.14;
+  const phase = safeIdx * 1.57;
+  out.x = meta.anchorX + Math.sin(elapsedSec * 0.55 + phase) * 0.08;
+  out.z = meta.anchorZ + Math.cos(elapsedSec * 0.48 + phase) * 0.08;
+  out.y = meta.baseY + Math.sin(elapsedSec * 1.35 + phase) * 0.14;
   return out;
 }
 
@@ -361,16 +380,17 @@ export function resolveLandmarkTarget(serviceId: string | null): HighlightTarget
   if (key === "consumers" || key === "rear") {
     return { kind: "all_consumers" };
   }
-  if (key === "worker-alpha" || key === "relay-alpha" || key === "pod-0" || key === "sim.payments") {
+  if (key === "worker-alpha" || key === "relay-alpha" || key === "relay-1" || key === "pod-0" || key === "sim.payments") {
     return { kind: "pod", index: 0 };
   }
-  if (key === "worker-beta" || key === "relay-bravo" || key === "pod-1" || key === "sim.orders") {
+  if (key === "worker-beta" || key === "relay-bravo" || key === "relay-2" || key === "pod-1" || key === "sim.orders") {
     return { kind: "pod", index: 1 };
   }
   if (
     key === "worker-charlie" ||
     key === "worker-gamma" ||
     key === "relay-charlie" ||
+    key === "relay-3" ||
     key === "pod-2" ||
     key === "sim.docs"
   ) {
@@ -379,6 +399,7 @@ export function resolveLandmarkTarget(serviceId: string | null): HighlightTarget
   if (
     key === "worker-delta" ||
     key === "relay-delta" ||
+    key === "relay-4" ||
     key === "pod-3" ||
     key === "sim.batch.parent" ||
     key === "sim.batch.child"
@@ -414,7 +435,7 @@ export function isValidViewportSize(width: number, height: number): boolean {
 
 /**
  * Computes cubic Bezier control points enforcing strict vertical separation
- * between outbound high-altitude request corridors and lower inbound return rails.
+ * between sleek elevated forward fiber pathways and lower parallel return rails.
  */
 export function computeArcControlPoints(
   from: Vec3Like,
@@ -433,9 +454,9 @@ export function computeArcControlPoints(
 
   const baseMaxY = Math.max(from.y, to.y);
   const isOutbound = direction === "outbound";
-  const lift1 = isOutbound ? 6.4 + horizDist * 0.14 : 1.7 + horizDist * 0.045;
-  const lift2 = isOutbound ? 5.9 + horizDist * 0.14 : 1.7 + horizDist * 0.045;
-  const lateralBow = (isOutbound ? 1.1 : -1.1) + laneOffset;
+  const lift1 = isOutbound ? 3.15 + horizDist * 0.068 : 0.55 + horizDist * 0.014;
+  const lift2 = isOutbound ? 3.05 + horizDist * 0.068 : 0.55 + horizDist * 0.014;
+  const lateralBow = (isOutbound ? 0.42 : -0.52) + laneOffset;
 
   outP1.x = from.x + dx * 0.32 + perpX * lateralBow;
   outP1.y = baseMaxY + lift1;
@@ -444,6 +465,175 @@ export function computeArcControlPoints(
   outP2.x = from.x + dx * 0.68 + perpX * lateralBow * 0.7;
   outP2.y = baseMaxY + lift2;
   outP2.z = from.z + dz * 0.68 + perpZ * lateralBow * 0.7;
+}
+
+// ============================================================================
+// Pathway kinematics: outage stop-and-queue & staggered lossless recovery
+// ============================================================================
+
+export const HOP_EMITTER_TO_HUB = 0;
+export const HOP_HUB_TO_RELAY = 1;
+export const HOP_RELAY_TO_CONSUMER = 2;
+export const HOP_RETURN_ACK = 3;
+
+export const CONDUIT_STATE_ACTIVE = 0;
+export const CONDUIT_STATE_DOWN = 1;
+export const CONDUIT_STATE_RECOVERING = 2;
+
+export const RELAY_HOLD_STOP_BASE_T = 0.88;
+export const RELAY_HOLD_STOP_STEP_T = 0.14;
+export const RELAY_HOLD_STOP_MIN_T = 0.16;
+export const RELAY_RELEASE_STAGGER_SEC = 0.12;
+
+/**
+ * Calm, readable packet speeds (~1.28–1.61 s per leg) so human eyes follow
+ * every message traveling Emitter -> Hub -> Relay -> Data Centre effortlessly.
+ */
+export const PACKET_SPEED_HOP1 = 0.62;
+export const PACKET_SPEED_HOP2 = 0.72;
+export const PACKET_SPEED_HOP3 = 0.68;
+export const PACKET_SPEED_RETURN = 0.78;
+
+export interface PathwayStepOut {
+  t: number;
+  delaySec: number;
+  held: number;
+  completed: number;
+  resuming: number;
+}
+
+export function computeHeldStopT(queueOrder: number): number {
+  const safeOrder = queueOrder > 0 ? queueOrder : 0;
+  return Math.max(RELAY_HOLD_STOP_MIN_T, RELAY_HOLD_STOP_BASE_T - safeOrder * RELAY_HOLD_STOP_STEP_T);
+}
+
+export function computeStaggeredReleaseDelay(queueOrder: number): number {
+  const safeOrder = queueOrder > 0 ? queueOrder : 0;
+  return safeOrder * RELAY_RELEASE_STAGGER_SEC;
+}
+
+export function resolveConduitState(
+  relayDown: boolean,
+  relayRecovering: boolean,
+  hubDown: boolean,
+  hubRecovering: boolean,
+  consumerDown = false,
+  consumerRecovering = false,
+): 0 | 1 | 2 {
+  if (hubDown || relayDown || consumerDown) return CONDUIT_STATE_DOWN;
+  if (hubRecovering || relayRecovering || consumerRecovering) return CONDUIT_STATE_RECOVERING;
+  return CONDUIT_STATE_ACTIVE;
+}
+
+/**
+ * Pure, zero-allocation state stepper shared by `arcs.ts` and `test-scene-math.mjs`.
+ * - Hub power cut freezes EVERY packet across all hops without dropping it.
+ * - Relay outage stops Hop 2 packets neatly along the upstream pathway in queue order
+ *   and freezes Hop 3 packets on the broken conduit.
+ * - Endpoint/Data Centre outage stops Hop 3 packets neatly in queue order on Leg 3
+ *   right between the Relay and the downed Endpoint (backoff held at Relay).
+ * - Hop 1 ingress continues safely to the durable WAL Hub during relay/endpoint outages.
+ * - After link restoration, staggered `delaySec` counts down before packets drain in order.
+ */
+export function advancePathwayPacket(
+  t: number,
+  speed: number,
+  delaySec: number,
+  hopKind: number,
+  heldFlag: number,
+  resumingFlag: number,
+  queueOrder: number,
+  relayDown: boolean,
+  hubDown: boolean,
+  dt: number,
+  out: PathwayStepOut,
+  consumerDown = false,
+): void {
+  if (hubDown) {
+    out.t = t;
+    out.delaySec = delaySec;
+    out.held = 1;
+    out.completed = 0;
+    out.resuming = resumingFlag;
+    return;
+  }
+
+  const hop2Blocked = relayDown && hopKind === HOP_HUB_TO_RELAY;
+  const hop3BlockedByRelay = relayDown && hopKind === HOP_RELAY_TO_CONSUMER;
+  const hop3BlockedByConsumer = consumerDown && hopKind === HOP_RELAY_TO_CONSUMER;
+
+  if (hop3BlockedByRelay && !hop3BlockedByConsumer) {
+    out.t = t;
+    out.delaySec = delaySec;
+    out.held = 1;
+    out.completed = 0;
+    out.resuming = resumingFlag;
+    return;
+  }
+
+  if (hop2Blocked || hop3BlockedByConsumer) {
+    if (delaySec > 0) {
+      out.t = t;
+      out.delaySec = delaySec;
+      out.held = 1;
+      out.completed = 0;
+      out.resuming = resumingFlag;
+      return;
+    }
+
+    const stopT = computeHeldStopT(queueOrder);
+    if (t >= stopT) {
+      out.t = t;
+      out.delaySec = 0;
+      out.held = 1;
+      out.completed = 0;
+      out.resuming = resumingFlag;
+      return;
+    }
+
+    const nextT = t + dt * speed;
+    if (nextT >= stopT) {
+      out.t = stopT;
+      out.delaySec = 0;
+      out.held = 1;
+      out.completed = 0;
+      out.resuming = resumingFlag;
+      return;
+    }
+
+    out.t = nextT;
+    out.delaySec = 0;
+    out.held = 0;
+    out.completed = 0;
+    out.resuming = resumingFlag;
+    return;
+  }
+
+  if (delaySec > 0) {
+    const nextDelay = Math.max(0, delaySec - dt);
+    out.t = t;
+    out.delaySec = nextDelay;
+    out.held = heldFlag;
+    out.completed = 0;
+    out.resuming = resumingFlag;
+    return;
+  }
+
+  const nextT = t + dt * speed;
+  if (nextT >= 1.0) {
+    out.t = 1.0;
+    out.delaySec = 0;
+    out.held = 0;
+    out.completed = 1;
+    out.resuming = resumingFlag;
+    return;
+  }
+
+  out.t = nextT;
+  out.delaySec = 0;
+  out.held = 0;
+  out.completed = 0;
+  out.resuming = resumingFlag;
 }
 
 /**

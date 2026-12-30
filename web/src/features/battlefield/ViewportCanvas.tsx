@@ -3,13 +3,22 @@
 import { memo, useEffect, useImperativeHandle, useRef, useState, type RefObject } from "react";
 import type { FramePacket } from "../../engine/contracts.ts";
 import type { SimController } from "../../engine/simController.ts";
-import { SimViewport, type QualityMode } from "../../scene/SimViewport.ts";
+import { SimViewport, type NarrativeTone, type QualityMode } from "../../scene/SimViewport.ts";
 
 export interface ViewportCanvasHandle {
   highlightLandmark(serviceId: string | null): void;
   setQuality(mode: QualityMode): void;
   resetCamera(): void;
   clearVisuals(): void;
+  triggerStrikeRelay(podIdx: number): void;
+  triggerAttackEndpoint(consumerIdx: number): void;
+  triggerEmpStrike(holdSec?: number): void;
+  triggerEwJam(): void;
+  repairRelay(podIdx: number): void;
+  repairEndpoint(consumerIdx: number): void;
+  setIntermittentPower(enabled: boolean): void;
+  isRelayOffline(podIdx: number): boolean;
+  isEndpointOffline(consumerIdx: number): boolean;
 }
 
 export interface ViewportCanvasProps {
@@ -18,8 +27,10 @@ export interface ViewportCanvasProps {
   initialQuality: QualityMode;
   onClickPod: (podIdx: number) => void;
   onClickVault: () => void;
+  onClickConsumer?: (consumerIdx: number) => void;
   onSelectMission: (workflowId: string) => void;
   onTelemetry: (fps: number, drawCalls: number) => void;
+  onNarrative?: (text: string, tone: NarrativeTone) => void;
 }
 
 function ViewportCanvasInner({
@@ -28,15 +39,17 @@ function ViewportCanvasInner({
   initialQuality,
   onClickPod,
   onClickVault,
+  onClickConsumer,
   onSelectMission,
   onTelemetry,
+  onNarrative,
 }: ViewportCanvasProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<SimViewport | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
 
-  const cbRef = useRef({ onClickPod, onClickVault, onSelectMission, onTelemetry });
-  cbRef.current = { onClickPod, onClickVault, onSelectMission, onTelemetry };
+  const cbRef = useRef({ onClickPod, onClickVault, onClickConsumer, onSelectMission, onTelemetry, onNarrative });
+  cbRef.current = { onClickPod, onClickVault, onClickConsumer, onSelectMission, onTelemetry, onNarrative };
 
   const initialQualityRef = useRef<QualityMode>(initialQuality);
 
@@ -55,6 +68,33 @@ function ViewportCanvasInner({
       clearVisuals() {
         engineRef.current?.clearVisuals();
       },
+      triggerStrikeRelay(podIdx) {
+        engineRef.current?.triggerStrikeRelay(podIdx);
+      },
+      triggerAttackEndpoint(consumerIdx) {
+        engineRef.current?.triggerAttackEndpoint(consumerIdx);
+      },
+      triggerEmpStrike(holdSec) {
+        engineRef.current?.triggerEmpStrike(holdSec);
+      },
+      triggerEwJam() {
+        engineRef.current?.triggerEwJam();
+      },
+      repairRelay(podIdx) {
+        engineRef.current?.repairRelay(podIdx);
+      },
+      repairEndpoint(consumerIdx) {
+        engineRef.current?.repairEndpoint(consumerIdx);
+      },
+      setIntermittentPower(enabled) {
+        engineRef.current?.setIntermittentPower(enabled);
+      },
+      isRelayOffline(podIdx) {
+        return engineRef.current?.isRelayOffline(podIdx) ?? false;
+      },
+      isEndpointOffline(consumerIdx) {
+        return engineRef.current?.isEndpointOffline(consumerIdx) ?? false;
+      },
     }),
     [],
   );
@@ -72,11 +112,17 @@ function ViewportCanvasInner({
         onClickVault() {
           cbRef.current.onClickVault();
         },
+        onClickConsumer(idx) {
+          cbRef.current.onClickConsumer?.(idx);
+        },
         onSelectMission(workflowId) {
           cbRef.current.onSelectMission(workflowId);
         },
         onTelemetry(fps, drawCalls) {
           cbRef.current.onTelemetry(fps, drawCalls);
+        },
+        onNarrative(text, tone) {
+          cbRef.current.onNarrative?.(text, tone);
         },
       });
     } catch (err) {

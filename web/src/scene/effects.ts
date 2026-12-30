@@ -3,7 +3,6 @@ import {
   PALETTE,
   PROBE_POOL_CAPACITY,
   SHIELD_POOL_CAPACITY,
-  SPARK_POOL_CAPACITY,
   VAULT_META,
   allocateRingSlot,
   createRingPool,
@@ -11,16 +10,15 @@ import {
   type Vec3Like,
 } from "./coordinates.ts";
 
-export interface ShieldPickInfo {
-  workflowId: string;
-  podIdx: number;
-  position: Vec3Like;
-}
-
 export interface EffectsRig {
   readonly dipFactor: number;
   readonly recoveryRadius: number;
   readonly shakeIntensity: number;
+  triggerRelayStrike(podIdx: number, pos: Vec3Like): void;
+  triggerConsumerStrike(consumerIdx: number, pos: Vec3Like): void;
+  triggerBreakerPulse(pos: Vec3Like, colorHex?: number, maxRadius?: number): void;
+  triggerRepairPulse(pos: Vec3Like): void;
+  triggerEwJam(): void;
   spawnCrashSparks(pos: Vec3Like, colorHex?: number, count?: number): void;
   raiseUnknownShield(idempotencyKey: string, workflowId: string, podIdx: number): void;
   resolveReconcilerProbe(
@@ -30,22 +28,28 @@ export interface EffectsRig {
     podPos: Vec3Like,
     resolution: string,
   ): void;
-  triggerPowerCut(): void;
+  triggerPowerCut(holdSec?: number): void;
+  setRelayOfflineMarker(podIdx: number, offline: boolean): void;
+  setConsumerOfflineMarker(consumerIdx: number, offline: boolean): void;
   hasActiveShieldOnPod(podIdx: number): boolean;
   getShieldWorkflowOnPod(podIdx: number): string | null;
   update(
     dt: number,
     elapsedSec: number,
     podPositions: readonly [Vec3Like, Vec3Like, Vec3Like, Vec3Like],
+    consumerPositions: readonly [Vec3Like, Vec3Like, Vec3Like, Vec3Like],
   ): void;
   clear(): void;
   dispose(): void;
 }
 
-const POWER_CUT_DIP_SEC = 0.45;
+const PULSE_RING_CAPACITY = 16;
+const STRIKE_BEAM_CAPACITY = 8; // 0..3 Relays, 4..7 Endpoints / Data Centres
+const STRIKE_DURATION_SEC = 0.68;
+const EMP_DOME_DURATION_SEC = 1.15;
+const EW_JAM_DURATION_SEC = 2.15;
 const RECOVERY_WAVE_SEC = 1.65;
-const LIGHTNING_BOLTS = 8;
-const LIGHTNING_SEGS = 8;
+const DEFAULT_POWER_CUT_HOLD_SEC = 2.0;
 
 export function createEffects(scene: THREE.Scene): EffectsRig {
   const disposables: Array<{ dispose(): void }> = [];
@@ -54,61 +58,168 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
     return obj;
   };
 
-  // Hoisted scratch math objects — zero allocations per frame.
+  // Hoisted scratch math objects — ZERO allocations per frame.
   const _mat = new THREE.Matrix4();
   const _pos = new THREE.Vector3();
   const _posB = new THREE.Vector3();
   const _mid = new THREE.Vector3();
   const _dir = new THREE.Vector3();
   const _yAxis = new THREE.Vector3(0, 1, 0);
-  const _zAxis = new THREE.Vector3(0, 0, 1);
   const _quat = new THREE.Quaternion();
   const _scale = new THREE.Vector3(1, 1, 1);
   const _euler = new THREE.Euler();
   const _color = new THREE.Color();
 
   // =========================================================================
-  // 1. Pre-allocated InstancedMesh crash sparks (1 draw call)
+  // 1. Attack 1: Descending Crimson Kinetic Strike Beams onto Relays (1 dc)
   // =========================================================================
-  const sparkGeo = track(new THREE.BoxGeometry(0.11, 0.11, 0.48));
-  const sparkMat = track(
+  const beamGeo = track(new THREE.CylinderGeometry(0.18, 0.52, 1.0, 8, 1, true));
+  const beamMat = track(
     new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
-      opacity: 0.94,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       toneMapped: false,
     }),
   );
-  const sparkMesh = track(new THREE.InstancedMesh(sparkGeo, sparkMat, SPARK_POOL_CAPACITY));
-  sparkMesh.count = 0;
-  sparkMesh.frustumCulled = false;
-  sparkMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  sparkMesh.setColorAt(0, _color.setHex(0xffffff));
-  if (sparkMesh.instanceColor) sparkMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
-  scene.add(sparkMesh);
+  const strikeBeamMesh = track(new THREE.InstancedMesh(beamGeo, beamMat, STRIKE_BEAM_CAPACITY));
+  strikeBeamMesh.count = 0;
+  strikeBeamMesh.frustumCulled = false;
+  strikeBeamMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  strikeBeamMesh.setColorAt(0, _color.setHex(PALETTE.crimson));
+  if (strikeBeamMesh.instanceColor) strikeBeamMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+  scene.add(strikeBeamMesh);
 
-  const sparkPool = createRingPool(SPARK_POOL_CAPACITY);
-  let sparkGen = 1;
-  const sActive = new Uint8Array(SPARK_POOL_CAPACITY);
-  const sx = new Float32Array(SPARK_POOL_CAPACITY);
-  const sy = new Float32Array(SPARK_POOL_CAPACITY);
-  const sz = new Float32Array(SPARK_POOL_CAPACITY);
-  const svx = new Float32Array(SPARK_POOL_CAPACITY);
-  const svy = new Float32Array(SPARK_POOL_CAPACITY);
-  const svz = new Float32Array(SPARK_POOL_CAPACITY);
-  const sLife = new Float32Array(SPARK_POOL_CAPACITY);
-  const sMaxLife = new Float32Array(SPARK_POOL_CAPACITY);
-  const sColor = new Uint32Array(SPARK_POOL_CAPACITY);
+  const strikeActive = new Uint8Array(STRIKE_BEAM_CAPACITY);
+  const strikeAge = new Float32Array(STRIKE_BEAM_CAPACITY);
+  const strikeX = new Float32Array(STRIKE_BEAM_CAPACITY);
+  const strikeY = new Float32Array(STRIKE_BEAM_CAPACITY);
+  const strikeZ = new Float32Array(STRIKE_BEAM_CAPACITY);
+  const strikeImpacted = new Uint8Array(STRIKE_BEAM_CAPACITY);
 
   // =========================================================================
-  // 2. Pulsing Amber Hexagonal UnknownOutcome Lockout Shields (2 draw calls)
+  // 2. Clean Circuit-Breaker Outage / Impact / Repair Pulse Rings (1 dc)
+  // =========================================================================
+  const ringGeo = track(new THREE.RingGeometry(0.82, 1.0, 36));
+  ringGeo.rotateX(-Math.PI / 2);
+  const ringMat = track(
+    new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.92,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    }),
+  );
+  const pulseRingMesh = track(new THREE.InstancedMesh(ringGeo, ringMat, PULSE_RING_CAPACITY));
+  pulseRingMesh.count = 0;
+  pulseRingMesh.frustumCulled = false;
+  pulseRingMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  pulseRingMesh.setColorAt(0, _color.setHex(PALETTE.crimson));
+  if (pulseRingMesh.instanceColor) pulseRingMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+  scene.add(pulseRingMesh);
+
+  const ringPool = createRingPool(PULSE_RING_CAPACITY);
+  let ringGen = 1;
+  const rActive = new Uint8Array(PULSE_RING_CAPACITY);
+  const rx = new Float32Array(PULSE_RING_CAPACITY);
+  const ry = new Float32Array(PULSE_RING_CAPACITY);
+  const rz = new Float32Array(PULSE_RING_CAPACITY);
+  const rAge = new Float32Array(PULSE_RING_CAPACITY);
+  const rMaxAge = new Float32Array(PULSE_RING_CAPACITY);
+  const rMaxRad = new Float32Array(PULSE_RING_CAPACITY);
+  const rColor = new Uint32Array(PULSE_RING_CAPACITY);
+
+  // =========================================================================
+  // 3. Persistent Rotating Crimson Break-Rings on Offline Relays (1 dc)
+  // =========================================================================
+  const downRingGeo = track(new THREE.TorusGeometry(1.95, 0.095, 6, 12));
+  downRingGeo.rotateX(Math.PI / 2);
+  const downRingMat = track(
+    new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    }),
+  );
+  const relayDownMarkerMesh = track(new THREE.InstancedMesh(downRingGeo, downRingMat, 8));
+  relayDownMarkerMesh.count = 0;
+  relayDownMarkerMesh.frustumCulled = false;
+  relayDownMarkerMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  relayDownMarkerMesh.setColorAt(0, _color.setHex(PALETTE.crimson));
+  if (relayDownMarkerMesh.instanceColor) relayDownMarkerMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+  scene.add(relayDownMarkerMesh);
+  const relayOfflineArr = new Uint8Array(4);
+  const consumerOfflineArr = new Uint8Array(4);
+
+  // =========================================================================
+  // 4. Attack 2: Translucent Violet/Crimson EMP Shockwave Dome (2 dc when active)
+  // =========================================================================
+  const empDomeGeo = track(new THREE.SphereGeometry(1.0, 24, 14, 0, Math.PI * 2, 0, Math.PI * 0.52));
+  const empDomeShellMat = track(
+    new THREE.MeshBasicMaterial({
+      color: 0x9333ea,
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    }),
+  );
+  const empDomeWireMat = track(
+    new THREE.MeshBasicMaterial({
+      color: PALETTE.crimson,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.65,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    }),
+  );
+  const empDomeShell = new THREE.Mesh(empDomeGeo, empDomeShellMat);
+  const empDomeWire = new THREE.Mesh(empDomeGeo, empDomeWireMat);
+  empDomeShell.position.set(0, 1.4, 0);
+  empDomeWire.position.set(0, 1.4, 0);
+  empDomeShell.visible = false;
+  empDomeWire.visible = false;
+  scene.add(empDomeShell, empDomeWire);
+
+  // =========================================================================
+  // 5. Attack 3: Pulsing Magenta/Violet EW Jamming Interference Ring (1 dc when active)
+  // =========================================================================
+  const ewRingGeo = track(new THREE.TorusGeometry(1.0, 0.032, 8, 64));
+  ewRingGeo.rotateX(Math.PI / 2);
+  const ewRingMat = track(
+    new THREE.MeshBasicMaterial({
+      color: 0xe879f9,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    }),
+  );
+  const ewRingMesh = new THREE.Mesh(ewRingGeo, ewRingMat);
+  ewRingMesh.position.set(0, 3.6, 0);
+  ewRingMesh.visible = false;
+  scene.add(ewRingMesh);
+
+  // =========================================================================
+  // 6. Pulsing Amber Hexagonal UnknownOutcome Lockout Shields (2 draw calls)
   // =========================================================================
   const shieldWireGeo = track(new THREE.CylinderGeometry(1.72, 1.72, 2.15, 6, 1, true));
   const shieldWireMat = track(
     new THREE.MeshBasicMaterial({
-      // White base so per-instance amber/cyan colors render without multiplicative muddying.
       color: 0xffffff,
       wireframe: true,
       transparent: true,
@@ -152,10 +263,10 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
   const shKey: string[] = new Array<string>(SHIELD_POOL_CAPACITY).fill("");
   const shWf: string[] = new Array<string>(SHIELD_POOL_CAPACITY).fill("");
   const shAge = new Float32Array(SHIELD_POOL_CAPACITY);
-  const shDissolve = new Float32Array(SHIELD_POOL_CAPACITY); // 0 = locked, >0 = dissolving
+  const shDissolve = new Float32Array(SHIELD_POOL_CAPACITY);
 
   // =========================================================================
-  // 3. Reconciler Truth Probe beams (1 draw call)
+  // 7. Reconciler Truth Probe beams (1 draw call)
   // =========================================================================
   const probeGeo = track(new THREE.CylinderGeometry(0.085, 0.085, 1.0, 6));
   const probeMat = track(
@@ -190,49 +301,26 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
   const prBy = new Float32Array(PROBE_POOL_CAPACITY);
   const prBz = new Float32Array(PROBE_POOL_CAPACITY);
 
-  // =========================================================================
-  // 4. Vault EMP Lightning Arcs (1 draw call)
-  // =========================================================================
-  const lightningVertCount = LIGHTNING_BOLTS * LIGHTNING_SEGS * 2;
-  const lightningPosArr = new Float32Array(lightningVertCount * 3);
-  const lightningColArr = new Float32Array(lightningVertCount * 3);
-  const lightningGeo = track(new THREE.BufferGeometry());
-  const lightningPosAttr = new THREE.BufferAttribute(lightningPosArr, 3);
-  lightningPosAttr.setUsage(THREE.DynamicDrawUsage);
-  const lightningColAttr = new THREE.BufferAttribute(lightningColArr, 3);
-  lightningColAttr.setUsage(THREE.DynamicDrawUsage);
-  lightningGeo.setAttribute("position", lightningPosAttr);
-  lightningGeo.setAttribute("color", lightningColAttr);
-  lightningGeo.setDrawRange(0, 0);
-
-  const lightningMat = track(
-    new THREE.LineBasicMaterial({
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.96,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    }),
-  );
-  const lightningLines = new THREE.LineSegments(lightningGeo, lightningMat);
-  lightningLines.frustumCulled = false;
-  scene.add(lightningLines);
-
-  // Deterministic fast PRNG for spark bursts & lightning flicker (no crypto/Math allocations)
-  let rngState = 0x9e3779b9;
-  const nextRand = (): number => {
-    rngState ^= rngState << 13;
-    rngState ^= rngState >>> 17;
-    rngState ^= rngState << 5;
-    return ((rngState >>> 0) / 0xffffffff);
-  };
-
   let powerCutElapsed = -1;
+  let powerCutHoldSec = DEFAULT_POWER_CUT_HOLD_SEC;
+  let empDomeElapsed = -1;
+  let ewJamElapsed = -1;
   let recoveryElapsed = -1;
   let dipFactor = 0;
   let recoveryRadius = -1;
-  let shakeIntensity = 0;
+
+  function spawnRing(pos: Vec3Like, colorHex: number, maxRadius: number, durationSec: number): void {
+    const slot = allocateRingSlot(ringPool, ringGen++);
+    if (ringGen >= 0x7fffffff) ringGen = 1;
+    rActive[slot] = 1;
+    rx[slot] = pos.x;
+    ry[slot] = pos.y + 0.35;
+    rz[slot] = pos.z;
+    rAge[slot] = 0;
+    rMaxAge[slot] = durationSec;
+    rMaxRad[slot] = maxRadius;
+    rColor[slot] = colorHex;
+  }
 
   function spawnProbeBeam(a: Vec3Like, b: Vec3Like, delaySec: number, durationSec: number, colorHex: number): void {
     const slot = allocateRingSlot(probePool, probeGen++);
@@ -250,26 +338,7 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
     prBz[slot] = b.z;
   }
 
-  function spawnSparksInternal(pos: Vec3Like, colorHex: number, count: number): void {
-    for (let i = 0; i < count; i++) {
-      const slot = allocateRingSlot(sparkPool, sparkGen++);
-      if (sparkGen >= 0x7fffffff) sparkGen = 1;
-      const theta = nextRand() * Math.PI * 2;
-      const elev = (nextRand() * 0.85 + 0.15) * Math.PI * 0.5;
-      const speed = 3.2 + nextRand() * 6.8;
-      sActive[slot] = 1;
-      sx[slot] = pos.x + (nextRand() - 0.5) * 0.6;
-      sy[slot] = pos.y + 0.35 + (nextRand() - 0.5) * 0.4;
-      sz[slot] = pos.z + (nextRand() - 0.5) * 0.6;
-      svx[slot] = Math.cos(theta) * Math.cos(elev) * speed;
-      svy[slot] = Math.sin(elev) * speed + 1.2;
-      svz[slot] = Math.sin(theta) * Math.cos(elev) * speed;
-      const life = 0.42 + nextRand() * 0.55;
-      sLife[slot] = life;
-      sMaxLife[slot] = life;
-      sColor[slot] = i % 4 === 0 ? PALETTE.whiteHot : colorHex;
-    }
-  }
+  const _vaultCenter: Vec3Like = { x: 0, y: VAULT_META.deckY - 1.2, z: 0 };
 
   return {
     get dipFactor(): number {
@@ -278,17 +347,56 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
     get recoveryRadius(): number {
       return recoveryRadius;
     },
+    // Calm control-room experience — zero violent camera shake.
     get shakeIntensity(): number {
-      return shakeIntensity;
+      return 0;
     },
 
-    spawnCrashSparks(pos: Vec3Like, colorHex = PALETTE.crimson, count = 28): void {
-      spawnSparksInternal(pos, colorHex, count);
-      shakeIntensity = Math.min(1, shakeIntensity + 0.45);
+    triggerRelayStrike(podIdx: number, pos: Vec3Like): void {
+      const i = ((podIdx | 0) % 4 + 4) % 4;
+      strikeActive[i] = 1;
+      strikeAge[i] = 0;
+      strikeImpacted[i] = 0;
+      strikeX[i] = pos.x;
+      strikeY[i] = pos.y;
+      strikeZ[i] = pos.z;
+      spawnRing(pos, PALETTE.crimson, 4.6, 0.72);
+    },
+
+    triggerConsumerStrike(consumerIdx: number, pos: Vec3Like): void {
+      const c = ((consumerIdx | 0) % 4 + 4) % 4;
+      const i = 4 + c;
+      strikeActive[i] = 1;
+      strikeAge[i] = 0;
+      strikeImpacted[i] = 0;
+      strikeX[i] = pos.x;
+      strikeY[i] = pos.y + 1.1;
+      strikeZ[i] = pos.z;
+      spawnRing(pos, PALETTE.crimson, 6.4, 0.8);
+    },
+
+    triggerBreakerPulse(pos: Vec3Like, colorHex = PALETTE.amber, maxRadius = 4.2): void {
+      spawnRing(pos, colorHex, maxRadius, 0.78);
+    },
+
+    triggerRepairPulse(pos: Vec3Like): void {
+      spawnRing(pos, PALETTE.emerald, 5.4, 0.85);
+      spawnRing(pos, 0x6ee7b7, 3.6, 0.58);
+    },
+
+    triggerEwJam(): void {
+      ewJamElapsed = 0;
+      ewRingMesh.visible = true;
+      // Distinct violet/amber dedupe-gate deflection ring on Comms Hub.
+      spawnRing(_vaultCenter, 0xe879f9, 8.8, 0.95);
+      spawnRing(_vaultCenter, PALETTE.amber, 6.2, 0.72);
+    },
+
+    spawnCrashSparks(pos: Vec3Like, colorHex = PALETTE.crimson): void {
+      spawnRing(pos, colorHex, 4.4, 0.72);
     },
 
     raiseUnknownShield(idempotencyKey: string, workflowId: string, podIdx: number): void {
-      // Reuse existing shield if same key already locked
       for (let i = 0; i < SHIELD_POOL_CAPACITY; i++) {
         if (shActive[i] && shKey[i] === idempotencyKey) {
           shDissolve[i] = 0;
@@ -316,12 +424,10 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
       const vaultTop: Vec3Like = { x: 0, y: VAULT_META.deckY + 0.5, z: 0 };
       const resolvedColor = resolution.toLowerCase().includes("fail") ? PALETTE.crimson : PALETTE.emerald;
 
-      // Rapid cyan two-way truth probe sweep: Vault -> Consumer -> Pod -> Vault
-      spawnProbeBeam(vaultTop, consumerPos, 0, 0.32, PALETTE.cyan);
-      spawnProbeBeam(consumerPos, podPos, 0.14, 0.32, PALETTE.whiteHot);
-      spawnProbeBeam(podPos, vaultTop, 0.28, 0.34, resolvedColor);
+      spawnProbeBeam(vaultTop, consumerPos, 0, 0.34, PALETTE.cyan);
+      spawnProbeBeam(consumerPos, podPos, 0.14, 0.34, PALETTE.whiteHot);
+      spawnProbeBeam(podPos, vaultTop, 0.28, 0.36, resolvedColor);
 
-      // Dissolve matching shield (or oldest shield on matching pod)
       let found = false;
       for (let i = 0; i < SHIELD_POOL_CAPACITY; i++) {
         if (shActive[i] && shDissolve[i] === 0 && shKey[i] === idempotencyKey) {
@@ -337,16 +443,29 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
           }
         }
       }
-      spawnSparksInternal(podPos, PALETTE.cyan, 16);
+      spawnRing(podPos, PALETTE.cyan, 4.2, 0.72);
     },
 
-    triggerPowerCut(): void {
+    triggerPowerCut(holdSec = DEFAULT_POWER_CUT_HOLD_SEC): void {
+      powerCutHoldSec = Math.max(0.8, holdSec);
       powerCutElapsed = 0;
-      recoveryElapsed = 0;
-      dipFactor = 1.0;
-      recoveryRadius = 0;
-      shakeIntensity = 0.95;
-      spawnSparksInternal({ x: 0, y: VAULT_META.deckY, z: 0 }, PALETTE.crimson, 44);
+      empDomeElapsed = 0;
+      recoveryElapsed = -1;
+      recoveryRadius = -1;
+      dipFactor = 0.85;
+      empDomeShell.visible = true;
+      empDomeWire.visible = true;
+      spawnRing(_vaultCenter, PALETTE.crimson, 9.5, 0.9);
+    },
+
+    setRelayOfflineMarker(podIdx: number, offline: boolean): void {
+      const idx = ((podIdx | 0) % 4 + 4) % 4;
+      relayOfflineArr[idx] = offline ? 1 : 0;
+    },
+
+    setConsumerOfflineMarker(consumerIdx: number, offline: boolean): void {
+      const idx = ((consumerIdx | 0) % 4 + 4) % 4;
+      consumerOfflineArr[idx] = offline ? 1 : 0;
     },
 
     hasActiveShieldOnPod(podIdx: number): boolean {
@@ -369,73 +488,60 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
       dt: number,
       elapsedSec: number,
       podPositions: readonly [Vec3Like, Vec3Like, Vec3Like, Vec3Like],
+      consumerPositions: readonly [Vec3Like, Vec3Like, Vec3Like, Vec3Like],
     ): void {
       const clampedDt = Math.min(dt, 0.05);
-      shakeIntensity = Math.max(0, shakeIntensity - clampedDt * 2.2);
 
-      // Update 450 ms VaultPowerCut dip & EMP lightning arcs
+      // Update EMP outage hold -> triggers emerald WAL recovery wave cleanly upon restoration.
       if (powerCutElapsed >= 0) {
         powerCutElapsed += clampedDt;
-        if (powerCutElapsed >= POWER_CUT_DIP_SEC) {
+        if (powerCutElapsed >= powerCutHoldSec) {
           powerCutElapsed = -1;
           dipFactor = 0;
-          lightningGeo.setDrawRange(0, 0);
+          recoveryElapsed = 0;
+          recoveryRadius = 0;
+          spawnRing(_vaultCenter, PALETTE.emerald, 14.0, 1.05);
         } else {
-          const p = powerCutElapsed / POWER_CUT_DIP_SEC;
-          dipFactor = Math.sin((1 - p) * Math.PI * 0.5);
-
-          // Rebuild 8 jagged electric red/white arcs spanning Vault -> Pods & Vault crown
-          let ptr = 0;
-          for (let b = 0; b < LIGHTNING_BOLTS; b++) {
-            const targetPod = b < 4 ? podPositions[b] : null;
-            const ax = 0;
-            const ay = VAULT_META.deckY + (b % 2) * 0.6;
-            const az = 0;
-            const bx = targetPod ? targetPod.x : Math.cos((b / 4) * Math.PI * 2 + elapsedSec * 5) * 6.4;
-            const by = targetPod ? targetPod.y + 0.5 : 1.9 + nextRand() * 2.4;
-            const bz = targetPod ? targetPod.z : Math.sin((b / 4) * Math.PI * 2 + elapsedSec * 5) * 6.4;
-            const whiteHot = b % 2 === 0;
-
-            let prevX = ax;
-            let prevY = ay;
-            let prevZ = az;
-            for (let s = 1; s <= LIGHTNING_SEGS; s++) {
-              const frac = s / LIGHTNING_SEGS;
-              const jitter = s === LIGHTNING_SEGS ? 0 : (1 - Math.abs(frac - 0.5) * 1.4) * 1.45;
-              const nx = ax + (bx - ax) * frac + (nextRand() - 0.5) * jitter;
-              const ny = ay + (by - ay) * frac + (nextRand() - 0.5) * jitter * 0.85 + Math.sin(frac * Math.PI) * 1.2;
-              const nz = az + (bz - az) * frac + (nextRand() - 0.5) * jitter;
-
-              lightningPosArr[ptr] = prevX;
-              lightningPosArr[ptr + 1] = prevY;
-              lightningPosArr[ptr + 2] = prevZ;
-              lightningPosArr[ptr + 3] = nx;
-              lightningPosArr[ptr + 4] = ny;
-              lightningPosArr[ptr + 5] = nz;
-
-              const r = whiteHot ? 1.0 : 1.0;
-              const g = whiteHot ? 0.96 : 0.22;
-              const bl = whiteHot ? 0.98 : 0.34;
-              lightningColArr[ptr] = r;
-              lightningColArr[ptr + 1] = g;
-              lightningColArr[ptr + 2] = bl;
-              lightningColArr[ptr + 3] = r;
-              lightningColArr[ptr + 4] = g;
-              lightningColArr[ptr + 5] = bl;
-              ptr += 6;
-
-              prevX = nx;
-              prevY = ny;
-              prevZ = nz;
-            }
-          }
-          lightningPosAttr.needsUpdate = true;
-          lightningColAttr.needsUpdate = true;
-          lightningGeo.setDrawRange(0, lightningVertCount);
+          const p = powerCutElapsed / powerCutHoldSec;
+          dipFactor = p < 0.12 ? 0.55 + (p / 0.12) * 0.35 : p > 0.82 ? ((1 - p) / 0.18) * 0.9 : 0.72 + Math.sin(elapsedSec * 6.0) * 0.08;
         }
       }
 
-      // Outward emerald WAL recovery wave sweeping across topographic terrain contours
+      // Expanding violet/crimson EMP shockwave dome centered on Comms Hub.
+      if (empDomeElapsed >= 0) {
+        empDomeElapsed += clampedDt;
+        if (empDomeElapsed >= EMP_DOME_DURATION_SEC) {
+          empDomeElapsed = -1;
+          empDomeShell.visible = false;
+          empDomeWire.visible = false;
+        } else {
+          const p = empDomeElapsed / EMP_DOME_DURATION_SEC;
+          const rad = 2.0 + Math.pow(p, 0.65) * 32.0;
+          empDomeShell.scale.set(rad, rad * 0.52, rad);
+          empDomeWire.scale.set(rad, rad * 0.52, rad);
+          const fade = 1 - p;
+          empDomeShellMat.opacity = fade * 0.28;
+          empDomeWireMat.opacity = fade * 0.68;
+          empDomeWire.rotation.y = elapsedSec * 0.6;
+        }
+      }
+
+      // Expanding magenta/violet EW jamming interference ring.
+      if (ewJamElapsed >= 0) {
+        ewJamElapsed += clampedDt;
+        if (ewJamElapsed >= EW_JAM_DURATION_SEC) {
+          ewJamElapsed = -1;
+          ewRingMesh.visible = false;
+        } else {
+          const p = ewJamElapsed / EW_JAM_DURATION_SEC;
+          const wave = (p * 1.8) % 1;
+          const rad = 3.5 + wave * 30.0;
+          ewRingMesh.scale.set(rad, rad, rad);
+          ewRingMat.opacity = (1 - wave) * (1 - p * 0.35) * 0.88;
+        }
+      }
+
+      // Outward emerald WAL recovery wave sweeping across topographic terrain contours.
       if (recoveryElapsed >= 0) {
         recoveryElapsed += clampedDt;
         if (recoveryElapsed >= RECOVERY_WAVE_SEC) {
@@ -446,43 +552,102 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
         }
       }
 
-      // Update crash sparks
-      let sparkCount = 0;
-      for (let i = 0; i < SPARK_POOL_CAPACITY; i++) {
-        if (sActive[i] === 0) continue;
-        sLife[i] -= clampedDt;
-        if (sLife[i] <= 0) {
-          sActive[i] = 0;
+      // Update descending crimson kinetic strike beams on Relays (0..3) and Endpoints (4..7).
+      let strikeCount = 0;
+      for (let i = 0; i < STRIKE_BEAM_CAPACITY; i++) {
+        if (strikeActive[i] === 0) continue;
+        strikeAge[i] += clampedDt;
+        if (strikeAge[i] >= STRIKE_DURATION_SEC) {
+          strikeActive[i] = 0;
           continue;
         }
-        svy[i] -= 12.5 * clampedDt;
-        svx[i] *= 1 - clampedDt * 1.4;
-        svz[i] *= 1 - clampedDt * 1.4;
-        sx[i] += svx[i] * clampedDt;
-        sy[i] += svy[i] * clampedDt;
-        sz[i] += svz[i] * clampedDt;
-
-        const lifePct = sLife[i] / sMaxLife[i];
-        _pos.set(sx[i], sy[i], sz[i]);
-        _dir.set(svx[i], svy[i], svz[i]);
-        if (_dir.lengthSq() > 1e-5) {
-          _dir.normalize();
-          _quat.setFromUnitVectors(_zAxis, _dir);
-        } else {
-          _quat.identity();
+        const p = strikeAge[i] / STRIKE_DURATION_SEC;
+        const targetPos = i < 4 ? podPositions[i] : consumerPositions[i - 4];
+        const targetY = targetPos.y + 0.3;
+        if (p >= 0.32 && strikeImpacted[i] === 0) {
+          strikeImpacted[i] = 1;
+          spawnRing(targetPos, PALETTE.crimson, i < 4 ? 6.2 : 8.2, 0.82);
         }
-        _scale.set(lifePct, lifePct, lifePct * 1.4);
-        _mat.compose(_pos, _quat, _scale);
-        sparkMesh.setMatrixAt(sparkCount, _mat);
-        _color.setHex(sColor[i]).multiplyScalar(0.45 + lifePct * 1.15);
-        sparkMesh.setColorAt(sparkCount, _color);
-        sparkCount += 1;
-      }
-      sparkMesh.count = sparkCount;
-      sparkMesh.instanceMatrix.needsUpdate = true;
-      if (sparkMesh.instanceColor) sparkMesh.instanceColor.needsUpdate = true;
+        const headFrac = Math.min(1, p / 0.32);
+        const topY = 30.0;
+        const bottomY = topY + (targetY - topY) * headFrac;
+        const height = Math.max(0.5, topY - bottomY);
+        const fade = p < 0.32 ? 1.0 : 1 - (p - 0.32) / 0.68;
+        const width = (i < 4 ? 0.65 : 0.95) + fade * 0.95;
 
-      // Update Amber Hexagonal UnknownOutcome Lockout Shields
+        _pos.set(targetPos.x, bottomY + height * 0.5, targetPos.z);
+        _quat.identity();
+        _scale.set(width, height, width);
+        _mat.compose(_pos, _quat, _scale);
+        strikeBeamMesh.setMatrixAt(strikeCount, _mat);
+        _color.setHex(p < 0.4 ? 0xfda4af : PALETTE.crimson).multiplyScalar(0.5 + fade * 1.1);
+        strikeBeamMesh.setColorAt(strikeCount, _color);
+        strikeCount++;
+      }
+      strikeBeamMesh.count = strikeCount;
+      strikeBeamMesh.instanceMatrix.needsUpdate = true;
+      if (strikeBeamMesh.instanceColor) strikeBeamMesh.instanceColor.needsUpdate = true;
+
+      // Update expanding circuit-breaker pulse rings.
+      let rCount = 0;
+      for (let i = 0; i < PULSE_RING_CAPACITY; i++) {
+        if (rActive[i] === 0) continue;
+        rAge[i] += clampedDt;
+        if (rAge[i] >= rMaxAge[i]) {
+          rActive[i] = 0;
+          continue;
+        }
+        const p = rAge[i] / rMaxAge[i];
+        const rad = 0.9 + Math.pow(p, 0.68) * rMaxRad[i];
+        _pos.set(rx[i], ry[i], rz[i]);
+        _quat.identity();
+        _scale.set(rad, 1, rad);
+        _mat.compose(_pos, _quat, _scale);
+        pulseRingMesh.setMatrixAt(rCount, _mat);
+        _color.setHex(rColor[i]).multiplyScalar((1 - p) * 1.25);
+        pulseRingMesh.setColorAt(rCount, _color);
+        rCount++;
+      }
+      pulseRingMesh.count = rCount;
+      pulseRingMesh.instanceMatrix.needsUpdate = true;
+      if (pulseRingMesh.instanceColor) pulseRingMesh.instanceColor.needsUpdate = true;
+
+      // Update persistent rotating crimson break rings on offline Relays and Endpoints.
+      let downCount = 0;
+      const downPulse = 0.65 + 0.35 * Math.sin(elapsedSec * 7.5);
+      for (let i = 0; i < 4; i++) {
+        if (relayOfflineArr[i] === 1) {
+          const p = podPositions[i];
+          _pos.set(p.x, p.y + 0.35, p.z);
+          _euler.set(0, -elapsedSec * 1.1 + i, 0);
+          _quat.setFromEuler(_euler);
+          const s = 1.0 + Math.sin(elapsedSec * 5.2 + i) * 0.06;
+          _scale.set(s, 1, s);
+          _mat.compose(_pos, _quat, _scale);
+          relayDownMarkerMesh.setMatrixAt(downCount, _mat);
+          _color.setHex(PALETTE.crimson).multiplyScalar(0.85 + downPulse * 0.45);
+          relayDownMarkerMesh.setColorAt(downCount, _color);
+          downCount++;
+        }
+        if (consumerOfflineArr[i] === 1) {
+          const cp = consumerPositions[i];
+          _pos.set(cp.x, cp.y + 1.1, cp.z);
+          _euler.set(0, elapsedSec * 0.95 + i, 0);
+          _quat.setFromEuler(_euler);
+          const s = 2.15 + Math.sin(elapsedSec * 5.6 + i) * 0.1;
+          _scale.set(s, 1, s);
+          _mat.compose(_pos, _quat, _scale);
+          relayDownMarkerMesh.setMatrixAt(downCount, _mat);
+          _color.setHex(PALETTE.crimson).multiplyScalar(0.88 + downPulse * 0.48);
+          relayDownMarkerMesh.setColorAt(downCount, _color);
+          downCount++;
+        }
+      }
+      relayDownMarkerMesh.count = downCount;
+      relayDownMarkerMesh.instanceMatrix.needsUpdate = true;
+      if (relayDownMarkerMesh.instanceColor) relayDownMarkerMesh.instanceColor.needsUpdate = true;
+
+      // Update Amber Hexagonal UnknownOutcome Lockout Shields.
       let shCount = 0;
       for (let i = 0; i < SHIELD_POOL_CAPACITY; i++) {
         if (shActive[i] === 0) continue;
@@ -522,7 +687,7 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
       if (shieldWireMesh.instanceColor) shieldWireMesh.instanceColor.needsUpdate = true;
       if (shieldShellMesh.instanceColor) shieldShellMesh.instanceColor.needsUpdate = true;
 
-      // Update Reconciler Truth Probe beams
+      // Update Reconciler Truth Probe beams.
       let prCount = 0;
       for (let i = 0; i < PROBE_POOL_CAPACITY; i++) {
         if (prActive[i] === 0) continue;
@@ -561,28 +726,47 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
     },
 
     clear(): void {
-      resetRingPool(sparkPool);
+      resetRingPool(ringPool);
       resetRingPool(shieldPool);
       resetRingPool(probePool);
-      sActive.fill(0);
+      strikeActive.fill(0);
+      strikeImpacted.fill(0);
+      rActive.fill(0);
+      relayOfflineArr.fill(0);
+      consumerOfflineArr.fill(0);
       shActive.fill(0);
       shKey.fill("");
       shWf.fill("");
       prActive.fill(0);
       powerCutElapsed = -1;
+      empDomeElapsed = -1;
+      ewJamElapsed = -1;
       recoveryElapsed = -1;
       dipFactor = 0;
       recoveryRadius = -1;
-      shakeIntensity = 0;
-      sparkMesh.count = 0;
+      empDomeShell.visible = false;
+      empDomeWire.visible = false;
+      ewRingMesh.visible = false;
+      strikeBeamMesh.count = 0;
+      pulseRingMesh.count = 0;
+      relayDownMarkerMesh.count = 0;
       shieldWireMesh.count = 0;
       shieldShellMesh.count = 0;
       probeMesh.count = 0;
-      lightningGeo.setDrawRange(0, 0);
     },
 
     dispose(): void {
-      scene.remove(sparkMesh, shieldWireMesh, shieldShellMesh, probeMesh, lightningLines);
+      scene.remove(
+        strikeBeamMesh,
+        pulseRingMesh,
+        relayDownMarkerMesh,
+        empDomeShell,
+        empDomeWire,
+        ewRingMesh,
+        shieldWireMesh,
+        shieldShellMesh,
+        probeMesh,
+      );
       for (const d of disposables) d.dispose();
     },
   };

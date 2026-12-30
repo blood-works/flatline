@@ -63,8 +63,11 @@ export interface LandmarksRig {
   readonly podPositions: readonly [Vec3Like, Vec3Like, Vec3Like, Vec3Like];
   pulseVaultCommit(): void;
   pulseEmitter(emitterIdx: number): void;
+  pulseRelay(podIdx: number): void;
   pulseConsumer(consumerIdx: number): void;
   triggerPodCrash(podIdx: number): void;
+  setPodState(podIdx: number, offline: boolean, recovering: boolean): void;
+  setConsumerState(consumerIdx: number, offline: boolean, recovering: boolean): void;
   setHighlight(target: HighlightTarget | null): void;
   setHoverPod(podIdx: number): void;
   setHoverVault(hovered: boolean): void;
@@ -99,8 +102,13 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
     { x: 0, y: 0, z: 0 },
   ];
   const emitterPulse = new Float32Array(4);
+  const relayPulse = new Float32Array(4);
   const consumerPulse = new Float32Array(4);
+  const consumerOffline = new Uint8Array(4);
+  const consumerRecovering = new Uint8Array(4);
   const podCrashFlash = new Float32Array(4);
+  const podOffline = new Uint8Array(4);
+  const podRecovering = new Uint8Array(4);
   const podActive = new Float32Array(4);
   const podLeasePct = new Float32Array(4).fill(1);
   const podPaused = new Uint8Array(4);
@@ -516,6 +524,11 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
       emitterPulse[i] = 1.0;
     },
 
+    pulseRelay(podIdx: number): void {
+      const i = ((podIdx | 0) % 4 + 4) % 4;
+      relayPulse[i] = 1.0;
+    },
+
     pulseConsumer(consumerIdx: number): void {
       const i = ((consumerIdx | 0) % 4 + 4) % 4;
       consumerPulse[i] = 1.0;
@@ -524,6 +537,18 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
     triggerPodCrash(podIdx: number): void {
       const i = ((podIdx | 0) % 4 + 4) % 4;
       podCrashFlash[i] = 1.0;
+    },
+
+    setPodState(podIdx: number, offline: boolean, recovering: boolean): void {
+      const i = ((podIdx | 0) % 4 + 4) % 4;
+      podOffline[i] = offline ? 1 : 0;
+      podRecovering[i] = recovering ? 1 : 0;
+    },
+
+    setConsumerState(consumerIdx: number, offline: boolean, recovering: boolean): void {
+      const i = ((consumerIdx | 0) % 4 + 4) % 4;
+      consumerOffline[i] = offline ? 1 : 0;
+      consumerRecovering[i] = recovering ? 1 : 0;
     },
 
     setHighlight(target: HighlightTarget | null): void {
@@ -615,9 +640,10 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
       vaultHlMat.color.setHex(vaultHighlighted ? PALETTE.cyan : dipFactor > 0.25 ? PALETTE.crimson : PALETTE.contourMajor);
       vaultHlMat.opacity = vaultHighlighted ? 0.92 : 0.36 * powerScale;
 
-      // Update 4 Orbiting Field Relay Pods & holographic lease halos
+      // Update 4 Hovering Relay Nodes & holographic lease halos
       for (let i = 0; i < 4; i++) {
         podCrashFlash[i] = Math.max(0, podCrashFlash[i] - clampedDt * 1.25);
+        relayPulse[i] = Math.max(0, relayPulse[i] - clampedDt * 2.2);
         const p = getPodWorldPosition(i, elapsedSec, podPositions[i]);
         const hl = (highlight?.kind === "pod" && highlight.index === i) || hoverPodIdx === i ? 1 : 0;
 
@@ -631,41 +657,56 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
         _pos.set(p.x, p.y + 0.72, p.z);
         _euler.set(elapsedSec * 1.2, elapsedSec * 1.8 + i, 0);
         _quat.setFromEuler(_euler);
-        const capScale = podActive[i] > 0.5 ? 1.12 + Math.sin(elapsedSec * 8 + i) * 0.1 : 0.85;
+        const capScale =
+          (podActive[i] > 0.5 ? 1.12 + Math.sin(elapsedSec * 8 + i) * 0.1 : 0.9) + relayPulse[i] * 0.34;
         _scale.set(capScale, capScale, capScale);
         _mat.compose(_pos, _quat, _scale);
         podCaps.setMatrixAt(i, _mat);
 
-        if (podCrashFlash[i] > 0.05) {
+        if (podOffline[i] || podCrashFlash[i] > 0.05) {
           _color.setHex(PALETTE.crimson);
+        } else if (podRecovering[i]) {
+          _color.setHex(PALETTE.emerald);
         } else if (hl > 0) {
           _color.setHex(PALETTE.cyan);
         } else if (podPaused[i]) {
           _color.setHex(PALETTE.amber);
+        } else if (relayPulse[i] > 0.12) {
+          _color.setHex(PALETTE.whiteHot);
         } else if (podActive[i] > 0.5) {
           _color.setHex(PALETTE.emerald);
         } else {
           _color.setHex(RELAY_PODS[i].colorHex);
-          _color.multiplyScalar(0.55);
+          _color.multiplyScalar(0.8);
         }
         podCaps.setColorAt(i, _color);
 
         _pos.set(p.x, p.y - 0.34, p.z);
         _quat.identity();
-        const rScale = 1 + hl * 0.16;
+        const rScale = 1 + hl * 0.16 + relayPulse[i] * 0.24;
         _scale.set(rScale, 1, rScale);
         _mat.compose(_pos, _quat, _scale);
         podHls.setMatrixAt(i, _mat);
-        _color.setHex(podCrashFlash[i] > 0.05 ? PALETTE.crimson : hl > 0 ? PALETTE.cyan : RELAY_PODS[i].colorHex);
-        _color.multiplyScalar((0.28 + hl * 0.8 + podCrashFlash[i] * 0.9) * powerScale);
+        _color.setHex(
+          podOffline[i] || podCrashFlash[i] > 0.05
+            ? PALETTE.crimson
+            : podRecovering[i]
+              ? PALETTE.emerald
+              : hl > 0
+                ? PALETTE.cyan
+                : RELAY_PODS[i].colorHex,
+        );
+        _color.multiplyScalar(
+          (0.32 + hl * 0.8 + relayPulse[i] * 1.15 + podCrashFlash[i] * 0.8 + (podRecovering[i] ? 0.65 : 0)) * powerScale,
+        );
         podHls.setColorAt(i, _color);
 
         const halo = leaseHalos[i];
         halo.position.set(p.x, p.y - 0.25, p.z);
         const u = leaseHaloMats[i].uniforms;
         u.uPct.value = podLeasePct[i];
-        u.uActive.value = podActive[i] * powerScale;
-        u.uCrash.value = podCrashFlash[i];
+        u.uActive.value = Math.min(1, (podRecovering[i] ? 1.0 : Math.max(podActive[i], relayPulse[i])) * powerScale);
+        u.uCrash.value = podOffline[i] ? 1.0 : podCrashFlash[i];
         u.uHover.value = hl;
         u.uTime.value = elapsedSec;
       }
@@ -675,7 +716,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
       podHls.instanceMatrix.needsUpdate = true;
       if (podHls.instanceColor) podHls.instanceColor.needsUpdate = true;
 
-      // Update Consumer highlight rings
+      // Update Consumer / Endpoint highlight rings
       for (let i = 0; i < 4; i++) {
         consumerPulse[i] = Math.max(0, consumerPulse[i] - clampedDt * 1.8);
         const hl = isConsumerHighlighted(i) ? 1 : 0;
@@ -687,8 +728,18 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
         _scale.set(1.22 * sc, 1, 1.38 * sc);
         _mat.compose(_pos, _quat, _scale);
         conHighlights.setMatrixAt(i, _mat);
-        _color.setHex(hl ? PALETTE.cyan : c.colorHex);
-        _color.multiplyScalar((0.28 + consumerPulse[i] * 0.9 + hl * 0.85) * powerScale);
+        _color.setHex(
+          consumerOffline[i]
+            ? PALETTE.crimson
+            : consumerRecovering[i]
+              ? PALETTE.emerald
+              : hl
+                ? PALETTE.cyan
+                : c.colorHex,
+        );
+        _color.multiplyScalar(
+          (0.32 + consumerPulse[i] * 0.95 + hl * 0.85 + (consumerOffline[i] ? 0.9 : 0) + (consumerRecovering[i] ? 0.7 : 0)) * powerScale,
+        );
         conHighlights.setColorAt(i, _color);
       }
       conHighlights.instanceMatrix.needsUpdate = true;
@@ -741,8 +792,13 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
       walRingMat.opacity = 0;
       vaultRingPulse = 0;
       emitterPulse.fill(0);
+      relayPulse.fill(0);
       consumerPulse.fill(0);
+      consumerOffline.fill(0);
+      consumerRecovering.fill(0);
       podCrashFlash.fill(0);
+      podOffline.fill(0);
+      podRecovering.fill(0);
     },
 
     dispose(): void {

@@ -17,9 +17,9 @@ export interface ChallengeChecklistProps {
 }
 
 const ITEMS: readonly { key: keyof ChecklistSteps; label: string }[] = [
-  { key: "killRelay", label: "Kill a relay mid-sortie" },
-  { key: "empCut", label: "Trigger EMP power cut" },
-  { key: "jamComms", label: "Jam / duplicate comms" },
+  { key: "killRelay", label: "Strike a relay & hold packets" },
+  { key: "empCut", label: "Power cut the Data Centre" },
+  { key: "jamComms", label: "EW jam / duplicate comms" },
   { key: "inspectEnvelope", label: "Inspect a Blood JSON envelope" },
 ];
 

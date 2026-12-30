@@ -11,7 +11,7 @@ import {
 } from "../../engine/contracts.ts";
 import { createWasmSandboxSource, type SimDataSource } from "../../engine/dataSource.ts";
 import { createSimController } from "../../engine/simController.ts";
-import type { QualityMode } from "../../scene/SimViewport.ts";
+import type { NarrativeTone, QualityMode } from "../../scene/SimViewport.ts";
 import { ErrorBoundary } from "../../ui/ErrorBoundary.tsx";
 import { ChallengeChecklist, type ChecklistSteps } from "./ChallengeChecklist.tsx";
 import { ClusterRibbon } from "./ClusterRibbon.tsx";
@@ -34,6 +34,7 @@ function BattlefieldInteractive({
   const viewportRef = useRef<ViewportCanvasHandle | null>(null);
   const spawnCounterRef = useRef(0);
   const podCursorRef = useRef(0);
+  const endpointCursorRef = useRef(0);
 
   const [quality, setQuality] = useState<QualityMode>("balanced");
   const [fps, setFps] = useState(0);
@@ -41,6 +42,11 @@ function BattlefieldInteractive({
   const [lastStepMs, setLastStepMs] = useState<number | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [checklistDismissed, setChecklistDismissed] = useState(false);
+  const [intermittentPower, setIntermittentPower] = useState(false);
+  const [narrative, setNarrative] = useState<{ text: string; tone: NarrativeTone }>({
+    text: "Messages flow Comms → Hub → Relay → Data Centre — click any node to test an attack",
+    tone: "neutral",
+  });
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [localSteps, setLocalSteps] = useState<ChecklistSteps>({
     killRelay: false,
@@ -198,9 +204,10 @@ function BattlefieldInteractive({
     controller.setPaused(!controller.getHudSnapshot().paused);
   }, [controller]);
 
-  const handleKillRelay = useCallback(() => {
+  const handleStrikeRelay = useCallback(() => {
     const podIdx = podCursorRef.current % 2;
     podCursorRef.current += 1;
+    viewportRef.current?.triggerStrikeRelay(podIdx);
     void runAction("crash", {
       kind: "crash_pod",
       podIdx,
@@ -208,11 +215,27 @@ function BattlefieldInteractive({
     });
   }, [runAction]);
 
+  const handleAttackEndpoint = useCallback(() => {
+    const consumerIdx = endpointCursorRef.current % 4;
+    endpointCursorRef.current += 1;
+    viewportRef.current?.triggerAttackEndpoint(consumerIdx);
+  }, []);
+
   const handleEmpCut = useCallback(() => {
+    viewportRef.current?.triggerEmpStrike();
     void runAction("emp", { kind: "power_cut" });
   }, [runAction]);
 
+  const handleToggleIntermittentPower = useCallback(() => {
+    setIntermittentPower((prev) => {
+      const next = !prev;
+      viewportRef.current?.setIntermittentPower(next);
+      return next;
+    });
+  }, []);
+
   const handleJamComms = useCallback(() => {
+    viewportRef.current?.triggerEwJam();
     void runAction("jam", { kind: "dup_webhook" });
   }, [runAction]);
 
@@ -252,6 +275,7 @@ function BattlefieldInteractive({
 
   const handleClickPod = useCallback(
     (podIdx: number) => {
+      viewportRef.current?.triggerStrikeRelay(podIdx);
       void runAction("crash-pod", {
         kind: "crash_pod",
         podIdx,
@@ -261,13 +285,22 @@ function BattlefieldInteractive({
     [runAction],
   );
 
+  const handleClickConsumer = useCallback((consumerIdx: number) => {
+    viewportRef.current?.triggerAttackEndpoint(consumerIdx);
+  }, []);
+
   const handleClickVault = useCallback(() => {
+    viewportRef.current?.triggerEmpStrike();
     void runAction("vault-emp", { kind: "power_cut" });
   }, [runAction]);
 
   const handleTelemetry = useCallback((nextFps: number, nextDrawCalls: number) => {
     setFps(nextFps);
     setDrawCalls(nextDrawCalls);
+  }, []);
+
+  const handleNarrative = useCallback((text: string, tone: NarrativeTone) => {
+    setNarrative((prev) => (prev.text === text && prev.tone === tone ? prev : { text, tone }));
   }, []);
 
   const handleOpenInspector = useCallback(() => {
@@ -296,16 +329,41 @@ function BattlefieldInteractive({
         initialQuality={quality}
         onClickPod={handleClickPod}
         onClickVault={handleClickVault}
+        onClickConsumer={handleClickConsumer}
         onSelectMission={handleSelectMission}
         onTelemetry={handleTelemetry}
+        onNarrative={handleNarrative}
       />
 
       <ClusterRibbon hud={hud} onHighlightService={handleHighlightService} />
 
       <div className={styles.leftOverlayStack}>
-        <div className={styles.cornerBrand} aria-hidden="true">
-          <p className={styles.cornerTitle}>FLATLINE C2</p>
-          <p className={styles.cornerSub}>Click pod: kill · vault: EMP · orb: inspect</p>
+        <div className={styles.cornerBrand} aria-live="polite">
+          <div className={styles.cornerHeader}>
+            <p className={styles.cornerTitle}>FLATLINE C2</p>
+            <p className={styles.cornerHint}>Click node: attack/repair</p>
+          </div>
+          <div className={styles.legendRow} aria-label="Pathway visual legend">
+            <span className={styles.legendItem}>
+              <span className={styles.legendDot} aria-hidden="true">●</span>
+              <span>Data Packet</span>
+            </span>
+            <span className={styles.legendItem}>
+              <span className={styles.legendActive} aria-hidden="true">━━</span>
+              <span>Active Pathway</span>
+            </span>
+            <span className={styles.legendItem}>
+              <span className={styles.legendHeld} aria-hidden="true">━━</span>
+              <span>Offline / Held</span>
+            </span>
+            <span className={styles.legendItem}>
+              <span className={styles.legendRecovered} aria-hidden="true">━━</span>
+              <span>Recovered (0 Loss)</span>
+            </span>
+          </div>
+          <p className={`${styles.narrativeBanner} ${styles[`narrative_${narrative.tone}`]}`}>
+            {narrative.text}
+          </p>
         </div>
 
         {!inspectorOpen && (
@@ -340,12 +398,15 @@ function BattlefieldInteractive({
         drawCalls={drawCalls}
         lastStepMs={lastStepMs}
         busyAction={busyAction}
+        intermittentPower={intermittentPower}
         onModeChange={handleModeChange}
         onScenarioChange={handleScenarioChange}
         onSpeedChange={handleSpeedChange}
         onTogglePause={handleTogglePause}
-        onKillRelay={handleKillRelay}
+        onStrikeRelay={handleStrikeRelay}
+        onAttackEndpoint={handleAttackEndpoint}
         onEmpCut={handleEmpCut}
+        onToggleIntermittentPower={handleToggleIntermittentPower}
         onJamComms={handleJamComms}
         onSpawnMission={handleSpawnMission}
         onResetCamera={handleResetCamera}

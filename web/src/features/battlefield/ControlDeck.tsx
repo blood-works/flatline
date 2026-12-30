@@ -28,12 +28,15 @@ export interface ControlDeckProps {
   drawCalls: number;
   lastStepMs: number | null;
   busyAction: string | null;
+  intermittentPower: boolean;
   onModeChange: (mode: SimMode) => void;
   onScenarioChange: (scenario: ScenarioId, seed?: number) => void;
   onSpeedChange: (speed: SimSpeed) => void;
   onTogglePause: () => void;
-  onKillRelay: () => void;
+  onStrikeRelay: () => void;
+  onAttackEndpoint: () => void;
   onEmpCut: () => void;
+  onToggleIntermittentPower: () => void;
   onJamComms: () => void;
   onSpawnMission: () => void;
   onResetCamera: () => void;
@@ -48,12 +51,15 @@ export function ControlDeck({
   drawCalls,
   lastStepMs,
   busyAction,
+  intermittentPower,
   onModeChange,
   onScenarioChange,
   onSpeedChange,
   onTogglePause,
-  onKillRelay,
+  onStrikeRelay,
+  onAttackEndpoint,
   onEmpCut,
+  onToggleIntermittentPower,
   onJamComms,
   onSpawnMission,
   onResetCamera,
@@ -167,35 +173,58 @@ export function ControlDeck({
         </>
       )}
 
-      {/* One-Click Interference & Spawn */}
+      {/* Disruption & Enemy Attack Scenarios */}
       <span className={styles.divider} aria-hidden="true" />
       <div className={styles.group}>
         <button
           type="button"
           className={`${styles.actionBtn} ${styles.actionDanger}`}
-          onClick={onKillRelay}
+          onClick={onStrikeRelay}
           disabled={busyAction !== null}
+          title="Kinetic strike on a Relay node — messages stop & queue in WAL until fixed"
         >
-          <span aria-hidden="true">💥</span>
-          <span>Kill Relay</span>
+          <span aria-hidden="true">🎯</span>
+          <span>Strike Relay</span>
+        </button>
+        <button
+          type="button"
+          className={`${styles.actionBtn} ${styles.actionDanger}`}
+          onClick={onAttackEndpoint}
+          disabled={busyAction !== null}
+          title="Attack a Destination Data Centre — messages hold at its Relay in backoff"
+        >
+          <span aria-hidden="true">🛡</span>
+          <span>Attack Endpoint</span>
         </button>
         <button
           type="button"
           className={`${styles.actionBtn} ${styles.actionWarn}`}
           onClick={onEmpCut}
           disabled={busyAction !== null}
+          title="Power cut / EMP the central WAL Data Centre — all pathways freeze, then resume"
         >
           <span aria-hidden="true">⚡</span>
-          <span>EMP Cut</span>
+          <span>Power Cut</span>
+        </button>
+        <button
+          type="button"
+          className={`${styles.actionBtn}${intermittentPower ? ` ${styles.actionWarnActive}` : ` ${styles.actionToggle}`}`}
+          onClick={onToggleIntermittentPower}
+          aria-pressed={intermittentPower}
+          title="Toggle periodic brownouts every ~8s to test WAL freeze & recovery"
+        >
+          <span aria-hidden="true">∿</span>
+          <span>Intermittent Power</span>
         </button>
         <button
           type="button"
           className={`${styles.actionBtn} ${styles.actionWarn}`}
           onClick={onJamComms}
           disabled={busyAction !== null}
+          title="EW jamming / spoofed duplicate frames blocked by the dedupe gate"
         >
           <span aria-hidden="true">📡</span>
-          <span>Jam/Dup Comms</span>
+          <span>EW Jam / Dups</span>
         </button>
         <button
           type="button"
@@ -203,7 +232,7 @@ export function ControlDeck({
           onClick={onSpawnMission}
           disabled={busyAction !== null}
         >
-          <span>+ Request Support</span>
+          <span>+ Send Message</span>
         </button>
       </div>
 

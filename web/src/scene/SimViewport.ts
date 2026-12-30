@@ -9,6 +9,14 @@ import { createArcs, type ArcsRig } from "./arcs.ts";
 import {
   CONSUMERS,
   EMITTERS,
+  HOP_EMITTER_TO_HUB,
+  HOP_HUB_TO_RELAY,
+  HOP_RELAY_TO_CONSUMER,
+  HOP_RETURN_ACK,
+  PACKET_SPEED_HOP1,
+  PACKET_SPEED_HOP2,
+  PACKET_SPEED_HOP3,
+  PACKET_SPEED_RETURN,
   PALETTE,
   RELAY_PODS,
   VAULT_META,
@@ -23,11 +31,15 @@ import { createEffects, type EffectsRig } from "./effects.ts";
 import { createLandmarks, type LandmarksRig } from "./landmarks.ts";
 import { createTerrain, type TerrainRig } from "./terrain.ts";
 
+export type NarrativeTone = "neutral" | "cyan" | "emerald" | "amber" | "crimson" | "violet";
+
 export interface SimViewportCallbacks {
   onClickPod(idx: number): void;
   onClickVault(): void;
+  onClickConsumer?(idx: number): void;
   onSelectMission(workflowId: string): void;
   onTelemetry(fps: number, drawCalls: number): void;
+  onNarrative?(text: string, tone: NarrativeTone): void;
 }
 
 export type QualityMode = "ultra" | "balanced";
@@ -41,9 +53,19 @@ interface LabelSlot {
   lastVisible: boolean;
 }
 
-const DEFAULT_CAM_POS = new THREE.Vector3(0, 36.5, 54.5);
-const DEFAULT_CAM_TARGET = new THREE.Vector3(0, 1.4, 0);
+const DEFAULT_CAM_POS = new THREE.Vector3(-0.5, 35.5, 57.5);
+const DEFAULT_CAM_TARGET = new THREE.Vector3(0, 0.8, -1.2);
 const TELEMETRY_INTERVAL_SEC = 0.25;
+const RELAY_STRIKE_HOLD_SEC = 6.8;
+const ENDPOINT_STRIKE_HOLD_SEC = 6.0;
+const LINK_RECOVER_FLASH_SEC = 1.5;
+const HUB_POWER_CUT_HOLD_SEC = 2.0;
+const INTERMITTENT_POWER_INTERVAL_SEC = 8.0;
+const INTERMITTENT_BROWNOUT_SEC = 1.45;
+const EW_JAM_HOLD_SEC = 2.2;
+
+const DEFAULT_NARRATIVE =
+  "Messages flow Comms → Hub → Relay → Data Centre — click any node to test an attack";
 
 const LABEL_BASE_STYLE =
   "position:absolute;left:0;top:0;pointer-events:none;white-space:nowrap;" +
@@ -53,12 +75,12 @@ const LABEL_BASE_STYLE =
   "color:#cbd5e1;transform:translate3d(-9999px,-9999px,0);will-change:transform;";
 
 const TONE_CSS: Record<string, { border: string; color: string; bg: string }> = {
-  neutral: { border: "rgba(148,163,184,0.24)", color: "#cbd5e1", bg: "rgba(6,10,20,0.78)" },
+  neutral: { border: "rgba(148,163,184,0.24)", color: "#cbd5e1", bg: "rgba(6,10,20,0.8)" },
   cyan: { border: "rgba(34,211,238,0.52)", color: "#67e8f9", bg: "rgba(6,22,34,0.86)" },
-  emerald: { border: "rgba(16,185,129,0.52)", color: "#6ee7b7", bg: "rgba(4,24,20,0.86)" },
-  amber: { border: "rgba(245,158,11,0.78)", color: "#fcd34d", bg: "rgba(38,22,4,0.92)" },
-  crimson: { border: "rgba(244,63,94,0.78)", color: "#fda4af", bg: "rgba(40,8,16,0.92)" },
-  violet: { border: "rgba(167,139,250,0.52)", color: "#c4b5fd", bg: "rgba(22,12,42,0.86)" },
+  emerald: { border: "rgba(16,185,129,0.58)", color: "#6ee7b7", bg: "rgba(4,24,20,0.88)" },
+  amber: { border: "rgba(245,158,11,0.82)", color: "#fcd34d", bg: "rgba(38,22,4,0.92)" },
+  crimson: { border: "rgba(244,63,94,0.82)", color: "#fda4af", bg: "rgba(40,8,16,0.92)" },
+  violet: { border: "rgba(167,139,250,0.6)", color: "#e9d5ff", bg: "rgba(26,12,48,0.9)" },
 };
 
 export class SimViewport {
@@ -99,11 +121,35 @@ export class SimViewport {
   private pointerDownX = 0;
   private pointerDownY = 0;
   private hoverPodIdx = -1;
+  private hoverConsumerIdx = -1;
   private hoverVault = false;
 
   private readonly podSlots: Array<PodSlotView | null> = [null, null, null, null];
+  private readonly consumerPositions: readonly [Vec3Like, Vec3Like, Vec3Like, Vec3Like] = [
+    CONSUMERS[0].position,
+    CONSUMERS[1].position,
+    CONSUMERS[2].position,
+    CONSUMERS[3].position,
+  ];
   private latestBankTotal = 800_000;
   private latestStockTotal = 240;
+
+  // Per-relay, per-endpoint, and hub outage/recovery state (typed arrays = 0 per-frame allocs)
+  private readonly podCrashHoldTimer = new Float32Array(4);
+  private readonly podRecoverTimer = new Float32Array(4);
+  private readonly podQueuePaused = new Uint8Array(4);
+  private readonly prevPodDown = new Uint8Array(4);
+  private readonly consumerHoldTimer = new Float32Array(4);
+  private readonly consumerRecoverTimer = new Float32Array(4);
+  private readonly prevConsumerDown = new Uint8Array(4);
+
+  private hubPowerCutTimer = 0;
+  private hubRecoverTimer = 0;
+  private prevHubDown = false;
+  private ewJamTimer = 0;
+  private intermittentPowerEnabled = false;
+  private intermittentNextSec = 0;
+
   private readonly podLabelText: [string, string, string, string] = [
     RELAY_PODS[0].name,
     RELAY_PODS[1].name,
@@ -116,13 +162,26 @@ export class SimViewport {
     "neutral",
     "neutral",
   ];
-  private readonly podLabelState = new Int8Array(4).fill(-1); // 0=idle, 1=active, 2=crashed, 3=shielded
-  private readonly podLabelPct = new Int16Array(4).fill(-1);
+  private readonly podLabelState = new Int8Array(4).fill(-1);
+  private readonly podLabelMetric = new Int16Array(4).fill(-1);
+
+  private readonly consumerBaseName: [string, string, string, string] = [
+    "LOGISTICS DC · 800K",
+    "SUPPLY DC · 240",
+    "CAS COMMAND CENTRE",
+    "SECTOR DATA CENTRE",
+  ];
+  private readonly consumerBaseTone: [string, string, string, string] = [
+    "emerald",
+    "cyan",
+    "violet",
+    "amber",
+  ];
   private readonly consumerLabelText: [string, string, string, string] = [
-    "LOGISTICS · 800K",
-    "DEPOTS · 240",
-    "CAS AIRFIELD",
-    "SECTOR BUS",
+    "LOGISTICS DC · 800K",
+    "SUPPLY DC · 240",
+    "CAS COMMAND CENTRE",
+    "SECTOR DATA CENTRE",
   ];
   private readonly consumerLabelTone: [string, string, string, string] = [
     "emerald",
@@ -130,8 +189,21 @@ export class SimViewport {
     "violet",
     "amber",
   ];
+  private readonly consumerLabelState = new Int8Array(4).fill(-1);
+  private readonly consumerLabelHeld = new Int16Array(4).fill(-1);
+
+  private vaultLabelState = -1;
+  private vaultLabelHeld = -1;
+  private vaultLabelText = "COMMS HUB · WAL DATA CENTRE";
+  private vaultLabelTone: NarrativeTone = "cyan";
+
+  private lastNarrativeKey = -1;
+  private lastNarrativeText = "";
+  private lastNarrativeTone: NarrativeTone = "neutral";
+
   private readonly workflowFamilyMap = new Map<string, 0 | 1 | 2 | 3>();
   private readonly workflowPodMap = new Map<string, number>();
+  private readonly workflowLegSeen = new Map<string, number>();
 
   // Hoisted scratch objects — ZERO allocations inside animate().
   private readonly _raycaster = new THREE.Raycaster();
@@ -139,7 +211,7 @@ export class SimViewport {
   private readonly _pickSphere = new THREE.Sphere();
   private readonly _pickHit = new THREE.Vector3();
   private readonly _projVec = new THREE.Vector3();
-  private readonly _shakeOffset = new THREE.Vector3();
+  private readonly _vaultTop: Vec3Like = { x: 0, y: VAULT_META.deckY - 0.3, z: 0 };
 
   // Bound callbacks for zero-allocation rAF scheduling & clean removal in dispose().
   private readonly animateBound: (nowMs: number) => void;
@@ -193,7 +265,7 @@ export class SimViewport {
     this.controls.dampingFactor = 0.06;
     this.controls.target.copy(DEFAULT_CAM_TARGET);
     this.controls.minDistance = 16;
-    this.controls.maxDistance = 88;
+    this.controls.maxDistance = 92;
     this.controls.minPolarAngle = 0.22;
     this.controls.maxPolarAngle = Math.PI * 0.455;
     this.controls.update();
@@ -202,6 +274,26 @@ export class SimViewport {
     this.landmarks = createLandmarks(this.scene);
     this.arcs = createArcs(this.scene);
     this.effects = createEffects(this.scene);
+
+    // Mandatory 3-hop chaining hooks: ensures packets ALWAYS travel through Relay -> Endpoint even in Live Cluster mode.
+    this.arcs.setHopCallbacks(
+      (podIdx) => {
+        this.landmarks.pulseRelay(podIdx);
+      },
+      (consumerIdx) => {
+        this.landmarks.pulseConsumer(consumerIdx);
+      },
+      () => {
+        this.landmarks.pulseVaultCommit();
+      },
+      (wfId, legBit) => {
+        if (!wfId) return true;
+        const mask = this.workflowLegSeen.get(wfId) ?? 0;
+        if ((mask & legBit) !== 0) return false;
+        this.workflowLegSeen.set(wfId, mask | legBit);
+        return true;
+      },
+    );
 
     // Pre-allocated DOM label pool (13 fixed slots — zero innerHTML, strictly textContent).
     this.labelLayer = document.createElement("div");
@@ -216,7 +308,6 @@ export class SimViewport {
       this.labelSlots.push({ el, lastText: "", lastTone: "", lastX: -99999, lastY: -99999, lastVisible: false });
     }
 
-    // Optional selective bloom composer (created lazily / toggled cleanly via setQuality).
     this.animateBound = (nowMs) => this.animate(nowMs);
     this.onPointerMoveBound = (e) => this.handlePointerMove(e);
     this.onPointerDownBound = (e) => this.handlePointerDown(e);
@@ -253,6 +344,7 @@ export class SimViewport {
     this.resizeObserver.observe(container);
 
     this.lastFrameMs = performance.now();
+    this.emitNarrative(DEFAULT_NARRATIVE, "neutral");
     this.scheduleNextFrame();
   }
 
@@ -274,22 +366,27 @@ export class SimViewport {
       }
     }
 
+    for (let i = 0; i < 4; i++) {
+      this.podQueuePaused[i] = packet.paused_queues.includes(RELAY_PODS[i].queue) ? 1 : 0;
+    }
+
     const bankTotal = packet.snapshot.bank_total;
     if (bankTotal !== this.latestBankTotal) {
       this.latestBankTotal = bankTotal;
-      this.consumerLabelText[0] = `LOGISTICS · ${Math.round(bankTotal / 1000)}K`;
-      this.consumerLabelTone[0] = bankTotal === 800_000 ? "emerald" : "crimson";
+      this.consumerBaseName[0] = `LOGISTICS DC · ${Math.round(bankTotal / 1000)}K`;
+      this.consumerBaseTone[0] = bankTotal === 800_000 ? "emerald" : "crimson";
+      this.consumerLabelState[0] = -1;
     }
     const stockTotal =
       packet.snapshot.stock_available + packet.snapshot.stock_reserved + packet.snapshot.stock_shipped;
     if (stockTotal !== this.latestStockTotal) {
       this.latestStockTotal = stockTotal;
-      this.consumerLabelText[1] = `DEPOTS · ${stockTotal}`;
-      this.consumerLabelTone[1] = stockTotal === 240 ? "cyan" : "crimson";
+      this.consumerBaseName[1] = `SUPPLY DC · ${stockTotal}`;
+      this.consumerBaseTone[1] = stockTotal === 240 ? "cyan" : "crimson";
+      this.consumerLabelState[1] = -1;
     }
     this.landmarks.syncSnapshot(packet.snapshot, packet.pods, packet.paused_queues);
 
-    // Track workflow -> family/pod mappings from missions list for accurate arc routing.
     for (const m of packet.missions) {
       if (!this.workflowFamilyMap.has(m.workflow_id)) {
         this.workflowFamilyMap.set(m.workflow_id, normalizeFamilyIndex(m.workflow_type));
@@ -310,6 +407,85 @@ export class SimViewport {
       const oldest = this.workflowPodMap.keys().next().value;
       if (oldest !== undefined) this.workflowPodMap.delete(oldest);
     }
+    if (this.workflowLegSeen.size > 512) {
+      const oldest = this.workflowLegSeen.keys().next().value;
+      if (oldest !== undefined) this.workflowLegSeen.delete(oldest);
+    }
+  }
+
+  triggerStrikeRelay(podIdx: number): void {
+    if (this.disposed) return;
+    const idx = ((podIdx | 0) % 4 + 4) % 4;
+    if (this.podCrashHoldTimer[idx] > RELAY_STRIKE_HOLD_SEC - 0.8) return;
+    this.podCrashHoldTimer[idx] = RELAY_STRIKE_HOLD_SEC;
+    this.podRecoverTimer[idx] = 0;
+    this.landmarks.triggerPodCrash(idx);
+    this.effects.triggerRelayStrike(idx, this.landmarks.podPositions[idx]);
+  }
+
+  triggerAttackEndpoint(consumerIdx: number): void {
+    if (this.disposed) return;
+    const idx = ((consumerIdx | 0) % 4 + 4) % 4;
+    if (this.consumerHoldTimer[idx] > ENDPOINT_STRIKE_HOLD_SEC - 0.8) return;
+    this.consumerHoldTimer[idx] = ENDPOINT_STRIKE_HOLD_SEC;
+    this.consumerRecoverTimer[idx] = 0;
+    this.effects.triggerConsumerStrike(idx, CONSUMERS[idx].position);
+  }
+
+  triggerEmpStrike(holdSec = HUB_POWER_CUT_HOLD_SEC): void {
+    if (this.disposed) return;
+    if (this.hubPowerCutTimer > holdSec * 0.6) return;
+    this.hubPowerCutTimer = holdSec;
+    this.hubRecoverTimer = 0;
+    this.effects.triggerPowerCut(holdSec);
+  }
+
+  triggerEwJam(): void {
+    if (this.disposed) return;
+    this.ewJamTimer = EW_JAM_HOLD_SEC;
+    this.effects.triggerEwJam();
+  }
+
+  repairRelay(podIdx: number): void {
+    if (this.disposed) return;
+    const idx = ((podIdx | 0) % 4 + 4) % 4;
+    this.podCrashHoldTimer[idx] = 0;
+    this.podQueuePaused[idx] = 0;
+    this.podRecoverTimer[idx] = LINK_RECOVER_FLASH_SEC;
+    this.prevPodDown[idx] = 0;
+    this.effects.setRelayOfflineMarker(idx, false);
+    this.effects.triggerRepairPulse(this.landmarks.podPositions[idx]);
+    this.landmarks.setPodState(idx, false, true);
+    this.arcs.setRelayState(idx, false, true);
+    this.arcs.releaseRelayQueue(idx);
+  }
+
+  repairEndpoint(consumerIdx: number): void {
+    if (this.disposed) return;
+    const idx = ((consumerIdx | 0) % 4 + 4) % 4;
+    this.consumerHoldTimer[idx] = 0;
+    this.consumerRecoverTimer[idx] = LINK_RECOVER_FLASH_SEC;
+    this.prevConsumerDown[idx] = 0;
+    this.effects.setConsumerOfflineMarker(idx, false);
+    this.effects.triggerRepairPulse(CONSUMERS[idx].position);
+    this.landmarks.setConsumerState(idx, false, true);
+    this.arcs.setConsumerState(idx, false, true);
+    this.arcs.releaseConsumerQueue(idx);
+  }
+
+  setIntermittentPower(enabled: boolean): void {
+    this.intermittentPowerEnabled = enabled;
+    this.intermittentNextSec = enabled ? 1.1 : 0;
+  }
+
+  isRelayOffline(podIdx: number): boolean {
+    const idx = ((podIdx | 0) % 4 + 4) % 4;
+    return this.prevPodDown[idx] === 1;
+  }
+
+  isEndpointOffline(consumerIdx: number): boolean {
+    const idx = ((consumerIdx | 0) % 4 + 4) % 4;
+    return this.prevConsumerDown[idx] === 1;
   }
 
   highlightLandmark(serviceId: string | null): void {
@@ -341,13 +517,31 @@ export class SimViewport {
     this.landmarks.clearPulses();
     this.workflowFamilyMap.clear();
     this.workflowPodMap.clear();
+    this.workflowLegSeen.clear();
     this.podSlots[0] = null;
     this.podSlots[1] = null;
     this.podSlots[2] = null;
     this.podSlots[3] = null;
+    this.podCrashHoldTimer.fill(0);
+    this.podRecoverTimer.fill(0);
+    this.podQueuePaused.fill(0);
+    this.prevPodDown.fill(0);
+    this.consumerHoldTimer.fill(0);
+    this.consumerRecoverTimer.fill(0);
+    this.prevConsumerDown.fill(0);
+    this.hubPowerCutTimer = 0;
+    this.hubRecoverTimer = 0;
+    this.prevHubDown = false;
+    this.ewJamTimer = 0;
     this.podLabelState.fill(-1);
-    this.podLabelPct.fill(-1);
+    this.podLabelMetric.fill(-1);
+    this.consumerLabelState.fill(-1);
+    this.consumerLabelHeld.fill(-1);
+    this.vaultLabelState = -1;
+    this.vaultLabelHeld = -1;
+    this.lastNarrativeKey = -1;
     this.lastEventSeq = 0;
+    this.emitNarrative(DEFAULT_NARRATIVE, "neutral");
   }
 
   dispose(): void {
@@ -388,7 +582,6 @@ export class SimViewport {
     const h = isValidViewportSize(this.viewportWidth, this.viewportHeight) ? this.viewportHeight : 720;
     this.composer = new EffectComposer(this.renderer);
     this.renderPass = new RenderPass(this.scene, this.camera);
-    // Half-res bloom keeps selective glow crisp and fast at 120–144Hz.
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5))),
       0.42,
@@ -442,6 +635,190 @@ export class SimViewport {
     this.rafId = requestAnimationFrame(this.animateBound);
   }
 
+  private stepOutageState(dt: number): void {
+    // Periodic intermittent brownouts when enabled.
+    if (this.intermittentPowerEnabled && this.hubPowerCutTimer <= 0 && this.hubRecoverTimer <= 0) {
+      this.intermittentNextSec -= dt;
+      if (this.intermittentNextSec <= 0) {
+        this.intermittentNextSec = INTERMITTENT_POWER_INTERVAL_SEC;
+        this.triggerEmpStrike(INTERMITTENT_BROWNOUT_SEC);
+      }
+    }
+
+    if (this.ewJamTimer > 0) {
+      this.ewJamTimer = Math.max(0, this.ewJamTimer - dt);
+    }
+
+    // Hub power cut / recovery state transition.
+    if (this.hubPowerCutTimer > 0) {
+      this.hubPowerCutTimer = Math.max(0, this.hubPowerCutTimer - dt);
+    }
+    const hubDown = this.hubPowerCutTimer > 0;
+    if (this.prevHubDown && !hubDown) {
+      this.hubRecoverTimer = LINK_RECOVER_FLASH_SEC;
+      this.arcs.releaseAllQueues();
+    } else if (!hubDown && this.hubRecoverTimer > 0) {
+      this.hubRecoverTimer = Math.max(0, this.hubRecoverTimer - dt);
+    }
+    this.prevHubDown = hubDown;
+    this.arcs.setHubState(hubDown, this.hubRecoverTimer > 0);
+
+    // Per-relay outage / recovery transitions.
+    for (let i = 0; i < 4; i++) {
+      if (this.podCrashHoldTimer[i] > 0) {
+        this.podCrashHoldTimer[i] = Math.max(0, this.podCrashHoldTimer[i] - dt);
+      }
+      const pv = this.podSlots[i];
+      const shielded = this.effects.hasActiveShieldOnPod(i);
+      const crashed = (pv !== null && pv.crashed_cooldown > 0) || this.podCrashHoldTimer[i] > 0;
+      const down = shielded || crashed || this.podQueuePaused[i] === 1;
+
+      if (this.prevPodDown[i] === 1 && !down) {
+        this.podRecoverTimer[i] = LINK_RECOVER_FLASH_SEC;
+        this.effects.triggerRepairPulse(this.landmarks.podPositions[i]);
+        this.arcs.releaseRelayQueue(i);
+      } else if (!down && this.podRecoverTimer[i] > 0) {
+        this.podRecoverTimer[i] = Math.max(0, this.podRecoverTimer[i] - dt);
+      }
+
+      this.prevPodDown[i] = down ? 1 : 0;
+      const recovering = !down && this.podRecoverTimer[i] > 0;
+      this.effects.setRelayOfflineMarker(i, down);
+      this.landmarks.setPodState(i, down, recovering);
+      this.arcs.setRelayState(i, down, recovering);
+    }
+
+    // Per-endpoint (Destination Data Centre) outage / recovery transitions.
+    for (let i = 0; i < 4; i++) {
+      if (this.consumerHoldTimer[i] > 0) {
+        this.consumerHoldTimer[i] = Math.max(0, this.consumerHoldTimer[i] - dt);
+      }
+      const cDown = this.consumerHoldTimer[i] > 0;
+      if (this.prevConsumerDown[i] === 1 && !cDown) {
+        this.consumerRecoverTimer[i] = LINK_RECOVER_FLASH_SEC;
+        this.effects.triggerRepairPulse(CONSUMERS[i].position);
+        this.arcs.releaseConsumerQueue(i);
+      } else if (!cDown && this.consumerRecoverTimer[i] > 0) {
+        this.consumerRecoverTimer[i] = Math.max(0, this.consumerRecoverTimer[i] - dt);
+      }
+      this.prevConsumerDown[i] = cDown ? 1 : 0;
+      const cRec = !cDown && this.consumerRecoverTimer[i] > 0;
+      this.effects.setConsumerOfflineMarker(i, cDown);
+      this.landmarks.setConsumerState(i, cDown, cRec);
+      this.arcs.setConsumerState(i, cDown, cRec);
+    }
+  }
+
+  private emitNarrative(text: string, tone: NarrativeTone): void {
+    if (text === this.lastNarrativeText && tone === this.lastNarrativeTone) return;
+    this.lastNarrativeText = text;
+    this.lastNarrativeTone = tone;
+    this.callbacks.onNarrative?.(text, tone);
+  }
+
+  private updateNarrative(): void {
+    if (!this.callbacks.onNarrative) return;
+    const totalHeld = this.arcs.getTotalHeldCount();
+
+    if (this.prevHubDown) {
+      const key = 1000 + totalHeld;
+      if (key !== this.lastNarrativeKey) {
+        this.lastNarrativeKey = key;
+        const msg = this.intermittentPowerEnabled
+          ? `INTERMITTENT POWER CUT — ${totalHeld} packet(s) frozen on pathways in WAL (0 lost)`
+          : `DATA CENTRE OFFLINE — ${totalHeld} packet(s) frozen on pathways in WAL (0 lost)`;
+        this.emitNarrative(msg, "crimson");
+      }
+      return;
+    }
+
+    for (let i = 0; i < 4; i++) {
+      if (this.prevPodDown[i] === 1) {
+        const held = this.arcs.getHeldCount(i);
+        const shielded = this.effects.hasActiveShieldOnPod(i);
+        const key = (shielded ? 3000 : 2000) + i * 100 + held;
+        if (key !== this.lastNarrativeKey) {
+          this.lastNarrativeKey = key;
+          if (shielded) {
+            this.emitNarrative(
+              `RELAY ${i + 1} UNKNOWN OUTCOME — ${held} packet(s) held until verified (0 lost)`,
+              "amber",
+            );
+          } else {
+            this.emitNarrative(
+              `ENEMY STRIKE: RELAY ${i + 1} OFFLINE — ${held} packet(s) held on pathway (0 lost)`,
+              "crimson",
+            );
+          }
+        }
+        return;
+      }
+    }
+
+    for (let i = 0; i < 4; i++) {
+      if (this.prevConsumerDown[i] === 1) {
+        const held = this.arcs.getConsumerHeldCount(i);
+        const key = 4000 + i * 100 + held;
+        if (key !== this.lastNarrativeKey) {
+          this.lastNarrativeKey = key;
+          this.emitNarrative(
+            `ENDPOINT ${i + 1} UNDER ATTACK — ${held} packet(s) held at Relay ${i + 1} (0 lost)`,
+            "crimson",
+          );
+        }
+        return;
+      }
+    }
+
+    if (this.ewJamTimer > 0) {
+      if (this.lastNarrativeKey !== 5000) {
+        this.lastNarrativeKey = 5000;
+        this.emitNarrative("EW JAM / SPOOF — duplicate frames blocked by dedupe gate (0 double-exec)", "violet");
+      }
+      return;
+    }
+
+    if (this.hubRecoverTimer > 0) {
+      if (this.lastNarrativeKey !== 6000) {
+        this.lastNarrativeKey = 6000;
+        this.emitNarrative("POWER RESTORED — WAL recovery wave draining held streams with 0 loss", "emerald");
+      }
+      return;
+    }
+
+    for (let i = 0; i < 4; i++) {
+      if (this.podRecoverTimer[i] > 0) {
+        const key = 7000 + i;
+        if (key !== this.lastNarrativeKey) {
+          this.lastNarrativeKey = key;
+          this.emitNarrative(`RELAY ${i + 1} FIXED — queued data stream draining cleanly (0 duplicates)`, "emerald");
+        }
+        return;
+      }
+      if (this.consumerRecoverTimer[i] > 0) {
+        const key = 8000 + i;
+        if (key !== this.lastNarrativeKey) {
+          this.lastNarrativeKey = key;
+          this.emitNarrative(`ENDPOINT ${i + 1} RESTORED — held deliveries pouring in cleanly (0 loss)`, "emerald");
+        }
+        return;
+      }
+    }
+
+    if (this.intermittentPowerEnabled) {
+      if (this.lastNarrativeKey !== 9000) {
+        this.lastNarrativeKey = 9000;
+        this.emitNarrative("Intermittent power active — periodic brownouts test WAL freeze & recovery", "amber");
+      }
+      return;
+    }
+
+    if (this.lastNarrativeKey !== 0) {
+      this.lastNarrativeKey = 0;
+      this.emitNarrative(DEFAULT_NARRATIVE, "neutral");
+    }
+  }
+
   private animate(nowMs: number): void {
     if (this.disposed || this.contextLost) return;
     this.rafId = requestAnimationFrame(this.animateBound);
@@ -450,27 +827,15 @@ export class SimViewport {
     this.lastFrameMs = nowMs;
     this.elapsedSec += dt;
 
-    // Skip GPU render when container is collapsed/hidden (zero-size guard).
     if (!isValidViewportSize(this.viewportWidth, this.viewportHeight)) return;
 
     this.controls.update();
-
-    // Apply subtle temporary micro-shake without drifting OrbitControls.target permanently.
-    const shake = this.effects.shakeIntensity;
-    if (shake > 0.005) {
-      const mag = shake * 0.42;
-      this._shakeOffset.set(
-        Math.sin(this.elapsedSec * 57.3) * mag,
-        Math.cos(this.elapsedSec * 63.1) * mag * 0.65,
-        Math.sin(this.elapsedSec * 49.7) * mag * 0.7,
-      );
-      this.camera.position.add(this._shakeOffset);
-    }
+    this.stepOutageState(dt);
 
     this.landmarks.update(dt, this.elapsedSec, this.effects.dipFactor);
-    this.effects.update(dt, this.elapsedSec, this.landmarks.podPositions);
+    this.effects.update(dt, this.elapsedSec, this.landmarks.podPositions, this.consumerPositions);
     this.terrain.update(this.elapsedSec, this.effects.dipFactor, this.effects.recoveryRadius);
-    this.arcs.update(dt, this.landmarks.podPositions);
+    this.arcs.update(dt, this.elapsedSec, this.landmarks.podPositions);
 
     this.renderer.info.reset();
     if (this.quality === "ultra" && this.composer) {
@@ -480,11 +845,8 @@ export class SimViewport {
     }
     const drawCalls = this.renderer.info.render.calls;
 
-    if (shake > 0.005) {
-      this.camera.position.sub(this._shakeOffset);
-    }
-
     this.updateLabels();
+    this.updateNarrative();
 
     this.telemetryAccumSec += dt;
     this.telemetryFrames += 1;
@@ -506,21 +868,23 @@ export class SimViewport {
     if (seq > this.lastEventSeq) this.lastEventSeq = seq;
 
     const pods = this.landmarks.podPositions;
-    const vaultTop: Vec3Like = { x: 0, y: VAULT_META.deckY - 0.3, z: 0 };
 
     switch (kind) {
       case "MissionSpawned": {
         const d = (event as { MissionSpawned: { workflow_id: string; family: string } }).MissionSpawned;
         const fam = normalizeFamilyIndex(d.family);
         this.workflowFamilyMap.set(d.workflow_id, fam);
+        this.workflowLegSeen.set(d.workflow_id, (this.workflowLegSeen.get(d.workflow_id) ?? 0) | 1);
         this.landmarks.pulseEmitter(fam);
         this.arcs.spawnArc({
           from: EMITTERS[fam].position,
-          to: vaultTop,
+          to: this._vaultTop,
           familyIdx: fam,
           direction: "outbound",
+          hopKind: HOP_EMITTER_TO_HUB,
+          targetRelayIdx: fam,
           workflowId: d.workflow_id,
-          speed: 0.92,
+          speed: PACKET_SPEED_HOP1,
         });
         break;
       }
@@ -533,15 +897,21 @@ export class SimViewport {
         const podIdx = d.pod_idx >= 0 && d.pod_idx < 4 ? d.pod_idx : resolvePodIndexForQueue(d.queue);
         const fam = this.workflowFamilyMap.get(d.workflow_id) ?? resolvePodIndexForQueue(d.queue);
         this.workflowPodMap.set(d.workflow_id, podIdx);
-        this.arcs.spawnArc({
-          from: vaultTop,
-          to: pods[podIdx],
-          familyIdx: fam,
-          direction: "outbound",
-          workflowId: d.workflow_id,
-          endPodIdx: podIdx,
-          speed: 1.28,
-        });
+        const seen = this.workflowLegSeen.get(d.workflow_id) ?? 0;
+        if ((seen & 2) === 0) {
+          this.workflowLegSeen.set(d.workflow_id, seen | 2);
+          this.arcs.spawnArc({
+            from: this._vaultTop,
+            to: pods[podIdx],
+            familyIdx: fam,
+            direction: "outbound",
+            hopKind: HOP_HUB_TO_RELAY,
+            targetRelayIdx: podIdx,
+            workflowId: d.workflow_id,
+            endPodIdx: podIdx,
+            speed: PACKET_SPEED_HOP2,
+          });
+        }
         break;
       }
       case "PodCrashed": {
@@ -550,8 +920,7 @@ export class SimViewport {
         if (d.workflow_id) {
           this.workflowPodMap.set(d.workflow_id, podIdx);
         }
-        this.landmarks.triggerPodCrash(podIdx);
-        this.effects.spawnCrashSparks(pods[podIdx], PALETTE.crimson, 28);
+        this.triggerStrikeRelay(podIdx);
         break;
       }
       case "UnknownShieldRaised": {
@@ -578,6 +947,10 @@ export class SimViewport {
           pods[podIdx],
           d.resolution,
         );
+        // Clear visual outage hold when reconciliation resolves the relay.
+        if (this.podCrashHoldTimer[podIdx] > 0 && this.podQueuePaused[podIdx] === 0) {
+          this.podCrashHoldTimer[podIdx] = 0;
+        }
         break;
       }
       case "ExternalEffectApplied": {
@@ -587,28 +960,35 @@ export class SimViewport {
         const fam = this.workflowFamilyMap.get(d.workflow_id) ?? 0;
         const podIdx = this.workflowPodMap.get(d.workflow_id) ?? fam;
         const consumerIdx = resolveConsumerForTarget(d.target_label, fam);
-        this.landmarks.pulseConsumer(consumerIdx);
-        this.arcs.spawnArc({
-          from: pods[podIdx],
-          to: CONSUMERS[consumerIdx].position,
-          familyIdx: fam,
-          direction: "outbound",
-          workflowId: d.workflow_id,
-          startPodIdx: podIdx,
-          colorHex: d.succeeded ? undefined : PALETTE.crimson,
-          speed: 0.98,
-        });
-        // Immediate counter-flowing lower return echo from Consumer -> Pod
+        const seen = this.workflowLegSeen.get(d.workflow_id) ?? 0;
+        this.landmarks.pulseRelay(podIdx);
+        if ((seen & 4) === 0) {
+          this.workflowLegSeen.set(d.workflow_id, seen | 4);
+          this.arcs.spawnArc({
+            from: pods[podIdx],
+            to: CONSUMERS[consumerIdx].position,
+            familyIdx: fam,
+            direction: "outbound",
+            hopKind: HOP_RELAY_TO_CONSUMER,
+            targetRelayIdx: podIdx,
+            workflowId: d.workflow_id,
+            startPodIdx: podIdx,
+            colorHex: d.succeeded ? undefined : PALETTE.crimson,
+            speed: PACKET_SPEED_HOP3,
+          });
+        }
         this.arcs.spawnArc({
           from: CONSUMERS[consumerIdx].position,
           to: pods[podIdx],
           familyIdx: fam,
           direction: "inbound",
+          hopKind: HOP_RETURN_ACK,
+          targetRelayIdx: podIdx,
           workflowId: d.workflow_id,
           endPodIdx: podIdx,
-          delaySec: 0.28,
+          delaySec: 0.42,
           colorHex: d.succeeded ? PALETTE.emerald : PALETTE.amber,
-          speed: 1.15,
+          speed: PACKET_SPEED_RETURN,
         });
         break;
       }
@@ -617,14 +997,19 @@ export class SimViewport {
           event as { WebhookDelivered: { workflow_id: string; duplicate: boolean } }
         ).WebhookDelivered;
         const fam = this.workflowFamilyMap.get(d.workflow_id) ?? 0;
+        if (d.duplicate) {
+          this.triggerEwJam();
+        }
         this.arcs.spawnArc({
-          from: CONSUMERS[0].position,
-          to: vaultTop,
+          from: CONSUMERS[fam].position,
+          to: this._vaultTop,
           familyIdx: fam,
           direction: "inbound",
+          hopKind: HOP_RETURN_ACK,
+          targetRelayIdx: fam,
           workflowId: d.workflow_id,
-          colorHex: d.duplicate ? PALETTE.amber : PALETTE.emerald,
-          speed: 1.1,
+          colorHex: d.duplicate ? 0xe879f9 : PALETTE.emerald,
+          speed: PACKET_SPEED_RETURN,
         });
         break;
       }
@@ -636,29 +1021,33 @@ export class SimViewport {
         const col = d.succeeded ? PALETTE.emerald : PALETTE.crimson;
         this.arcs.spawnArc({
           from: CONSUMERS[fam].position,
-          to: vaultTop,
+          to: this._vaultTop,
           familyIdx: fam,
           direction: "inbound",
+          hopKind: HOP_RETURN_ACK,
+          targetRelayIdx: fam,
           workflowId: d.workflow_id,
           colorHex: col,
-          speed: 1.15,
+          speed: PACKET_SPEED_RETURN,
         });
         this.arcs.spawnArc({
-          from: vaultTop,
+          from: this._vaultTop,
           to: EMITTERS[fam].position,
           familyIdx: fam,
           direction: "inbound",
+          hopKind: HOP_RETURN_ACK,
+          targetRelayIdx: fam,
           workflowId: d.workflow_id,
           colorHex: col,
-          delaySec: 0.24,
-          speed: 1.15,
+          delaySec: 0.34,
+          speed: PACKET_SPEED_RETURN,
         });
         break;
       }
       case "DlqParked": {
         const d = (event as { DlqParked: { workflow_id: string } }).DlqParked;
         const podIdx = this.workflowPodMap.get(d.workflow_id) ?? 0;
-        this.effects.spawnCrashSparks(pods[podIdx], PALETTE.amber, 14);
+        this.effects.triggerBreakerPulse(pods[podIdx], PALETTE.amber, 4.4);
         break;
       }
       case "DlqReplayed": {
@@ -666,19 +1055,32 @@ export class SimViewport {
         const fam = this.workflowFamilyMap.get(d.workflow_id) ?? 0;
         const podIdx = this.workflowPodMap.get(d.workflow_id) ?? fam;
         this.arcs.spawnArc({
-          from: vaultTop,
+          from: this._vaultTop,
           to: pods[podIdx],
           familyIdx: fam,
           direction: "outbound",
+          hopKind: HOP_HUB_TO_RELAY,
+          targetRelayIdx: podIdx,
           workflowId: d.workflow_id,
           endPodIdx: podIdx,
-          colorHex: PALETTE.violet,
-          speed: 1.35,
+          colorHex: PALETTE.emerald,
+          autoContinue: true,
+          resuming: true,
+          speed: PACKET_SPEED_HOP2,
         });
         break;
       }
       case "VaultPowerCut": {
-        this.effects.triggerPowerCut();
+        this.triggerEmpStrike(HUB_POWER_CUT_HOLD_SEC);
+        break;
+      }
+      case "QueueToggled": {
+        const d = (event as { QueueToggled: { queue: string; paused: boolean } }).QueueToggled;
+        const podIdx = resolvePodIndexForQueue(d.queue);
+        this.podQueuePaused[podIdx] = d.paused ? 1 : 0;
+        if (d.paused) {
+          this.effects.triggerBreakerPulse(pods[podIdx], PALETTE.amber, 4.5);
+        }
         break;
       }
       case "MissionFinished": {
@@ -691,18 +1093,19 @@ export class SimViewport {
             ? PALETTE.crimson
             : PALETTE.emerald;
         this.arcs.spawnArc({
-          from: vaultTop,
+          from: this._vaultTop,
           to: EMITTERS[fam].position,
           familyIdx: fam,
           direction: "inbound",
+          hopKind: HOP_RETURN_ACK,
+          targetRelayIdx: fam,
           workflowId: d.workflow_id,
           colorHex: col,
-          speed: 1.08,
+          speed: PACKET_SPEED_RETURN,
         });
         break;
       }
       case "PodHeartbeat":
-      case "QueueToggled":
         break;
     }
   }
@@ -712,38 +1115,61 @@ export class SimViewport {
     const halfH = this.viewportHeight * 0.5;
     let slotIdx = 0;
 
-    // 4 Frontline Emitters
+    // 4 Frontline Comms Units
     for (let i = 0; i < EMITTERS.length; i++) {
       const em = EMITTERS[i];
       this.placeLabel(slotIdx++, em.position.x, em.position.y + 3.0, em.position.z, em.shortLabel, "neutral", halfW, halfH);
     }
 
-    // Central Command Vault
-    const vaultTone = this.effects.dipFactor > 0.25 ? "crimson" : "cyan";
-    const vaultText = this.effects.dipFactor > 0.25 ? "VAULT · POWER CUT" : "COMMAND VAULT · WAL";
-    this.placeLabel(slotIdx++, 0, VAULT_META.deckY + 1.4, 0, vaultText, vaultTone, halfW, halfH);
+    // Central Comms Hub / WAL Data Centre
+    const totalHeld = this.arcs.getTotalHeldCount();
+    const vState = this.prevHubDown ? 1 : this.hubRecoverTimer > 0 ? 2 : this.ewJamTimer > 0 ? 3 : 0;
+    const vMetric = vState === 1 ? totalHeld : 0;
+    if (vState !== this.vaultLabelState || vMetric !== this.vaultLabelHeld) {
+      this.vaultLabelState = vState;
+      this.vaultLabelHeld = vMetric;
+      if (vState === 1) {
+        this.vaultLabelText = totalHeld > 0 ? `POWER CUT · WAL HOLDING (${totalHeld})` : "POWER CUT · WAL HOLDING STATE";
+        this.vaultLabelTone = "crimson";
+      } else if (vState === 2) {
+        this.vaultLabelText = "WAL RESTORED · STREAM RECOVERING";
+        this.vaultLabelTone = "emerald";
+      } else if (vState === 3) {
+        this.vaultLabelText = "DEDUPE GATE · BLOCKING SPOOFS";
+        this.vaultLabelTone = "violet";
+      } else {
+        this.vaultLabelText = VAULT_META.shortLabel;
+        this.vaultLabelTone = "cyan";
+      }
+    }
+    this.placeLabel(slotIdx++, 0, VAULT_META.deckY + 1.45, 0, this.vaultLabelText, this.vaultLabelTone, halfW, halfH);
 
-    // 4 Orbiting Field Relay Pods (cached labels, zero per-frame closures or allocations)
+    // 4 Relay Nodes
     for (let i = 0; i < RELAY_PODS.length; i++) {
       const pod = RELAY_PODS[i];
       const pos = this.landmarks.podPositions[i];
       const pv = this.podSlots[i];
       const shielded = this.effects.hasActiveShieldOnPod(i);
-      const crashed = pv !== null && pv.crashed_cooldown > 0;
-      const stateCode = shielded ? 3 : crashed ? 2 : pv?.active ? 1 : 0;
-      const pct = pv?.active ? Math.round(pv.lease_remaining_pct) : -1;
+      const down = this.prevPodDown[i] === 1;
+      const recovering = !down && this.podRecoverTimer[i] > 0;
+      const held = this.arcs.getHeldCount(i);
+      const stateCode = shielded ? 3 : down ? 2 : recovering ? 4 : pv?.active ? 1 : 0;
+      const metric = stateCode === 2 || stateCode === 3 ? held : pv?.active ? Math.round(pv.lease_remaining_pct) : -1;
 
-      if (stateCode !== this.podLabelState[i] || (stateCode === 1 && pct !== this.podLabelPct[i])) {
+      if (stateCode !== this.podLabelState[i] || metric !== this.podLabelMetric[i]) {
         this.podLabelState[i] = stateCode;
-        this.podLabelPct[i] = pct;
+        this.podLabelMetric[i] = metric;
         if (stateCode === 3) {
-          this.podLabelText[i] = "UNKNOWN · RETRY BLOCKED";
+          this.podLabelText[i] = `UNKNOWN · ${held} HELD (0 LOST)`;
           this.podLabelTone[i] = "amber";
         } else if (stateCode === 2) {
-          this.podLabelText[i] = `${pod.name} · CRASHED`;
+          this.podLabelText[i] = `${pod.shortName} OFFLINE · ${held} HELD (0 LOST)`;
           this.podLabelTone[i] = "crimson";
+        } else if (stateCode === 4) {
+          this.podLabelText[i] = `${pod.shortName} FIXED · RECOVERED`;
+          this.podLabelTone[i] = "emerald";
         } else if (stateCode === 1) {
-          this.podLabelText[i] = `${pod.name} · ${pct}%`;
+          this.podLabelText[i] = `${pod.name} · ${metric}%`;
           this.podLabelTone[i] = "emerald";
         } else {
           this.podLabelText[i] = pod.name;
@@ -753,9 +1179,27 @@ export class SimViewport {
       this.placeLabel(slotIdx++, pos.x, pos.y + 2.35, pos.z, this.podLabelText[i], this.podLabelTone[i], halfW, halfH);
     }
 
-    // 4 Rear Consumer Centres (strings cached on ingestFrame change)
+    // 4 Destination Data Centres / Endpoints
     for (let i = 0; i < CONSUMERS.length; i++) {
       const c = CONSUMERS[i];
+      const down = this.prevConsumerDown[i] === 1;
+      const rec = !down && this.consumerRecoverTimer[i] > 0;
+      const held = this.arcs.getConsumerHeldCount(i);
+      const stateCode = down ? 1 : rec ? 2 : 0;
+      if (stateCode !== this.consumerLabelState[i] || (down && held !== this.consumerLabelHeld[i])) {
+        this.consumerLabelState[i] = stateCode;
+        this.consumerLabelHeld[i] = held;
+        if (down) {
+          this.consumerLabelText[i] = `ENDPOINT DOWN · ${held} HELD AT RELAY`;
+          this.consumerLabelTone[i] = "crimson";
+        } else if (rec) {
+          this.consumerLabelText[i] = `${c.shortLabel.split(" ")[0]} RESTORED · 0 LOST`;
+          this.consumerLabelTone[i] = "emerald";
+        } else {
+          this.consumerLabelText[i] = this.consumerBaseName[i];
+          this.consumerLabelTone[i] = this.consumerBaseTone[i];
+        }
+      }
       this.placeLabel(
         slotIdx++,
         c.position.x,
@@ -829,7 +1273,7 @@ export class SimViewport {
   private pickPodIndex(): number {
     let best = -1;
     let bestDistSq = Number.POSITIVE_INFINITY;
-    this._pickSphere.radius = 2.25;
+    this._pickSphere.radius = 2.4;
     for (let i = 0; i < 4; i++) {
       const p = this.landmarks.podPositions[i];
       this._pickSphere.center.set(p.x, p.y + 0.25, p.z);
@@ -844,25 +1288,52 @@ export class SimViewport {
     return best;
   }
 
+  private pickConsumerIndex(): number {
+    let best = -1;
+    let bestDistSq = Number.POSITIVE_INFINITY;
+    this._pickSphere.radius = 4.9;
+    for (let i = 0; i < 4; i++) {
+      const c = CONSUMERS[i].position;
+      this._pickSphere.center.set(c.x, c.y + 1.5, c.z);
+      if (this._raycaster.ray.intersectSphere(this._pickSphere, this._pickHit)) {
+        const dSq = this._pickHit.distanceToSquared(this._raycaster.ray.origin);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          best = i;
+        }
+      }
+    }
+    return best;
+  }
+
   private pickVault(): boolean {
     this._pickSphere.center.set(0, VAULT_META.position.y + 1.6, 0);
-    this._pickSphere.radius = 4.15;
+    this._pickSphere.radius = 4.35;
     return this._raycaster.ray.intersectSphere(this._pickSphere, this._pickHit) !== null;
   }
 
   private handlePointerMove(e: PointerEvent): void {
     if (this.disposed || !this.updateRayFromEvent(e)) return;
     const podIdx = this.pickPodIndex();
-    const vaultHit = podIdx === -1 && this.pickVault();
+    const consumerIdx = podIdx === -1 ? this.pickConsumerIndex() : -1;
+    const vaultHit = podIdx === -1 && consumerIdx === -1 && this.pickVault();
     if (podIdx !== this.hoverPodIdx) {
       this.hoverPodIdx = podIdx;
       this.landmarks.setHoverPod(podIdx);
+    }
+    if (consumerIdx !== this.hoverConsumerIdx) {
+      this.hoverConsumerIdx = consumerIdx;
+      this.landmarks.setHighlight(consumerIdx !== -1 ? { kind: "consumer", index: consumerIdx as 0 | 1 | 2 | 3 } : null);
     }
     if (vaultHit !== this.hoverVault) {
       this.hoverVault = vaultHit;
       this.landmarks.setHoverVault(vaultHit);
     }
-    const overInteractive = podIdx !== -1 || vaultHit || this.arcs.pickMission(this._raycaster.ray, 1.45) !== null;
+    const overInteractive =
+      podIdx !== -1 ||
+      consumerIdx !== -1 ||
+      vaultHit ||
+      this.arcs.pickMission(this._raycaster.ray, 1.45) !== null;
     this.renderer.domElement.style.cursor = overInteractive ? "pointer" : "grab";
   }
 
@@ -874,7 +1345,7 @@ export class SimViewport {
   private handlePointerUp(e: PointerEvent): void {
     if (this.disposed) return;
     const dragDist = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
-    if (dragDist > 6) return; // Ignore orbit camera drags.
+    if (dragDist > 6) return;
     if (!this.updateRayFromEvent(e)) return;
 
     const podIdx = this.pickPodIndex();
@@ -882,8 +1353,22 @@ export class SimViewport {
       const shieldWf = this.effects.getShieldWorkflowOnPod(podIdx);
       if (shieldWf && e.shiftKey) {
         this.callbacks.onSelectMission(shieldWf);
+      } else if (this.isRelayOffline(podIdx)) {
+        this.repairRelay(podIdx);
       } else {
         this.callbacks.onClickPod(podIdx);
+      }
+      return;
+    }
+
+    const consumerIdx = this.pickConsumerIndex();
+    if (consumerIdx !== -1) {
+      if (this.isEndpointOffline(consumerIdx)) {
+        this.repairEndpoint(consumerIdx);
+      } else if (this.callbacks.onClickConsumer) {
+        this.callbacks.onClickConsumer(consumerIdx);
+      } else {
+        this.triggerAttackEndpoint(consumerIdx);
       }
       return;
     }
