@@ -16,6 +16,7 @@ import { ErrorBoundary } from "../../ui/ErrorBoundary.tsx";
 import { ChallengeChecklist, type ChecklistSteps } from "./ChallengeChecklist.tsx";
 import { ClusterRibbon } from "./ClusterRibbon.tsx";
 import { ControlDeck } from "./ControlDeck.tsx";
+import { LiveStreamFeed } from "./LiveStreamFeed.tsx";
 import { StackInspector } from "./StackInspector.tsx";
 import { useSimHud } from "./useSimHud.ts";
 import { ViewportCanvas, type ViewportCanvasHandle } from "./ViewportCanvas.tsx";
@@ -390,6 +391,8 @@ function BattlefieldInteractive({
           )}
         </div>
       )}
+
+      <LiveStreamFeed hud={hud} onInspectWorkflow={handleSelectMission} />
 
       <ControlDeck
         hud={hud}

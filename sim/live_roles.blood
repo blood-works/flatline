@@ -226,6 +226,173 @@ priv fn wrap_live_driver_deliver(
     }
 }
 
+priv fn queue_to_pod_idx(queue: str) -> u64 {
+    match queue {
+        "sim.payments" => 0
+        "sim.orders" => 1
+        "sim.docs" => 2
+        "sim.batch.parent" | "sim.batch.child" => 3
+        _ => 0
+    }
+}
+
+priv struct LiveWorkerActivity {
+    last_workflow_id: std.sync.Shared<std.sync.Mutex<str>>
+}
+
+priv fn new_worker_activity() -> LiveWorkerActivity {
+    LiveWorkerActivity {
+        last_workflow_id: std.sync.Shared.new_mutex("")
+    }
+}
+
+priv fn share_worker_activity(a: LiveWorkerActivity) -> LiveWorkerActivity {
+    LiveWorkerActivity {
+        last_workflow_id: a.last_workflow_id.share()
+    }
+}
+
+priv fn close_worker_activity(move a: LiveWorkerActivity) {
+    let LiveWorkerActivity { last_workflow_id } = move a
+    std.sync.Shared.release_mutex(move last_workflow_id)
+}
+
+priv fn set_worker_activity(a: LiveWorkerActivity, workflow_id: str) {
+    std.sync.Shared.with_mutex(a.last_workflow_id) { mut current =>
+        current = workflow_id.clone()
+    }
+}
+
+priv fn take_worker_activity(a: LiveWorkerActivity) -> str {
+    std.sync.Shared.with_mutex(a.last_workflow_id) { mut current =>
+        let prev = current.clone()
+        current = ""
+        prev
+    }
+}
+
+priv fn wrap_live_executor_execute(
+    world: flatline.sim.core.ExternalWorld,
+    faults: flatline.sim.core.FaultInjector,
+    activity_tracker: LiveWorkerActivity,
+    ctx: flatline.runner.ActivityContext,
+) -> flatline.runner.ActivityOutcome needs { LiveStore, std.sys.Clock, std.Log } {
+    let now_ns = live_wall_now_ns()
+    let pod_idx = queue_to_pod_idx(ctx.queue)
+    let wf_id = ctx.workflow_id.clone()
+    let queue = ctx.queue.clone()
+    let activity = ctx.activity_name.clone()
+    let payload = ctx.payload_json.clone()
+    let attempt = ctx.attempt
+
+    set_worker_activity(activity_tracker, wf_id)
+
+    log_live_err(
+        "append PodClaimed",
+        try LiveStore.append_event(
+            now_ns,
+            flatline.sim.core.VisualEvent.PodClaimed {
+                seq: 0
+                tick: now_ns / 1_000_000_000
+                pod_idx
+                queue
+                workflow_id: wf_id.clone()
+                activity: activity.clone()
+                attempt
+            },
+        ),
+    )
+
+    let outcome = provide {
+        flatline.sim.core.Executor(world.share(), faults.share())
+    } {
+        flatline.runner.ActivityExecutor.execute(ctx)
+    }
+
+    let done_ns = live_wall_now_ns()
+    match outcome {
+        .Succeeded { .. } => {
+            log_live_err(
+                "append ExternalEffectApplied",
+                try LiveStore.append_event(
+                    done_ns,
+                    flatline.sim.core.VisualEvent.ExternalEffectApplied {
+                        seq: 0
+                        tick: done_ns / 1_000_000_000
+                        workflow_id: wf_id
+                        activity: activity.clone()
+                        target_label: flatline.sim.core.tactical_target_label(activity, payload)
+                        succeeded: true
+                    },
+                ),
+            )
+        }
+        .TerminalFailure { .. } => {
+            log_live_err(
+                "append ExternalEffectApplied failure",
+                try LiveStore.append_event(
+                    done_ns,
+                    flatline.sim.core.VisualEvent.ExternalEffectApplied {
+                        seq: 0
+                        tick: done_ns / 1_000_000_000
+                        workflow_id: wf_id
+                        activity: activity.clone()
+                        target_label: flatline.sim.core.tactical_target_label(activity, payload)
+                        succeeded: false
+                    },
+                ),
+            )
+        }
+        .UnknownOutcome { .. } => {
+            log_live_err(
+                "append UnknownShieldRaised",
+                try LiveStore.append_event(
+                    done_ns,
+                    flatline.sim.core.VisualEvent.UnknownShieldRaised {
+                        seq: 0
+                        tick: done_ns / 1_000_000_000
+                        workflow_id: wf_id
+                        idempotency_key: ctx.idempotency_key.clone()
+                        activity
+                    },
+                ),
+            )
+        }
+        .DeadLetter { .. } => {
+            log_live_err(
+                "append DlqParked",
+                try LiveStore.append_event(
+                    done_ns,
+                    flatline.sim.core.VisualEvent.DlqParked {
+                        seq: 0
+                        tick: done_ns / 1_000_000_000
+                        workflow_id: wf_id
+                        idempotency_key: ctx.idempotency_key.clone()
+                        activity
+                    },
+                ),
+            )
+        }
+        .RetryableFailure { .. } => {}
+    }
+
+    outcome
+}
+
+priv layer LiveExecutor(
+    move world: flatline.sim.core.ExternalWorld,
+    move faults: flatline.sim.core.FaultInjector,
+    move activity_tracker: LiveWorkerActivity,
+): flatline.runner.ActivityExecutor needs { LiveStore, std.sys.Clock, std.Log } {
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    defer flatline.sim.core.FaultInjector.close(move faults)
+    defer close_worker_activity(move activity_tracker)
+
+    fn execute(ctx: flatline.runner.ActivityContext) -> flatline.runner.ActivityOutcome {
+        wrap_live_executor_execute(world, faults, activity_tracker, ctx)
+    }
+}
+
 priv layer LiveDriver(
     move world: flatline.sim.core.ExternalWorld,
 ): flatline.runner.WorkflowDriver needs { flatline.workflow.Store, LiveStore, std.sys.Clock, std.Log } {
@@ -434,6 +601,7 @@ priv fn run_worker_single_step(
     queue_cfgs: Vec<flatline.runner.QueueConfig>,
     world: flatline.sim.core.ExternalWorld,
     world_cursor: WorldDeltaCursor,
+    activity_tracker: LiveWorkerActivity,
     mut state: WorkerStepState,
 ) -> u64 needs {
     flatline.workflow.Store,
@@ -541,6 +709,7 @@ priv fn run_worker_single_step(
     }
 
     let end_now = live_wall_now_ns()
+    let active_wf = take_worker_activity(activity_tracker)
     sync_worker_world_deltas(world, world_cursor, end_now)
     log_live_err(
         "upsert worker heartbeat",
@@ -548,7 +717,7 @@ priv fn run_worker_single_step(
             node_id: worker_id.clone()
             role: "worker"
             status: if did_work > 0 { "busy" } else { "online" }
-            active_workflow_id: ""
+            active_workflow_id: if did_work > 0 { active_wf } else { "" }
             last_heartbeat_ns: end_now
             handled_count: state.handled_total
         }),
@@ -583,8 +752,11 @@ priv fn run_worker_loop(
         rng: flatline.sim.core.Rng.new(if worker_id == "worker-beta" { 202 } else { 101 })
     }
 
+    let activity_tracker = new_worker_activity()
+    defer close_worker_activity(move activity_tracker)
+
     provide {
-        flatline.sim.core.Executor(world.share(), faults.share())
+        LiveExecutor(world.share(), faults.share(), share_worker_activity(activity_tracker))
         LiveDriver(world.share())
     } {
         loop {
@@ -595,7 +767,7 @@ priv fn run_worker_loop(
                 break
             }
             round += 1
-            let did_work = run_worker_single_step(worker_id, queue_cfgs, world, world_cursor, mut state)
+            let did_work = run_worker_single_step(worker_id, queue_cfgs, world, world_cursor, activity_tracker, mut state)
             let wait_ms = if did_work > 0 {
                 std.num.min(poll_ms, 5)
             } else {
@@ -1210,12 +1382,15 @@ priv fn run_worker_with_signals(
         rng: flatline.sim.core.Rng.new(if worker_id == "worker-beta" { 202 } else { 101 })
     }
 
+    let activity_tracker = new_worker_activity()
+    defer close_worker_activity(move activity_tracker)
+
     provide { std.Log.Null } {
         log_live_err("worker ensure_initialized", try LiveStore.ensure_initialized(live_wall_now_ns()))
         live_log_stdout("flatline-sim worker '$worker_id' started (poll=${poll_ms}ms)")
 
         provide {
-            flatline.sim.core.Executor(world.share(), faults.share())
+            LiveExecutor(world.share(), faults.share(), share_worker_activity(activity_tracker))
             LiveDriver(world.share())
         } {
             loop {
@@ -1223,7 +1398,7 @@ priv fn run_worker_with_signals(
                 if sig_res is .Ok(.Some(_)) {
                     break
                 }
-                let did_work = run_worker_single_step(worker_id, queue_cfgs, world, world_cursor, mut state)
+                let did_work = run_worker_single_step(worker_id, queue_cfgs, world, world_cursor, activity_tracker, mut state)
                 let wait_ms = if did_work > 0 {
                     std.num.min(poll_ms, 5)
                 } else {
