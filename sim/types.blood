@@ -1,0 +1,298 @@
+namespace flatline.sim
+
+/// Number of bank accounts maintained in `ExternalWorld`.
+pub const BANK_ACCOUNT_COUNT: u64 = 8
+/// Initial balance in each bank account.
+pub const INITIAL_ACCOUNT_BALANCE: u64 = 100_000
+/// Conserved total money across all bank accounts plus clearing escrow (`8 * 100_000`).
+pub const INITIAL_BANK_TOTAL: u64 = 800_000
+
+/// Number of finite-stock SKUs maintained in `ExternalWorld`.
+pub const SKU_COUNT: u64 = 6
+/// Initial stock per SKU (`available + reserved + shipped == 40`).
+pub const INITIAL_SKU_STOCK: u64 = 40
+/// Conserved total stock across all SKUs (`6 * 40`).
+pub const INITIAL_TOTAL_STOCK: u64 = 240
+
+/// Default 24-hour external clearing SLA timeout in nanoseconds.
+pub const PAYMENT_CLEARING_SLA_NS: u64 = 86_400_000_000_000
+/// Default 1-hour human document review SLA timeout in nanoseconds.
+pub const DOC_REVIEW_SLA_NS: u64 = 3_600_000_000_000
+
+priv const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15
+priv const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9
+priv const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EB
+
+priv fn splitmix_mix(x: u64) -> u64 {
+    let z = std.u64.wrapping_mul(x ^ (x >> 30), SPLITMIX_MUL1)
+    let z2 = std.u64.wrapping_mul(z ^ (z >> 27), SPLITMIX_MUL2)
+    z2 ^ (z2 >> 31)
+}
+
+/// Deterministic seeded SplitMix64 pseudo-random number generator.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rng {
+    pub state: u64
+}
+
+/// Construct a deterministic `Rng` seeded from `seed`.
+pub fn Rng.new(seed: u64) -> Rng {
+    let mixed = splitmix_mix(std.u64.wrapping_add(seed, SPLITMIX_GAMMA))
+    let state = if mixed == 0 { SPLITMIX_GAMMA } else { mixed }
+    Rng { state }
+}
+
+/// Advance the generator and return the next pseudo-random `u64`.
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = std.u64.wrapping_add(r.state, SPLITMIX_GAMMA)
+    splitmix_mix(r.state)
+}
+
+/// Return a pseudo-random integer in `0..bound` (or `0` if `bound == 0`).
+pub fn Rng.range(mut r: Rng, bound: u64) -> u64 {
+    if bound == 0 {
+        return 0
+    }
+    r.next_u64() % bound
+}
+
+/// Return `true` with probability `pct` percent (`0..=100`).
+pub fn Rng.chance_pct(mut r: Rng, pct: u64) -> bool {
+    if pct == 0 {
+        return false
+    }
+    if pct >= 100 {
+        return true
+    }
+    r.range(100) < pct
+}
+
+/// Traffic and fault workload profile executed by the simulation engine.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TrafficProfile {
+    Steady
+    BurstSpike
+    ChaosStorm
+    Combined
+}
+
+/// Storage backend targeted by a simulation run.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BackendKind {
+    Memory
+    Sqlite
+    SimFs
+    Postgres
+}
+
+/// Configurable fault-injection percentages and disk-crash cadence.
+@derive(Eq, Show, std.Json)
+pub struct FaultConfig {
+    pub crash_pct: u64 = 0
+    pub crash_after_effect_pct: u64 = 0
+    pub transient_fail_pct: u64 = 0
+    pub permanent_fail_pct: u64 = 0
+    pub duplicate_submit_pct: u64 = 0
+    pub duplicate_webhook_pct: u64 = 0
+    pub queue_pause_pct: u64 = 0
+    pub store_fault_pct: u64 = 0
+    pub disk_crash_interval: u64 = 0
+}
+
+/// Return the default `FaultConfig` tuned for `profile`.
+pub fn FaultConfig.for_profile(profile: TrafficProfile) -> FaultConfig {
+    match profile {
+        .Steady => FaultConfig {
+            crash_pct: 2
+            crash_after_effect_pct: 2
+            transient_fail_pct: 5
+            permanent_fail_pct: 2
+            duplicate_submit_pct: 5
+            duplicate_webhook_pct: 5
+            queue_pause_pct: 0
+            store_fault_pct: 0
+            disk_crash_interval: 0
+        }
+        .BurstSpike => FaultConfig {
+            crash_pct: 4
+            crash_after_effect_pct: 4
+            transient_fail_pct: 10
+            permanent_fail_pct: 4
+            duplicate_submit_pct: 15
+            duplicate_webhook_pct: 15
+            queue_pause_pct: 5
+            store_fault_pct: 2
+            disk_crash_interval: 0
+        }
+        .ChaosStorm => FaultConfig {
+            crash_pct: 10
+            crash_after_effect_pct: 10
+            transient_fail_pct: 18
+            permanent_fail_pct: 8
+            duplicate_submit_pct: 20
+            duplicate_webhook_pct: 20
+            queue_pause_pct: 12
+            store_fault_pct: 8
+            disk_crash_interval: 25
+        }
+        .Combined => FaultConfig {
+            crash_pct: 6
+            crash_after_effect_pct: 6
+            transient_fail_pct: 12
+            permanent_fail_pct: 5
+            duplicate_submit_pct: 12
+            duplicate_webhook_pct: 12
+            queue_pause_pct: 8
+            store_fault_pct: 5
+            disk_crash_interval: 35
+        }
+    }
+}
+
+/// Top-level simulation run configuration.
+@derive(Eq, Show, std.Json)
+pub struct Config {
+    pub seed: u64 = 1
+    pub profile: TrafficProfile = .Combined
+    pub backend: BackendKind = .Memory
+    pub total_ticks: u64 = 120
+    pub target_workflows: u64 = 40
+    pub fault_config: FaultConfig = FaultConfig {}
+    pub rate_limit_per_sec: u64 = 0
+    pub worker_concurrency: u64 = 2
+    pub tick_advance_ns: u64 = 1_000_000_000
+    pub clearing_sla_ns: u64 = PAYMENT_CLEARING_SLA_NS
+    pub review_sla_ns: u64 = DOC_REVIEW_SLA_NS
+}
+
+/// Construct a default `Config` for `(seed, profile, backend)`.
+pub fn Config.for_profile(seed: u64, profile: TrafficProfile, backend: BackendKind) -> Config {
+    let faults = FaultConfig.for_profile(profile)
+    let disk_interval = if backend == BackendKind.SimFs && faults.disk_crash_interval == 0 {
+        35
+    } else {
+        faults.disk_crash_interval
+    }
+    Config {
+        seed
+        profile
+        backend
+        total_ticks: 120
+        target_workflows: 40
+        fault_config: FaultConfig {
+            crash_pct: faults.crash_pct
+            crash_after_effect_pct: faults.crash_after_effect_pct
+            transient_fail_pct: faults.transient_fail_pct
+            permanent_fail_pct: faults.permanent_fail_pct
+            duplicate_submit_pct: faults.duplicate_submit_pct
+            duplicate_webhook_pct: faults.duplicate_webhook_pct
+            queue_pause_pct: faults.queue_pause_pct
+            store_fault_pct: faults.store_fault_pct
+            disk_crash_interval: disk_interval
+        }
+    }
+}
+
+/// A continuous-oracle invariant violation observed during simulation.
+@derive(Eq, Show, std.Json)
+pub struct InvariantViolation {
+    pub invariant_name: str
+    pub workflow_id: str
+    pub tick: u64
+    pub detail: str
+}
+
+/// Per-workflow-family lifecycle counters.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FlowCounters {
+    pub submitted: u64 = 0
+    pub active: u64 = 0
+    pub completed: u64 = 0
+    pub compensated: u64 = 0
+    pub escalated: u64 = 0
+    pub rejected: u64 = 0
+}
+
+/// Deterministic summary report produced at the end of a simulation run.
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub seed: u64 = 0
+    pub profile: TrafficProfile = .Combined
+    pub backend: BackendKind = .Memory
+    pub ticks_executed: u64 = 0
+    pub virtual_now_ns: u64 = 0
+    pub total_workflows: u64 = 0
+    pub total_transitions: u64 = 0
+    pub payments: FlowCounters = FlowCounters {}
+    pub orders: FlowCounters = FlowCounters {}
+    pub docs: FlowCounters = FlowCounters {}
+    pub batches: FlowCounters = FlowCounters {}
+    pub batch_children: FlowCounters = FlowCounters {}
+    pub duplicate_submissions_deduped: u64 = 0
+    pub duplicate_webhooks_ignored: u64 = 0
+    pub worker_crashes_injected: u64 = 0
+    pub unknown_outcomes_reconciled: u64 = 0
+    pub dlq_replays: u64 = 0
+    pub store_faults_injected: u64 = 0
+    pub disk_crashes_survived: u64 = 0
+    pub double_executions: u64 = 0
+    pub bank_total: u64 = INITIAL_BANK_TOTAL
+    pub bank_pending_clearing: u64 = 0
+    pub total_stock: u64 = INITIAL_TOTAL_STOCK
+    pub stock_available: u64 = INITIAL_TOTAL_STOCK
+    pub stock_reserved: u64 = 0
+    pub stock_shipped: u64 = 0
+    pub indexed_docs: u64 = 0
+    pub batch_items_processed: u64 = 0
+    pub drained: bool = false
+    pub prometheus_bytes: u64 = 0
+    pub violations: Vec<InvariantViolation> = []
+}
+
+/// Live telemetry snapshot emitted between ticks for dashboards and observers.
+@derive(Eq, Show, std.Json)
+pub struct LiveSnapshot {
+    pub seed: u64 = 0
+    pub profile: TrafficProfile = .Combined
+    pub backend: BackendKind = .Memory
+    pub tick: u64 = 0
+    pub total_ticks: u64 = 0
+    pub virtual_now_ns: u64 = 0
+    pub total_workflows: u64 = 0
+    pub target_workflows: u64 = 0
+    pub payments: FlowCounters = FlowCounters {}
+    pub orders: FlowCounters = FlowCounters {}
+    pub docs: FlowCounters = FlowCounters {}
+    pub batches: FlowCounters = FlowCounters {}
+    pub bank_total: u64 = INITIAL_BANK_TOTAL
+    pub bank_pending_clearing: u64 = 0
+    pub stock_available: u64 = INITIAL_TOTAL_STOCK
+    pub stock_reserved: u64 = 0
+    pub stock_shipped: u64 = 0
+    pub double_executions: u64 = 0
+    pub unknown_outcomes_pending: u64 = 0
+    pub unknown_outcomes_reconciled: u64 = 0
+    pub dlq_pending: u64 = 0
+    pub dlq_replayed: u64 = 0
+    pub disk_crashes_survived: u64 = 0
+    pub queue_pause_storm_active: bool = false
+    pub last_event: str = ""
+    pub violations: Vec<InvariantViolation> = []
+}
+
+/// Errors returned by simulation setup, execution, or invariant verification.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig { detail: str }
+    Workflow(flatline.workflow.WorkflowError)
+    Runner(flatline.runner.RunnerError)
+    Store(flatline.workflow.StoreError)
+    Decode { detail: str }
+    InvariantFailed {
+        seed: u64
+        profile: TrafficProfile
+        backend: BackendKind
+        violations: Vec<InvariantViolation>
+    }
+    Io { detail: str }
+}
