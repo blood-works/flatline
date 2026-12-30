@@ -1,0 +1,540 @@
+namespace flatline.sim.crash_soak_tests
+
+priv const SIMFS_FAULT_DB_PATH: str = "/flatline-sim-faults.db"
+priv const SIMFS_WALL_BASE_NS: i64 = 1_700_000_000_000_000_000
+
+priv fn is_backend_sim_error(err: flatline.sim.Error) -> bool {
+    match err {
+        .Store(flatline.workflow.StoreError.Backend { .. }) => true
+        .Workflow(flatline.workflow.WorkflowError.Store(flatline.workflow.StoreError.Backend { .. })) => true
+        .Runner(flatline.runner.RunnerError.Workflow(
+            flatline.workflow.WorkflowError.Store(flatline.workflow.StoreError.Backend { .. }),
+        )) => true
+        _ => false
+    }
+}
+
+priv fn make_simfs_config(
+    seed: u64,
+    profile: flatline.sim.TrafficProfile,
+    total_ticks: u64,
+    target_workflows: u64,
+    disk_crash_interval: u64,
+) -> flatline.sim.Config {
+    let cfg = flatline.sim.Config.for_profile(seed, profile, flatline.sim.BackendKind.SimFs)
+    cfg.total_ticks = total_ticks
+    cfg.target_workflows = target_workflows
+    cfg.fault_config.disk_crash_interval = disk_crash_interval
+    cfg
+}
+
+priv fn make_soak_config(
+    seed: u64,
+    backend: flatline.sim.BackendKind,
+    total_ticks: u64,
+    target_workflows: u64,
+) -> flatline.sim.Config {
+    let cfg = flatline.sim.Config.for_profile(seed, flatline.sim.TrafficProfile.Combined, backend)
+    cfg.total_ticks = total_ticks
+    cfg.target_workflows = target_workflows
+    cfg.worker_concurrency = 2
+    cfg.rate_limit_per_sec = 120
+    cfg.clearing_sla_ns = 250_000_000
+    cfg.review_sla_ns = 250_000_000
+    cfg.fault_config.store_fault_pct = 0
+    cfg.fault_config.disk_crash_interval = 0
+    cfg
+}
+
+priv fn assert_clean_report(report: flatline.sim.Report, min_workflows: u64) needs { std.test.Asserts } {
+    assert report.violations.is_empty()
+    assert report.drained
+    assert report.double_executions == 0
+    assert report.bank_total == flatline.sim.INITIAL_BANK_TOTAL
+    assert report.total_stock == flatline.sim.INITIAL_TOTAL_STOCK
+    assert report.total_workflows >= min_workflows
+    assert report.total_transitions > 0
+    assert report.payments.submitted > 0
+    assert report.orders.submitted > 0
+    assert report.docs.submitted > 0
+    assert report.batches.submitted > 0
+    assert report.batch_children.submitted > 0
+}
+
+priv fn apply_relative_simfs_faults(mut m: std.sim.SimFs, f: std.sim.SimFsFaults) {
+    let eio_at = if f.eio_at == 0 { 0u64 } else { std.u64.saturating_add(m.ops, f.eio_at) }
+    let read_eio_at = if f.read_eio_at == 0 { 0u64 } else { std.u64.saturating_add(m.read_ops, f.read_eio_at) }
+    let meta_eio_at = if f.meta_eio_at == 0 { 0u64 } else { std.u64.saturating_add(m.meta_ops, f.meta_eio_at) }
+    let short_write_at = if f.short_write_at == 0 { 0u64 } else { std.u64.saturating_add(m.write_ops, f.short_write_at) }
+    if f.eintr_mask != 0 || f.eintr_mask != m.faults.eintr_mask {
+        m.eintr_ops = 0
+    }
+    m.faults = std.sim.SimFsFaults {
+        eio_at
+        space: f.space
+        eintr_mask: f.eintr_mask
+        read_eio_at
+        meta_eio_at
+        short_write_at
+        drop_dirty_on_sync_eio: f.drop_dirty_on_sync_eio
+        ordered_volatile: f.ordered_volatile
+        subsector_tear: f.subsector_tear
+    }
+}
+
+priv layer RelativeSimDisk(): std.sim.Disk {
+    let fs: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>> =
+        std.sync.Shared.new_mutex(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }))
+
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Err(std.sys.io(.Invalid, ""))
+        std.sync.Shared.with_mutex(fs) { mut m =>
+            got = try std.sim.sim_fs_run(mut m, op)
+        }
+        got?
+    }
+
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex(fs) { mut m =>
+            std.sim.sim_fs_crash(mut m, seed)
+        }
+    }
+
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex(fs) { mut m =>
+            std.sim.sim_fs_crash_from(mut m, mut t)
+        }
+    }
+
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex(fs) { mut m =>
+            apply_relative_simfs_faults(mut m, f)
+        }
+    }
+
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex(fs) { mut m =>
+            apply_relative_simfs_faults(mut m, f)
+        }
+    }
+}
+
+priv fn probe_simfs_write_fault_until_backend_error(
+    mut session: flatline.sim.Session,
+    use_short_write: bool,
+) -> bool needs {
+    flatline.workflow.Store,
+    flatline.runner.ActivityExecutor,
+    flatline.runner.WorkflowDriver,
+    std.sim.Disk,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+} fails { flatline.sim.Error } {
+    let faults = if use_short_write {
+        std.sim.SimFsFaults {
+            eio_at: 0
+            space: 0
+            short_write_at: 4
+        }
+    } else {
+        std.sim.SimFsFaults {
+            eio_at: 4
+            space: 0
+            drop_dirty_on_sync_eio: true
+        }
+    }
+    std.sim.Disk.faults(faults)
+
+    let observed_backend_err = false
+    for _ in 0u64..8 {
+        let step_res = try session.step_tick(false, .None)
+        match step_res {
+            .Ok(_) => {}
+            .Err(err) => {
+                if is_backend_sim_error(err) {
+                    observed_backend_err = true
+                    break
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                fail err
+            }
+        }
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    observed_backend_err
+}
+
+priv fn require_pg_url() -> str needs { std.sys.Env, std.test.Asserts } {
+    let .Some(url) = std.sys.Env.var("FLATLINE_PG_URL") else {
+        assert false
+        return ""
+    }
+    assert !url.is_empty()
+    url
+}
+
+priv fn prepare_isolated_pg_url(
+    base_url: str,
+    schema_name: str,
+) -> str needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { flatline.workflow.StoreError } {
+    let cfg = pg.Config.from_url(base_url) catch {
+        err => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+    }
+    let pool = sql.pg.Pool.open(sql.pg.PoolConfig { pg: cfg, max_size: 1 }) catch {
+        err => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+    }
+    let lease_res = try pool.acquire()
+    match move lease_res {
+        .Ok(lease) => {
+            let qres = try lease.conn.simple_query(
+                "DROP SCHEMA IF EXISTS \"$schema_name\" CASCADE; CREATE SCHEMA \"$schema_name\";",
+            )
+            sql.pg.Pool.release(pool, move lease)
+            sql.pg.Pool.close(move pool)
+            match qres {
+                .Ok(_) => {
+                    if base_url.contains("?") {
+                        "${base_url}&options=-c%20search_path%3D${schema_name}"
+                    } else {
+                        "${base_url}?options=-c%20search_path%3D${schema_name}"
+                    }
+                }
+                .Err(err) => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+            }
+        }
+        .Err(err) => {
+            sql.pg.Pool.close(move pool)
+            fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+        }
+    }
+}
+
+priv fn run_instrumented_soak(
+    recorder: flatline.telemetry.Recorder,
+    config: flatline.sim.Config,
+    worker_pools: u64,
+) -> (flatline.sim.Report, str) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.Log,
+} fails { flatline.sim.Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        let report = flatline.sim.run_concurrent_soak(config, worker_pools)?
+        let prom = recorder.export_prometheus()
+        (report, prom)
+    }
+}
+
+test "simfs sqlite survives repeated mid-flight power cuts across seeds with zero invariant violations" {
+    provide { std.tasks.PoolTasks } {
+        let base_cfg = make_simfs_config(
+            10,
+            flatline.sim.TrafficProfile.Combined,
+            36,
+            16,
+            12,
+        )
+        let reports = flatline.sim.run_campaign(base_cfg, 10, 13)?
+        assert reports.len() == 3
+
+        let total_reconciled: u64 = 0
+        for report in reports {
+            assert report.backend == flatline.sim.BackendKind.SimFs
+            assert report.disk_crashes_survived >= 2
+            assert report.prometheus_bytes > 0
+            assert report.worker_crashes_injected > 0
+            assert_clean_report(report, 16)
+            total_reconciled = std.u64.saturating_add(
+                total_reconciled,
+                report.unknown_outcomes_reconciled,
+            )
+        }
+        assert total_reconciled > 0
+
+        // Determinism check: replaying seed 10 produces a bit-for-bit identical report.
+        let det_cfg = make_simfs_config(
+            10,
+            flatline.sim.TrafficProfile.Combined,
+            36,
+            16,
+            12,
+        )
+        let replay = flatline.sim.run_simfs_crash(det_cfg)?
+        assert replay == reports[0]
+    }
+}
+
+test "simfs sqlite handles transient EIO, read_eio, and short_write disk faults cleanly without corruption" {
+    let cfg = make_simfs_config(
+        777,
+        flatline.sim.TrafficProfile.Combined,
+        64,
+        18,
+        0,
+    )
+    let session = flatline.sim.Session.new(cfg)?
+    defer flatline.sim.Session.close(move session)
+
+    provide { RelativeSimDisk(), std.sim.SimClockStore(), std.tasks.PoolTasks } {
+        provide { std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(SIMFS_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+
+            // Phase 0: seed initial active workflows in SQLite WAL on SimFs.
+            provide { std.sys.SimFs } {
+                let store = flatline.store.sqlite.Store.open(SIMFS_FAULT_DB_PATH)?
+                defer flatline.store.sqlite.Store.close(move store)
+                provide {
+                    flatline.store.sqlite.Store.Sqlite(store.handle()),
+                    flatline.sim.Executor(session.world_handle(), session.faults_handle()),
+                    flatline.sim.Driver(session.world_handle()),
+                } {
+                    for _ in 0u64..4 {
+                        let _ = session.step_tick(false, .None)?
+                    }
+                }
+            }
+
+            // Phase 1: write/sync EIO -> typed StoreError.Backend -> clear -> crash -> reopen.
+            let saw_eio = provide { std.sys.SimFs } {
+                let store = flatline.store.sqlite.Store.open(SIMFS_FAULT_DB_PATH)?
+                defer flatline.store.sqlite.Store.close(move store)
+                provide {
+                    flatline.store.sqlite.Store.Sqlite(store.handle()),
+                    flatline.sim.Executor(session.world_handle(), session.faults_handle()),
+                    flatline.sim.Driver(session.world_handle()),
+                } {
+                    probe_simfs_write_fault_until_backend_error(mut session, false)?
+                }
+            }
+            assert saw_eio
+            std.sim.Disk.crash(101)
+            session.record_disk_crash()
+
+            // Phase 2: short_write_at -> typed StoreError.Backend -> clear -> crash -> reopen.
+            let saw_short_write = provide { std.sys.SimFs } {
+                let store = flatline.store.sqlite.Store.open(SIMFS_FAULT_DB_PATH)?
+                defer flatline.store.sqlite.Store.close(move store)
+                provide {
+                    flatline.store.sqlite.Store.Sqlite(store.handle()),
+                    flatline.sim.Executor(session.world_handle(), session.faults_handle()),
+                    flatline.sim.Driver(session.world_handle()),
+                } {
+                    probe_simfs_write_fault_until_backend_error(mut session, true)?
+                }
+            }
+            assert saw_short_write
+            std.sim.Disk.crash(202)
+            session.record_disk_crash()
+
+            // Phase 3: read_eio_at during cold SQLite open/query -> typed StoreError.Backend -> clear -> crash -> reopen.
+            std.sim.Disk.faults(std.sim.SimFsFaults {
+                eio_at: 0
+                space: 0
+                read_eio_at: 2
+            })
+            let saw_read_eio = provide { std.sys.SimFs } {
+                let open_res = try flatline.store.sqlite.Store.open(SIMFS_FAULT_DB_PATH)
+                match move open_res {
+                    .Ok(store) => {
+                        defer flatline.store.sqlite.Store.close(move store)
+                        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                            let list_res = try flatline.workflow.Store.list_workflows(
+                                flatline.workflow.Filter { limit: 100 },
+                            )
+                            list_res is .Err(flatline.workflow.StoreError.Backend { .. })
+                        }
+                    }
+                    .Err(err) => err is flatline.workflow.StoreError.Backend { .. }
+                }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert saw_read_eio
+            std.sim.Disk.crash(303)
+            session.record_disk_crash()
+
+            // Final recovery phase: reopen exact same crashed DB, drain 100%, verify all 6 invariants.
+            provide { std.sys.SimFs } {
+                let reopened = flatline.store.sqlite.Store.open(SIMFS_FAULT_DB_PATH)?
+                defer flatline.store.sqlite.Store.close(move reopened)
+                provide {
+                    flatline.store.sqlite.Store.Sqlite(reopened.handle()),
+                    flatline.sim.Executor(session.world_handle(), session.faults_handle()),
+                    flatline.sim.Driver(session.world_handle()),
+                } {
+                    let report = session.drain_and_verify()?
+                    assert report.disk_crashes_survived == 3
+                    assert report.violations.is_empty()
+                    assert report.drained
+                    assert report.double_executions == 0
+                    assert report.bank_total == flatline.sim.INITIAL_BANK_TOTAL
+                    assert report.total_stock == flatline.sim.INITIAL_TOTAL_STOCK
+                    assert report.total_workflows > 0
+                }
+            }
+        }
+    }
+}
+
+test "concurrent multi-queue runner soak on disk sqlite drives all 4 flows under real wall-clock concurrency" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("flatline-sim-sqlite-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Part A: deterministic file-backed `run_sqlite` verification + reopen check.
+        let det_db_path = tmp.join("det-sim.db")?
+        let det_cfg = flatline.sim.Config.for_profile(
+            42,
+            flatline.sim.TrafficProfile.Combined,
+            flatline.sim.BackendKind.Sqlite,
+        )
+        det_cfg.total_ticks = 30
+        det_cfg.target_workflows = 14
+        let det_report = flatline.sim.run_sqlite(det_db_path, det_cfg)?
+        assert det_report.backend == flatline.sim.BackendKind.Sqlite
+        assert det_report.prometheus_bytes > 0
+        assert_clean_report(det_report, 14)
+
+        let det_reopen = flatline.store.sqlite.Store.open(det_db_path)?
+        defer flatline.store.sqlite.Store.close(move det_reopen)
+        provide { flatline.store.sqlite.Store.Sqlite(det_reopen.handle()) } {
+            let persisted = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+                limit: 1000
+            })?
+            assert persisted.len() == det_report.total_workflows
+        }
+
+        // Part B: real concurrent multi-queue `flatline.runner.run_until_cancelled` soak on disk SQLite.
+        let soak_db_path = tmp.join("soak-sim.db")?
+        let store = flatline.store.sqlite.Store.open(soak_db_path)?
+        defer flatline.store.sqlite.Store.close(move store)
+
+        let recorder = flatline.telemetry.Recorder.new_seeded(
+            flatline.telemetry.Config { service_name: "flatline.sim.sqlite" },
+            88,
+        )?
+        defer flatline.telemetry.Recorder.close(move recorder)
+
+        let soak_cfg = make_soak_config(88, flatline.sim.BackendKind.Sqlite, 20, 16)
+        let (report, prom) = provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            run_instrumented_soak(recorder, soak_cfg, 1)?
+        }
+
+        assert report.backend == flatline.sim.BackendKind.Sqlite
+        assert_clean_report(report, 16)
+        assert report.worker_crashes_injected > 0
+        assert report.unknown_outcomes_reconciled > 0
+        assert !prom.is_empty()
+        assert prom.contains("flatline_transitions_total")
+        assert prom.contains("flatline_intents_claimed_total")
+    }
+}
+
+@tag("pg")
+test "live postgres 16 dual-pool concurrent runner soak drives all 4 flows with zero double execution" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.Disabled,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+    } {
+        let base_url = require_pg_url()
+        let url = prepare_isolated_pg_url(base_url, "flatline_t_sim_soak")?
+        let pg_cfg = pg.Config.from_url(url)?
+
+        let expected_workflows: u64 = 0
+        {
+            let store = flatline.store.pg.Store.open(sql.pg.PoolConfig {
+                pg: pg_cfg
+                max_size: 16
+                acquire_timeout_ms: 10_000
+            })?
+            defer flatline.store.pg.Store.close(move store)
+
+            let recorder = flatline.telemetry.Recorder.new_seeded(
+                flatline.telemetry.Config { service_name: "flatline.sim.pg" },
+                2026,
+            )?
+            defer flatline.telemetry.Recorder.close(move recorder)
+
+            let soak_cfg = make_soak_config(2026, flatline.sim.BackendKind.Postgres, 24, 20)
+            let (report, prom) = provide { flatline.store.pg.Store.Postgres(store) } {
+                run_instrumented_soak(recorder, soak_cfg, 2)?
+            }
+
+            assert report.backend == flatline.sim.BackendKind.Postgres
+            assert_clean_report(report, 20)
+            assert report.worker_crashes_injected > 0
+            assert report.unknown_outcomes_reconciled > 0
+            assert !prom.is_empty()
+            assert prom.contains("flatline_transitions_total")
+            assert prom.contains("flatline_intents_claimed_total")
+            assert store.stats().in_use == 0
+            expected_workflows = report.total_workflows
+        }
+
+        // Reopen a fresh connection pool to prove durable terminal state survived close/reopen.
+        let reopened = flatline.store.pg.Store.open_url(url)?
+        defer flatline.store.pg.Store.close(move reopened)
+        provide { flatline.store.pg.Store.Postgres(reopened) } {
+            let persisted = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+                limit: 1000
+            })?
+            assert persisted.len() == expected_workflows
+            for env in persisted {
+                assert flatline.sim.is_terminal_status(env.workflow_type, env.status_tag)
+            }
+        }
+        assert reopened.stats().in_use == 0
+    }
+}
+
+test "simfs, sqlite, and concurrent soak reject invalid configs cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let base_cfg = make_soak_config(5, flatline.sim.BackendKind.Sqlite, 10, 4)
+
+        let empty_path_res = try flatline.sim.run_sqlite("", base_cfg.clone())
+        assert empty_path_res is .Err(flatline.sim.Error.InvalidConfig { .. })
+
+        let bad_campaign_res = try flatline.sim.run_campaign(base_cfg.clone(), 1, 2)
+        assert bad_campaign_res is .Err(flatline.sim.Error.InvalidConfig { .. })
+
+        let mem = flatline.workflow.MemoryStore.new()
+        defer flatline.workflow.MemoryStore.close(move mem)
+        provide { flatline.workflow.Store.Memory(mem.handle()) } {
+            let zero_pools_res = try flatline.sim.run_concurrent_soak(base_cfg.clone(), 0)
+            assert zero_pools_res is .Err(flatline.sim.Error.InvalidConfig { .. })
+
+            let zero_conc = base_cfg.clone()
+            zero_conc.worker_concurrency = 0
+            let zero_conc_res = try flatline.sim.run_concurrent_soak(zero_conc, 1)
+            assert zero_conc_res is .Err(flatline.sim.Error.InvalidConfig { .. })
+        }
+    }
+}

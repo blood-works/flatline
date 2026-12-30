@@ -7,6 +7,19 @@ priv const SIM_LIST_LIMIT: u64 = 100_000
 priv const MAX_RECENT_SUBMISSIONS: u64 = 12
 priv const MAX_DRAIN_ROUNDS: u64 = 256
 priv const MAX_FAULT_RETRY_ATTEMPTS: u64 = 8
+priv const SIMFS_DB_PATH: str = "/flatline-sim.db"
+priv const SOAK_HARD_CRASH_LEASE_NS: u64 = 250_000_000
+priv const SOAK_RUNNER_LEASE_NS: u64 = 400_000_000
+priv const SOAK_HEARTBEAT_NS: u64 = 100_000_000
+priv const SOAK_SIGNAL_LEASE_NS: u64 = 500_000_000
+priv const SOAK_POLL_NS: u64 = 15_000_000
+priv const SOAK_REAPER_TIMER_NS: u64 = 50_000_000
+priv const SOAK_TICK_WAIT_NS: u64 = 25_000_000
+priv const SOAK_DRAIN_POLL_NS: u64 = 25_000_000
+priv const SOAK_DRAIN_QUIET_NS: u64 = 800_000_000
+priv const SOAK_MAX_DRAIN_NS: u64 = 30_000_000_000
+priv const SOAK_MAX_SLA_NS: u64 = 2_000_000_000
+priv const SOAK_DEFAULT_SLA_NS: u64 = 250_000_000
 
 @derive(Eq, Show)
 priv enum PendingSubmission {
@@ -75,9 +88,20 @@ priv fn is_store_fault_injected(err: flatline.workflow.StoreError) -> bool {
     err is .FaultInjected { .. }
 }
 
+priv fn is_store_backend(err: flatline.workflow.StoreError) -> bool {
+    err is .Backend { .. }
+}
+
 priv fn is_workflow_fault_injected(err: flatline.workflow.WorkflowError) -> bool {
     match err {
         .Store(se) => is_store_fault_injected(se)
+        _ => false
+    }
+}
+
+priv fn is_workflow_store_backend(err: flatline.workflow.WorkflowError) -> bool {
+    match err {
+        .Store(se) => is_store_backend(se)
         _ => false
     }
 }
@@ -267,6 +291,9 @@ priv fn submit_or_queue_retry(
                 }
                 s.last_event = "recovered transient store fault on submit"
             } else {
+                if !is_intentional_duplicate && is_workflow_store_backend(err) {
+                    s.retry_submissions.push(sub.clone())
+                }
                 fail Error.Workflow(err)
             }
         }
@@ -280,7 +307,8 @@ priv fn retry_pending_submissions(
         return
     }
     let pending = std.mem.take(mut s.retry_submissions)
-    for sub in pending {
+    for idx in 0u64..pending.len() {
+        let sub = pending[idx].clone()
         let res = try dispatch_submission(sub)
         match res {
             .Ok(submit_res) => {
@@ -291,8 +319,13 @@ priv fn retry_pending_submissions(
             }
             .Err(err) => {
                 if is_workflow_fault_injected(err) {
-                    s.retry_submissions.push(sub.clone())
+                    s.retry_submissions.push(sub)
                 } else {
+                    if is_workflow_store_backend(err) {
+                        for rest_idx in idx..pending.len() {
+                            s.retry_submissions.push(pending[rest_idx].clone())
+                        }
+                    }
                     fail Error.Workflow(err)
                 }
             }
@@ -451,10 +484,14 @@ priv fn step_queue_pause_storm(
     s.last_event = "paused queues [${queues[idx1]}, ${queues[idx2]}]"
 }
 
-priv fn simulate_hard_sigkill_crash(
+priv fn simulate_hard_sigkill_crash_with_ttl(
     mut s: Session,
+    lease_ttl_ns: u64,
+    force_claim: bool,
 ) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
-    let should_crash = if s.pending_hard_crashes > 0 {
+    let should_crash = if force_claim {
+        true
+    } else if s.pending_hard_crashes > 0 {
         s.pending_hard_crashes -= 1
         true
     } else {
@@ -479,7 +516,7 @@ priv fn simulate_hard_sigkill_crash(
             q,
             "sim-sigkill-worker",
             now_ns,
-            SIM_HARD_CRASH_LEASE_NS,
+            lease_ttl_ns,
         )
         match claim_res {
             .Ok(.Some(intent)) => {
@@ -507,6 +544,12 @@ priv fn simulate_hard_sigkill_crash(
             }
         }
     }
+}
+
+priv fn simulate_hard_sigkill_crash(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    simulate_hard_sigkill_crash_with_ttl(mut s, SIM_HARD_CRASH_LEASE_NS, false)?
 }
 
 priv fn poll_slot_once(
@@ -1347,6 +1390,13 @@ pub fn Session.drain_and_verify(
         s.violations.push(move v)
     }
 
+    build_report_from_session(mut s, 0)
+}
+
+priv fn build_report_from_session(
+    mut s: Session,
+    prometheus_bytes: u64,
+) -> Report needs { std.sys.Clock } {
     let snap = s.world.snapshot()
     let fstats = s.faults.stats()
     let drained = s.violations.is_empty()
@@ -1386,7 +1436,7 @@ pub fn Session.drain_and_verify(
         indexed_docs: snap.indexed_docs_count
         batch_items_processed: snap.batch_items_processed
         drained
-        prometheus_bytes: 0
+        prometheus_bytes
         violations: s.violations.clone()
     }
 }
@@ -1441,6 +1491,26 @@ pub fn Session.close(move s: Session) {
     schedule.RetryBudget.close(move retry_budget)
 }
 
+priv fn attach_prometheus_check(
+    mut report: Report,
+    recorder: flatline.telemetry.Recorder,
+) {
+    let prom = recorder.export_prometheus()
+    if prom.is_empty()
+        || !prom.contains("flatline_transitions_total")
+        || !prom.contains("flatline_intents_claimed_total")
+    {
+        report.violations.push(InvariantViolation {
+            invariant_name: "telemetry_prometheus_non_empty"
+            workflow_id: ""
+            tick: report.ticks_executed
+            detail: "Store.Instrumented Prometheus export was empty or missing Flatline metrics"
+        })
+        report.drained = false
+    }
+    report.prometheus_bytes = prom.len()
+}
+
 priv fn run_memory_instrumented(
     mut session: Session,
     mem: flatline.workflow.MemoryStore,
@@ -1463,20 +1533,7 @@ priv fn run_memory_instrumented(
             while session.step_tick(true, .Some(mem))? {}
 
             let report = session.drain_and_verify()?
-            let prom = recorder.export_prometheus()
-            if prom.is_empty()
-                || !prom.contains("flatline_transitions_total")
-                || !prom.contains("flatline_intents_claimed_total")
-            {
-                report.violations.push(InvariantViolation {
-                    invariant_name: "telemetry_prometheus_non_empty"
-                    workflow_id: ""
-                    tick: report.ticks_executed
-                    detail: "Store.Instrumented Prometheus export was empty or missing Flatline metrics"
-                })
-                report.drained = false
-            }
-            report.prometheus_bytes = prom.len()
+            attach_prometheus_check(mut report, recorder)
             report
         }
     }
@@ -1509,8 +1566,524 @@ pub fn run_memory(config: Config) -> Report needs { std.tasks.Tasks } fails { Er
     }
 }
 
-/// Execute a deterministic multi-seed VOPR campaign across `[seed_start, seed_end)` on `Store.Memory`,
-/// failing immediately with `Error.InvariantFailed` and exact seed + violation detail on any failure.
+priv fn run_simfs_phase_instrumented(
+    mut session: Session,
+    recorder: flatline.telemetry.Recorder,
+    crash_interval: u64,
+) -> (bool, bool) needs {
+    flatline.workflow.Store,
+    std.sim.Disk,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        provide {
+            Executor(session.world_handle(), session.faults_handle()),
+            Driver(session.world_handle()),
+        } {
+            let more = true
+            for _ in 0u64..crash_interval {
+                more = session.step_tick(false, .None)?
+                if !more {
+                    break
+                }
+            }
+            if !session.violations.is_empty() {
+                return (false, false)
+            }
+            // Persist a live InFlight activity lease right before sudden power loss
+            // (50% before effect, 50% after effect) when work is due so WAL recovery
+            // and post-reboot UnknownOutcome reconciliation are exercised on every phase,
+            // including right before the final recovery & drain reopen.
+            simulate_hard_sigkill_crash_with_ttl(mut session, SIM_HARD_CRASH_LEASE_NS, true)?
+            // Cut the very next disk write/sync so Store.close's wal_close cannot run a
+            // clean shutdown checkpoint, leaving uncheckpointed WAL frames on SimDisk.
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 1, before: true }) catch {
+                err => fail Error.Io { detail: "SimDisk Cut arm failed: ${std.text.show(err)}" }
+            }
+            (more, true)
+        }
+    }
+}
+
+priv fn run_simfs_drain_instrumented(
+    mut session: Session,
+    recorder: flatline.telemetry.Recorder,
+) -> Report needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        provide {
+            Executor(session.world_handle(), session.faults_handle()),
+            Driver(session.world_handle()),
+        } {
+            let report = session.drain_and_verify()?
+            attach_prometheus_check(mut report, recorder)
+            report
+        }
+    }
+}
+
+priv fn run_simfs_phase_on_fs(
+    mut session: Session,
+    recorder: flatline.telemetry.Recorder,
+    crash_interval: u64,
+) -> (bool, bool) needs {
+    std.sys.Fs,
+    std.sim.Disk,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { Error } {
+    let store = flatline.store.sqlite.Store.open(SIMFS_DB_PATH) catch {
+        err => fail Error.Store(err)
+    }
+    defer flatline.store.sqlite.Store.close(move store)
+    provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        run_simfs_phase_instrumented(mut session, recorder, crash_interval)?
+    }
+}
+
+priv fn run_simfs_drain_on_fs(
+    mut session: Session,
+    recorder: flatline.telemetry.Recorder,
+) -> Report needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { Error } {
+    let reopened = flatline.store.sqlite.Store.open(SIMFS_DB_PATH) catch {
+        err => fail Error.Store(err)
+    }
+    defer flatline.store.sqlite.Store.close(move reopened)
+    provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+        run_simfs_drain_instrumented(mut session, recorder)?
+    }
+}
+
+/// Run a deterministic TigerBeetle-style `std.sim.SimDisk` + `std.sys.SimFs` SQLite WAL+FULL
+/// power-cut crash simulation, reopening the exact same `"/flatline-sim.db"` image across
+/// repeated sudden crashes, recovering `InFlight` leases via reaper + `ExternalWorld`
+/// reconciliation, draining 100%, and verifying all 6 invariants + Prometheus export.
+pub fn run_simfs_crash(config: Config) -> Report needs { std.tasks.Tasks } fails { Error } {
+    let cfg = config.clone()
+    cfg.backend = BackendKind.SimFs
+    let crash_interval = if cfg.fault_config.disk_crash_interval > 0 {
+        cfg.fault_config.disk_crash_interval
+    } else {
+        25
+    }
+    let crash_rng = Rng.new(std.u64.wrapping_add(cfg.seed, 0xD15C_C4A5_0000_0001))
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim" },
+        cfg.seed,
+    ) catch {
+        err => fail Error.InvalidConfig { detail: "telemetry recorder init failed: ${std.text.show(err)}" }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = Session.new(cfg)?
+    defer Session.close(move session)
+
+    provide { std.sim.SimDisk(), std.sim.SimClockStore(), std.Log.Null } {
+        provide { std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+
+            let keep_running = true
+            while keep_running {
+                let (more, should_crash) = provide { std.sys.SimFs } {
+                    run_simfs_phase_on_fs(mut session, recorder, crash_interval)?
+                }
+                keep_running = more
+                if should_crash {
+                    let crash_seed = crash_rng.next_u64()
+                    let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: crash_seed }) catch {
+                        err => fail Error.Io {
+                            detail: "SimDisk CutCrash failed: ${std.text.show(err)}"
+                        }
+                    }
+                    session.record_disk_crash()
+                }
+            }
+
+            provide { std.sys.SimFs } {
+                run_simfs_drain_on_fs(mut session, recorder)?
+            }
+        }
+    }
+}
+
+priv fn run_sqlite_instrumented(
+    mut session: Session,
+    recorder: flatline.telemetry.Recorder,
+) -> Report needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        provide {
+            Executor(session.world_handle(), session.faults_handle()),
+            Driver(session.world_handle()),
+        } {
+            std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+
+            while session.step_tick(false, .None)? {}
+
+            let report = session.drain_and_verify()?
+            attach_prometheus_check(mut report, recorder)
+            report
+        }
+    }
+}
+
+/// Run a deterministic virtual-clock simulation against a real file-backed SQLite database
+/// at `path` wrapped in `flatline.telemetry.Store.Instrumented`, verifying Prometheus export
+/// and all 6 invariants.
+pub fn run_sqlite(
+    path: str,
+    config: Config,
+) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if path.is_empty() {
+        fail Error.InvalidConfig { detail: "sqlite database path must not be empty" }
+    }
+    let cfg = config.clone()
+    cfg.backend = BackendKind.Sqlite
+
+    let store = flatline.store.sqlite.Store.open(path) catch {
+        err => fail Error.Store(err)
+    }
+    defer flatline.store.sqlite.Store.close(move store)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim" },
+        cfg.seed,
+    ) catch {
+        err => fail Error.InvalidConfig { detail: "telemetry recorder init failed: ${std.text.show(err)}" }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = Session.new(cfg)?
+    defer Session.close(move session)
+
+    provide { std.sim.SimClockStore(), std.Log.Null } {
+        provide { std.sim.SimClock, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            run_sqlite_instrumented(mut session, recorder)?
+        }
+    }
+}
+
+priv fn build_soak_runner_config(
+    worker_id: str,
+    worker_concurrency: u64,
+    rate_limit_per_sec: u64,
+) -> flatline.runner.Config fails { Error } {
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(10),
+        schedule.ms(60),
+        2,
+        .Equal,
+    ) catch {
+        err => fail Error.InvalidConfig {
+            detail: "invalid soak retry policy: ${std.text.show(err)}"
+        }
+    }
+    let rate_limit: Option<ratelimit.Config> = if rate_limit_per_sec > 0 {
+        let burst = std.num.max(rate_limit_per_sec / 2, 4)
+        .Some(ratelimit.Config.per_second(rate_limit_per_sec, burst))
+    } else {
+        .None
+    }
+    let retry_budget: Option<flatline.runner.RetryBudgetConfig> =
+        .Some(flatline.runner.RetryBudgetConfig {
+            capacity: 64
+            initial: 64
+            reward: 2
+            cost: 1
+        })
+    let queues: Vec<flatline.runner.QueueConfig> = [
+        flatline.runner.QueueConfig {
+            queue: QUEUE_PAYMENTS
+            max_concurrency: worker_concurrency
+            lease_ttl_ns: SOAK_RUNNER_LEASE_NS
+            heartbeat_interval_ns: SOAK_HEARTBEAT_NS
+            retry_policy: policy.clone()
+            failure_action: flatline.workflow.FailureAction.MarkFailed
+            rate_limit
+            retry_budget
+            poll_interval_ns: SOAK_POLL_NS
+        }
+        flatline.runner.QueueConfig {
+            queue: QUEUE_ORDERS
+            max_concurrency: worker_concurrency
+            lease_ttl_ns: SOAK_RUNNER_LEASE_NS
+            heartbeat_interval_ns: SOAK_HEARTBEAT_NS
+            retry_policy: policy.clone()
+            failure_action: flatline.workflow.FailureAction.MarkFailed
+            rate_limit
+            retry_budget
+            poll_interval_ns: SOAK_POLL_NS
+        }
+        flatline.runner.QueueConfig {
+            queue: QUEUE_DOCS
+            max_concurrency: worker_concurrency
+            lease_ttl_ns: SOAK_RUNNER_LEASE_NS
+            heartbeat_interval_ns: SOAK_HEARTBEAT_NS
+            retry_policy: policy.clone()
+            failure_action: flatline.workflow.FailureAction.MarkFailed
+            rate_limit
+            retry_budget
+            poll_interval_ns: SOAK_POLL_NS
+        }
+        flatline.runner.QueueConfig {
+            queue: QUEUE_BATCH_PARENT
+            max_concurrency: worker_concurrency
+            lease_ttl_ns: SOAK_RUNNER_LEASE_NS
+            heartbeat_interval_ns: SOAK_HEARTBEAT_NS
+            retry_policy: policy.clone()
+            failure_action: flatline.workflow.FailureAction.MarkFailed
+            rate_limit
+            retry_budget
+            poll_interval_ns: SOAK_POLL_NS
+        }
+        flatline.runner.QueueConfig {
+            queue: QUEUE_BATCH_CHILD
+            max_concurrency: worker_concurrency
+            lease_ttl_ns: SOAK_RUNNER_LEASE_NS
+            heartbeat_interval_ns: SOAK_HEARTBEAT_NS
+            retry_policy: policy
+            failure_action: flatline.workflow.FailureAction.SendToDeadLetter
+            rate_limit
+            retry_budget
+            poll_interval_ns: SOAK_POLL_NS
+        }
+    ]
+    flatline.runner.Config {
+        worker_id: worker_id.clone()
+        queues
+        reaper_interval_ns: SOAK_REAPER_TIMER_NS
+        timer_interval_ns: SOAK_REAPER_TIMER_NS
+        signal_interval_ns: SOAK_POLL_NS
+        signal_lease_ttl_ns: SOAK_SIGNAL_LEASE_NS
+    }
+}
+
+priv fn drive_concurrent_soak_producer(
+    mut s: Session,
+    shutdown: std.tasks.CancelSource,
+) needs { flatline.workflow.Store, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let stop_tok = shutdown.token()
+
+    // Phase 1: active traffic, duplicate submissions, queue pause storms, abandoned-lease crashes,
+    // external webhooks, and periodic reconciliation / DLQ replay while live runner pools contend.
+    while s.tick < s.config.total_ticks && !stop_tok.is_cancelled() {
+        s.tick = std.u64.saturating_add(s.tick, 1)
+
+        retry_pending_submissions(mut s)?
+
+        let to_submit = compute_tick_submission_budget(mut s)
+        for _ in 0u64..to_submit {
+            let sub = make_next_submission(mut s)
+            submit_or_queue_retry(mut s, sub, false)?
+        }
+        if !s.recent_submissions.is_empty()
+            && s.rng.chance_pct(s.config.fault_config.duplicate_submit_pct)
+        {
+            let dup_idx = s.rng.range(s.recent_submissions.len())
+            let dup_sub = s.recent_submissions[dup_idx].clone()
+            submit_or_queue_retry(mut s, dup_sub, true)?
+        }
+
+        step_queue_pause_storm(mut s)?
+        simulate_hard_sigkill_crash_with_ttl(mut s, SOAK_HARD_CRASH_LEASE_NS, false)?
+        drive_external_webhooks(mut s)?
+
+        if s.tick % 3 == 0 {
+            let _ = reconcile_and_replay_once(mut s)?
+        }
+
+        let _ = stop_tok.wait_timeout(SOAK_TICK_WAIT_NS)
+    }
+
+    if stop_tok.is_cancelled() {
+        return
+    }
+
+    // Phase 2: disable chaos faults, resume all queues, retry any deferred submissions,
+    // and let the live concurrent runner pools drain 100% of workflows, intents, timers, and signals.
+    s.faults.clear_faults()
+    s.pending_hard_crashes = 0
+    s.pending_spike_burst = 0
+    resume_all_queues(mut s)?
+
+    for _ in 0u64..MAX_FAULT_RETRY_ATTEMPTS {
+        if s.retry_submissions.is_empty() {
+            break
+        }
+        retry_pending_submissions(mut s)?
+    }
+    if !s.retry_submissions.is_empty() {
+        push_violation(
+            mut s.violations,
+            "liveness_drained",
+            "",
+            s.tick,
+            "concurrent soak failed to submit ${s.retry_submissions.len()} pending retry submission(s)",
+        )
+        return
+    }
+
+    let drain_start_ns = wall_now_ns()
+    let quiet_since_ns: Option<u64> = .None
+    loop {
+        if stop_tok.is_cancelled() {
+            break
+        }
+        drive_external_webhooks(mut s)?
+        let rec_actions = reconcile_and_replay_once(mut s)?
+        let (all_terminal, active_intents) = refresh_cached_counters(mut s)?
+        let now_ns = wall_now_ns()
+
+        if all_terminal && active_intents == 0 && rec_actions == 0 {
+            match quiet_since_ns {
+                .Some(since) => {
+                    if now_ns >= since && now_ns - since >= SOAK_DRAIN_QUIET_NS {
+                        break
+                    }
+                }
+                .None => {
+                    quiet_since_ns = .Some(now_ns)
+                }
+            }
+        } else {
+            quiet_since_ns = .None
+        }
+
+        if now_ns >= drain_start_ns && now_ns - drain_start_ns >= SOAK_MAX_DRAIN_NS {
+            break
+        }
+        let _ = stop_tok.wait_timeout(SOAK_DRAIN_POLL_NS)
+    }
+}
+
+/// Run a real wall-clock concurrent multi-worker soak launching `worker_pools` independent
+/// `flatline.runner.run_until_cancelled` pools against the `flatline.workflow.Store` in scope
+/// (`worker_pools == 1` for disk SQLite, `worker_pools >= 2` for concurrent PostgreSQL 16
+/// `FOR UPDATE SKIP LOCKED` contention), draining cleanly and verifying all 6 global invariants.
+pub fn run_concurrent_soak(
+    config: Config,
+    worker_pools: u64,
+) -> Report needs { flatline.workflow.Store, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    if worker_pools == 0 {
+        fail Error.InvalidConfig { detail: "worker_pools must be > 0" }
+    }
+    if config.worker_concurrency == 0 {
+        fail Error.InvalidConfig { detail: "worker_concurrency must be > 0" }
+    }
+
+    let cfg = config.clone()
+    if cfg.clearing_sla_ns == 0 || cfg.clearing_sla_ns > SOAK_MAX_SLA_NS {
+        cfg.clearing_sla_ns = SOAK_DEFAULT_SLA_NS
+    }
+    if cfg.review_sla_ns == 0 || cfg.review_sla_ns > SOAK_MAX_SLA_NS {
+        cfg.review_sla_ns = SOAK_DEFAULT_SLA_NS
+    }
+
+    let pool_configs: Vec<flatline.runner.Config> = Vec.with_capacity(worker_pools)
+    for pool_idx in 0u64..worker_pools {
+        pool_configs.push(build_soak_runner_config(
+            "sim-pool-$pool_idx",
+            cfg.worker_concurrency,
+            cfg.rate_limit_per_sec,
+        )?)
+    }
+
+    let session = Session.new(cfg)?
+    defer Session.close(move session)
+
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    // Open cleanup-bearing Executor and Driver layers OUTSIDE scope per Blood 0.0.28 fork rules.
+    provide {
+        Executor(session.world_handle(), session.faults_handle()),
+        Driver(session.world_handle()),
+    } {
+        let runner_results: Vec<Result<flatline.runner.Stats, flatline.runner.RunnerError>> = []
+        let producer_err: Option<Error> = .None
+
+        scope {
+            let pool_tasks = Vec.new_linear()
+            for pool_idx in 0u64..worker_pools {
+                let task = fork {
+                    let p_cfg = pool_configs[pool_idx].clone()
+                    let p_stop = shutdown.share()
+                    defer std.tasks.CancelSource.close(move p_stop)
+                    flatline.runner.run_until_cancelled(p_cfg, p_stop)?
+                }
+                pool_tasks.push_linear(move task)
+            }
+
+            let prod_res = try drive_concurrent_soak_producer(mut session, shutdown)
+            if prod_res is .Err(err) {
+                producer_err = .Some(err)
+            }
+
+            shutdown.cancel()
+
+            Vec.drain_with(move pool_tasks) { move t =>
+                runner_results.push(std.tasks.Task.join(move t))
+            }
+        }
+
+        if producer_err is .Some(err) {
+            fail err
+        }
+
+        let total_stats = flatline.runner.Stats {}
+        for res in move runner_results {
+            match res {
+                .Ok(st) => total_stats.merge(st)
+                .Err(err) => fail Error.Runner(err)
+            }
+        }
+        session.rate_limited = std.u64.saturating_add(
+            session.rate_limited,
+            total_stats.rate_limited,
+        )
+
+        let _ = refresh_cached_counters(mut session)?
+        let final_violations = verify_invariants(
+            session.world,
+            session.tracked_ids,
+            session.tick,
+            true,
+        )?
+        for v in move final_violations {
+            session.violations.push(move v)
+        }
+
+        build_report_from_session(mut session, 0)
+    }
+}
+
+/// Execute a deterministic multi-seed VOPR campaign across `[seed_start, seed_end)` on
+/// `BackendKind.Memory` or `BackendKind.SimFs`, failing immediately with `Error.InvariantFailed`
+/// and exact seed + violation detail on any failure.
 pub fn run_campaign(
     base_config: Config,
     seed_start: u64,
@@ -1525,13 +2098,18 @@ pub fn run_campaign(
     for seed in seed_start..seed_end {
         let cfg = base_config.clone()
         cfg.seed = seed
-        cfg.backend = BackendKind.Memory
-        let report = run_memory(cfg)?
+        let report = match base_config.backend {
+            .Memory => run_memory(cfg)?
+            .SimFs => run_simfs_crash(cfg)?
+            .Sqlite | .Postgres => fail Error.InvalidConfig {
+                detail: "run_campaign supports BackendKind.Memory and BackendKind.SimFs"
+            }
+        }
         if !report.violations.is_empty() || !report.drained {
             fail Error.InvariantFailed {
                 seed
                 profile: base_config.profile
-                backend: BackendKind.Memory
+                backend: base_config.backend
                 violations: report.violations
             }
         }
