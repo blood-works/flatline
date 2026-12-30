@@ -1,0 +1,256 @@
+namespace flatline.admin
+
+/// Default maximum number of items returned by paginated admin listing endpoints.
+pub const DEFAULT_LIST_LIMIT: u64 = 100
+/// Default maximum number of workflows scanned during global `UnknownOutcome` discovery.
+pub const DEFAULT_SCAN_LIMIT: u64 = 1000
+
+/// Typed admin API error mapped to canonical HTTP status codes via `http.Status`.
+@derive(Eq, Show)
+pub enum Error {
+    NotFound { key: str }
+    BadRequest { detail: str }
+    Conflict { detail: str }
+    Internal { detail: str }
+}
+
+impl http.Status for Error {
+    fn status(e: Self) -> u16 {
+        match e {
+            Error.NotFound { .. } => 404u16
+            Error.BadRequest { .. } => 400u16
+            Error.Conflict { .. } => 409u16
+            Error.Internal { .. } => 500u16
+        }
+    }
+}
+
+priv fn map_store_err(err: flatline.workflow.StoreError) -> Error {
+    match err {
+        .NotFound { key } => Error.NotFound { key: key.clone() }
+        .InvalidState { detail } => Error.BadRequest { detail: detail.clone() }
+        .AlreadyExists { .. }
+            | .AlreadyProcessed { .. }
+            | .Conflict { .. }
+            | .StaleAttempt { .. }
+            | .WrongLeaseOwner { .. }
+            | .NotReady { .. }
+            | .NotClaimable { .. }
+            | .QueuePaused { .. } => Error.Conflict { detail: std.text.show(err) }
+        .FaultInjected { .. } | .Backend { .. } => Error.Internal { detail: "internal store error" }
+    }
+}
+
+priv fn safe_bulk_item_error(err: flatline.workflow.StoreError) -> str {
+    match err {
+        .NotFound { .. } => "not_found"
+        .InvalidState { detail } => detail.clone()
+        .AlreadyExists { .. } => "already_exists"
+        .AlreadyProcessed { .. } => "already_processed"
+        .Conflict { .. } => "conflict"
+        .StaleAttempt { .. } => "stale_attempt"
+        .WrongLeaseOwner { .. } => "wrong_lease_owner"
+        .NotReady { .. } => "not_ready"
+        .NotClaimable { .. } => "not_claimable"
+        .QueuePaused { .. } => "queue_paused"
+        .FaultInjected { .. } | .Backend { .. } => "internal_store_error"
+    }
+}
+
+/// Thread-safe in-memory registry mapping workflow type names to Mermaid statechart diagrams.
+pub struct StatechartRegistry {
+    priv charts: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, str>>>
+}
+
+/// Create an empty `StatechartRegistry`.
+pub fn StatechartRegistry.new() -> StatechartRegistry {
+    StatechartRegistry {
+        charts: std.sync.Shared.new_mutex(std.BTreeMap.new())
+    }
+}
+
+/// Register or replace the Mermaid statechart diagram for `workflow_type`.
+pub fn StatechartRegistry.register(r: StatechartRegistry, workflow_type: str, mermaid: str) {
+    std.sync.Shared.with_mutex(r.charts) { mut m =>
+        m.insert(workflow_type.clone(), mermaid.clone())
+    }
+}
+
+/// Look up the Mermaid statechart diagram registered for `workflow_type`.
+pub fn StatechartRegistry.get(r: StatechartRegistry, workflow_type: str) -> Option<str> {
+    std.sync.Shared.with_mutex(r.charts) { mut m =>
+        match m.get_view(workflow_type) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+    }
+}
+
+/// List all registered workflow types in deterministic sorted order.
+pub fn StatechartRegistry.list_types(r: StatechartRegistry) -> Vec<str> {
+    std.sync.Shared.with_mutex(r.charts) { mut m =>
+        m.keys_cloned()
+    }
+}
+
+/// Return a shared handle referencing the same underlying statechart registry.
+pub fn StatechartRegistry.share(r: StatechartRegistry) -> StatechartRegistry {
+    StatechartRegistry {
+        charts: r.charts.share()
+    }
+}
+
+/// Release this handle to the underlying shared statechart registry.
+pub fn StatechartRegistry.close(move r: StatechartRegistry) {
+    let StatechartRegistry { charts } = move r
+    std.sync.Shared.release_mutex(move charts)
+}
+
+/// Query parameters for `GET /v1/workflows`.
+@derive(Eq, Show, http.Query)
+pub struct WorkflowListQuery {
+    pub workflow_type: Option<str> = .None
+    pub status_tag: Option<str> = .None
+    pub parent_workflow_id: Option<str> = .None
+    pub limit: Option<u64> = .None
+}
+
+/// Query parameters for `GET /v1/intents/dead-letters`.
+@derive(Eq, Show, http.Query)
+pub struct DeadLetterQuery {
+    pub queue: Option<str> = .None
+    pub limit: Option<u64> = .None
+}
+
+/// Query parameters for `GET /v1/intents/unknown-outcomes`.
+@derive(Eq, Show, http.Query)
+pub struct UnknownOutcomeQuery {
+    pub workflow_id: Option<str> = .None
+    pub queue: Option<str> = .None
+    pub limit: Option<u64> = .None
+    pub scan_limit: Option<u64> = .None
+}
+
+/// Full inspection payload returned by `GET /v1/workflows/{workflow_id}`.
+@derive(Eq, Show, std.Json)
+pub struct WorkflowDetail {
+    pub envelope: flatline.workflow.SnapshotEnvelope
+    pub intents: Vec<flatline.workflow.ActivityIntent>
+    pub audit_log: Vec<flatline.workflow.AuditEntry>
+}
+
+/// Mermaid statechart payload returned by statechart inspection endpoints.
+@derive(Eq, Show, std.Json)
+pub struct StatechartResponse {
+    pub workflow_type: str
+    pub mermaid: str
+}
+
+/// Request body for `POST /v1/intents/reconcile`.
+@derive(Eq, Show)
+pub struct ReconcileRequest {
+    pub idempotency_key: str
+    pub outcome: flatline.workflow.ReconciliationOutcome
+}
+
+@derive(std.Json)
+priv enum WireReconciliationOutcome {
+    ConfirmedSucceeded { output_json: str }
+    ConfirmedNotExecuted
+    ConfirmedFailed { detail: str }
+}
+
+@derive(std.Json)
+priv struct WireReconcileRequest {
+    idempotency_key: str
+    outcome: WireReconciliationOutcome
+}
+
+priv fn to_wire_reconcile_request(req: ReconcileRequest) -> WireReconcileRequest {
+    let wire_outcome = match req.outcome {
+        .ConfirmedSucceeded { output_json } => {
+            WireReconciliationOutcome.ConfirmedSucceeded { output_json: output_json.clone() }
+        }
+        .ConfirmedNotExecuted => WireReconciliationOutcome.ConfirmedNotExecuted
+        .ConfirmedFailed { detail } => {
+            WireReconciliationOutcome.ConfirmedFailed { detail: detail.clone() }
+        }
+    }
+    WireReconcileRequest {
+        idempotency_key: req.idempotency_key.clone()
+        outcome: wire_outcome
+    }
+}
+
+priv fn from_wire_reconcile_request(move req: WireReconcileRequest) -> ReconcileRequest {
+    let WireReconcileRequest { idempotency_key, outcome } = move req
+    let mapped = match move outcome {
+        .ConfirmedSucceeded { output_json } => {
+            flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded { output_json }
+        }
+        .ConfirmedNotExecuted => flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted
+        .ConfirmedFailed { detail } => {
+            flatline.workflow.ReconciliationOutcome.ConfirmedFailed { detail }
+        }
+    }
+    ReconcileRequest {
+        idempotency_key
+        outcome: mapped
+    }
+}
+
+impl std.Json for ReconcileRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(to_wire_reconcile_request(x), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        from_wire_reconcile_request(std.Json.from_json<WireReconcileRequest>(bytes, mut at)?)
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        from_wire_reconcile_request(std.Json.from_json_at<WireReconcileRequest>(bytes, mut at, depth)?)
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        from_wire_reconcile_request(std.Json.absent<WireReconcileRequest>()?)
+    }
+}
+
+/// Request body for `POST /v1/intents/replay`.
+@derive(Eq, Show, std.Json)
+pub struct ReplayRequest {
+    pub idempotency_key: str
+    pub reason: str = ""
+}
+
+/// Request body for `POST /v1/intents/replay-bulk`.
+@derive(Eq, Show, std.Json)
+pub struct BulkReplayRequest {
+    pub queue: Option<str> = .None
+    pub limit: u64 = 100
+    pub reason: str = ""
+    pub dry_run: bool = false
+}
+
+/// Per-intent error recorded when an item fails during bulk dead-letter replay.
+@derive(Eq, Show, std.Json)
+pub struct BulkReplaySkipped {
+    pub idempotency_key: str
+    pub error: str
+}
+
+/// Response payload for `POST /v1/intents/replay-bulk`.
+@derive(Eq, Show, std.Json)
+pub struct BulkReplayResponse {
+    pub replayed: Vec<flatline.workflow.ActivityIntent>
+    pub skipped: Vec<BulkReplaySkipped>
+    pub dry_run: bool
+}
+
+/// Response payload for queue status, pause, and resume endpoints.
+@derive(Eq, Show, std.Json)
+pub struct QueueStatusResponse {
+    pub queue: str
+    pub paused: bool
+}
