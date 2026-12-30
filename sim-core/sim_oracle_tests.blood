@@ -1,0 +1,231 @@
+namespace flatline.sim.core
+
+priv fn has_violation(
+    violations: [flatline.sim.core.InvariantViolation],
+    name: str,
+) -> bool {
+    for v in violations {
+        if v.invariant_name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_test_config(
+    seed: u64,
+    profile: flatline.sim.core.TrafficProfile,
+    total_ticks: u64,
+    target_workflows: u64,
+    rate_limit_per_sec: u64,
+) -> flatline.sim.core.Config {
+    let cfg = flatline.sim.core.Config.for_profile(seed, profile, flatline.sim.core.BackendKind.Memory)
+    cfg.total_ticks = total_ticks
+    cfg.target_workflows = target_workflows
+    cfg.rate_limit_per_sec = rate_limit_per_sec
+    cfg
+}
+
+
+test "oracle negative: catches deliberate double execution" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(11)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        let sub = flatline.sim.core.submit_payment_saga(flatline.sim.core.PaymentSagaSubmit {
+            transfer_id: "neg-dup-1"
+            from_account: 0
+            to_account: 1
+            amount: 500
+        })?
+        world_inject_duplicate_for_test(world, "dup-key-neg-1")
+
+        let violations = flatline.sim.core.verify_invariants(world, [sub.workflow_id], 1, false)?
+        assert has_violation(violations, "no_double_execution")
+    }
+}
+
+test "oracle negative: catches bank balance conservation leak" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(12)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        world_corrupt_bank_balance_for_test(world, 0, 1_250)
+
+        let violations = flatline.sim.core.verify_invariants(world, [], 2, false)?
+        assert has_violation(violations, "money_conserved")
+    }
+}
+
+test "oracle negative: catches sku inventory conservation leak" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(13)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        world_corrupt_sku_stock_for_test(world, 2, 5)
+
+        let violations = flatline.sim.core.verify_invariants(world, [], 3, false)?
+        assert has_violation(violations, "inventory_conserved")
+    }
+}
+
+test "oracle verifies exact bank escrow and sku reservation conservation for escalated sagas" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let cfg = make_test_config(555, flatline.sim.core.TrafficProfile.Steady, 0, 0, 0)
+    let session = flatline.sim.core.Session.new(cfg)?
+    defer flatline.sim.core.Session.close(move session)
+
+    // Inject permanent failures on forward credit + refund compensation (Payment -> Escalated),
+    // ship + release_stock compensation (Order -> Escalated), and prepare_batch (Batch -> Escalated).
+    let faults = session.faults_handle()
+    defer flatline.sim.core.FaultInjector.close(move faults)
+    faults.clear_faults()
+    faults.push_activity_fault("credit_destination", flatline.sim.core.ForcedFault.PermanentFailure)
+    faults.push_activity_fault("refund_debit", flatline.sim.core.ForcedFault.PermanentFailure)
+    faults.push_activity_fault("ship_order", flatline.sim.core.ForcedFault.PermanentFailure)
+    faults.push_activity_fault("release_stock", flatline.sim.core.ForcedFault.PermanentFailure)
+    faults.push_activity_fault("prepare_batch", flatline.sim.core.ForcedFault.PermanentFailure)
+
+    let world = session.world_handle()
+    defer flatline.sim.core.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.core.Executor(session.world_handle(), session.faults_handle()),
+        flatline.sim.core.Driver(session.world_handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+
+        let p = flatline.sim.core.submit_payment_saga(flatline.sim.core.PaymentSagaSubmit {
+            transfer_id: "esc-pay-1"
+            from_account: 0
+            to_account: 1
+            amount: 3_000
+        })?
+        let o = flatline.sim.core.submit_order_fulfillment(flatline.sim.core.OrderFulfillmentSubmit {
+            order_id: "esc-ord-1"
+            sku_id: 3
+            quantity: 7
+            amount_cents: 14_000
+        })?
+        let b = flatline.sim.core.submit_batch_etl(flatline.sim.core.BatchEtlSubmit {
+            batch_id: "esc-batch-1"
+            expected_children: 3
+        })?
+
+        // Drive to escalation with the scripted faults still active via step_tick.
+        for _ in 0u64..15 {
+            let _ = session.step_tick(false, .None)?
+        }
+
+        let (_, ps) = flatline.sim.core.load_payment_saga_state(p.workflow_id)?
+        assert ps.phase == flatline.sim.core.PaymentPhase.Escalated
+        let (_, os) = load_order_fulfillment_state(o.workflow_id)?
+        assert os.phase == flatline.sim.core.OrderPhase.Escalated
+        let (_, bs) = load_batch_parent_state(b.workflow_id)?
+        assert bs.phase == flatline.sim.core.BatchParentPhase.Escalated
+
+        let report = session.drain_and_verify()?
+        assert report.violations.is_empty()
+        assert report.drained
+        assert report.bank_total == flatline.sim.core.INITIAL_BANK_TOTAL
+        assert report.bank_pending_clearing == 3_000
+        assert report.total_stock == flatline.sim.core.INITIAL_TOTAL_STOCK
+        assert report.stock_reserved == 7
+        assert report.payments.escalated == 1
+        assert report.orders.escalated == 1
+        assert report.batches.escalated == 1
+
+        // Now corrupt SKU 3 by 1 unit and prove oracle catches the discrepancy immediately.
+        world_corrupt_sku_stock_for_test(world, 3, 1)
+        let after_corrupt = flatline.sim.core.verify_invariants(
+            world,
+            [p.workflow_id, o.workflow_id, b.workflow_id],
+            20,
+            true,
+        )?
+        assert has_violation(after_corrupt, "inventory_conserved")
+    }
+}
+
+test "oracle negative: catches leased InFlight unacked signal when require_drained is true" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(17)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let faults = flatline.sim.core.FaultInjector.new(17, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.core.Executor(world.share(), faults.share()),
+        flatline.sim.core.Driver(world.share()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+
+        // Drive an order to Completed so workflow + intents are 100% terminal.
+        let sub = flatline.sim.core.submit_order_fulfillment(flatline.sim.core.OrderFulfillmentSubmit {
+            order_id: "neg-inflight-sig-1"
+            sku_id: 0
+            quantity: 1
+            amount_cents: 1_000
+        })?
+        let cfg = make_test_config(17, flatline.sim.core.TrafficProfile.Steady, 0, 0, 0)
+        let session = flatline.sim.core.Session.new(cfg)?
+        defer flatline.sim.core.Session.close(move session)
+        let _ = session.drain_and_verify()?
+        let (_, st) = load_order_fulfillment_state(sub.workflow_id)?
+        assert st.phase == flatline.sim.core.OrderPhase.Completed
+
+        // Enqueue an extra signal and claim it with a long future lease (1 hour) without acking!
+        let _ = flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+            workflow_id: sub.workflow_id.clone()
+            signal_id: "sig-leased-unacked-1"
+            signal_name: "noop.stray"
+            payload_json: "{}"
+        })?
+        let leased = flatline.workflow.claim_signals(
+            .Some(sub.workflow_id.clone()),
+            "stray-worker",
+            3_600_000_000_000,
+            8,
+        )?
+        assert leased.len() == 1
+
+        // Even though now_ns < lease_expires_at_ns, require_drained MUST catch the InFlight signal!
+        let violations = flatline.sim.core.verify_invariants(world, [sub.workflow_id.clone()], 9, true)?
+        assert has_violation(violations, "liveness_drained")
+        // Repeated require_drained probes must remain 100% idempotent (std.u64.MAX saturates at MAX).
+        let violations_again = flatline.sim.core.verify_invariants(world, [sub.workflow_id], 10, true)?
+        assert has_violation(violations_again, "liveness_drained")
+    }
+}
+

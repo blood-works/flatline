@@ -1,0 +1,415 @@
+namespace flatline.sim.core
+
+priv fn has_event_mission_spawned(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .MissionSpawned { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_vault_committed(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .VaultCommitted { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_pod_claimed(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .PodClaimed { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_pod_heartbeat(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .PodHeartbeat { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_pod_crashed(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .PodCrashed { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_unknown_shield(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .UnknownShieldRaised { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_reconciler_probed(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .ReconcilerProbed { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_external_effect(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .ExternalEffectApplied { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_return_ack(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .ReturnAckDelivered { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_mission_finished(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .MissionFinished { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_vault_power_cut(events: [VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .VaultPowerCut { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_active_pod(pods: [PodSlotView]) -> Option<(u64, str)> {
+    for pod in pods {
+        if pod.active {
+            return .Some((pod.pod_idx, pod.workflow_id.clone()))
+        }
+    }
+    .None
+}
+
+priv fn append_events(mut dst: Vec<VisualEvent>, src: [VisualEvent]) {
+    for ev in src {
+        dst.push(ev.clone())
+    }
+}
+
+priv fn assert_frame_conserved(frame: FramePacket) needs { std.test.Asserts } {
+    assert frame.snapshot.violations.is_empty()
+    assert frame.snapshot.double_executions == 0
+    assert frame.snapshot.bank_total == INITIAL_BANK_TOTAL
+    assert frame.snapshot.stock_available + frame.snapshot.stock_reserved + frame.snapshot.stock_shipped == INITIAL_TOTAL_STOCK
+}
+
+priv fn require_storable_box<T: std.Storable + ?Discard>(move value: T) -> Result<u64, T> {
+    std.hot.try_box_new<T>(move value)
+}
+
+test "interactive session holds real multi-tick linear DispatchTicket across ticks before completing" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+        std.sim.ClockCtrl.set_step(0)
+
+        let cfg = Config.for_scenario(ScenarioId.Sandbox, 7)
+        let session = InteractiveSession.new(cfg)
+        defer InteractiveSession.close(move session)
+
+        let all_events: Vec<VisualEvent> = []
+        let spawn_frame = session.spawn_mission(0)?
+        append_events(mut all_events, spawn_frame.events)
+        assert has_event_mission_spawned(spawn_frame.events)
+        assert has_event_vault_committed(spawn_frame.events)
+
+        let saw_inflight_store = false
+        let saw_pod_active = false
+        let last_frame = spawn_frame
+
+        for _ in 0u64..40 {
+            let frame = session.step_tick()?
+            append_events(mut all_events, frame.events)
+            assert_frame_conserved(frame)
+            if first_active_pod(frame.pods) is .Some((_, wf_id)) {
+                saw_pod_active = true
+                let intents = flatline.workflow.Store.list_intents(wf_id)?
+                for intent in intents {
+                    let loaded = flatline.workflow.Store.load_intent(intent.idempotency_key)?
+                    if loaded.status == flatline.workflow.ActivityStatus.InFlight {
+                        saw_inflight_store = true
+                    }
+                }
+            }
+            last_frame = frame
+            if has_event_mission_finished(all_events) {
+                break
+            }
+        }
+
+        assert saw_pod_active
+        assert saw_inflight_store
+        assert has_event_mission_spawned(all_events)
+        assert has_event_vault_committed(all_events)
+        assert has_event_pod_claimed(all_events)
+        assert has_event_pod_heartbeat(all_events)
+        assert has_event_external_effect(all_events)
+        assert has_event_return_ack(all_events)
+        assert has_event_mission_finished(all_events)
+        assert last_frame.return_acks > 0
+        assert last_frame.cursor_seq > 0
+    }
+}
+
+test "inject_crash_pod consumes open linear ticket, transitions to UnknownOutcome, blocks double execution, and reconciles" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+        std.sim.ClockCtrl.set_step(0)
+
+        let cfg = Config.for_scenario(ScenarioId.Sandbox, 19)
+        let session = InteractiveSession.new(cfg)
+        defer InteractiveSession.close(move session)
+
+        let _ = session.spawn_mission(0)?
+        let target_pod: Option<(u64, str)> = .None
+        for _ in 0u64..10 {
+            let frame = session.step_tick()?
+            assert_frame_conserved(frame)
+            if first_active_pod(frame.pods) is .Some(found) {
+                target_pod = .Some(found)
+                break
+            }
+        }
+        let .Some((pod_idx, wf_id)) = target_pod else {
+            assert false
+            return
+        }
+
+        let crash_frame = session.inject_crash_pod(pod_idx)?
+        assert has_event_pod_crashed(crash_frame.events)
+        assert has_event_unknown_shield(crash_frame.events)
+        assert_frame_conserved(crash_frame)
+
+        let intents_after_crash = flatline.workflow.Store.list_intents(wf_id)?
+        let found_unknown = false
+        for intent in intents_after_crash {
+            if intent.status == flatline.workflow.ActivityStatus.UnknownOutcome {
+                found_unknown = true
+            }
+        }
+        assert found_unknown
+
+        let saw_reconcile = false
+        let last_frame = crash_frame
+        for _ in 0u64..12 {
+            let frame = session.step_tick()?
+            assert_frame_conserved(frame)
+            if has_event_reconciler_probed(frame.events) {
+                saw_reconcile = true
+            }
+            last_frame = frame
+            if saw_reconcile {
+                break
+            }
+        }
+
+        assert saw_reconcile
+        assert last_frame.snapshot.unknown_outcomes_reconciled >= 1
+        assert last_frame.snapshot.double_executions == 0
+        assert last_frame.snapshot.bank_total == INITIAL_BANK_TOTAL
+        assert last_frame.snapshot.violations.is_empty()
+    }
+}
+
+test "inject_vault_power_cut drops volatile pod leases and recovers all committed workflows cleanly" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+        std.sim.ClockCtrl.set_step(0)
+
+        let cfg = Config.for_scenario(ScenarioId.Sandbox, 31)
+        let session = InteractiveSession.new(cfg)
+        defer InteractiveSession.close(move session)
+
+        let _ = session.spawn_mission(0)?
+        let _ = session.spawn_mission(1)?
+        let saw_active = false
+        for _ in 0u64..10 {
+            let frame = session.step_tick()?
+            assert_frame_conserved(frame)
+            if first_active_pod(frame.pods) is .Some(_) {
+                saw_active = true
+                break
+            }
+        }
+        assert saw_active
+
+        let cut_frame = session.inject_vault_power_cut()?
+        assert has_event_vault_power_cut(cut_frame.events)
+        assert cut_frame.snapshot.disk_crashes_survived == 1
+        assert_frame_conserved(cut_frame)
+
+        let final_frame = cut_frame
+        for _ in 0u64..30 {
+            let frame = session.step_tick()?
+            assert_frame_conserved(frame)
+            final_frame = frame
+        }
+        assert final_frame.snapshot.disk_crashes_survived == 1
+        assert final_frame.snapshot.violations.is_empty()
+    }
+}
+
+test "all 5 scenarios run 60 ticks with zero invariant violations" {
+    let scenarios = [
+        ScenarioId.GreenGrid
+        ScenarioId.CommsBlackout
+        ScenarioId.EwStorm
+        ScenarioId.EmpPowerCut
+        ScenarioId.Sandbox
+    ]
+    let charts = statechart_entries()
+    assert charts.len() == 4
+    for entry in charts {
+        assert entry.mermaid.contains("stateDiagram-v2")
+    }
+
+    for sc in scenarios {
+        let mem = flatline.workflow.MemoryStore.new()
+        defer flatline.workflow.MemoryStore.close(move mem)
+        provide {
+            std.sim.SimClockStore(),
+            std.sim.SimClock,
+            flatline.workflow.Store.Memory(mem.handle()),
+        } {
+            std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+
+            let cfg = Config.for_scenario(sc, 101)
+            let session = InteractiveSession.new(cfg)
+            defer InteractiveSession.close(move session)
+
+            let last_frame = session.step_tick()?
+            assert_frame_conserved(last_frame)
+            for _ in 1u64..60 {
+                let frame = session.step_tick()?
+                assert_frame_conserved(frame)
+                last_frame = frame
+            }
+            assert last_frame.scenario == sc
+            assert last_frame.snapshot.tick == 60
+        }
+    }
+}
+
+test "idle pod crash, out-of-range pod index, and unknown workflow inspect fail or degrade gracefully without leaking linear tickets" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+        std.sim.ClockCtrl.set_step(0)
+
+        let cfg = Config.for_scenario(ScenarioId.Sandbox, 9)
+        let session = InteractiveSession.new(cfg)
+        defer InteractiveSession.close(move session)
+
+        let f_oob = session.inject_crash_pod(99)?
+        assert_frame_conserved(f_oob)
+        assert !has_event_pod_crashed(f_oob.events)
+
+        let f_idle = session.inject_crash_pod(0)?
+        assert_frame_conserved(f_idle)
+        assert !has_event_pod_crashed(f_idle.events)
+
+        let f_dup = session.inject_duplicate_webhook()?
+        assert_frame_conserved(f_dup)
+
+        let bad_queue = try session.toggle_queue_pause("nonexistent.queue")
+        assert bad_queue is .Err(Error.InvalidConfig { .. })
+
+        let missing = try session.inspect_workflow("does-not-exist")
+        assert missing is .Err(Error.Store(flatline.workflow.StoreError.NotFound { .. }))
+
+        let spawned = session.spawn_mission(2)?
+        assert spawned.missions.len() == 1
+        let detail = session.inspect_workflow(spawned.missions[0].workflow_id)?
+        assert detail.workflow_type == WF_DOC_PIPELINE
+        assert !detail.audits.is_empty()
+    }
+}
+
+test "interactive session satisfies std.Storable + ?Discard for wasm boxing" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+        std.sim.ClockCtrl.set_step(0)
+
+        let cfg = Config.for_scenario(ScenarioId.GreenGrid, 5)
+        let session = InteractiveSession.new(cfg)
+        let raw = match require_storable_box<InteractiveSession>(move session) {
+            .Ok(r) => r
+            .Err(s) => {
+                InteractiveSession.close(move s)
+                assert false
+                return
+            }
+        }
+        let .Some(roundtripped) = std.hot.try_box_into_inner<InteractiveSession>(raw) else {
+            assert false
+            return
+        }
+        defer InteractiveSession.close(move roundtripped)
+
+        let frame = roundtripped.step_tick()?
+        assert_frame_conserved(frame)
+        assert frame.snapshot.tick == 1
+    }
+}
