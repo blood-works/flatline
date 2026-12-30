@@ -1,6 +1,6 @@
-# Blood `0.0.25` `pkg/verify` and `pkg/schedule` Reference
+# Blood `0.0.28` `pkg/verify` and `pkg/schedule` Reference
 
-All signatures verified directly against `.agents/skills/blood/pkg.sig` (`v0.0.25`).
+All signatures verified directly against `.agents/skills/blood/pkg.sig` (`v0.0.28`).
 
 ## 1. `pkg/verify` (`source: .Blood`, `caps: []`)
 
@@ -15,9 +15,10 @@ All signatures verified directly against `.agents/skills/blood/pkg.sig` (`v0.0.2
 | Concurrent multi-thread history | `Spec.linearizable(calls, opts)` | **This** recorded `Call` history is linearizable |
 | Fast impl vs simple oracle | `verify.compare` | No diverging input found in N trials |
 | Round-trip / algebraic law | `verify.property` / `verify.check` | No counterexample found in N trials (`.Sampled`, not `.Proved`) |
+| Seeded concurrent/fault simulation | `verify.simulate` / `verify.simulate_with` + `std.sim` | Reproducible multi-trial VM simulation (`0.0.28` #12483 seeds VM fiber scheduler per trial) |
 | Prove your checks actually catch bugs | `verify.breaks` + `assert_caught()` / `assert_all_break` | Planted mutant fails with the **exact** expected `FailureKind` / `op` |
 
-### Exact `0.0.25` Signatures That Commonly Trip Agents
+### Exact `0.0.28` Signatures That Commonly Trip Agents
 
 ```blood
 // 1. Model & Named traits
@@ -29,8 +30,13 @@ trait verify.Model<S, A> {
 }
 trait verify.Named<A> { fn action_name(m: Self, a: A) -> str; }
 
-// 2. Binding, exploring, spaces, proofs, and failures
-// Note: `@derive(Copy)` automatically satisfies `std.Clone` in Blood 0.0.25.
+// Note (0.0.26 unconstrained-impl & std.Storable rule):
+// Wrapper structs implementing `verify.Model<S, E>` and `verify.Named<E>` must carry `S`
+// in `Self` (e.g., `flatline.state.MachineModel<M, S, Cmd>`, NOT `MachineModel<M, Cmd>`)
+// and bound `S: std.Clone + std.Storable` whenever `init` pushes owned `S` into `Vec<S>`.
+
+// 2. Binding, exploring, spaces, proofs, witnesses, and failures
+// Note: `@derive(Copy)` automatically satisfies `std.Clone` in Blood 0.0.28.
 struct verify.Spec<M, S, A, C> { model: M, .. }
 struct verify.Explored<S, A, C> { space: verify.Space<S, A, C>, verdict: verify.Proof<A> }
 fn verify.Space.states_len<S, A, C>(g: verify.Space<S, A, C>) -> u64
@@ -38,6 +44,15 @@ fn verify.Space.generated_edges<S, A, C>(g: verify.Space<S, A, C>) -> u64
 fn verify.Space.is_exhausted<S, A, C>(g: verify.Space<S, A, C>) -> bool
 fn verify.Proof.assert_proved<A>(proof: verify.Proof<A>) needs { std.test.Asserts }
 fn verify.Proof.assert_ok<A>(proof: verify.Proof<A>) needs { std.test.Asserts }
+
+// WitnessOrigin (0.0.27: `campaign_seed` is `Option<u64>`: `.Some` on fresh runs, `.None` on strict `bt1_` replays)
+enum verify.WitnessOrigin {
+    Trial {
+        attempt: u64, trial_seed: u64, campaign_seed: Option<u64>,
+        rejected_before: u64, draws: Vec<u64>, token: Option<str>, steps: Option<u64> = .None,
+    },
+    CampaignEnd { seed: u64, attempted: u64 },
+}
 
 // FailureId & key FailureKind variants (construct inside Model.check via FailureId.invariant)
 struct verify.FailureId { op: str, kind: verify.FailureKind, .. }
@@ -64,7 +79,7 @@ fn verify.Spec.try_explore<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: 
     s: Spec<M, S, A, C>, options: ExploreOptions,
 ) -> verify.Explored<S, A, C>
 
-// Campaign / random walk (uses ModelJudge -> raises FailureKind.StepNone if step() returns .None!)
+// Campaign / random walk / simulation (VM fiber scheduler is seeded per `simulate` trial in 0.0.28 #12483)
 struct verify.CampaignOptions { seed: u64 = 1u64, trials: u64 = 128u64, max_steps: u64 = 64u64, shrink_replays: u64 = 256u64, name: str = "" }
 struct verify.WalkOptions { max_steps: u64 = 64u64, deadlock: bool = false, name: str = "" }
 fn verify.Spec.try_campaign<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
@@ -73,6 +88,12 @@ fn verify.Spec.try_campaign<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clon
 fn verify.Spec.walk<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
     s: Spec<M, S, A, Exact<M, S>>, options: WalkOptions,
 ) needs { std.Gen, std.test.Asserts }
+fn verify.simulate(
+    name: str, options: CampaignOptions, body: (mut std.Tape, mut ReachTracker) -> Check from {},
+) -> verify.Proof<verify.StepFrame>
+fn verify.simulate_with(
+    name: str, options: CampaignOptions, mut reach: ReachTracker, body: (mut std.Tape, mut ReachTracker) -> Check from {},
+) -> verify.Proof<verify.StepFrame>
 
 // 3. Mermaid Statechart rendering (QUALIFIED call taking sp.model + Explored, NOT Space!)
 // @derive(verify.Statechart) with @verify.Statechart(label, initial, terminal, phase, to, via)
@@ -104,13 +125,23 @@ trait verify.Temporal<S, A, P, K> {
 fn verify.Spec.liveness(...)(s, g: Space<S, A, Exact<M, S>>, options: LivenessOptions) needs { std.test.Asserts }
 fn verify.Spec.liveness_of(...)(s, g: Space<S, A, Exact<M, S>>, props, fair, options: LivenessOptions) needs { std.test.Asserts }
 
-// 6. Conformance against real implementation
+// 6. Conformance & refinement against real implementation
+// Note (0.0.26): `Spec.{try_refine, refine, try_refine_out, refine_out}` require `std.Storable`
+// on `A`, `I`, and `Snap`: `A: std.Clone + std.Eq + std.Storable`, `I: std.Clone + std.Eq + std.Storable`,
+// `Snap: std.Clone + std.Eq + std.Storable`.
 trait verify.Sut<S, A> {
     fn reset(mut sut: Self);
     fn apply(mut sut: Self, a: A) fails { verify.Refused };
     fn observe(sut: Self) -> S from {};
 }
 fn verify.Spec.conform(...)(s, g: Space<S, A, Exact<M, S>>, mut sut: T, options: ConformOptions) needs { std.test.Asserts }
+fn verify.Spec.refine<
+    M: Model<S, A> + Named<A>, T: Sut<I, A> + Snapshot<Snap>,
+    S: std.Clone + std.Eq + std.Hash,
+    A: std.Clone + std.Eq + std.Storable,
+    I: std.Clone + std.Eq + std.Storable,
+    Snap: std.Clone + std.Eq + std.Storable,
+>(s: Spec<M, S, A, Exact<M, S>>, g: Space<S, A, Exact<M, S>>, mut sut: T, options: RefineOptions, project: I -> S from {}) needs { std.test.Asserts }
 
 // 7. Property & differential tests (body is `(mut std.Tape) -> bool` with NO `fails` row)
 struct verify.TrialOptions {
@@ -123,12 +154,12 @@ fn verify.compare<I: std.Show, O: std.Eq + std.Show>(
 ) needs { std.test.Asserts }
 ```
 
-### Canonical `0.0.25` Verification Recipes
+### Canonical `0.0.28` Verification Recipes
 
 ```blood
-// Exhaustive exploration + Mermaid statechart
+// Exhaustive exploration + Mermaid statechart (using Flatline's `flatline.state.verify_spec`)
 test "explores pipeline and renders statechart" {
-    let sp = verify.spec<DocMachine, DocState, DocEvent>(DocMachine {})
+    let sp = flatline.state.verify_spec<DocMachine, DocState, DocEvent, DocCmd>(DocMachine {})
     let found = sp.try_explore(.{ name: "doc_pipeline", deadlock: false })
     found.verdict.assert_proved()
     assert found.space.is_exhausted()
@@ -178,7 +209,7 @@ test "json round-trip" {
 2. **`Spec.explore` drops `step == .None` + defaults `deadlock: false`:** Use `try_campaign` / `walk` to fail with `FailureKind.StepNone`; always assert `states_len()` and `generated_edges()`.
 3. **Unpinned `verify.breaks(..., .{})`:** Any violation (`InitNone`, `Deadlock`, wrong invariant) counts as `Caught`. Always pin `kind: .Some(...)` (and `op` when relevant).
 4. **Leftover `replay: tok` in `TrialOptions`:** Ignores `trials` and `regress` completely and runs only that single token (`Sampled { accepted: 1 }`).
-5. **`seed: 0` is deterministic:** Hashes `name` with FNV-1a; same inputs every run unless seeded externally. In-process `pkg/verify` `bt1_` tokens are replayed via `TrialOptions { replay: tok }`, NOT `blood test --replay` (which only replays `(seed: u64)` / `(seed: u64, mut t: std.Tape)` test roots).
+5. **`seed: 0` is deterministic:** Hashes `name` with FNV-1a; same inputs every run unless seeded externally. In-process `pkg/verify` `bt1_` tokens are replayed via `TrialOptions { replay: tok }`, NOT `blood test --replay` (which only replays `(seed: u64)` / `(seed: u64, mut t: std.Tape)` test roots). Note `WitnessOrigin.Trial.campaign_seed` is `.None` on strict `bt1_` replays (`0.0.27`).
 6. **99% rejected trials still pass `verify.property`:** `AllRejected` fires only when **0** trials are accepted. Build valid inputs instead of heavy `t.assume(...)` filtering.
 7. **Unregistered `ReachTracker` sites in dead branches:** Pre-register expected sites with `rt.expect(.Always | .Sometimes | .Reachable, name)` before `simulate_with` or dead branches pass `check_all()` vacuously.
 8. **`Spec.refine` ignores step outputs; `render_statechart` never asserts:** Use `Spec.refine_out` to check outputs; assert `found.verdict.assert_proved()` before rendering Mermaid charts.
@@ -189,7 +220,7 @@ test "json round-trip" {
 
 Only `run.blood` (`retry*` / `repeat*`) needs `std.sys.Clock`. `Schedule`, `Driver`, and `RetryBudget` are pure and deterministic.
 
-### Exact `0.0.25` Signatures
+### Exact `0.0.28` Signatures
 
 ```blood
 // Duration helpers (nanoseconds)
