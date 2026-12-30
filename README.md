@@ -27,7 +27,7 @@ Flatline models long-running, side-effecting lifecycles — payment sagas, order
 | **Power-Cut Durability (`SimFs` SQLite WAL+FULL)** | **300 sudden disk power cuts survived** (`220` primary soak + `80` heavy chaos) · **0** data loss |
 | **Native `-O3` Hot Paths (Blood `0.0.28`)** | **0.82 ns–1.53 µs/iter** (`1.9–2.1 MiB` RSS) · `@budget(max_heap_allocs: 0)` regression guards |
 | **Allocation & Live-Heap Profile** | **0B live heap at exit** (`count 0`, `peak 1.7 MiB`, `wall 9.37 ms`) |
-| **Verification & Hygiene** | **0** lint findings (`lexicon: true`) · **0** dead code · **192/192** offline tests (native + VM) · **10/10** live PostgreSQL 16 tests |
+| **Verification & Hygiene** | **0** lint findings (`lexicon: true`) · **0** dead code · **198/198** offline tests (native + VM) · **10/10** live PostgreSQL 16 tests |
 
 ---
 
