@@ -347,9 +347,16 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
       scheduleHudEmit(true);
       if (activeSource) {
         const gen = switchGen;
-        const frame = await activeSource.setScenario(scenario, nextSeed);
-        if (!disposed && gen === switchGen && frame) {
-          applyFrame(frame, undefined, true);
+        try {
+          await activeSource.setScenario(scenario, nextSeed);
+          if (!disposed && gen === switchGen) {
+            scheduleHudEmit(true);
+          }
+        } catch (err) {
+          if (!disposed && gen === switchGen) {
+            state = { ...state, error: err instanceof Error ? err.message : String(err) };
+            scheduleHudEmit(true);
+          }
         }
       }
     },
@@ -378,9 +385,9 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
       if (disposed || !activeSource) return;
       const gen = switchGen;
       try {
-        const frame = await activeSource.triggerAction(action);
-        if (!disposed && gen === switchGen && frame) {
-          applyFrame(frame, undefined, true);
+        await activeSource.triggerAction(action);
+        if (!disposed && gen === switchGen) {
+          scheduleHudEmit(true);
         }
       } catch (err) {
         if (!disposed && gen === switchGen) {

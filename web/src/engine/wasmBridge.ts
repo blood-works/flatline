@@ -168,6 +168,11 @@ export async function loadWasmBridge(options: WasmBridgeOptions = {}): Promise<W
     try {
       freshU8().set(encoded, ptr);
       return fn(ptr, encoded.length);
+    } catch (err) {
+      if (!(err instanceof WasmBridgeError) || err.code === "TRAP") {
+        poisoned = true;
+      }
+      throw err;
     } finally {
       if (!poisoned) {
         exportsObj.blood_free(ptr, encoded.length);

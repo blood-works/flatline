@@ -26,8 +26,11 @@ export interface SimDataSource {
     onStatus?: (status: SourceStatus) => void,
   ): Promise<void>;
   stop(): void;
+  /** Emits the new frame via `onFrame` (the single delivery path consumed by `SimController`). */
   step(): Promise<FramePacket | null>;
+  /** Emits the reset frame via `onFrame` (the single delivery path consumed by `SimController`). */
   setScenario(scenario: ScenarioId, seed: number): Promise<FramePacket | null>;
+  /** Emits the resulting frame via `onFrame` (the single delivery path consumed by `SimController`). */
   triggerAction(action: SimAction): Promise<FramePacket | null>;
   inspectWorkflow(workflowId: string): Promise<WorkflowInspectDetail | null>;
   getStatecharts(): Promise<StatechartEntry[]>;
@@ -247,9 +250,10 @@ export function createLiveClusterSource(options: LiveSourceOptions = {}): SimDat
         error: null,
         liveStats: data.stats,
       };
+      const mergedFrame: FramePacket = { ...data.frame, cursor_reset: data.cursor_reset };
       onStatusCb?.(status);
-      onFrameCb?.({ ...data.frame, cursor_reset: data.cursor_reset }, status);
-      return data.frame;
+      onFrameCb?.(mergedFrame, status);
+      return mergedFrame;
     } catch (err) {
       if (!active || (err instanceof Error && err.name === "AbortError")) return null;
       onStatusCb?.({
