@@ -102,10 +102,18 @@ export function parsePrometheusText(raw: string): PrometheusSummary {
       }
     }
 
-    if (series.length < 180) {
+    // Keep histogram _bucket lines in Raw view so counters, totals, _count, and _sum stay visible.
+    if (!name.endsWith("_bucket")) {
       series.push({ name, labels, value });
     }
   }
+
+  series.sort((a, b) => {
+    const rank = (metricName: string) =>
+      metricName.endsWith("_total") ? 0 : metricName.endsWith("_count") || metricName.endsWith("_sum") ? 1 : 2;
+    const diff = rank(a.name) - rank(b.name);
+    return diff !== 0 ? diff : a.name.localeCompare(b.name);
+  });
 
   return {
     series,

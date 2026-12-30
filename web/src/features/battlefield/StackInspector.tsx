@@ -120,19 +120,29 @@ export function StackInspector({
   }, [hud.mode]);
 
   useEffect(() => {
-    if (open && tab === "metrics" && hud.mode === "live" && !metricsRaw && !metricsLoading) {
+    if (
+      open &&
+      tab === "metrics" &&
+      hud.mode === "live" &&
+      !metricsRaw &&
+      !metricsLoading &&
+      !metricsError
+    ) {
       void fetchMetrics();
     }
-  }, [fetchMetrics, hud.mode, metricsLoading, metricsRaw, open, tab]);
+  }, [fetchMetrics, hud.mode, metricsError, metricsLoading, metricsRaw, open, tab]);
 
   const copyText = (key: string, text: string) => {
     if (typeof navigator === "undefined" || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopiedKey(key);
-      globalThis.setTimeout(() => {
-        setCopiedKey((prev) => (prev === key ? null : prev));
-      }, 1500);
-    });
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopiedKey(key);
+        globalThis.setTimeout(() => {
+          setCopiedKey((prev) => (prev === key ? null : prev));
+        }, 1500);
+      })
+      .catch(() => {});
   };
 
   if (!open) return null;
@@ -627,7 +637,7 @@ if (unknowns.length > 0) {
                     </div>
                   </div>
                   <div className={styles.kvCard}>
-                    <div className={styles.kvLabel}>series_scraped</div>
+                    <div className={styles.kvLabel}>summary_series</div>
                     <div className={styles.kvValue}>{parsedProm.series.length}</div>
                   </div>
                 </div>
@@ -635,12 +645,12 @@ if (unknowns.length > 0) {
                   <table className={styles.seriesTable}>
                     <thead>
                       <tr>
-                        <th>Metric</th>
+                        <th>Metric (buckets in Raw)</th>
                         <th style={{ textAlign: "right" }}>Value</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {parsedProm.series.slice(0, 48).map((s, idx) => (
+                      {parsedProm.series.slice(0, 60).map((s, idx) => (
                         <tr key={`${s.name}-${idx}`}>
                           <td>
                             <div style={{ color: "#dbeafe" }}>{s.name}</div>

@@ -15,7 +15,7 @@ const SCENARIO_LABELS: Readonly<Record<ScenarioId, string>> = {
   GreenGrid: "Green Grid",
   CommsBlackout: "Comms Blackout",
   EwStorm: "EW Storm",
-  EmpPowerCut: "EMP Cut",
+  EmpPowerCut: "EMP Grid",
   Sandbox: "Sandbox",
 };
 

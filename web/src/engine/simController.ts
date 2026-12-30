@@ -37,6 +37,7 @@ export interface SimControllerOptions {
 
 export interface SimController {
   start(): Promise<void>;
+  stop(): void;
   subscribeHud(cb: () => void): () => void;
   getHudSnapshot(): HudSnapshot;
   subscribeRawFrame(cb: (frame: FramePacket, events: VisualEvent[]) => void): () => void;
@@ -432,6 +433,12 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
       if (disposed || state.challenge[step]) return;
       state = { ...state, challenge: { ...state.challenge, [step]: true } };
       scheduleHudEmit(true);
+    },
+
+    stop() {
+      switchGen += 1;
+      stopActiveSource();
+      clearHudTimer();
     },
 
     dispose() {

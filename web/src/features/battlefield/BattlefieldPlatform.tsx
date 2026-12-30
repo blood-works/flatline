@@ -99,7 +99,8 @@ function BattlefieldInteractive({
   useEffect(() => {
     void controller.start();
     return () => {
-      controller.dispose();
+      // Stop active source/timers without permanently bricking the controller across React 19 StrictMode remounts.
+      controller.stop();
     };
   }, [controller]);
 
@@ -301,19 +302,21 @@ function BattlefieldInteractive({
 
       <ClusterRibbon hud={hud} onHighlightService={handleHighlightService} />
 
-      <div className={styles.cornerBrand} aria-hidden="true">
-        <p className={styles.cornerTitle}>FLATLINE C2</p>
-        <p className={styles.cornerSub}>Click pod: kill · vault: EMP · orb: inspect</p>
-      </div>
+      <div className={styles.leftOverlayStack}>
+        <div className={styles.cornerBrand} aria-hidden="true">
+          <p className={styles.cornerTitle}>FLATLINE C2</p>
+          <p className={styles.cornerSub}>Click pod: kill · vault: EMP · orb: inspect</p>
+        </div>
 
-      {!inspectorOpen && (
-        <ChallengeChecklist
-          steps={localSteps}
-          dismissed={checklistDismissed}
-          onDismiss={() => setChecklistDismissed(true)}
-          onReopen={() => setChecklistDismissed(false)}
-        />
-      )}
+        {!inspectorOpen && (
+          <ChallengeChecklist
+            steps={localSteps}
+            dismissed={checklistDismissed}
+            onDismiss={() => setChecklistDismissed(true)}
+            onReopen={() => setChecklistDismissed(false)}
+          />
+        )}
+      </div>
 
       {hud.error && (
         <div className={styles.errorToast} role="status">

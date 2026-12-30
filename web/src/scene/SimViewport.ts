@@ -41,7 +41,7 @@ interface LabelSlot {
   lastVisible: boolean;
 }
 
-const DEFAULT_CAM_POS = new THREE.Vector3(0, 31, 46);
+const DEFAULT_CAM_POS = new THREE.Vector3(0, 36.5, 54.5);
 const DEFAULT_CAM_TARGET = new THREE.Vector3(0, 1.4, 0);
 const TELEMETRY_INTERVAL_SEC = 0.25;
 
