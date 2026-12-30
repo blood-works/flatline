@@ -3266,8 +3266,9 @@ pub fn InteractiveSession.inject_vault_power_cut(
     build_frame_packet(mut s, move events)?
 }
 
-/// Inject a duplicate webhook delivery against an existing payment or document workflow
-/// (degrading cleanly when no matching workflow exists yet).
+/// Inject a duplicate webhook delivery against an existing payment or document workflow,
+/// preferring a workflow whose webhook has already been delivered and honoring the actual
+/// `inserted: bool` dedupe result (degrading cleanly when no matching workflow exists yet).
 pub fn InteractiveSession.inject_duplicate_webhook(
     mut s: InteractiveSession,
 ) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
@@ -3277,62 +3278,67 @@ pub fn InteractiveSession.inject_duplicate_webhook(
     }) catch {
         err => fail Error.Store(err)
     }
+
+    let decided_target: Option<(str, str)> = .None
+    let fallback_target: Option<(str, str)> = .None
     for env in workflows {
-        if env.workflow_type == WF_PAYMENT_SAGA {
-            let _ = send_clearing_webhook(
-                env.workflow_id,
-                "wh-clr:${env.workflow_id}:1",
+        if env.workflow_type != WF_PAYMENT_SAGA && env.workflow_type != WF_DOC_PIPELINE {
+            continue
+        }
+        if s.session.webhook_decided.contains(env.workflow_id) {
+            decided_target = .Some((env.workflow_id.clone(), env.workflow_type.clone()))
+            break
+        }
+        if fallback_target is .None {
+            fallback_target = .Some((env.workflow_id.clone(), env.workflow_type.clone()))
+        }
+    }
+
+    let target = if decided_target is .Some(_) { decided_target } else { fallback_target }
+    if target is .Some((wf_id, wf_type)) {
+        let (inserted, signal_name) = if wf_type == WF_PAYMENT_SAGA {
+            let ok = send_clearing_webhook(
+                wf_id,
+                "wh-clr:$wf_id:1",
                 true,
                 "",
             ) catch {
                 err => fail Error.Workflow(err)
             }
-            s.session.duplicate_webhooks_ignored = std.u64.saturating_add(
-                s.session.duplicate_webhooks_ignored,
-                1,
-            )
-            let seq = next_event_seq(mut s)
-            push_visual_event(
-                s,
-                mut events,
-                VisualEvent.WebhookDelivered {
-                    seq
-                    tick: s.session.tick
-                    workflow_id: env.workflow_id.clone()
-                    signal_name: SIGNAL_CLEARING_WEBHOOK
-                    duplicate: true
-                },
-            )
-            break
-        }
-        if env.workflow_type == WF_DOC_PIPELINE {
-            let _ = send_doc_review_webhook(
-                env.workflow_id,
-                "wh-doc:${env.workflow_id}:1",
+            (ok, SIGNAL_CLEARING_WEBHOOK)
+        } else {
+            let ok = send_doc_review_webhook(
+                wf_id,
+                "wh-doc:$wf_id:1",
                 true,
                 "c2-operator",
                 "dup-webhook",
             ) catch {
                 err => fail Error.Workflow(err)
             }
+            (ok, SIGNAL_DOC_REVIEW_WEBHOOK)
+        }
+        if inserted {
+            s.session.webhook_decided.insert(wf_id.clone(), true)
+            s.session.world.record_consumer_delivery()
+        } else {
             s.session.duplicate_webhooks_ignored = std.u64.saturating_add(
                 s.session.duplicate_webhooks_ignored,
                 1,
             )
-            let seq = next_event_seq(mut s)
-            push_visual_event(
-                s,
-                mut events,
-                VisualEvent.WebhookDelivered {
-                    seq
-                    tick: s.session.tick
-                    workflow_id: env.workflow_id.clone()
-                    signal_name: SIGNAL_DOC_REVIEW_WEBHOOK
-                    duplicate: true
-                },
-            )
-            break
         }
+        let seq = next_event_seq(mut s)
+        push_visual_event(
+            s,
+            mut events,
+            VisualEvent.WebhookDelivered {
+                seq
+                tick: s.session.tick
+                workflow_id: wf_id
+                signal_name
+                duplicate: !inserted
+            },
+        )
     }
     build_frame_packet(mut s, move events)?
 }
