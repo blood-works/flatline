@@ -1,0 +1,513 @@
+namespace flatline.sim
+
+/// Query parameters for `GET /live/frame`.
+@derive(Copy, Eq, Show, http.Query)
+pub struct LiveFrameQuery {
+    pub since_seq: Option<u64> = .None
+}
+
+/// Request payload for `POST /live/events`.
+@derive(Eq, Show, std.Json)
+pub struct CreateLiveEventRequest {
+    pub family: str
+    pub simulate_crash: bool = false
+    pub emitter_label: str = ""
+}
+
+/// Response payload for `POST /live/events`.
+@derive(Eq, Show, std.Json)
+pub struct CreateLiveEventResponse {
+    pub workflow_id: str
+    pub family: str
+    pub status_tag: str
+}
+
+/// Request payload for `POST /live/chaos`.
+@derive(Eq, Show, std.Json)
+pub struct ChaosRequest {
+    pub kind: str
+    pub target: Option<str> = .None
+}
+
+/// Response payload for `POST /live/chaos`.
+@derive(Eq, Show, std.Json)
+pub struct ChaosResponse {
+    pub accepted: bool
+    pub detail: str
+    pub auto_recover_sec: u64 = 0
+}
+
+/// Request payload for `POST /live/callbacks`.
+@derive(Eq, Show, std.Json)
+pub struct CallbackRequest {
+    pub workflow_id: str
+    pub kind: str
+    pub status: str
+}
+
+/// Response payload for `POST /live/callbacks`.
+@derive(Eq, Show, std.Json)
+pub struct CallbackResponse {
+    pub accepted: bool
+    pub workflow_id: str
+    pub return_acks_delivered: u64
+}
+
+/// Register all 4 simulation workflow Mermaid statecharts into `charts`.
+pub fn register_sim_statecharts(charts: flatline.admin.StatechartRegistry) {
+    charts.register(flatline.sim.core.WF_PAYMENT_SAGA, flatline.sim.core.render_payment_saga_statechart())
+    charts.register(flatline.sim.core.WF_ORDER_FULFILLMENT, flatline.sim.core.render_order_fulfillment_statechart())
+    charts.register(flatline.sim.core.WF_DOC_PIPELINE, flatline.sim.core.render_doc_pipeline_statechart())
+    charts.register(flatline.sim.core.WF_BATCH_PARENT, flatline.sim.core.render_batch_parent_statechart())
+}
+
+/// HTTP service exposing live cluster telemetry, 200 ms cached frame feed, event/chaos/callback ingestion, Prometheus metrics, and mounted `/admin`.
+@derive(http.Api)
+@http.Api(description: "Flatline multi-service live simulation hub API")
+pub service LiveApi {
+    /// Health probe returning `"ok"`.
+    @http.get(path: "/health", description: "Liveness health check")
+    fn health() -> str
+
+    /// Export Flatline Prometheus metrics in text exposition format 0.0.4.
+    @http.get(path: "/metrics", description: "Prometheus metrics exposition")
+    fn metrics() -> http.With<str>
+
+    /// Return durable cluster rollup counters, worker heartbeats, and active interference state.
+    @http.get(path: "/live/stats", description: "Live cluster rollup statistics")
+    fn live_stats() -> LiveClusterStats fails { flatline.admin.Error }
+
+    /// Return a 200 ms cached `LiveFrameResponse` delta starting after `since_seq`.
+    @http.get(path: "/live/frame", description: "Cached live cluster frame delta")
+    @http.query_struct(query)
+    fn live_frame(query: LiveFrameQuery) -> LiveFrameResponse fails { flatline.admin.Error }
+
+    /// Submit a new workflow event into the durable `Store`.
+    @http.post(path: "/live/events", status: 201, description: "Submit a live simulation workflow event")
+    @http.body(req)
+    fn create_event(req: CreateLiveEventRequest) -> CreateLiveEventResponse fails { flatline.admin.Error }
+
+    /// Inject a targeted or auto-recovering chaos event into the live cluster.
+    @http.post(path: "/live/chaos", description: "Inject a live cluster chaos command")
+    @http.body(req)
+    fn trigger_chaos(req: ChaosRequest) -> ChaosResponse fails { flatline.admin.Error }
+
+    /// Record a two-way return webhook/ACK callback against a workflow.
+    @http.post(path: "/live/callbacks", description: "Ingest two-way return callback ACK")
+    @http.body(req)
+    fn ingest_callback(req: CallbackRequest) -> CallbackResponse fails { flatline.admin.Error }
+
+    /// Mount the embeddable Flatline administrative API under `/admin`.
+    @http.mount(path: "/admin")
+    fn admin(mut r: http.At<flatline.admin.Api.Http.Routes>) -> http.Response
+}
+
+priv fn map_live_store_err(err: flatline.workflow.StoreError) -> flatline.admin.Error {
+    match err {
+        .NotFound { key } => flatline.admin.Error.NotFound { key: key.clone() }
+        .InvalidState { detail } => flatline.admin.Error.BadRequest { detail: detail.clone() }
+        .AlreadyExists { .. }
+            | .AlreadyProcessed { .. }
+            | .Conflict { .. }
+            | .StaleAttempt { .. }
+            | .WrongLeaseOwner { .. }
+            | .NotReady { .. }
+            | .NotClaimable { .. }
+            | .QueuePaused { .. } => flatline.admin.Error.Conflict { detail: std.text.show(err) }
+        .FaultInjected { .. } | .Backend { .. } => flatline.admin.Error.Internal { detail: "internal live store error" }
+    }
+}
+
+priv fn map_live_wf_err(err: flatline.workflow.WorkflowError) -> flatline.admin.Error {
+    match err {
+        .Store(se) => map_live_store_err(se)
+        .Envelope(_) | .Key(_) | .Coordination(_) => flatline.admin.Error.BadRequest {
+            detail: std.text.show(err)
+        }
+        .IntentNotReady { .. } | .IntentNotClaimable { .. } | .QueuePaused { .. } => {
+            flatline.admin.Error.Conflict { detail: std.text.show(err) }
+        }
+    }
+}
+
+priv fn canonical_family(raw: str) -> Option<str> {
+    match raw {
+        "payment" | "payment_saga" | "payments" => .Some("payment")
+        "order" | "order_fulfillment" | "orders" => .Some("order")
+        "doc" | "doc_pipeline" | "docs" => .Some("doc")
+        "batch" | "batch_etl" | "batches" => .Some("batch")
+        _ => .None
+    }
+}
+
+priv fn sanitize_label(raw: str, fallback: str) -> str {
+    let clean = sanitize_inline(raw.trim())
+    if clean.is_empty() {
+        return fallback.clone()
+    }
+    let end = clean.floor_char_boundary(std.num.min(clean.len(), 64))
+    let p: view str = clean[..end]
+    p.to_owned()
+}
+
+priv fn submit_live_family_workflow(
+    family: str,
+    seq: u64,
+    move dedupe_key: Option<str>,
+) -> flatline.sim.core.SubmitResult needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.admin.Error } {
+    match family {
+        "payment" => {
+            let from_acct = seq % flatline.sim.core.BANK_ACCOUNT_COUNT
+            let to_acct = (from_acct + 1 + (seq % (flatline.sim.core.BANK_ACCOUNT_COUNT - 1))) % flatline.sim.core.BANK_ACCOUNT_COUNT
+            let amount = 250 + ((seq * 137) % 1500)
+            flatline.sim.core.submit_payment_saga(flatline.sim.core.PaymentSagaSubmit {
+                transfer_id: "live-pay-$seq"
+                from_account: from_acct
+                to_account: to_acct
+                amount
+                clearing_sla_ns: 20_000_000_000
+                dedupe_key
+            }) catch { err => fail map_live_wf_err(err) }
+        }
+        "order" => {
+            let sku_id = seq % flatline.sim.core.SKU_COUNT
+            let quantity = 1 + (seq % 3)
+            flatline.sim.core.submit_order_fulfillment(flatline.sim.core.OrderFulfillmentSubmit {
+                order_id: "live-ord-$seq"
+                sku_id
+                quantity
+                amount_cents: quantity * 1999
+                dedupe_key
+            }) catch { err => fail map_live_wf_err(err) }
+        }
+        "doc" => {
+            let bucket = seq % 3
+            let (fast_bps, fallback_bps): (u16, u16) = match bucket {
+                0 => (9_200u16, 9_500u16)
+                1 => (7_200u16, 8_900u16)
+                _ => (4_200u16, 4_000u16)
+            }
+            flatline.sim.core.submit_doc_pipeline(flatline.sim.core.DocPipelineSubmit {
+                doc_id: "live-doc-$seq"
+                fast_confidence_bps: fast_bps
+                fallback_confidence_bps: fallback_bps
+                review_sla_ns: 20_000_000_000
+                dedupe_key
+            }) catch { err => fail map_live_wf_err(err) }
+        }
+        _ => {
+            let children = 2 + (seq % 3)
+            flatline.sim.core.submit_batch_etl(flatline.sim.core.BatchEtlSubmit {
+                batch_id: "live-batch-$seq"
+                expected_children: children
+                dedupe_key
+            }) catch { err => fail map_live_wf_err(err) }
+        }
+    }
+}
+
+priv fn handle_create_live_event(
+    cache: LiveFrameCache,
+    req: CreateLiveEventRequest,
+) -> CreateLiveEventResponse needs { flatline.workflow.Store, LiveStore, std.sys.Clock } fails { flatline.admin.Error } {
+    let .Some(family) = canonical_family(req.family) else {
+        fail flatline.admin.Error.BadRequest {
+            detail: "unsupported family '${sanitize_inline(req.family)}' (expected payment, order, doc, or batch)"
+        }
+    }
+    let now_ns = live_wall_now_ns()
+    LiveStore.ensure_initialized(now_ns) catch { err => fail map_live_store_err(err) }
+    let rollup = LiveStore.load_rollup() catch { err => fail map_live_store_err(err) }
+    let seq_hint = std.u64.saturating_add(rollup.next_event_seq, 1)
+    let label = sanitize_label(req.emitter_label, "live-ingress")
+    let sub = submit_live_family_workflow(family, seq_hint, .Some("dk:live:$family:$seq_hint"))?
+
+    if req.simulate_crash {
+        let _ = LiveStore.enqueue_chaos(
+            "crash_worker",
+            "worker-alpha",
+            now_ns,
+            std.u64.saturating_add(now_ns, 30_000_000_000),
+        ) catch { err => fail map_live_store_err(err) }
+    }
+
+    let _ = LiveStore.append_event(
+        now_ns,
+        flatline.sim.core.VisualEvent.MissionSpawned {
+            seq: 0
+            tick: seq_hint
+            workflow_id: sub.workflow_id.clone()
+            family: family.clone()
+            label
+        },
+    ) catch { err => fail map_live_store_err(err) }
+
+    LiveStore.record_rollup_delta(
+        RollupDelta {
+            events_ingested: 1
+            transitions_processed: 1
+        },
+        now_ns,
+    ) catch { err => fail map_live_store_err(err) }
+
+    cache.invalidate()
+    CreateLiveEventResponse {
+        workflow_id: sub.workflow_id
+        family
+        status_tag: sub.status_tag
+    }
+}
+
+priv fn handle_trigger_chaos(
+    cache: LiveFrameCache,
+    req: ChaosRequest,
+) -> ChaosResponse needs { flatline.workflow.Store, LiveStore, std.sys.Clock } fails { flatline.admin.Error } {
+    let now_ns = live_wall_now_ns()
+    LiveStore.ensure_initialized(now_ns) catch { err => fail map_live_store_err(err) }
+    let target = match req.target {
+        .Some(t) => sanitize_label(t, "")
+        .None => ""
+    }
+
+    let resp = match req.kind {
+        "crash_worker" => {
+            let worker_target = if target.is_empty() { "worker-alpha" } else { target }
+            let expires = std.u64.saturating_add(now_ns, 30_000_000_000)
+            let _ = LiveStore.enqueue_chaos("crash_worker", worker_target, now_ns, expires) catch {
+                err => fail map_live_store_err(err)
+            }
+            let _ = LiveStore.append_event(
+                now_ns,
+                flatline.sim.core.VisualEvent.PodCrashed {
+                    seq: 0
+                    tick: now_ns / 1_000_000_000
+                    pod_idx: if worker_target == "worker-beta" { 1 } else { 0 }
+                    queue: "multi"
+                    workflow_id: ""
+                    activity: "targeted_chaos:$worker_target"
+                    after_effect: true
+                },
+            ) catch { err => fail map_live_store_err(err) }
+            ChaosResponse {
+                accepted: true
+                detail: "queued targeted crash_worker for $worker_target"
+                auto_recover_sec: 0
+            }
+        }
+        "comms_jam" => {
+            let jam_queue = if target.is_empty() {
+                flatline.sim.core.QUEUE_PAYMENTS
+            } else {
+                target
+            }
+            let expires = std.u64.saturating_add(now_ns, COMMS_JAM_DURATION_SEC * 1_000_000_000)
+            flatline.workflow.Store.set_queue_paused(jam_queue, true, now_ns) catch {
+                err => fail map_live_store_err(err)
+            }
+            let _ = LiveStore.enqueue_chaos("comms_jam", jam_queue, now_ns, expires) catch {
+                err => fail map_live_store_err(err)
+            }
+            let _ = LiveStore.append_event(
+                now_ns,
+                flatline.sim.core.VisualEvent.QueueToggled {
+                    seq: 0
+                    tick: now_ns / 1_000_000_000
+                    queue: jam_queue.clone()
+                    paused: true
+                },
+            ) catch { err => fail map_live_store_err(err) }
+            ChaosResponse {
+                accepted: true
+                detail: "paused $jam_queue for ${COMMS_JAM_DURATION_SEC}s comms jam"
+                auto_recover_sec: COMMS_JAM_DURATION_SEC
+            }
+        }
+        "dup_flood" => {
+            let rollup = LiveStore.load_rollup() catch { err => fail map_live_store_err(err) }
+            let seed_seq = std.u64.saturating_add(rollup.next_event_seq, 1)
+            let dk = "dk:dup-flood:$seed_seq"
+            let first = submit_live_family_workflow("payment", seed_seq, .Some(dk.clone()))?
+            let _ = submit_live_family_workflow("payment", seed_seq, .Some(dk.clone()))?
+            let _ = submit_live_family_workflow("payment", seed_seq, .Some(dk))?
+            let _ = LiveStore.append_event(
+                now_ns,
+                flatline.sim.core.VisualEvent.WebhookDelivered {
+                    seq: 0
+                    tick: seed_seq
+                    workflow_id: first.workflow_id.clone()
+                    signal_name: "dup_flood"
+                    duplicate: true
+                },
+            ) catch { err => fail map_live_store_err(err) }
+            LiveStore.record_rollup_delta(
+                RollupDelta { events_ingested: 1, transitions_processed: 1 },
+                now_ns,
+            ) catch { err => fail map_live_store_err(err) }
+            ChaosResponse {
+                accepted: true
+                detail: "dispatched 3x idempotent duplicate flood on ${first.workflow_id} (0 double executions)"
+                auto_recover_sec: 0
+            }
+        }
+        "queue_outage" => {
+            let expires = std.u64.saturating_add(now_ns, QUEUE_OUTAGE_DURATION_SEC * 1_000_000_000)
+            for q in flatline.sim.core.all_sim_queues() {
+                flatline.workflow.Store.set_queue_paused(q, true, now_ns) catch {
+                    err => fail map_live_store_err(err)
+                }
+            }
+            let _ = LiveStore.enqueue_chaos("queue_outage", "all", now_ns, expires) catch {
+                err => fail map_live_store_err(err)
+            }
+            let _ = LiveStore.append_event(
+                now_ns,
+                flatline.sim.core.VisualEvent.QueueToggled {
+                    seq: 0
+                    tick: now_ns / 1_000_000_000
+                    queue: "all"
+                    paused: true
+                },
+            ) catch { err => fail map_live_store_err(err) }
+            ChaosResponse {
+                accepted: true
+                detail: "paused all simulation queues for ${QUEUE_OUTAGE_DURATION_SEC}s outage"
+                auto_recover_sec: QUEUE_OUTAGE_DURATION_SEC
+            }
+        }
+        _ => fail flatline.admin.Error.BadRequest {
+            detail: "unknown chaos kind '${sanitize_inline(req.kind)}' (expected crash_worker, comms_jam, dup_flood, or queue_outage)"
+        }
+    }
+
+    cache.invalidate()
+    resp
+}
+
+priv fn handle_ingest_callback(
+    cache: LiveFrameCache,
+    req: CallbackRequest,
+) -> CallbackResponse needs { flatline.workflow.Store, LiveStore, std.sys.Clock, std.Log } fails { flatline.admin.Error } {
+    if req.workflow_id.trim().is_empty() {
+        fail flatline.admin.Error.BadRequest { detail: "workflow_id must not be empty" }
+    }
+    if req.kind.trim().is_empty() {
+        fail flatline.admin.Error.BadRequest { detail: "kind must not be empty" }
+    }
+    if req.status.trim().is_empty() {
+        fail flatline.admin.Error.BadRequest { detail: "status must not be empty" }
+    }
+
+    let now_ns = live_wall_now_ns()
+    LiveStore.ensure_initialized(now_ns) catch { err => fail map_live_store_err(err) }
+    let wf_id = sanitize_label(req.workflow_id, "unknown")
+    let kind = sanitize_label(req.kind, "ack")
+    let status = sanitize_label(req.status, "ok")
+    let succeeded = status == "ok" || status == "succeeded" || status == "settled" || status == "approved"
+
+    // Forward clearing/review callbacks into the workflow's durable signal inbox when present.
+    let loaded = try flatline.workflow.Store.load_workflow(req.workflow_id)
+    if loaded is .Ok(env) {
+        if (kind == "clearing" || kind == flatline.sim.core.SIGNAL_CLEARING_WEBHOOK)
+            && env.workflow_type == flatline.sim.core.WF_PAYMENT_SAGA
+        {
+            let res = try flatline.sim.core.send_clearing_webhook(
+                env.workflow_id,
+                "live-cb-clearing:${env.workflow_id}:$now_ns",
+                succeeded,
+                status,
+            )
+            if res is .Err(err) {
+                std.Log.warn("clearing callback forward failed for ${env.workflow_id}: ${std.text.show(err)}")
+            }
+        } else if (kind == "doc_review" || kind == flatline.sim.core.SIGNAL_DOC_REVIEW_WEBHOOK)
+            && env.workflow_type == flatline.sim.core.WF_DOC_PIPELINE
+        {
+            let res = try flatline.sim.core.send_doc_review_webhook(
+                env.workflow_id,
+                "live-cb-doc:${env.workflow_id}:$now_ns",
+                succeeded,
+                "live-callback",
+                status,
+            )
+            if res is .Err(err) {
+                std.Log.warn("doc review callback forward failed for ${env.workflow_id}: ${std.text.show(err)}")
+            }
+        }
+    }
+
+    LiveStore.record_rollup_delta(
+        RollupDelta { return_acks_delivered: 1 },
+        now_ns,
+    ) catch { err => fail map_live_store_err(err) }
+
+    let _ = LiveStore.append_event(
+        now_ns,
+        flatline.sim.core.VisualEvent.ReturnAckDelivered {
+            seq: 0
+            tick: now_ns / 1_000_000_000
+            workflow_id: wf_id.clone()
+            activity: kind
+            succeeded
+        },
+    ) catch { err => fail map_live_store_err(err) }
+
+    let updated = LiveStore.load_rollup() catch { err => fail map_live_store_err(err) }
+    cache.invalidate()
+    CallbackResponse {
+        accepted: true
+        workflow_id: wf_id
+        return_acks_delivered: updated.return_acks_delivered
+    }
+}
+
+/// Live `LiveApi` layer backed by `Store`, `LiveStore`, `LiveFrameCache`, `ExternalWorld`, `Recorder`, and `StatechartRegistry`.
+pub layer LiveApi.Live(
+    move cache: LiveFrameCache,
+    move world: flatline.sim.core.ExternalWorld,
+    recorder: flatline.telemetry.Recorder,
+    charts: flatline.admin.StatechartRegistry,
+    store_backend: str,
+): LiveApi needs { flatline.workflow.Store, LiveStore, std.sys.Clock, std.Log } {
+    defer LiveFrameCache.close(move cache)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+
+    fn health() -> str {
+        "ok"
+    }
+
+    fn metrics() -> http.With<str> {
+        http.With.ok(recorder.export_prometheus())
+            .with_header("Content-Type", metrics.CONTENT_TYPE_PROMETHEUS)
+    }
+
+    fn live_stats() -> LiveClusterStats fails { flatline.admin.Error } {
+        compute_live_cluster_stats(store_backend, live_wall_now_ns()) catch {
+            err => fail map_live_store_err(err)
+        }
+    }
+
+    fn live_frame(query: LiveFrameQuery) -> LiveFrameResponse fails { flatline.admin.Error } {
+        let since_seq = query.since_seq ?? 0
+        build_live_frame_response(cache, world, store_backend, since_seq) catch {
+            err => fail map_live_store_err(err)
+        }
+    }
+
+    fn create_event(req: CreateLiveEventRequest) -> CreateLiveEventResponse fails { flatline.admin.Error } {
+        handle_create_live_event(cache, req)?
+    }
+
+    fn trigger_chaos(req: ChaosRequest) -> ChaosResponse fails { flatline.admin.Error } {
+        handle_trigger_chaos(cache, req)?
+    }
+
+    fn ingest_callback(req: CallbackRequest) -> CallbackResponse fails { flatline.admin.Error } {
+        handle_ingest_callback(cache, req)?
+    }
+
+    fn admin(mut r: http.At<flatline.admin.Api.Http.Routes>) -> http.Response {
+        provide { flatline.admin.Api.Live(charts) } {
+            flatline.admin.Api.Http.handle(mut r)
+        }
+    }
+}
