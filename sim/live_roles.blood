@@ -376,19 +376,46 @@ priv struct WorkerStepState {
     handled_total: u64 = 0
     crash_until_ns: u64 = 0
     q_offset: u64 = 0
-    last_double_executions: u64 = 0
     rng: flatline.sim.core.Rng
+}
+
+priv struct WorldDeltaCursor {
+    cursor: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+priv fn new_world_delta_cursor() -> WorldDeltaCursor {
+    WorldDeltaCursor {
+        cursor: std.sync.Shared.new_mutex(0u64)
+    }
+}
+
+priv fn share_world_delta_cursor(c: WorldDeltaCursor) -> WorldDeltaCursor {
+    WorldDeltaCursor {
+        cursor: c.cursor.share()
+    }
+}
+
+priv fn close_world_delta_cursor(move c: WorldDeltaCursor) {
+    let WorldDeltaCursor { cursor } = move c
+    std.sync.Shared.release_mutex(move cursor)
 }
 
 priv fn sync_worker_world_deltas(
     world: flatline.sim.core.ExternalWorld,
-    mut state: WorkerStepState,
+    world_cursor: WorldDeltaCursor,
     now_ns: u64,
 ) needs { LiveStore, std.Log } {
     let observed = world.snapshot().double_executions
-    if observed > state.last_double_executions {
-        let delta = observed - state.last_double_executions
-        state.last_double_executions = observed
+    let delta = std.sync.Shared.with_mutex(world_cursor.cursor) { mut last =>
+        if observed > last {
+            let d = observed - last
+            last = observed
+            d
+        } else {
+            0
+        }
+    }
+    if delta > 0 {
         log_live_err(
             "record double_executions delta",
             try LiveStore.record_rollup_delta(
@@ -406,6 +433,7 @@ priv fn run_worker_single_step(
     worker_id: str,
     queue_cfgs: Vec<flatline.runner.QueueConfig>,
     world: flatline.sim.core.ExternalWorld,
+    world_cursor: WorldDeltaCursor,
     mut state: WorkerStepState,
 ) -> u64 needs {
     flatline.workflow.Store,
@@ -513,7 +541,7 @@ priv fn run_worker_single_step(
     }
 
     let end_now = live_wall_now_ns()
-    sync_worker_world_deltas(world, mut state, end_now)
+    sync_worker_world_deltas(world, world_cursor, end_now)
     log_live_err(
         "upsert worker heartbeat",
         try LiveStore.upsert_node(ClusterNodeStatus {
@@ -532,6 +560,7 @@ priv fn run_worker_loop(
     worker_id: str,
     poll_ms: u64,
     world: flatline.sim.core.ExternalWorld,
+    world_cursor: WorldDeltaCursor,
     faults: flatline.sim.core.FaultInjector,
     stop: std.tasks.CancelSource,
     max_rounds: u64,
@@ -566,7 +595,7 @@ priv fn run_worker_loop(
                 break
             }
             round += 1
-            let did_work = run_worker_single_step(worker_id, queue_cfgs, world, mut state)
+            let did_work = run_worker_single_step(worker_id, queue_cfgs, world, world_cursor, mut state)
             let wait_ms = if did_work > 0 {
                 std.num.min(poll_ms, 5)
             } else {
@@ -649,6 +678,8 @@ priv fn run_local_serve_smoke(
 
     let stop = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move stop)
+    let world_cursor = new_world_delta_cursor()
+    defer close_world_delta_cursor(move world_cursor)
 
     scope {
         let t_alpha = fork {
@@ -656,18 +687,22 @@ priv fn run_local_serve_smoke(
             defer std.tasks.CancelSource.close(move s)
             let w = world.share()
             defer flatline.sim.core.ExternalWorld.close(move w)
+            let wc = share_world_delta_cursor(world_cursor)
+            defer close_world_delta_cursor(move wc)
             let f = faults.share()
             defer flatline.sim.core.FaultInjector.close(move f)
-            run_worker_loop("worker-alpha", 5, w, f, s, max_rounds)?
+            run_worker_loop("worker-alpha", 5, w, wc, f, s, max_rounds)?
         }
         let t_beta = fork {
             let s = stop.share()
             defer std.tasks.CancelSource.close(move s)
             let w = world.share()
             defer flatline.sim.core.ExternalWorld.close(move w)
+            let wc = share_world_delta_cursor(world_cursor)
+            defer close_world_delta_cursor(move wc)
             let f = faults.share()
             defer flatline.sim.core.FaultInjector.close(move f)
-            run_worker_loop("worker-beta", 5, w, f, s, max_rounds)?
+            run_worker_loop("worker-beta", 5, w, wc, f, s, max_rounds)?
         }
 
         let res_alpha = std.tasks.Task.join(move t_alpha)
@@ -698,7 +733,7 @@ priv fn run_local_producer_loop(
             2 => "doc"
             _ => "batch"
         }
-        seq = std.u64.saturating_add(seq, 1)
+        seq = std.u64.wrapping_add(seq, 1)
         let sub_res = try submit_live_family_workflow(family, seq, .Some("dk:local-prod:$seq"))
         match sub_res {
             .Ok(created) => {
@@ -826,6 +861,9 @@ priv fn serve_hub_inner(
     let faults = flatline.sim.core.FaultInjector.new(1, flatline.sim.core.FaultConfig {})
     defer flatline.sim.core.FaultInjector.close(move faults)
 
+    let world_cursor = new_world_delta_cursor()
+    defer close_world_delta_cursor(move world_cursor)
+
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
         err => {
             std.sys.Stdio.eprintln("error: failed to install signal watcher: ${std.text.show(err)}")
@@ -880,11 +918,13 @@ priv fn serve_hub_inner(
                     defer std.tasks.CancelSource.close(move s)
                     let w = world.share()
                     defer flatline.sim.core.ExternalWorld.close(move w)
+                    let wc = share_world_delta_cursor(world_cursor)
+                    defer close_world_delta_cursor(move wc)
                     let f = faults.share()
                     defer flatline.sim.core.FaultInjector.close(move f)
                     log_live_err(
                         "worker-alpha stopped with error",
-                        try run_worker_loop("worker-alpha", LIVE_WORKER_POLL_MS, w, f, s, 0),
+                        try run_worker_loop("worker-alpha", LIVE_WORKER_POLL_MS, w, wc, f, s, 0),
                     )
                 }
                 let tb = fork {
@@ -892,11 +932,13 @@ priv fn serve_hub_inner(
                     defer std.tasks.CancelSource.close(move s)
                     let w = world.share()
                     defer flatline.sim.core.ExternalWorld.close(move w)
+                    let wc = share_world_delta_cursor(world_cursor)
+                    defer close_world_delta_cursor(move wc)
                     let f = faults.share()
                     defer flatline.sim.core.FaultInjector.close(move f)
                     log_live_err(
                         "worker-beta stopped with error",
-                        try run_worker_loop("worker-beta", LIVE_WORKER_POLL_MS, w, f, s, 0),
+                        try run_worker_loop("worker-beta", LIVE_WORKER_POLL_MS, w, wc, f, s, 0),
                     )
                 }
                 let tp = fork {
@@ -1145,6 +1187,9 @@ priv fn run_worker_with_signals(
     let faults = flatline.sim.core.FaultInjector.new(1, flatline.sim.core.FaultConfig {})
     defer flatline.sim.core.FaultInjector.close(move faults)
 
+    let world_cursor = new_world_delta_cursor()
+    defer close_world_delta_cursor(move world_cursor)
+
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
         err => {
             std.sys.Stdio.eprintln("error: failed to install signal watcher: ${std.text.show(err)}")
@@ -1178,7 +1223,7 @@ priv fn run_worker_with_signals(
                 if sig_res is .Ok(.Some(_)) {
                     break
                 }
-                let did_work = run_worker_single_step(worker_id, queue_cfgs, world, mut state)
+                let did_work = run_worker_single_step(worker_id, queue_cfgs, world, world_cursor, mut state)
                 let wait_ms = if did_work > 0 {
                     std.num.min(poll_ms, 5)
                 } else {

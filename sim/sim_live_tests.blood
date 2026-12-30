@@ -622,3 +622,62 @@ test "frame snapshot backend matches store_backend label and double_executions r
         }
     }
 }
+
+test "submit_live_family_workflow handles epoch-ns and u64.MAX-1 seq values without overflow" {
+    provide { std.sys.SystemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+
+        provide {
+            std.sys.Clock.Test
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(100))
+            let seqs: Vec<u64> = [1_800_000_000_000_000_000u64, std.u64.MAX - 1]
+            let families: Vec<str> = ["payment", "order", "doc", "batch"]
+            for s in seqs {
+                for fam in families {
+                    let res = submit_live_family_workflow(fam, s, .Some("dk:ovf:$fam:$s"))?
+                    assert !res.workflow_id.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "two workers sharing an ExternalWorld persist double_executions delta exactly once" {
+    let live = LiveMemory.new()
+    defer LiveMemory.close(move live)
+    let world = flatline.sim.core.ExternalWorld.new(31)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let world_cursor = new_world_delta_cursor()
+    defer close_world_delta_cursor(move world_cursor)
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        LiveStore.Memory(live.handle())
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let now_ns = live_wall_now_ns()
+        LiveStore.ensure_initialized(now_ns)?
+
+        // Trigger exactly 1 real duplicate execution on the shared ExternalWorld.
+        let _ = world.execute_debit("dup-shared-key-1", "tx-shared-1", 0, 100)
+        let _ = world.execute_debit("dup-shared-key-1", "tx-shared-1", 0, 100)
+        assert world.snapshot().double_executions == 1
+
+        // Both worker-alpha and worker-beta observe the same shared ExternalWorld via the shared cursor.
+        let alpha_cursor = share_world_delta_cursor(world_cursor)
+        defer close_world_delta_cursor(move alpha_cursor)
+        let beta_cursor = share_world_delta_cursor(world_cursor)
+        defer close_world_delta_cursor(move beta_cursor)
+
+        sync_worker_world_deltas(world, alpha_cursor, now_ns)
+        sync_worker_world_deltas(world, beta_cursor, now_ns)
+
+        let rollup = LiveStore.load_rollup()?
+        assert rollup.double_executions == 1
+        assert rollup.invariant_violations == 1
+    }
+}
