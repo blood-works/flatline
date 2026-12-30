@@ -4,8 +4,6 @@
 #if defined(__wasm__) || defined(__wasm32__)
 extern unsigned int blood_alloc(unsigned int size, unsigned int align);
 extern void blood_free(unsigned int ptr, unsigned int size);
-#else
-#include <stdlib.h>
 #endif
 
 /* Minimal freestanding error-message slot and output buffer bridge for flatline.sim.wasm. */
@@ -52,7 +50,8 @@ uint64_t flatline_sim_buf_alloc(uint32_t size) {
 #if defined(__wasm__) || defined(__wasm32__)
     return (uint64_t)blood_alloc(size, 1u);
 #else
-    return (uint64_t)(uintptr_t)malloc((size_t)size);
+    (void)size;
+    return 0u;
 #endif
 }
 
