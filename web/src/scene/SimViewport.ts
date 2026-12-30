@@ -101,9 +101,35 @@ export class SimViewport {
   private hoverPodIdx = -1;
   private hoverVault = false;
 
-  private latestPods: readonly PodSlotView[] = [];
+  private readonly podSlots: Array<PodSlotView | null> = [null, null, null, null];
   private latestBankTotal = 800_000;
   private latestStockTotal = 240;
+  private readonly podLabelText: [string, string, string, string] = [
+    RELAY_PODS[0].name,
+    RELAY_PODS[1].name,
+    RELAY_PODS[2].name,
+    RELAY_PODS[3].name,
+  ];
+  private readonly podLabelTone: [string, string, string, string] = [
+    "neutral",
+    "neutral",
+    "neutral",
+    "neutral",
+  ];
+  private readonly podLabelState = new Int8Array(4).fill(-1); // 0=idle, 1=active, 2=crashed, 3=shielded
+  private readonly podLabelPct = new Int16Array(4).fill(-1);
+  private readonly consumerLabelText: [string, string, string, string] = [
+    "LOGISTICS · 800K",
+    "DEPOTS · 240",
+    "CAS AIRFIELD",
+    "SECTOR BUS",
+  ];
+  private readonly consumerLabelTone: [string, string, string, string] = [
+    "emerald",
+    "cyan",
+    "violet",
+    "amber",
+  ];
   private readonly workflowFamilyMap = new Map<string, 0 | 1 | 2 | 3>();
   private readonly workflowPodMap = new Map<string, number>();
 
@@ -115,7 +141,8 @@ export class SimViewport {
   private readonly _projVec = new THREE.Vector3();
   private readonly _shakeOffset = new THREE.Vector3();
 
-  // Bound event listeners for clean removal in dispose().
+  // Bound callbacks for zero-allocation rAF scheduling & clean removal in dispose().
+  private readonly animateBound: (nowMs: number) => void;
   private readonly onPointerMoveBound: (e: PointerEvent) => void;
   private readonly onPointerDownBound: (e: PointerEvent) => void;
   private readonly onPointerUpBound: (e: PointerEvent) => void;
@@ -190,6 +217,7 @@ export class SimViewport {
     }
 
     // Optional selective bloom composer (created lazily / toggled cleanly via setQuality).
+    this.animateBound = (nowMs) => this.animate(nowMs);
     this.onPointerMoveBound = (e) => this.handlePointerMove(e);
     this.onPointerDownBound = (e) => this.handlePointerDown(e);
     this.onPointerUpBound = (e) => this.handlePointerUp(e);
@@ -235,10 +263,30 @@ export class SimViewport {
       this.clearVisuals();
     }
 
-    this.latestPods = packet.pods;
-    this.latestBankTotal = packet.snapshot.bank_total;
-    this.latestStockTotal =
+    this.podSlots[0] = null;
+    this.podSlots[1] = null;
+    this.podSlots[2] = null;
+    this.podSlots[3] = null;
+    for (let i = 0; i < packet.pods.length; i++) {
+      const p = packet.pods[i];
+      if (p.pod_idx >= 0 && p.pod_idx < 4) {
+        this.podSlots[p.pod_idx] = p;
+      }
+    }
+
+    const bankTotal = packet.snapshot.bank_total;
+    if (bankTotal !== this.latestBankTotal) {
+      this.latestBankTotal = bankTotal;
+      this.consumerLabelText[0] = `LOGISTICS · ${Math.round(bankTotal / 1000)}K`;
+      this.consumerLabelTone[0] = bankTotal === 800_000 ? "emerald" : "crimson";
+    }
+    const stockTotal =
       packet.snapshot.stock_available + packet.snapshot.stock_reserved + packet.snapshot.stock_shipped;
+    if (stockTotal !== this.latestStockTotal) {
+      this.latestStockTotal = stockTotal;
+      this.consumerLabelText[1] = `DEPOTS · ${stockTotal}`;
+      this.consumerLabelTone[1] = stockTotal === 240 ? "cyan" : "crimson";
+    }
     this.landmarks.syncSnapshot(packet.snapshot, packet.pods, packet.paused_queues);
 
     // Track workflow -> family/pod mappings from missions list for accurate arc routing.
@@ -293,6 +341,12 @@ export class SimViewport {
     this.landmarks.clearPulses();
     this.workflowFamilyMap.clear();
     this.workflowPodMap.clear();
+    this.podSlots[0] = null;
+    this.podSlots[1] = null;
+    this.podSlots[2] = null;
+    this.podSlots[3] = null;
+    this.podLabelState.fill(-1);
+    this.podLabelPct.fill(-1);
     this.lastEventSeq = 0;
   }
 
@@ -385,12 +439,12 @@ export class SimViewport {
 
   private scheduleNextFrame(): void {
     if (this.disposed || this.contextLost) return;
-    this.rafId = requestAnimationFrame((nowMs) => this.animate(nowMs));
+    this.rafId = requestAnimationFrame(this.animateBound);
   }
 
   private animate(nowMs: number): void {
     if (this.disposed || this.contextLost) return;
-    this.rafId = requestAnimationFrame((nextMs) => this.animate(nextMs));
+    this.rafId = requestAnimationFrame(this.animateBound);
 
     const dt = Math.min(0.05, Math.max(0.001, (nowMs - this.lastFrameMs) * 0.001));
     this.lastFrameMs = nowMs;
@@ -669,45 +723,49 @@ export class SimViewport {
     const vaultText = this.effects.dipFactor > 0.25 ? "VAULT · POWER CUT" : "COMMAND VAULT · WAL";
     this.placeLabel(slotIdx++, 0, VAULT_META.deckY + 1.4, 0, vaultText, vaultTone, halfW, halfH);
 
-    // 4 Orbiting Field Relay Pods
+    // 4 Orbiting Field Relay Pods (cached labels, zero per-frame closures or allocations)
     for (let i = 0; i < RELAY_PODS.length; i++) {
       const pod = RELAY_PODS[i];
       const pos = this.landmarks.podPositions[i];
-      const pv = this.latestPods.find((p) => p.pod_idx === i);
+      const pv = this.podSlots[i];
       const shielded = this.effects.hasActiveShieldOnPod(i);
-      const crashed = pv !== undefined && pv.crashed_cooldown > 0;
-      let text = pod.name;
-      let tone = "neutral";
-      if (shielded) {
-        text = "UNKNOWN · RETRY BLOCKED";
-        tone = "amber";
-      } else if (crashed) {
-        text = `${pod.name} · CRASHED`;
-        tone = "crimson";
-      } else if (pv?.active) {
-        text = `${pod.name} · ${Math.round(pv.lease_remaining_pct)}%`;
-        tone = "emerald";
+      const crashed = pv !== null && pv.crashed_cooldown > 0;
+      const stateCode = shielded ? 3 : crashed ? 2 : pv?.active ? 1 : 0;
+      const pct = pv?.active ? Math.round(pv.lease_remaining_pct) : -1;
+
+      if (stateCode !== this.podLabelState[i] || (stateCode === 1 && pct !== this.podLabelPct[i])) {
+        this.podLabelState[i] = stateCode;
+        this.podLabelPct[i] = pct;
+        if (stateCode === 3) {
+          this.podLabelText[i] = "UNKNOWN · RETRY BLOCKED";
+          this.podLabelTone[i] = "amber";
+        } else if (stateCode === 2) {
+          this.podLabelText[i] = `${pod.name} · CRASHED`;
+          this.podLabelTone[i] = "crimson";
+        } else if (stateCode === 1) {
+          this.podLabelText[i] = `${pod.name} · ${pct}%`;
+          this.podLabelTone[i] = "emerald";
+        } else {
+          this.podLabelText[i] = pod.name;
+          this.podLabelTone[i] = "neutral";
+        }
       }
-      this.placeLabel(slotIdx++, pos.x, pos.y + 2.35, pos.z, text, tone, halfW, halfH);
+      this.placeLabel(slotIdx++, pos.x, pos.y + 2.35, pos.z, this.podLabelText[i], this.podLabelTone[i], halfW, halfH);
     }
 
-    // 4 Rear Consumer Centres
-    const bankK = `${Math.round(this.latestBankTotal / 1000)}K`;
-    const conTexts: [string, string, string, string] = [
-      `LOGISTICS · ${bankK}`,
-      `DEPOTS · ${this.latestStockTotal}`,
-      "CAS AIRFIELD",
-      "SECTOR BUS",
-    ];
-    const conTones: [string, string, string, string] = [
-      this.latestBankTotal === 800_000 ? "emerald" : "crimson",
-      this.latestStockTotal === 240 ? "cyan" : "crimson",
-      "violet",
-      "amber",
-    ];
+    // 4 Rear Consumer Centres (strings cached on ingestFrame change)
     for (let i = 0; i < CONSUMERS.length; i++) {
       const c = CONSUMERS[i];
-      this.placeLabel(slotIdx++, c.position.x, c.position.y + 4.35, c.position.z, conTexts[i], conTones[i], halfW, halfH);
+      this.placeLabel(
+        slotIdx++,
+        c.position.x,
+        c.position.y + 4.35,
+        c.position.z,
+        this.consumerLabelText[i],
+        this.consumerLabelTone[i],
+        halfW,
+        halfH,
+      );
     }
   }
 

@@ -506,3 +506,37 @@ export function resetRingPool(pool: RingPoolState): void {
   pool.overwrites = 0;
   pool.generations.fill(0);
 }
+
+/**
+ * Generates perimeter azimuth ring and degree-tick line segments draped over
+ * the topographic heightmap so no segment or tick is buried underground.
+ */
+export function buildAzimuthRingPoints(
+  outerR = 38.5,
+  zScale = 0.72,
+  ringSegs = 96,
+  clearance = 0.08,
+): number[] {
+  const segments: number[] = [];
+  for (let i = 0; i < ringSegs; i++) {
+    const a0 = (i / ringSegs) * Math.PI * 2;
+    const a1 = ((i + 1) / ringSegs) * Math.PI * 2;
+    const x0 = Math.cos(a0) * outerR;
+    const z0 = Math.sin(a0) * outerR * zScale;
+    const x1 = Math.cos(a1) * outerR;
+    const z1 = Math.sin(a1) * outerR * zScale;
+    const y0 = sampleTerrainHeight(x0, z0) + clearance;
+    const y1 = sampleTerrainHeight(x1, z1) + clearance;
+    segments.push(x0, y0, z0, x1, y1, z1);
+
+    if (i % 4 === 0) {
+      const tickLen = i % 12 === 0 ? 1.85 : 0.9;
+      const innerR = outerR - tickLen;
+      const ix = Math.cos(a0) * innerR;
+      const iz = Math.sin(a0) * innerR * zScale;
+      const iy = sampleTerrainHeight(ix, iz) + clearance;
+      segments.push(x0, y0, z0, ix, iy, iz);
+    }
+  }
+  return segments;
+}

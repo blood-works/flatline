@@ -7,6 +7,7 @@ import {
   LOGISTICS_BASE_POSITIONS,
   DEPOT_RACK_POSITIONS,
   sampleTerrainHeight,
+  buildAzimuthRingPoints,
   getPodWorldPosition,
   normalizeFamilyIndex,
   resolvePodIndexForQueue,
@@ -223,6 +224,24 @@ for (let i = 0; i < 450; i++) {
 assert.equal(arcPool.overwrites, 450 - ARC_POOL_CAPACITY);
 assert.equal(arcPool.generations.length, ARC_POOL_CAPACITY);
 
+// 7. Perimeter azimuth ring and degree ticks stay strictly above terrain contours.
+const ringPts = buildAzimuthRingPoints(38.5, 0.72, 96, 0.08);
+assert.ok(ringPts.length > 0 && ringPts.length % 6 === 0, "azimuth ring emits valid line segment pairs");
+let minClearance = Number.POSITIVE_INFINITY;
+for (let i = 0; i < ringPts.length; i += 3) {
+  const x = ringPts[i];
+  const y = ringPts[i + 1];
+  const z = ringPts[i + 2];
+  const ground = sampleTerrainHeight(x, z);
+  const clearance = y - ground;
+  if (clearance < minClearance) minClearance = clearance;
+  assert.ok(
+    clearance >= 0.05,
+    `azimuth ring vertex buried at (${x.toFixed(2)}, ${z.toFixed(2)}): y=${y.toFixed(3)}, ground=${ground.toFixed(3)}`,
+  );
+}
+assert.ok(minClearance >= 0.079, `expected clearance >= 0.08, got ${minClearance}`);
+
 console.log(
-  `PASS: test-scene-math (4 emitters, 4 pods, 4 consumers, 8 bases, 6 depots, ${pairs.length} two-way Bezier pairs, zero-size guard, ${totalBursts}-event ring-pool wrap)`,
+  `PASS: test-scene-math (4 emitters, 4 pods, 4 consumers, 8 bases, 6 depots, ${pairs.length} two-way Bezier pairs, zero-size guard, ${totalBursts}-event ring-pool wrap, azimuth ring clearance=${minClearance.toFixed(3)})`,
 );

@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { ARENA_DEPTH, ARENA_WIDTH, PALETTE, sampleTerrainHeight } from "./coordinates.ts";
+import { ARENA_DEPTH, ARENA_WIDTH, PALETTE, buildAzimuthRingPoints, sampleTerrainHeight } from "./coordinates.ts";
 
 export interface TerrainRig {
   update(elapsedSec: number, dipFactor: number, recoveryRadius: number): void;
@@ -41,9 +41,9 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
   }
 
   void main() {
-    // Elevation slate gradient
+    // Elevation slate gradient (linear working space: #070b14 valley -> #112031 ridge)
     float hNorm = clamp((vHeight + 0.3) / 3.8, 0.0, 1.0);
-    vec3 color = mix(uBaseColor, vec3(0.068, 0.118, 0.195), hNorm);
+    vec3 color = mix(uBaseColor, vec3(0.006, 0.013, 0.030), hNorm);
 
     // Crisp anti-aliased topographic contour lines
     float minorC = antiAliasedLine(vHeight, 0.36, 0.75);
@@ -91,6 +91,8 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     float totalFog = clamp(max(edgeFade, fogFactor * 0.85), 0.0, 1.0);
 
     gl_FragColor = vec4(mix(color, uFogColor, totalFog), 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
@@ -141,31 +143,8 @@ export function createTerrain(scene: THREE.Scene): TerrainRig {
   terrainMesh.receiveShadow = false;
   scene.add(terrainMesh);
 
-  // Subtle tactical perimeter azimuth ring with degree tick marks (1 draw call).
-  const tickSegments: number[] = [];
-  const outerR = 38.5;
-  const ringSegs = 96;
-  for (let i = 0; i < ringSegs; i++) {
-    const a0 = (i / ringSegs) * Math.PI * 2;
-    const a1 = ((i + 1) / ringSegs) * Math.PI * 2;
-    const x0 = Math.cos(a0) * outerR;
-    const z0 = Math.sin(a0) * outerR * 0.72;
-    const x1 = Math.cos(a1) * outerR;
-    const z1 = Math.sin(a1) * outerR * 0.72;
-    tickSegments.push(x0, 0.25, z0, x1, 0.25, z1);
-    if (i % 4 === 0) {
-      const tickLen = i % 12 === 0 ? 1.85 : 0.9;
-      const innerR = outerR - tickLen;
-      tickSegments.push(
-        x0,
-        0.25,
-        z0,
-        Math.cos(a0) * innerR,
-        0.25,
-        Math.sin(a0) * innerR * 0.72,
-      );
-    }
-  }
+  // Subtle tactical perimeter azimuth ring draped cleanly over terrain contours (1 draw call).
+  const tickSegments = buildAzimuthRingPoints(38.5, 0.72, 96, 0.08);
   const ringGeo = new THREE.BufferGeometry();
   ringGeo.setAttribute("position", new THREE.Float32BufferAttribute(tickSegments, 3));
   const ringMat = new THREE.LineBasicMaterial({

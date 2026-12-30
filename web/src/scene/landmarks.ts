@@ -42,18 +42,20 @@ const LEASE_HALO_FRAG = /* glsl */ `
     float tick = smoothstep(0.92, 0.99, cos(normAngle * 6.2831853 * 12.0));
 
     float band = smoothstep(1.32, 1.38, r) * (1.0 - smoothstep(1.62, 1.70, r));
-    vec3 color = mix(vec3(0.24, 0.34, 0.48), uBaseColor, max(uActive, uHover * 0.8));
+    // Linear working-space colors matching uBaseColor (new THREE.Color(hex)).
+    vec3 color = mix(vec3(0.047, 0.095, 0.195), uBaseColor, max(uActive, uHover * 0.8));
     if (uCrash > 0.01) {
       float flash = 0.5 + 0.5 * sin(uTime * 26.0);
-      color = mix(vec3(0.95, 0.25, 0.37), vec3(1.0, 0.85, 0.85), flash * uCrash);
+      color = mix(vec3(0.905, 0.050, 0.112), vec3(1.0, 0.694, 0.694), flash * uCrash);
     } else if (uHover > 0.1) {
-      color = mix(color, vec3(0.13, 0.83, 0.93), uHover * 0.72);
+      color = mix(color, vec3(0.016, 0.651, 0.855), uHover * 0.72);
     }
 
     float baseAlpha = band * (0.20 + activeMask * 0.76 * (0.65 + 0.35 * uActive) + tick * 0.18);
     float crashAlpha = band * uCrash * 0.95;
     float alpha = max(baseAlpha, crashAlpha) + band * uHover * 0.35;
     gl_FragColor = vec4(color * (1.15 + uHover * 0.6 + uCrash * 0.9), clamp(alpha, 0.0, 1.0));
+    #include <colorspace_fragment>
   }
 `;
 
