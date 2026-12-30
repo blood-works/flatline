@@ -343,3 +343,349 @@ test "demo runner completes normal order and parks crashed charge as UnknownOutc
         }
     }
 }
+
+test "demo driver parks compensation UnknownOutcome until admin reconcile resumes LIFO rollback" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline-demo-comp-unk" },
+        11,
+    )?
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let charts = flatline.admin.StatechartRegistry.new()
+    defer flatline.admin.StatechartRegistry.close(move charts)
+    charts.register(WORKFLOW_TYPE, render_order_statechart())
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        flatline.workflow.Store.Memory(store.handle())
+        flatline.telemetry.Store.Instrumented(recorder)
+        DemoDriver
+        Api.Live(recorder, charts)
+        Api.Http.App
+        http.Call.Loopback
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(200))
+
+        let demo_client = Api.Http.Client { base: "http://local" }
+        let admin_client = flatline.admin.Api.Http.Client { base: "http://local/admin" }
+
+        let created = demo_client.create_order(CreateOrderRequest {
+            order_id: "ord-comp-unk"
+            customer_id: "cust-comp"
+            amount_cents: 9900
+            simulate_crash_on_charge: false
+        })?
+        let wf_id = created.workflow_id
+
+        // Advance forward to Shipping, then fail shipping to enter Compensating with refund_payment scheduled.
+        let _ = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {},
+            wf_id,
+            ORDER_SCHEMA_VERSION,
+            OrderEvent.InventoryReserved { reservation_id: "res-ord-comp-unk" },
+            flatline.workflow.ApplyEventOptions { status_tag: "Charging" },
+            identity_upcast,
+            encode_order_cmd,
+        )?
+        let _ = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {},
+            wf_id,
+            ORDER_SCHEMA_VERSION,
+            OrderEvent.PaymentCharged { payment_id: "pay-ord-comp-unk" },
+            flatline.workflow.ApplyEventOptions { status_tag: "Shipping" },
+            identity_upcast,
+            encode_order_cmd,
+        )?
+        let failed_ship = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {},
+            wf_id,
+            ORDER_SCHEMA_VERSION,
+            OrderEvent.ShippingFailed { reason: "carrier rejected parcel" },
+            flatline.workflow.ApplyEventOptions { status_tag: "Compensating" },
+            identity_upcast,
+            encode_order_cmd,
+        )?
+        assert failed_ship.scheduled_keys.len() == 1
+        let refund_key = failed_ship.scheduled_keys[0].clone()
+
+        // Mark refund_payment UnknownOutcome and deliver SIGNAL_ACTIVITY_UNKNOWN_OUTCOME through DemoDriver.
+        let refund_ticket = flatline.workflow.begin_activity(refund_key, "worker-1", 5_000_000_000)?
+        let _ = flatline.workflow.mark_unknown_outcome(move refund_ticket, "timeout waiting on PSP refund")?
+
+        let unk_sigs = flatline.workflow.claim_signals(.Some(wf_id.clone()), "pump-1", 5_000_000_000, 10)?
+        assert unk_sigs.len() == 1
+        assert unk_sigs[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+        flatline.runner.WorkflowDriver.deliver_signal(wf_id, WORKFLOW_TYPE, unk_sigs[0])?
+
+        // Workflow must remain parked in Compensating (NOT prematurely Escalated) and signal must be acked.
+        let (_, parked_state) = flatline.workflow.load_state<OrderState>(wf_id, ORDER_SCHEMA_VERSION, identity_upcast)?
+        assert parked_state.phase == OrderPhase.Compensating
+        assert parked_state.saga.phase == flatline.patterns.SagaPhase.Compensating
+        assert parked_state.saga.active_compensation == .Some(OrderStep.ChargePayment)
+        let after_ack = flatline.workflow.claim_signals(.Some(wf_id.clone()), "pump-1", 5_000_000_000, 10)?
+        assert after_ack.is_empty()
+
+        // Operator confirms refund succeeded -> outbox emits SIGNAL_ACTIVITY_SUCCEEDED -> DemoDriver dispatches release_inventory.
+        let reconciled_refund = admin_client.reconcile_intent(flatline.admin.ReconcileRequest {
+            idempotency_key: refund_key.clone()
+            outcome: .ConfirmedSucceeded {
+                output_json: r#"{"refunded":"pay-ord-comp-unk","amount_cents":9900}"#
+            }
+        })?
+        assert reconciled_refund.status == flatline.workflow.ActivityStatus.Succeeded
+
+        let ok_sigs = flatline.workflow.claim_signals(.Some(wf_id.clone()), "pump-1", 5_000_000_000, 10)?
+        assert ok_sigs.len() == 1
+        assert ok_sigs[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED
+        flatline.runner.WorkflowDriver.deliver_signal(wf_id, WORKFLOW_TYPE, ok_sigs[0])?
+
+        let (_, resumed_state) = flatline.workflow.load_state<OrderState>(wf_id, ORDER_SCHEMA_VERSION, identity_upcast)?
+        assert resumed_state.phase == OrderPhase.Compensating
+        assert resumed_state.saga.active_compensation == .Some(OrderStep.ReserveInventory)
+        assert resumed_state.saga.compensated_steps == [OrderStep.ChargePayment]
+
+        let intents = flatline.workflow.Store.list_intents(wf_id)?
+        let release_key = ""
+        for intent in intents {
+            if intent.activity_name == "release_inventory" {
+                release_key = intent.idempotency_key.clone()
+            }
+        }
+        assert !release_key.is_empty()
+
+        // Mark release_inventory UnknownOutcome -> must also stay parked in Compensating until ConfirmedFailed escalates.
+        let release_ticket = flatline.workflow.begin_activity(release_key, "worker-1", 5_000_000_000)?
+        let _ = flatline.workflow.mark_unknown_outcome(move release_ticket, "warehouse RPC dropped")?
+
+        let rel_unk_sigs = flatline.workflow.claim_signals(.Some(wf_id.clone()), "pump-1", 5_000_000_000, 10)?
+        assert rel_unk_sigs.len() == 1
+        assert rel_unk_sigs[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+        flatline.runner.WorkflowDriver.deliver_signal(wf_id, WORKFLOW_TYPE, rel_unk_sigs[0])?
+
+        let (_, still_comp) = flatline.workflow.load_state<OrderState>(wf_id, ORDER_SCHEMA_VERSION, identity_upcast)?
+        assert still_comp.phase == OrderPhase.Compensating
+        assert still_comp.saga.active_compensation == .Some(OrderStep.ReserveInventory)
+
+        let failed_rel = admin_client.reconcile_intent(flatline.admin.ReconcileRequest {
+            idempotency_key: release_key.clone()
+            outcome: .ConfirmedFailed { detail: "inventory hold permanently locked" }
+        })?
+        assert failed_rel.status == flatline.workflow.ActivityStatus.Failed
+
+        let fail_sigs = flatline.workflow.claim_signals(.Some(wf_id.clone()), "pump-1", 5_000_000_000, 10)?
+        assert fail_sigs.len() == 1
+        assert fail_sigs[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED
+        flatline.runner.WorkflowDriver.deliver_signal(wf_id, WORKFLOW_TYPE, fail_sigs[0])?
+
+        let (_, escalated_state) = flatline.workflow.load_state<OrderState>(wf_id, ORDER_SCHEMA_VERSION, identity_upcast)?
+        assert escalated_state.phase == OrderPhase.Escalated
+        assert escalated_state.saga.phase == flatline.patterns.SagaPhase.CompensationEscalated
+        assert escalated_state.saga.active_compensation == .Some(OrderStep.ReserveInventory)
+    }
+}
+
+test "demo executor JSON-encodes compensation outputs safely with special characters" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(10),
+        schedule.ms(50),
+        1,
+        .Equal,
+    )?
+
+    provide {
+        std.sys.Clock.Test
+        std.tasks.PoolTasks
+        flatline.workflow.Store.Memory(store.handle())
+        DemoExecutor
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+
+        let tricky_order_id = "ord-\"quote\"\\slash\ninj"
+        let tricky_payment_id = "pay-\"x\",\"injected\":true\\line\n\tend"
+        let tricky_reservation_id = "res-\"y\",\"injected\":1\\line\n\tend"
+        let wf_id = "order:$tricky_order_id"
+
+        let _ = flatline.workflow.init_workflow<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {},
+            wf_id,
+            ORDER_SCHEMA_VERSION,
+        )?
+        let _ = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {},
+            wf_id,
+            ORDER_SCHEMA_VERSION,
+            OrderEvent.Submit {
+                order_id: tricky_order_id.clone()
+                customer_id: "cust-special"
+                amount_cents: 7777
+                simulate_crash_on_charge: false
+            },
+            flatline.workflow.ApplyEventOptions { status_tag: "Reserving" },
+            identity_upcast,
+            encode_order_cmd,
+        )?
+        let _ = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {},
+            wf_id,
+            ORDER_SCHEMA_VERSION,
+            OrderEvent.InventoryReserved { reservation_id: tricky_reservation_id.clone() },
+            flatline.workflow.ApplyEventOptions { status_tag: "Charging" },
+            identity_upcast,
+            encode_order_cmd,
+        )?
+        let _ = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {},
+            wf_id,
+            ORDER_SCHEMA_VERSION,
+            OrderEvent.PaymentCharged { payment_id: tricky_payment_id.clone() },
+            flatline.workflow.ApplyEventOptions { status_tag: "Shipping" },
+            identity_upcast,
+            encode_order_cmd,
+        )?
+        let ship_fail = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {},
+            wf_id,
+            ORDER_SCHEMA_VERSION,
+            OrderEvent.ShippingFailed { reason: "failed" },
+            flatline.workflow.ApplyEventOptions { status_tag: "Compensating" },
+            identity_upcast,
+            encode_order_cmd,
+        )?
+        let refund_key = ship_fail.scheduled_keys[0].clone()
+
+        let pay_q = flatline.runner.QueueConfig {
+            queue: "payments"
+            max_concurrency: 1
+            lease_ttl_ns: 5_000_000_000
+            heartbeat_interval_ns: 1_000_000_000
+            retry_policy: policy.clone()
+            poll_interval_ns: 10_000_000
+        }
+        let refund_ticket = flatline.workflow.begin_activity(refund_key, "worker-1", 5_000_000_000)?
+        let refund_report = flatline.runner.execute_claimed_ticket(move refund_ticket, pay_q, .None, 1)?
+        assert refund_report.final_status == flatline.workflow.ActivityStatus.Succeeded
+
+        let refund_intent = flatline.workflow.Store.load_intent(refund_key)?
+        let refund_val = std.json.Value.parse(refund_intent.output_json)?
+        assert refund_val.is_object()
+        assert refund_val.len() == 2
+        assert refund_val.get("refunded")?.as_str() == .Some(tricky_payment_id.clone())
+        assert refund_val.get("amount_cents")?.as_u64() == .Some(7777)
+
+        // Advance compensation to schedule release_inventory and execute it as well.
+        let comp_next = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {},
+            wf_id,
+            ORDER_SCHEMA_VERSION,
+            OrderEvent.CompensationSucceeded { step: OrderStep.ChargePayment },
+            flatline.workflow.ApplyEventOptions { status_tag: "Compensating" },
+            identity_upcast,
+            encode_order_cmd,
+        )?
+        let release_key = comp_next.scheduled_keys[0].clone()
+
+        let inv_q = flatline.runner.QueueConfig {
+            queue: "inventory"
+            max_concurrency: 1
+            lease_ttl_ns: 5_000_000_000
+            heartbeat_interval_ns: 1_000_000_000
+            retry_policy: policy
+            poll_interval_ns: 10_000_000
+        }
+        let release_ticket = flatline.workflow.begin_activity(release_key, "worker-1", 5_000_000_000)?
+        let release_report = flatline.runner.execute_claimed_ticket(move release_ticket, inv_q, .None, 2)?
+        assert release_report.final_status == flatline.workflow.ActivityStatus.Succeeded
+
+        let release_intent = flatline.workflow.Store.load_intent(release_key)?
+        let release_val = std.json.Value.parse(release_intent.output_json)?
+        assert release_val.is_object()
+        assert release_val.len() == 1
+        assert release_val.get("released")?.as_str() == .Some(tricky_reservation_id.clone())
+    }
+}
+
+test "demo api recovers deduped order left in Pending after partial failure" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline-demo-pending-recover" },
+        23,
+    )?
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let charts = flatline.admin.StatechartRegistry.new()
+    defer flatline.admin.StatechartRegistry.close(move charts)
+    charts.register(WORKFLOW_TYPE, render_order_statechart())
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        flatline.workflow.Store.Memory(store.handle())
+        flatline.telemetry.Store.Instrumented(recorder)
+        Api.Live(recorder, charts)
+        Api.Http.App
+        http.Call.Loopback
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(400))
+
+        let req = CreateOrderRequest {
+            order_id: "ord-pending-recover-1"
+            customer_id: "cust-retry"
+            amount_cents: 3200
+            simulate_crash_on_charge: false
+        }
+
+        // Inject a failure right after init_workflow_deduped commits Pending at revision 0.
+        store.fail_next("commit_transition")
+        let failed_resp = http.call(
+            http.Method.Post,
+            "/orders",
+            "Content-Type: application/json",
+            std.json.encode(req),
+        )
+        assert failed_resp.status == 500
+
+        let stranded = flatline.workflow.Store.load_workflow("order:ord-pending-recover-1")?
+        assert stranded.revision == 0
+        assert stranded.status_tag == "Pending"
+        assert flatline.workflow.Store.list_intents("order:ord-pending-recover-1")?.is_empty()
+
+        // Retry POST /orders with the same order_id -> recovers Pending workflow into Reserving with 1 intent.
+        let retry_resp = http.call(
+            http.Method.Post,
+            "/orders",
+            "Content-Type: application/json",
+            std.json.encode(req),
+        )
+        assert retry_resp.status == 201
+        let recovered = std.json.decode<CreateOrderResponse>(response_body_text(retry_resp))?
+        assert recovered.workflow_id == "order:ord-pending-recover-1"
+        assert recovered.deduplicated
+        assert recovered.status_tag == "Reserving"
+
+        let active = flatline.workflow.Store.load_workflow("order:ord-pending-recover-1")?
+        assert active.revision == 1
+        assert active.status_tag == "Reserving"
+        let intents = flatline.workflow.Store.list_intents("order:ord-pending-recover-1")?
+        assert intents.len() == 1
+        assert intents[0].activity_name == "reserve_inventory"
+        assert intents[0].status == flatline.workflow.ActivityStatus.Pending
+
+        // Subsequent retry remains idempotent and does not re-apply Submit or duplicate intents.
+        let demo_client = Api.Http.Client { base: "http://local" }
+        let third = demo_client.create_order(req)?
+        assert third.workflow_id == "order:ord-pending-recover-1"
+        assert third.deduplicated
+        assert third.status_tag == "Reserving"
+        assert flatline.workflow.Store.load_workflow("order:ord-pending-recover-1")?.revision == 1
+        assert flatline.workflow.Store.list_intents("order:ord-pending-recover-1")?.len() == 1
+    }
+}

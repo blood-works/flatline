@@ -75,6 +75,34 @@ priv fn decode_json_workflow<T: std.Json>(raw: str) -> T fails { flatline.workfl
     }
 }
 
+priv fn apply_order_submit(
+    workflow_id: str,
+    req: CreateOrderRequest,
+) -> str from {} needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.admin.Error } {
+    let next_tag = order_phase_tag(OrderPhase.Reserving)
+    let applied = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+        OrderMachine {},
+        workflow_id,
+        ORDER_SCHEMA_VERSION,
+        OrderEvent.Submit {
+            order_id: req.order_id.clone()
+            customer_id: req.customer_id.clone()
+            amount_cents: req.amount_cents
+            simulate_crash_on_charge: req.simulate_crash_on_charge
+        },
+        flatline.workflow.ApplyEventOptions { status_tag: next_tag },
+        identity_upcast,
+        encode_order_cmd,
+    ) catch {
+        err => fail map_workflow_error(err)
+    }
+    match applied.transition {
+        .Accepted(decision) => order_phase_tag(decision.next.phase)
+        .Ignored { state, .. } => order_phase_tag(state.phase)
+        .Rejected { state, .. } => order_phase_tag(state.phase)
+    }
+}
+
 priv fn submit_order_workflow(
     req: CreateOrderRequest,
 ) -> CreateOrderResponse needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.admin.Error } {
@@ -89,6 +117,7 @@ priv fn submit_order_workflow(
     }
 
     let workflow_id = "order:${req.order_id}"
+    let pending_tag = order_phase_tag(OrderPhase.Pending)
     let created = flatline.workflow.init_workflow_deduped<OrderMachine, OrderState, OrderEvent, OrderCmd>(
         OrderMachine {},
         workflow_id,
@@ -96,7 +125,7 @@ priv fn submit_order_workflow(
         flatline.workflow.InitWorkflowOptions {
             workflow_type: WORKFLOW_TYPE
             dedupe_key: .Some(workflow_id.clone())
-            status_tag: order_phase_tag(OrderPhase.Pending)
+            status_tag: pending_tag.clone()
         },
     ) catch {
         err => fail map_workflow_error(err)
@@ -104,33 +133,37 @@ priv fn submit_order_workflow(
 
     match created {
         .Created(_) => {
-            let next_tag = order_phase_tag(OrderPhase.Reserving)
-            let _ = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
-                OrderMachine {},
-                workflow_id,
-                ORDER_SCHEMA_VERSION,
-                OrderEvent.Submit {
-                    order_id: req.order_id.clone()
-                    customer_id: req.customer_id.clone()
-                    amount_cents: req.amount_cents
-                    simulate_crash_on_charge: req.simulate_crash_on_charge
-                },
-                flatline.workflow.ApplyEventOptions { status_tag: next_tag.clone() },
-                identity_upcast,
-                encode_order_cmd,
-            ) catch {
-                err => fail map_workflow_error(err)
-            }
+            let status_tag = apply_order_submit(workflow_id, req)?
             CreateOrderResponse {
                 workflow_id
                 deduplicated: false
-                status_tag: next_tag
+                status_tag
             }
         }
-        .Deduplicated { existing_workflow_id, envelope } => CreateOrderResponse {
-            workflow_id: existing_workflow_id
-            deduplicated: true
-            status_tag: envelope.status_tag
+        .Deduplicated { existing_workflow_id, envelope } => {
+            let status_tag: str = if envelope.revision == 0 || envelope.status_tag == pending_tag {
+                apply_order_submit(existing_workflow_id, req) catch {
+                    flatline.admin.Error.Conflict { .. } => {
+                        let current = flatline.workflow.Store.load_workflow(existing_workflow_id) catch {
+                            err => fail map_workflow_error(flatline.workflow.WorkflowError.Store(err))
+                        }
+                        if current.revision == 0 || current.status_tag == pending_tag {
+                            fail flatline.admin.Error.Conflict {
+                                detail: "concurrent transition conflict while submitting $existing_workflow_id"
+                            }
+                        }
+                        current.status_tag.clone()
+                    }
+                    err => fail err
+                }
+            } else {
+                envelope.status_tag.clone()
+            }
+            CreateOrderResponse {
+                workflow_id: existing_workflow_id
+                deduplicated: true
+                status_tag
+            }
         }
     }
 }
@@ -216,7 +249,10 @@ pub layer DemoExecutor: flatline.runner.ActivityExecutor {
                     }
                 }
                 flatline.runner.ActivityOutcome.Succeeded {
-                    output_json: "{\"refunded\":\"${payload.payment_id}\",\"amount_cents\":${payload.amount_cents}}"
+                    output_json: std.json.encode(RefundPaymentOutput {
+                        refunded: payload.payment_id.clone()
+                        amount_cents: payload.amount_cents
+                    })
                 }
             }
             "release_inventory" => {
@@ -227,7 +263,9 @@ pub layer DemoExecutor: flatline.runner.ActivityExecutor {
                     }
                 }
                 flatline.runner.ActivityOutcome.Succeeded {
-                    output_json: "{\"released\":\"${payload.reservation_id}\"}"
+                    output_json: std.json.encode(ReleaseInventoryOutput {
+                        released: payload.reservation_id.clone()
+                    })
                 }
             }
             _ => flatline.runner.ActivityOutcome.TerminalFailure {
@@ -301,14 +339,6 @@ pub layer DemoDriver: flatline.runner.WorkflowDriver needs { flatline.workflow.S
             match intent.activity_name {
                 "charge_payment" => OrderEvent.PaymentOutcomeUnknown {
                     idempotency_key: intent.idempotency_key
-                }
-                "refund_payment" => OrderEvent.CompensationFailed {
-                    step: OrderStep.ChargePayment
-                    reason: "refund unknown outcome: ${intent.error_detail}"
-                }
-                "release_inventory" => OrderEvent.CompensationFailed {
-                    step: OrderStep.ReserveInventory
-                    reason: "release unknown outcome: ${intent.error_detail}"
                 }
                 _ => {
                     flatline.workflow.ack_signal(signal.signal_id)?
