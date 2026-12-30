@@ -1327,6 +1327,29 @@ priv fn live_pg_with_conn<T>(
     body(mut lease.conn)?
 }
 
+/// Maximum hot workflows scanned when building `/live/frame` mission summaries and flow counters.
+priv const LIVE_FRAME_SCAN_LIMIT: u64 = 1_000
+/// Maximum mission summary rows emitted inside one `FramePacket`.
+priv const LIVE_FRAME_MAX_MISSIONS: u64 = 64
+
+/// Map a hub/store backend label (`"sqlite"`, `"sqlite-memory"`, `"postgres"`, `"pg"`, `"simfs"`, `"memory"`)
+/// onto the canonical `flatline.sim.core.BackendKind`.
+pub fn backend_kind_from_label(label: str) -> flatline.sim.core.BackendKind {
+    match label {
+        "sqlite" | "sqlite-memory" => flatline.sim.core.BackendKind.Sqlite
+        "postgres" | "pg" => flatline.sim.core.BackendKind.Postgres
+        "simfs" => flatline.sim.core.BackendKind.SimFs
+        _ => flatline.sim.core.BackendKind.Memory
+    }
+}
+
+priv fn live_pg_simple_query(
+    mut conn: pg.Conn,
+    sql: str,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let _ = conn.simple_query(sql) catch { err => fail live_map_pg_err(err) }
+}
+
 priv fn live_pg_exec(
     mut conn: pg.Conn,
     sql: str,
@@ -1402,7 +1425,7 @@ pub fn LivePostgres.open_url(
                 "SELECT pg_advisory_xact_lock($1)",
                 [live_pg_i64(LIVE_SCHEMA_LOCK_KEY)],
             )?
-            let _ = live_pg_exec(mut tx, LIVE_PG_DDL, [])?
+            live_pg_simple_query(mut tx, LIVE_PG_DDL)?
         }
     }
     match init_res {
@@ -1962,7 +1985,24 @@ pub fn build_live_frame_response(
     }
 }
 
-/// Auto-resume queues whose `queue_outage` or `comms_jam` chaos commands have expired.
+priv fn is_known_sim_queue(queue: str) -> bool {
+    for q in flatline.sim.core.all_sim_queues() {
+        if q == queue {
+            return true
+        }
+    }
+    false
+}
+
+priv fn chaos_cmd_covers_queue(cmd: ChaosCommand, queue: str) -> bool {
+    if cmd.kind != "queue_outage" && cmd.kind != "comms_jam" {
+        return false
+    }
+    cmd.target == "*" || cmd.target == "all" || cmd.target == queue
+}
+
+/// Auto-resume ONLY queues targeted by expired `queue_outage` or `comms_jam` chaos commands
+/// when no remaining active chaos command still covers that queue. Unrelated manual pauses are preserved.
 pub fn recover_expired_interference(
     now_ns: u64,
 ) -> u64 needs { flatline.workflow.Store, LiveStore } fails { flatline.workflow.StoreError } {
@@ -1971,15 +2011,25 @@ pub fn recover_expired_interference(
         return 0
     }
     let active_after = LiveStore.list_active_chaos(now_ns)?
-    let still_outage = for cmd in active_after {
-        if cmd.kind == "queue_outage" || cmd.kind == "comms_jam" {
-            break true
+    for q in flatline.sim.core.all_sim_queues() {
+        let targeted_by_expired = for exp in expired {
+            if chaos_cmd_covers_queue(exp, q) {
+                break true
+            }
+        } else {
+            false
         }
-    } else {
-        false
-    }
-    if !still_outage {
-        for q in flatline.sim.core.all_sim_queues() {
+        if !targeted_by_expired {
+            continue
+        }
+        let still_covered = for act in active_after {
+            if chaos_cmd_covers_queue(act, q) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still_covered {
             flatline.workflow.Store.set_queue_paused(q, false, now_ns)?
         }
     }
@@ -2044,8 +2094,8 @@ priv fn build_base_frame_packet(
         }
     }
 
-    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter { limit: 64 })?
-    let missions: Vec<flatline.sim.core.MissionBrief> = Vec.with_capacity(workflows.len())
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter { limit: LIVE_FRAME_SCAN_LIMIT })?
+    let all_missions: Vec<flatline.sim.core.MissionBrief> = Vec.with_capacity(workflows.len())
     let unknown_pending: u64 = 0
     let dlq_pending: u64 = 0
     let payments = flatline.sim.core.FlowCounters {}
@@ -2092,7 +2142,7 @@ priv fn build_base_frame_packet(
             }
             _ => {}
         }
-        missions.push(flatline.sim.core.MissionBrief {
+        all_missions.push(flatline.sim.core.MissionBrief {
             workflow_id: wf.workflow_id.clone()
             workflow_type: wf.workflow_type.clone()
             status_tag: wf.status_tag.clone()
@@ -2102,6 +2152,33 @@ priv fn build_base_frame_packet(
             dlq_intents: d_cnt
             updated_at_ns: wf.updated_at_ns
         })
+    }
+
+    // Prioritize unknown/DLQ and active (non-terminal) missions, then newest updated_at_ns,
+    // so >64 retained terminal rows never hide actionable or active workflows from `/live/frame`.
+    all_missions.sort_by { a, b =>
+        let a_alert = a.unknown_intents > 0 || a.dlq_intents > 0
+        let b_alert = b.unknown_intents > 0 || b.dlq_intents > 0
+        if a_alert != b_alert {
+            return if a_alert { Ordering.Less } else { Ordering.Greater }
+        }
+        let a_active = !flatline.sim.core.is_terminal_status(a.workflow_type, a.status_tag)
+        let b_active = !flatline.sim.core.is_terminal_status(b.workflow_type, b.status_tag)
+        if a_active != b_active {
+            return if a_active { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.updated_at_ns > b.updated_at_ns {
+            Ordering.Less
+        } else if a.updated_at_ns < b.updated_at_ns {
+            Ordering.Greater
+        } else {
+            std.text.cmp(a.workflow_id, b.workflow_id)
+        }
+    }
+    let missions: Vec<flatline.sim.core.MissionBrief> = if all_missions.len() > LIVE_FRAME_MAX_MISSIONS {
+        all_missions.slice(0, LIVE_FRAME_MAX_MISSIONS)
+    } else {
+        all_missions
     }
 
     let pods: Vec<flatline.sim.core.PodSlotView> = []
@@ -2135,9 +2212,10 @@ priv fn build_base_frame_packet(
         sku_reserved.push(sk.reserved)
         sku_shipped.push(sk.shipped)
     }
+    let double_executions = std.num.max(stats.double_executions, ws.double_executions)
     let snapshot = flatline.sim.core.LiveSnapshot {
         profile: flatline.sim.core.TrafficProfile.Combined
-        backend: flatline.sim.core.BackendKind.Memory
+        backend: backend_kind_from_label(stats.store_backend)
         tick: latest_seq
         total_ticks: 0
         virtual_now_ns: now_ns
@@ -2157,7 +2235,7 @@ priv fn build_base_frame_packet(
         sku_available
         sku_reserved
         sku_shipped
-        double_executions: stats.double_executions
+        double_executions
         unknown_outcomes_pending: unknown_pending
         unknown_outcomes_reconciled: stats.unknown_reconciled
         dlq_pending

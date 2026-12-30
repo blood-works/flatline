@@ -241,31 +241,49 @@ priv layer LiveDriver(
 }
 
 priv fn auto_complete_external_webhooks() needs { flatline.workflow.Store, std.sys.Clock, std.Log } {
-    let wfs = try flatline.workflow.Store.list_workflows(flatline.workflow.Filter { limit: 64 })
-    let .Ok(list) = wfs else { return }
-    for wf in list {
-        if wf.workflow_type == flatline.sim.core.WF_PAYMENT_SAGA && wf.status_tag == "Clearing" {
-            log_live_err(
-                "auto clearing webhook",
-                try flatline.sim.core.send_clearing_webhook(
-                    wf.workflow_id,
-                    "live-auto-clearing:${wf.workflow_id}",
-                    true,
-                    "settled",
-                ),
-            )
-        } else if wf.workflow_type == flatline.sim.core.WF_DOC_PIPELINE && wf.status_tag == "HumanReview" {
-            log_live_err(
-                "auto doc review webhook",
-                try flatline.sim.core.send_doc_review_webhook(
-                    wf.workflow_id,
-                    "live-auto-doc:${wf.workflow_id}",
-                    true,
-                    "auto-reviewer",
-                    "approved",
-                ),
-            )
+    let clearing_res = try flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        workflow_type: .Some(flatline.sim.core.WF_PAYMENT_SAGA)
+        status_tag: .Some("Clearing")
+        limit: 500
+    })
+    match clearing_res {
+        .Ok(list) => {
+            for wf in list {
+                log_live_err(
+                    "auto clearing webhook",
+                    try flatline.sim.core.send_clearing_webhook(
+                        wf.workflow_id,
+                        "live-auto-clearing:${wf.workflow_id}",
+                        true,
+                        "settled",
+                    ),
+                )
+            }
         }
+        .Err(err) => std.Log.warn("list Clearing payment sagas failed: ${std.text.show(err)}")
+    }
+
+    let review_res = try flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        workflow_type: .Some(flatline.sim.core.WF_DOC_PIPELINE)
+        status_tag: .Some("HumanReview")
+        limit: 500
+    })
+    match review_res {
+        .Ok(list) => {
+            for wf in list {
+                log_live_err(
+                    "auto doc review webhook",
+                    try flatline.sim.core.send_doc_review_webhook(
+                        wf.workflow_id,
+                        "live-auto-doc:${wf.workflow_id}",
+                        true,
+                        "auto-reviewer",
+                        "approved",
+                    ),
+                )
+            }
+        }
+        .Err(err) => std.Log.warn("list HumanReview doc pipelines failed: ${std.text.show(err)}")
     }
 }
 
@@ -277,60 +295,61 @@ priv fn inject_targeted_worker_crash(
     let crashed_wf = ""
     let crashed_activity = "targeted_chaos"
     let crashed_queue = "multi"
+    let crash_recorded = false
 
     for q in queues {
         let peek = try flatline.workflow.Store.claim_next_due(q, worker_id, now_ns, LIVE_WORKER_LEASE_NS)
         if peek is .Ok(.Some(intent)) {
-            crashed_wf = intent.workflow_id.clone()
-            crashed_activity = intent.activity_name.clone()
-            crashed_queue = q.clone()
             let expired = intent.clone()
             expired.status = flatline.workflow.ActivityStatus.UnknownOutcome
             expired.error_detail = "targeted chaos crash on $worker_id"
             expired.updated_at_ns = now_ns
-            log_live_err(
-                "mark intent UnknownOutcome on targeted crash",
-                try flatline.workflow.Store.update_intent(
-                    intent.attempt,
-                    worker_id,
-                    expired,
-                    flatline.workflow.AuditEntry {
-                        seq: 0
-                        workflow_id: intent.workflow_id.clone()
-                        revision: intent.workflow_revision
-                        at_ns: now_ns
-                        kind: flatline.workflow.AuditKind.ActivityUnknownOutcome
-                        event_name: "targeted_chaos_crash"
-                        detail: "worker $worker_id crashed mid-flight"
-                    },
-                ),
+            // `Store.update_intent` atomically writes the canonical outbox signal; never call `enqueue_signal` separately.
+            let upd_res = try flatline.workflow.Store.update_intent(
+                intent.attempt,
+                worker_id,
+                expired,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: intent.workflow_id.clone()
+                    revision: intent.workflow_revision
+                    at_ns: now_ns
+                    kind: flatline.workflow.AuditKind.ActivityUnknownOutcome
+                    event_name: "targeted_chaos_crash"
+                    detail: "worker $worker_id crashed mid-flight"
+                },
             )
-            let sig = try flatline.workflow.new_intent_outbox_signal(expired, now_ns)
-            if sig is .Ok(.Some(outbox_sig)) {
-                log_live_err(
-                    "enqueue unknown outcome outbox signal",
-                    try flatline.workflow.Store.enqueue_signal(outbox_sig),
-                )
-            } else if sig is .Err(err) {
-                std.Log.warn("build unknown outcome outbox signal failed: ${std.text.show(err)}")
+            match upd_res {
+                .Ok(_) => {
+                    crashed_wf = intent.workflow_id.clone()
+                    crashed_activity = intent.activity_name.clone()
+                    crashed_queue = q.clone()
+                    crash_recorded = true
+                    log_live_err(
+                        "append UnknownShieldRaised",
+                        try LiveStore.append_event(
+                            now_ns,
+                            flatline.sim.core.VisualEvent.UnknownShieldRaised {
+                                seq: 0
+                                tick: now_ns / 1_000_000_000
+                                workflow_id: crashed_wf.clone()
+                                idempotency_key: intent.idempotency_key
+                                activity: crashed_activity.clone()
+                            },
+                        ),
+                    )
+                }
+                .Err(err) => {
+                    std.Log.warn("mark intent UnknownOutcome failed on targeted crash ($worker_id): ${std.text.show(err)}")
+                }
             }
-            log_live_err(
-                "append UnknownShieldRaised",
-                try LiveStore.append_event(
-                    now_ns,
-                    flatline.sim.core.VisualEvent.UnknownShieldRaised {
-                        seq: 0
-                        tick: now_ns / 1_000_000_000
-                        workflow_id: crashed_wf.clone()
-                        idempotency_key: intent.idempotency_key
-                        activity: crashed_activity.clone()
-                    },
-                ),
-            )
             break
         }
     }
 
+    if !crash_recorded {
+        return
+    }
     log_live_err(
         "record crashes_survived delta",
         try LiveStore.record_rollup_delta(RollupDelta { crashes_survived: 1 }, now_ns),
@@ -357,12 +376,36 @@ priv struct WorkerStepState {
     handled_total: u64 = 0
     crash_until_ns: u64 = 0
     q_offset: u64 = 0
+    last_double_executions: u64 = 0
     rng: flatline.sim.core.Rng
+}
+
+priv fn sync_worker_world_deltas(
+    world: flatline.sim.core.ExternalWorld,
+    mut state: WorkerStepState,
+    now_ns: u64,
+) needs { LiveStore, std.Log } {
+    let observed = world.snapshot().double_executions
+    if observed > state.last_double_executions {
+        let delta = observed - state.last_double_executions
+        state.last_double_executions = observed
+        log_live_err(
+            "record double_executions delta",
+            try LiveStore.record_rollup_delta(
+                RollupDelta {
+                    double_executions: delta
+                    invariant_violations: delta
+                },
+                now_ns,
+            ),
+        )
+    }
 }
 
 priv fn run_worker_single_step(
     worker_id: str,
     queue_cfgs: Vec<flatline.runner.QueueConfig>,
+    world: flatline.sim.core.ExternalWorld,
     mut state: WorkerStepState,
 ) -> u64 needs {
     flatline.workflow.Store,
@@ -469,6 +512,8 @@ priv fn run_worker_single_step(
         )
     }
 
+    let end_now = live_wall_now_ns()
+    sync_worker_world_deltas(world, mut state, end_now)
     log_live_err(
         "upsert worker heartbeat",
         try LiveStore.upsert_node(ClusterNodeStatus {
@@ -476,7 +521,7 @@ priv fn run_worker_single_step(
             role: "worker"
             status: if did_work > 0 { "busy" } else { "online" }
             active_workflow_id: ""
-            last_heartbeat_ns: live_wall_now_ns()
+            last_heartbeat_ns: end_now
             handled_count: state.handled_total
         }),
     )
@@ -521,7 +566,7 @@ priv fn run_worker_loop(
                 break
             }
             round += 1
-            let did_work = run_worker_single_step(worker_id, queue_cfgs, mut state)
+            let did_work = run_worker_single_step(worker_id, queue_cfgs, world, mut state)
             let wait_ms = if did_work > 0 {
                 std.num.min(poll_ms, 5)
             } else {
@@ -631,11 +676,9 @@ priv fn run_local_serve_smoke(
         let _ = res_beta?
     }
 
-    let ws = world.snapshot()
     let stats = compute_live_cluster_stats(store_backend, live_wall_now_ns()) catch {
         err => fail flatline.sim.core.Error.Store(err)
     }
-    stats.double_executions = ws.double_executions
     stats
 }
 
@@ -645,23 +688,48 @@ priv fn run_local_producer_loop(
     stop: std.tasks.CancelSource,
 ) needs { flatline.workflow.Store, LiveStore, std.sys.Clock, std.tasks.Tasks, std.Log } {
     let tok = stop.token()
-    let seq: u64 = 0
+    let seq: u64 = live_wall_now_ns()
+    let sent_count: u64 = 0
     while !tok.is_cancelled() {
         let now_ns = live_wall_now_ns()
-        let family = match seq % 4 {
+        let family = match sent_count % 4 {
             0 => "payment"
             1 => "order"
             2 => "doc"
             _ => "batch"
         }
-        log_live_err(
-            "local producer submit",
-            try submit_live_family_workflow(family, seq + 1, .Some("dk:local-prod:${seq + 1}")),
-        )
-        log_live_err(
-            "local producer rollup",
-            try LiveStore.record_rollup_delta(RollupDelta { events_ingested: 1 }, now_ns),
-        )
+        seq = std.u64.saturating_add(seq, 1)
+        let sub_res = try submit_live_family_workflow(family, seq, .Some("dk:local-prod:$seq"))
+        match sub_res {
+            .Ok(created) => {
+                if !created.deduplicated {
+                    sent_count = std.u64.saturating_add(sent_count, 1)
+                    log_live_err(
+                        "local producer rollup",
+                        try LiveStore.record_rollup_delta(
+                            RollupDelta { events_ingested: 1, transitions_processed: 1 },
+                            now_ns,
+                        ),
+                    )
+                    log_live_err(
+                        "local producer MissionSpawned",
+                        try LiveStore.append_event(
+                            now_ns,
+                            flatline.sim.core.VisualEvent.MissionSpawned {
+                                seq: 0
+                                tick: seq
+                                workflow_id: created.workflow_id.clone()
+                                family: family.clone()
+                                label: node_id.clone()
+                            },
+                        ),
+                    )
+                }
+            }
+            .Err(err) => {
+                std.Log.warn("local producer submit failed: ${std.text.show(err)}")
+            }
+        }
         log_live_err(
             "local producer heartbeat",
             try LiveStore.upsert_node(ClusterNodeStatus {
@@ -670,10 +738,9 @@ priv fn run_local_producer_loop(
                 status: "online"
                 active_workflow_id: ""
                 last_heartbeat_ns: now_ns
-                handled_count: seq + 1
+                handled_count: sent_count
             }),
         )
-        seq += 1
         let _ = tok.wait_timeout(std.num.max(interval_ms, 50) * 1_000_000)
     }
 }
@@ -1111,7 +1178,7 @@ priv fn run_worker_with_signals(
                 if sig_res is .Ok(.Some(_)) {
                     break
                 }
-                let did_work = run_worker_single_step(worker_id, queue_cfgs, mut state)
+                let did_work = run_worker_single_step(worker_id, queue_cfgs, world, mut state)
                 let wait_ms = if did_work > 0 {
                     std.num.min(poll_ms, 5)
                 } else {

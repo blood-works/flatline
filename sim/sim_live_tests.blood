@@ -400,3 +400,225 @@ test "local serve multi-fiber loop processes workflows across 2 worker IDs (work
         }
     }
 }
+
+test "retained workflows beyond 64 still auto-complete Clearing and HumanReview webhooks and appear in /live/frame" {
+    provide { std.sys.SystemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        let live = LiveMemory.new()
+        defer LiveMemory.close(move live)
+        let cache = LiveFrameCache.new()
+        defer LiveFrameCache.close(move cache)
+        let world = flatline.sim.core.ExternalWorld.new(19)
+        defer flatline.sim.core.ExternalWorld.close(move world)
+
+        provide {
+            std.sys.Clock.Test
+            std.Log.Null
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+            LiveStore.Memory(live.handle())
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(200))
+            let base_ns = live_wall_now_ns()
+            LiveStore.ensure_initialized(base_ns)?
+
+            // Seed 72 terminal workflows that sort strictly before "zzz-*" in workflow_id ASC order.
+            for i in 0u64..72u64 {
+                let pad = if i < 10 { "00$i" } else { "0$i" }
+                seed_terminal_workflow(
+                    "$pad-term",
+                    flatline.sim.core.WF_ORDER_FULFILLMENT,
+                    "Completed",
+                    base_ns + i * 1_000,
+                )?
+            }
+
+            // Seed active PaymentSaga (Clearing) and DocPipeline (HumanReview) sorting past index 64.
+            seed_terminal_workflow("zzz-pay", flatline.sim.core.WF_PAYMENT_SAGA, "Clearing", base_ns + 500_000)?
+            seed_terminal_workflow("zzz-doc", flatline.sim.core.WF_DOC_PIPELINE, "HumanReview", base_ns + 500_001)?
+
+            auto_complete_external_webhooks()
+
+            let pay_sigs = flatline.workflow.Store.claim_pending_signals(.Some("zzz-pay"), "test-sub", base_ns, 5_000_000_000, 8)?
+            let doc_sigs = flatline.workflow.Store.claim_pending_signals(.Some("zzz-doc"), "test-sub", base_ns, 5_000_000_000, 8)?
+            assert pay_sigs.len() == 1
+            assert pay_sigs[0].signal_name == flatline.sim.core.SIGNAL_CLEARING_WEBHOOK
+            assert doc_sigs.len() == 1
+            assert doc_sigs[0].signal_name == flatline.sim.core.SIGNAL_DOC_REVIEW_WEBHOOK
+
+            let resp = build_live_frame_response(cache, world, "sqlite", 0)?
+            let saw_pay = false
+            let saw_doc = false
+            for m in resp.frame.missions {
+                if m.workflow_id == "zzz-pay" { saw_pay = true }
+                if m.workflow_id == "zzz-doc" { saw_doc = true }
+            }
+            assert saw_pay
+            assert saw_doc
+            assert resp.frame.snapshot.payments.active == 1
+            assert resp.frame.snapshot.docs.active == 1
+        }
+    }
+}
+
+test "comms_jam rejects invalid queue targets with 400 and expiry preserves unrelated manual pauses and overlapping outages" {
+    provide { std.sys.SystemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        let live = LiveMemory.new()
+        defer LiveMemory.close(move live)
+        let cache = LiveFrameCache.new()
+        defer LiveFrameCache.close(move cache)
+        let world = flatline.sim.core.ExternalWorld.new(23)
+        defer flatline.sim.core.ExternalWorld.close(move world)
+
+        let recorder = flatline.telemetry.Recorder.new_seeded(
+            flatline.telemetry.Config { service_name: "flatline-live-chaos-test" },
+            23,
+        )?
+        defer flatline.telemetry.Recorder.close(move recorder)
+
+        let charts = flatline.admin.StatechartRegistry.new()
+        defer flatline.admin.StatechartRegistry.close(move charts)
+        register_sim_statecharts(charts)
+
+        provide {
+            std.sys.Clock.Test
+            std.Log.Null
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+            LiveStore.Memory(live.handle())
+            flatline.telemetry.Store.Instrumented(recorder)
+            LiveApi.Live(cache.share(), world.share(), recorder, charts, "sqlite")
+            LiveApi.Http.App
+            http.Call.Loopback
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(500))
+            LiveStore.ensure_initialized(live_wall_now_ns())?
+
+            // 1) Invalid queue target rejected with 400 and never inserted into queues table.
+            let bad_jam = http.call(
+                http.Method.Post,
+                "/live/chaos",
+                "Content-Type: application/json",
+                std.json.encode(ChaosRequest {
+                    kind: "comms_jam"
+                    target: .Some("bogus.queue")
+                }),
+            )
+            assert bad_jam.status == 400
+            assert !flatline.workflow.Store.is_queue_paused("bogus.queue")?
+
+            // 2) Manual pause on QUEUE_ORDERS survives QUEUE_PAYMENTS comms_jam auto-recovery.
+            flatline.workflow.Store.set_queue_paused(flatline.sim.core.QUEUE_ORDERS, true, live_wall_now_ns())?
+            let jam_pay = http.call(
+                http.Method.Post,
+                "/live/chaos",
+                "Content-Type: application/json",
+                std.json.encode(ChaosRequest {
+                    kind: "comms_jam"
+                    target: .Some(flatline.sim.core.QUEUE_PAYMENTS)
+                }),
+            )
+            assert jam_pay.status == 200
+            assert flatline.workflow.Store.is_queue_paused(flatline.sim.core.QUEUE_PAYMENTS)?
+
+            std.sys.Clock.Test.advance(std.time.seconds(11))
+            let _ = recover_expired_interference(live_wall_now_ns())?
+            assert !flatline.workflow.Store.is_queue_paused(flatline.sim.core.QUEUE_PAYMENTS)?
+            assert flatline.workflow.Store.is_queue_paused(flatline.sim.core.QUEUE_ORDERS)?
+
+            // 3) Shorter comms_jam expiring under an active queue_outage keeps targeted queue paused until outage ends.
+            let outage = http.call(
+                http.Method.Post,
+                "/live/chaos",
+                "Content-Type: application/json",
+                std.json.encode(ChaosRequest { kind: "queue_outage" }),
+            )
+            assert outage.status == 200
+            let jam_docs = http.call(
+                http.Method.Post,
+                "/live/chaos",
+                "Content-Type: application/json",
+                std.json.encode(ChaosRequest {
+                    kind: "comms_jam"
+                    target: .Some(flatline.sim.core.QUEUE_DOCS)
+                }),
+            )
+            assert jam_docs.status == 200
+
+            std.sys.Clock.Test.advance(std.time.seconds(11))
+            let _ = recover_expired_interference(live_wall_now_ns())?
+            assert flatline.workflow.Store.is_queue_paused(flatline.sim.core.QUEUE_DOCS)?
+
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            let _ = recover_expired_interference(live_wall_now_ns())?
+            assert !flatline.workflow.Store.is_queue_paused(flatline.sim.core.QUEUE_DOCS)?
+        }
+    }
+}
+
+test "frame snapshot backend matches store_backend label and double_executions reflects real rollup counts" {
+    provide { std.sys.SystemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        let live = LiveMemory.new()
+        defer LiveMemory.close(move live)
+        let cache = LiveFrameCache.new()
+        defer LiveFrameCache.close(move cache)
+        let world = flatline.sim.core.ExternalWorld.new(29)
+        defer flatline.sim.core.ExternalWorld.close(move world)
+
+        let recorder = flatline.telemetry.Recorder.new_seeded(
+            flatline.telemetry.Config { service_name: "flatline-live-metrics-test" },
+            29,
+        )?
+        defer flatline.telemetry.Recorder.close(move recorder)
+
+        let charts = flatline.admin.StatechartRegistry.new()
+        defer flatline.admin.StatechartRegistry.close(move charts)
+        register_sim_statecharts(charts)
+
+        provide {
+            std.sys.Clock.Test
+            std.Log.Null
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+            LiveStore.Memory(live.handle())
+            flatline.telemetry.Store.Instrumented(recorder)
+            LiveApi.Live(cache.share(), world.share(), recorder, charts, "postgres")
+            LiveApi.Http.App
+            http.Call.Loopback
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(800))
+            LiveStore.ensure_initialized(live_wall_now_ns())?
+
+            let r_pg = build_live_frame_response(cache, world, "postgres", 0)?
+            assert r_pg.frame.snapshot.backend == flatline.sim.core.BackendKind.Postgres
+            cache.invalidate()
+            let r_sq = build_live_frame_response(cache, world, "sqlite", 0)?
+            assert r_sq.frame.snapshot.backend == flatline.sim.core.BackendKind.Sqlite
+            cache.invalidate()
+            let r_mem = build_live_frame_response(cache, world, "memory", 0)?
+            assert r_mem.frame.snapshot.backend == flatline.sim.core.BackendKind.Memory
+
+            LiveStore.record_rollup_delta(
+                RollupDelta { double_executions: 3, invariant_violations: 3 },
+                live_wall_now_ns(),
+            )?
+            cache.invalidate()
+            let r_dbl = build_live_frame_response(cache, world, "postgres", 0)?
+            assert r_dbl.stats.double_executions == 3
+            assert r_dbl.stats.invariant_violations == 3
+            assert r_dbl.frame.snapshot.double_executions == 3
+
+            let dup_raw = http.call(
+                http.Method.Post,
+                "/live/chaos",
+                "Content-Type: application/json",
+                std.json.encode(ChaosRequest { kind: "dup_flood" }),
+            )
+            assert dup_raw.status == 200
+            let dup_resp = std.json.decode<ChaosResponse>(live_test_body_text(dup_raw))?
+            assert dup_resp.detail.contains("(3 double executions)")
+        }
+    }
+}
