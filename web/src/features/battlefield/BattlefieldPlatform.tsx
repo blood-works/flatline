@@ -11,6 +11,7 @@ import {
 } from "../../engine/contracts.ts";
 import { createWasmSandboxSource, type SimDataSource } from "../../engine/dataSource.ts";
 import { createSimController } from "../../engine/simController.ts";
+import { RELAY_PODS } from "../../scene/coordinates.ts";
 import type { NarrativeTone, QualityMode } from "../../scene/SimViewport.ts";
 import { ErrorBoundary } from "../../ui/ErrorBoundary.tsx";
 import { ChallengeChecklist, type ChecklistSteps } from "./ChallengeChecklist.tsx";
@@ -40,6 +41,7 @@ function BattlefieldInteractive({
   const [quality, setQuality] = useState<QualityMode>("balanced");
   const [fps, setFps] = useState(0);
   const [drawCalls, setDrawCalls] = useState(0);
+  const [relayHeldCounts, setRelayHeldCounts] = useState<[number, number, number, number]>([0, 0, 0, 0]);
   const [lastStepMs, setLastStepMs] = useState<number | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [checklistDismissed, setChecklistDismissed] = useState(false);
@@ -159,17 +161,20 @@ function BattlefieldInteractive({
   }, []);
 
   const runAction = useCallback(
-    async (tag: string, action: SimAction) => {
+    async (tag: string, action: SimAction): Promise<boolean> => {
       setBusyAction(tag);
       try {
-        await controller.triggerAction(action);
-        if (action.kind === "crash_pod") {
-          setLocalSteps((prev) => (prev.killRelay ? prev : { ...prev, killRelay: true }));
-        } else if (action.kind === "power_cut") {
-          setLocalSteps((prev) => (prev.empCut ? prev : { ...prev, empCut: true }));
-        } else if (action.kind === "dup_webhook") {
-          setLocalSteps((prev) => (prev.jamComms ? prev : { ...prev, jamComms: true }));
+        const ok = await controller.triggerAction(action);
+        if (ok) {
+          if (action.kind === "crash_pod") {
+            setLocalSteps((prev) => (prev.killRelay ? prev : { ...prev, killRelay: true }));
+          } else if (action.kind === "power_cut") {
+            setLocalSteps((prev) => (prev.empCut ? prev : { ...prev, empCut: true }));
+          } else if (action.kind === "dup_webhook") {
+            setLocalSteps((prev) => (prev.jamComms ? prev : { ...prev, jamComms: true }));
+          }
         }
+        return ok;
       } finally {
         setBusyAction(null);
       }
@@ -177,9 +182,32 @@ function BattlefieldInteractive({
     [controller],
   );
 
+  // Real Blood Intermittent Power loop (~8s) issuing real power_cut / queue_outage actions.
+  useEffect(() => {
+    if (!intermittentPower) return;
+    let cancelled = false;
+    const triggerRealBrownout = () => {
+      if (cancelled) return;
+      void controller.triggerAction({ kind: "power_cut" }).then((ok) => {
+        if (ok && !cancelled) {
+          viewportRef.current?.triggerEmpStrike();
+          setLocalSteps((prev) => (prev.empCut ? prev : { ...prev, empCut: true }));
+        }
+      });
+    };
+    const timer = globalThis.setInterval(triggerRealBrownout, 8_000);
+    return () => {
+      cancelled = true;
+      globalThis.clearInterval(timer);
+    };
+  }, [controller, intermittentPower]);
+
   const handleModeChange = useCallback(
     (nextMode: SimMode) => {
+      setIntermittentPower(false);
+      viewportRef.current?.setIntermittentPower(false);
       viewportRef.current?.clearVisuals();
+      setRelayHeldCounts([0, 0, 0, 0]);
       setLastStepMs(null);
       void controller.setMode(nextMode);
     },
@@ -205,26 +233,80 @@ function BattlefieldInteractive({
     controller.setPaused(!controller.getHudSnapshot().paused);
   }, [controller]);
 
+  const triggerRelayAttack = useCallback(
+    async (podIdx: number) => {
+      const idx = ((podIdx % 4) + 4) % 4;
+      const mode = controller.getHudSnapshot().mode;
+      const queue = RELAY_PODS[idx].queue;
+      if (mode === "live") {
+        // Pause that exact relay's real queue in Blood + dispatch targeted crash_worker.
+        const jamOk = await runAction("crash", { kind: "comms_jam", queue });
+        if (!jamOk) return;
+        viewportRef.current?.triggerStrikeRelay(idx);
+        setLocalSteps((prev) => (prev.killRelay ? prev : { ...prev, killRelay: true }));
+        void runAction("crash-worker", {
+          kind: "crash_pod",
+          podIdx: idx,
+          workerTarget: idx === 1 ? "worker-beta" : "worker-alpha",
+        });
+      } else {
+        const ok = await runAction("crash", { kind: "crash_pod", podIdx: idx });
+        if (ok) {
+          viewportRef.current?.triggerStrikeRelay(idx);
+        }
+      }
+    },
+    [controller, runAction],
+  );
+
+  const triggerEndpointAttack = useCallback(
+    async (consumerIdx: number) => {
+      const idx = ((consumerIdx % 4) + 4) % 4;
+      const mode = controller.getHudSnapshot().mode;
+      const queue = RELAY_PODS[idx].queue;
+      const ok = await runAction(
+        "endpoint",
+        mode === "live"
+          ? { kind: "comms_jam", queue }
+          : { kind: "toggle_queue", queue, paused: true },
+      );
+      if (ok) {
+        viewportRef.current?.triggerAttackEndpoint(idx);
+      }
+    },
+    [controller, runAction],
+  );
+
+  const handleResumeQueueAt = useCallback(
+    (idx: number) => {
+      const safeIdx = ((idx % 4) + 4) % 4;
+      void runAction("resume", {
+        kind: "toggle_queue",
+        queue: RELAY_PODS[safeIdx].queue,
+        paused: false,
+      });
+    },
+    [runAction],
+  );
+
   const handleStrikeRelay = useCallback(() => {
-    const podIdx = podCursorRef.current % 2;
+    const podIdx = podCursorRef.current % 4;
     podCursorRef.current += 1;
-    viewportRef.current?.triggerStrikeRelay(podIdx);
-    void runAction("crash", {
-      kind: "crash_pod",
-      podIdx,
-      workerTarget: podIdx === 0 ? "worker-alpha" : "worker-beta",
-    });
-  }, [runAction]);
+    void triggerRelayAttack(podIdx);
+  }, [triggerRelayAttack]);
 
   const handleAttackEndpoint = useCallback(() => {
     const consumerIdx = endpointCursorRef.current % 4;
     endpointCursorRef.current += 1;
-    viewportRef.current?.triggerAttackEndpoint(consumerIdx);
-  }, []);
+    void triggerEndpointAttack(consumerIdx);
+  }, [triggerEndpointAttack]);
 
   const handleEmpCut = useCallback(() => {
-    viewportRef.current?.triggerEmpStrike();
-    void runAction("emp", { kind: "power_cut" });
+    void runAction("emp", { kind: "power_cut" }).then((ok) => {
+      if (ok) {
+        viewportRef.current?.triggerEmpStrike();
+      }
+    });
   }, [runAction]);
 
   const handleToggleIntermittentPower = useCallback(() => {
@@ -236,8 +318,11 @@ function BattlefieldInteractive({
   }, []);
 
   const handleJamComms = useCallback(() => {
-    viewportRef.current?.triggerEwJam();
-    void runAction("jam", { kind: "dup_webhook" });
+    void runAction("jam", { kind: "dup_webhook" }).then((ok) => {
+      if (ok) {
+        viewportRef.current?.triggerEwJam();
+      }
+    });
   }, [runAction]);
 
   const handleSpawnMission = useCallback(() => {
@@ -276,24 +361,29 @@ function BattlefieldInteractive({
 
   const handleClickPod = useCallback(
     (podIdx: number) => {
-      viewportRef.current?.triggerStrikeRelay(podIdx);
-      void runAction("crash-pod", {
-        kind: "crash_pod",
-        podIdx,
-        workerTarget: podIdx === 1 ? "worker-beta" : "worker-alpha",
-      });
+      void triggerRelayAttack(podIdx);
     },
-    [runAction],
+    [triggerRelayAttack],
   );
 
-  const handleClickConsumer = useCallback((consumerIdx: number) => {
-    viewportRef.current?.triggerAttackEndpoint(consumerIdx);
-  }, []);
+  const handleClickConsumer = useCallback(
+    (consumerIdx: number) => {
+      void triggerEndpointAttack(consumerIdx);
+    },
+    [triggerEndpointAttack],
+  );
 
   const handleClickVault = useCallback(() => {
-    viewportRef.current?.triggerEmpStrike();
-    void runAction("vault-emp", { kind: "power_cut" });
+    void runAction("vault-emp", { kind: "power_cut" }).then((ok) => {
+      if (ok) {
+        viewportRef.current?.triggerEmpStrike();
+      }
+    });
   }, [runAction]);
+
+  const handleHeldCounts = useCallback((counts: [number, number, number, number]) => {
+    setRelayHeldCounts(counts);
+  }, []);
 
   const handleTelemetry = useCallback((nextFps: number, nextDrawCalls: number) => {
     setFps(nextFps);
@@ -329,10 +419,13 @@ function BattlefieldInteractive({
         viewportRef={viewportRef}
         initialQuality={quality}
         onClickPod={handleClickPod}
+        onClickResumePod={handleResumeQueueAt}
         onClickVault={handleClickVault}
         onClickConsumer={handleClickConsumer}
+        onClickResumeConsumer={handleResumeQueueAt}
         onSelectMission={handleSelectMission}
         onTelemetry={handleTelemetry}
+        onHeldCounts={handleHeldCounts}
         onNarrative={handleNarrative}
       />
 
@@ -366,16 +459,18 @@ function BattlefieldInteractive({
             {narrative.text}
           </p>
         </div>
+      </div>
 
-        {!inspectorOpen && (
+      {!inspectorOpen && (
+        <div className={styles.rightOverlayStack}>
           <ChallengeChecklist
             steps={localSteps}
             dismissed={checklistDismissed}
             onDismiss={() => setChecklistDismissed(true)}
             onReopen={() => setChecklistDismissed(false)}
           />
-        )}
-      </div>
+        </div>
+      )}
 
       {hud.error && (
         <div className={styles.errorToast} role="status">
@@ -392,7 +487,12 @@ function BattlefieldInteractive({
         </div>
       )}
 
-      <LiveStreamFeed hud={hud} onInspectWorkflow={handleSelectMission} />
+      <LiveStreamFeed
+        hud={hud}
+        relayHeldCounts={relayHeldCounts}
+        pausedQueues={hud.frame?.paused_queues ?? []}
+        onInspectWorkflow={handleSelectMission}
+      />
 
       <ControlDeck
         hud={hud}

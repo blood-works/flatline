@@ -90,7 +90,7 @@ export function MarketingSections() {
           <div className={styles.eyebrowRow}>
             <Badge tone="cyan">Built in Blood 0.0.28</Badge>
             <Badge tone="ok">Flatline v0.1.0</Badge>
-            <Badge tone="violet">13 Workspace Packages</Badge>
+            <Badge tone="violet">15 Workspace Packages</Badge>
           </div>
           <h1 className={styles.h1}>Durable state machines proven under fire.</h1>
           <p className={styles.lead}>

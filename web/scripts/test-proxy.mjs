@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { handleLiveProxyRequest, createRateLimiter, createQueueResumeTimers } from "../src/server/liveProxy.server.ts";
+import {
+  handleLiveProxyRequest,
+  createRateLimiter,
+  createQueueResumeTimers,
+  MAX_RATE_LIMIT_BUCKETS,
+} from "../src/server/liveProxy.server.ts";
 import { createSimController } from "../src/engine/simController.ts";
 import { createLiveClusterSource } from "../src/engine/dataSource.ts";
 import { loadWasmBridge } from "../src/engine/wasmBridge.ts";
@@ -662,6 +667,59 @@ async function runTests() {
       assert.equal(capturedFreeCalls, 0, `expected blood_free NOT to run on trapped instance, got ${capturedFreeCalls}`);
     }
     console.log("PASS 9: withHostUtf8 skips blood_free when WASM traps");
+
+    // 10. Rate-limiter header precedence (x-forwarded-for over x-real-ip) and hard FIFO bucket cap
+    {
+      const limiter = createRateLimiter();
+      const now = 5_000_000;
+      for (let i = 0; i < 20; i += 1) {
+        const req = new Request("http://localhost:3000/api/live/live/events", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": "203.0.113.10, 10.0.0.1",
+            "x-real-ip": `198.51.100.${i}`, // spoofed rotating header must be ignored
+          },
+          body: JSON.stringify({ family: "payment" }),
+        });
+        const res = await handleLiveProxyRequest(req, ["live", "events"], {
+          upstreamUrl: upstream.url,
+          rateLimiter: limiter,
+          queueTimers,
+          nowMs: () => now,
+        });
+        assert.equal(res.status, 201, `write ${i + 1} for same x-forwarded-for should succeed`);
+      }
+      const blocked = await handleLiveProxyRequest(
+        new Request("http://localhost:3000/api/live/live/events", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": "203.0.113.10, 10.0.0.1",
+            "x-real-ip": "198.51.100.250",
+          },
+          body: JSON.stringify({ family: "payment" }),
+        }),
+        ["live", "events"],
+        { upstreamUrl: upstream.url, rateLimiter: limiter, queueTimers, nowMs: () => now },
+      );
+      assert.equal(blocked.status, 429, "x-forwarded-for must take precedence over spoofed x-real-ip");
+
+      // Hard FIFO cap at MAX_RATE_LIMIT_BUCKETS (4096):
+      assert.equal(MAX_RATE_LIMIT_BUCKETS, 4096);
+      const capLimiter = createRateLimiter();
+      // Exhaust ip-0 so it would be blocked if not evicted.
+      for (let j = 0; j < 20; j += 1) {
+        assert.equal(capLimiter.check("ip-0", now).allowed, true);
+      }
+      assert.equal(capLimiter.check("ip-0", now).allowed, false);
+      // Fill 4096 distinct new IPs within the same active window, evicting ip-0 via FIFO.
+      for (let k = 1; k <= MAX_RATE_LIMIT_BUCKETS; k += 1) {
+        assert.equal(capLimiter.check(`ip-${k}`, now).allowed, true);
+      }
+      assert.equal(capLimiter.check("ip-0", now).allowed, true, "oldest bucket must be FIFO-evicted past 4096 cap");
+    }
+    console.log("PASS 10: x-forwarded-for precedence & 4096 FIFO rate-limit bucket cap");
   } finally {
     queueTimers.disposeAll();
     await upstream.close();

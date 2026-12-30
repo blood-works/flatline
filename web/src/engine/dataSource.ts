@@ -51,6 +51,8 @@ export function createWasmSandboxSource(options: WasmSourceOptions = {}): SimDat
   let scenario: ScenarioId = options.initialScenario ?? "CommsBlackout";
   let seed: number = options.initialSeed ?? 1;
   let active = false;
+  let pausedQueues = new Set<string>();
+  let lastFrame: FramePacket | null = null;
   let onFrameCb: ((frame: FramePacket, status?: SourceStatus) => void) | null = null;
   let onStatusCb: ((status: SourceStatus) => void) | null = null;
 
@@ -78,6 +80,8 @@ export function createWasmSandboxSource(options: WasmSourceOptions = {}): SimDat
         if (!active) return;
         const first = b.step(handle, 1);
         if (!active) return;
+        pausedQueues = new Set(first.paused_queues);
+        lastFrame = first;
         const st: SourceStatus = { connected: true, backendAvailable: true, error: null, liveStats: null };
         onStatusCb?.(st);
         onFrameCb?.(first, st);
@@ -108,6 +112,8 @@ export function createWasmSandboxSource(options: WasmSourceOptions = {}): SimDat
     async step() {
       if (!active || !bridge || handle === 0n) return null;
       const frame = bridge.step(handle, 1);
+      pausedQueues = new Set(frame.paused_queues);
+      lastFrame = frame;
       onFrameCb?.(frame, { connected: true, backendAvailable: true, error: null, liveStats: null });
       return frame;
     },
@@ -122,6 +128,8 @@ export function createWasmSandboxSource(options: WasmSourceOptions = {}): SimDat
       }
       handle = b.createSession(scenario, seed);
       const frame = b.step(handle, 1);
+      pausedQueues = new Set(frame.paused_queues);
+      lastFrame = frame;
       onFrameCb?.(frame, { connected: true, backendAvailable: true, error: null, liveStats: null });
       return frame;
     },
@@ -139,8 +147,19 @@ export function createWasmSandboxSource(options: WasmSourceOptions = {}): SimDat
         case "dup_webhook":
           frame = bridge.action(handle, "dup_webhook", 0, "");
           break;
+        case "comms_jam":
+          if (!pausedQueues.has(action.queue)) {
+            frame = bridge.action(handle, "toggle_queue", 0, action.queue);
+          } else {
+            frame = lastFrame ?? bridge.step(handle, 1);
+          }
+          break;
         case "toggle_queue":
-          frame = bridge.action(handle, "toggle_queue", 0, action.queue);
+          if (action.paused === undefined || action.paused !== pausedQueues.has(action.queue)) {
+            frame = bridge.action(handle, "toggle_queue", 0, action.queue);
+          } else {
+            frame = lastFrame ?? bridge.step(handle, 1);
+          }
           break;
         case "spawn_mission":
           frame = bridge.action(handle, "spawn_mission", action.familyIdx, "");
@@ -151,6 +170,8 @@ export function createWasmSandboxSource(options: WasmSourceOptions = {}): SimDat
           frame = bridge.step(handle, 1);
           break;
       }
+      pausedQueues = new Set(frame.paused_queues);
+      lastFrame = frame;
       onFrameCb?.(frame, { connected: true, backendAvailable: true, error: null, liveStats: null });
       return frame;
     },
@@ -330,6 +351,9 @@ export function createLiveClusterSource(options: LiveSourceOptions = {}): SimDat
           break;
         case "dup_webhook":
           res = await postJson("/live/chaos", { kind: "dup_flood" });
+          break;
+        case "comms_jam":
+          res = await postJson("/live/chaos", { kind: "comms_jam", target: action.queue });
           break;
         case "toggle_queue": {
           const currentlyPaused = pausedQueues.has(action.queue);

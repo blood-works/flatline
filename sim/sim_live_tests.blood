@@ -735,3 +735,192 @@ test "run_local_serve_smoke emits real PodClaimed and ExternalEffectApplied even
         }
     }
 }
+
+test "LiveAdminApi emits ReconcilerProbed and DlqReplayed, crash_worker omits synthetic PodCrashed, and targeted crash emits queue pod_idx before shield" {
+    provide { std.sys.SystemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        let live = LiveMemory.new()
+        defer LiveMemory.close(move live)
+        let cache = LiveFrameCache.new()
+        defer LiveFrameCache.close(move cache)
+        let world = flatline.sim.core.ExternalWorld.new(73)
+        defer flatline.sim.core.ExternalWorld.close(move world)
+
+        let recorder = flatline.telemetry.Recorder.new_seeded(
+            flatline.telemetry.Config { service_name: "flatline-live-final-fix-test" },
+            73,
+        )?
+        defer flatline.telemetry.Recorder.close(move recorder)
+
+        let charts = flatline.admin.StatechartRegistry.new()
+        defer flatline.admin.StatechartRegistry.close(move charts)
+        register_sim_statecharts(charts)
+
+        provide {
+            std.sys.Clock.Test
+            std.Log.Null
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+            LiveStore.Memory(live.handle())
+            flatline.telemetry.Store.Instrumented(recorder)
+            LiveApi.Live(cache.share(), world.share(), recorder, charts, "sqlite")
+            LiveApi.Http.App
+            http.Call.Loopback
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(1200))
+            let base_ns = live_wall_now_ns()
+            LiveStore.ensure_initialized(base_ns)?
+
+            // 1) POST /live/events twice -> unique workflow IDs & exact events_ingested == 2
+            let doc_raw = http.call(
+                http.Method.Post,
+                "/live/events",
+                "Content-Type: application/json",
+                std.json.encode(CreateLiveEventRequest {
+                    family: "doc"
+                    simulate_crash: false
+                    emitter_label: "fix-test-1"
+                }),
+            )
+            assert doc_raw.status == 201
+            let doc_resp = std.json.decode<CreateLiveEventResponse>(live_test_body_text(doc_raw))?
+
+            let pay_raw = http.call(
+                http.Method.Post,
+                "/live/events",
+                "Content-Type: application/json",
+                std.json.encode(CreateLiveEventRequest {
+                    family: "payment"
+                    simulate_crash: false
+                    emitter_label: "fix-test-2"
+                }),
+            )
+            assert pay_raw.status == 201
+            let pay_resp = std.json.decode<CreateLiveEventResponse>(live_test_body_text(pay_raw))?
+            assert doc_resp.workflow_id != pay_resp.workflow_id
+            assert LiveStore.load_rollup()?.events_ingested == 2
+
+            // 2) POST /live/chaos crash_worker must NOT emit a synthetic PodCrashed event
+            let chaos_raw = http.call(
+                http.Method.Post,
+                "/live/chaos",
+                "Content-Type: application/json",
+                std.json.encode(ChaosRequest {
+                    kind: "crash_worker"
+                    target: .Some("worker-alpha")
+                }),
+            )
+            assert chaos_raw.status == 200
+            let (_, ev_before_crash) = LiveStore.load_recent_events(100)?
+            for (_s, ev) in ev_before_crash {
+                assert !(ev is .PodCrashed { .. })
+            }
+
+            // 3) Pause sim.payments so targeted worker-alpha crash hits sim.docs, verifying pod_idx=2 (NOT worker-alpha=0) strictly BEFORE UnknownShieldRaised
+            flatline.workflow.Store.set_queue_paused(flatline.sim.core.QUEUE_PAYMENTS, true, base_ns + 500)?
+            inject_targeted_worker_crash("worker-alpha", base_ns + 1_000)
+            flatline.workflow.Store.set_queue_paused(flatline.sim.core.QUEUE_PAYMENTS, false, base_ns + 1_500)?
+            let (_, ev_after_crash) = LiveStore.load_recent_events(100)?
+            let crash_seq: u64 = 0
+            let crash_pod: u64 = 99
+            let shield_seq: u64 = 0
+            for (s, ev) in ev_after_crash {
+                match ev {
+                    .PodCrashed { pod_idx, queue, .. } => {
+                        crash_seq = s
+                        crash_pod = pod_idx
+                        assert queue == flatline.sim.core.QUEUE_DOCS
+                    }
+                    .UnknownShieldRaised { .. } => {
+                        shield_seq = s
+                    }
+                    _ => {}
+                }
+            }
+            assert crash_seq > 0
+            assert shield_seq > crash_seq
+            assert crash_pod == 2
+
+            // 4) Manual POST /admin/v1/intents/reconcile emits ReconcilerProbed and increments unknown_reconciled
+            let doc_intents = flatline.workflow.Store.list_intents(doc_resp.workflow_id)?
+            let unknown_key = ""
+            for intent in doc_intents {
+                if intent.status == flatline.workflow.ActivityStatus.UnknownOutcome {
+                    unknown_key = intent.idempotency_key.clone()
+                }
+            }
+            assert !unknown_key.is_empty()
+
+            let rec_raw = http.call(
+                http.Method.Post,
+                "/admin/v1/intents/reconcile",
+                "Content-Type: application/json",
+                "{\"idempotency_key\":\"$unknown_key\",\"outcome\":\"ConfirmedNotExecuted\"}",
+            )
+            assert rec_raw.status == 200
+            let r_after_rec = LiveStore.load_rollup()?
+            assert r_after_rec.unknown_reconciled == 1
+
+            // 5) Seed a DeadLetter intent and verify POST /admin/v1/intents/replay emits DlqReplayed and increments dlq_replayed
+            let pay_intents = flatline.workflow.Store.list_intents(pay_resp.workflow_id)?
+            assert !pay_intents.is_empty()
+            let dlq_key = pay_intents[0].idempotency_key.clone()
+            let claimed = flatline.workflow.Store.claim_next_due(
+                flatline.sim.core.QUEUE_PAYMENTS,
+                "worker-beta",
+                base_ns + 2_000,
+                10_000_000_000,
+            )?
+            assert claimed is .Some(_)
+            let .Some(in_flight) = claimed else { fail flatline.workflow.StoreError.NotFound { key: dlq_key } }
+            let dlq_intent = in_flight.clone()
+            dlq_intent.status = flatline.workflow.ActivityStatus.DeadLetter
+            dlq_intent.error_detail = "forced dlq for test"
+            dlq_intent.updated_at_ns = base_ns + 3_000
+            let _ = flatline.workflow.Store.update_intent(
+                in_flight.attempt,
+                "worker-beta",
+                dlq_intent,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: in_flight.workflow_id.clone()
+                    revision: in_flight.workflow_revision
+                    at_ns: base_ns + 3_000
+                    kind: flatline.workflow.AuditKind.ActivityDeadLettered
+                    event_name: "test_dlq"
+                    detail: "forced dlq"
+                },
+            )?
+
+            let rep_raw = http.call(
+                http.Method.Post,
+                "/admin/v1/intents/replay",
+                "Content-Type: application/json",
+                std.json.encode(flatline.admin.ReplayRequest {
+                    idempotency_key: dlq_key.clone()
+                    reason: "test replay"
+                }),
+            )
+            assert rep_raw.status == 200
+            let r_after_rep = LiveStore.load_rollup()?
+            assert r_after_rep.dlq_replayed == 1
+
+            let (_, final_evs) = LiveStore.load_recent_events(100)?
+            let saw_reconciler = false
+            let saw_dlq_replay = false
+            for (_s, ev) in final_evs {
+                match ev {
+                    .ReconcilerProbed { idempotency_key, .. } if idempotency_key == unknown_key => {
+                        saw_reconciler = true
+                    }
+                    .DlqReplayed { idempotency_key, .. } if idempotency_key == dlq_key => {
+                        saw_dlq_replay = true
+                    }
+                    _ => {}
+                }
+            }
+            assert saw_reconciler
+            assert saw_dlq_replay
+        }
+    }
+}

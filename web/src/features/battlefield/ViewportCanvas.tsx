@@ -26,10 +26,13 @@ export interface ViewportCanvasProps {
   viewportRef: RefObject<ViewportCanvasHandle | null>;
   initialQuality: QualityMode;
   onClickPod: (podIdx: number) => void;
+  onClickResumePod?: (podIdx: number) => void;
   onClickVault: () => void;
   onClickConsumer?: (consumerIdx: number) => void;
+  onClickResumeConsumer?: (consumerIdx: number) => void;
   onSelectMission: (workflowId: string) => void;
   onTelemetry: (fps: number, drawCalls: number) => void;
+  onHeldCounts?: (counts: [number, number, number, number]) => void;
   onNarrative?: (text: string, tone: NarrativeTone) => void;
 }
 
@@ -38,18 +41,41 @@ function ViewportCanvasInner({
   viewportRef,
   initialQuality,
   onClickPod,
+  onClickResumePod,
   onClickVault,
   onClickConsumer,
+  onClickResumeConsumer,
   onSelectMission,
   onTelemetry,
+  onHeldCounts,
   onNarrative,
 }: ViewportCanvasProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<SimViewport | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
 
-  const cbRef = useRef({ onClickPod, onClickVault, onClickConsumer, onSelectMission, onTelemetry, onNarrative });
-  cbRef.current = { onClickPod, onClickVault, onClickConsumer, onSelectMission, onTelemetry, onNarrative };
+  const cbRef = useRef({
+    onClickPod,
+    onClickResumePod,
+    onClickVault,
+    onClickConsumer,
+    onClickResumeConsumer,
+    onSelectMission,
+    onTelemetry,
+    onHeldCounts,
+    onNarrative,
+  });
+  cbRef.current = {
+    onClickPod,
+    onClickResumePod,
+    onClickVault,
+    onClickConsumer,
+    onClickResumeConsumer,
+    onSelectMission,
+    onTelemetry,
+    onHeldCounts,
+    onNarrative,
+  };
 
   const initialQualityRef = useRef<QualityMode>(initialQuality);
 
@@ -109,17 +135,26 @@ function ViewportCanvasInner({
         onClickPod(idx) {
           cbRef.current.onClickPod(idx);
         },
+        onClickResumePod(idx) {
+          cbRef.current.onClickResumePod?.(idx);
+        },
         onClickVault() {
           cbRef.current.onClickVault();
         },
         onClickConsumer(idx) {
           cbRef.current.onClickConsumer?.(idx);
         },
+        onClickResumeConsumer(idx) {
+          cbRef.current.onClickResumeConsumer?.(idx);
+        },
         onSelectMission(workflowId) {
           cbRef.current.onSelectMission(workflowId);
         },
         onTelemetry(fps, drawCalls) {
           cbRef.current.onTelemetry(fps, drawCalls);
+        },
+        onHeldCounts(counts) {
+          cbRef.current.onHeldCounts?.(counts);
         },
         onNarrative(text, tone) {
           cbRef.current.onNarrative?.(text, tone);

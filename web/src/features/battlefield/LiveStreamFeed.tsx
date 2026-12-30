@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   INITIAL_BANK_TOTAL,
   INITIAL_TOTAL_STOCK,
@@ -8,10 +8,14 @@ import {
   type HudSnapshot,
   type VisualEvent,
 } from "../../engine/contracts.ts";
+import { RELAY_PODS } from "../../scene/coordinates.ts";
 import { formatCompact } from "./useSimHud.ts";
 import styles from "./LiveStreamFeed.module.css";
 
 const MAX_DISPLAY_EVENTS = 24;
+const MAX_PENDING_EVENTS = 96;
+const TRICKLE_INTERVAL_MS = 95;
+const DRAIN_FLASH_MS = 1_200;
 
 type PillTone = "cyan" | "sky" | "indigo" | "emerald" | "amber" | "red" | "violet" | "slate";
 
@@ -26,6 +30,8 @@ interface FormattedEventRow {
 
 export interface LiveStreamFeedProps {
   hud: HudSnapshot;
+  relayHeldCounts?: readonly [number, number, number, number];
+  pausedQueues?: readonly string[];
   onInspectWorkflow: (workflowId: string) => void;
 }
 
@@ -214,12 +220,163 @@ function formatVisualEvent(event: VisualEvent, fallbackIdx: number): FormattedEv
   }
 }
 
-export function LiveStreamFeed({ hud, onInspectWorkflow }: LiveStreamFeedProps) {
+export function LiveStreamFeed({
+  hud,
+  relayHeldCounts = [0, 0, 0, 0],
+  pausedQueues = [],
+  onInspectWorkflow,
+}: LiveStreamFeedProps) {
   const [minimized, setMinimized] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
+  const [visibleRows, setVisibleRows] = useState<FormattedEventRow[]>([]);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [drainActive, setDrainActive] = useState<[boolean, boolean, boolean, boolean]>([
+    false,
+    false,
+    false,
+    false,
+  ]);
+
+  const pendingRef = useRef<VisualEvent[]>([]);
+  const seenSeqRef = useRef<number>(0);
+  const seenObjRef = useRef<WeakSet<VisualEvent>>(new WeakSet());
+  const rowCounterRef = useRef<number>(0);
+  const lastModeRef = useRef(hud.mode);
+  const isHoveredRef = useRef(false);
+  isHoveredRef.current = isHovered;
+
+  const prevPausedRef = useRef<[boolean, boolean, boolean, boolean]>([false, false, false, false]);
+  const prevHeldRef = useRef<[number, number, number, number]>([0, 0, 0, 0]);
+  const drainUntilRef = useRef<[number, number, number, number]>([0, 0, 0, 0]);
 
   const isLive = hud.mode === "live";
   const snap = hud.frame?.snapshot ?? null;
   const stats = hud.liveStats;
+
+  // Reset stream queue cleanly on mode switch or cursor reset.
+  useEffect(() => {
+    if (lastModeRef.current !== hud.mode) {
+      lastModeRef.current = hud.mode;
+      pendingRef.current = [];
+      seenSeqRef.current = 0;
+      seenObjRef.current = new WeakSet();
+      setVisibleRows([]);
+      setPendingCount(0);
+      drainUntilRef.current = [0, 0, 0, 0];
+      setDrainActive([false, false, false, false]);
+    }
+  }, [hud.mode]);
+
+  // Enqueue newly arrived VisualEvents for smooth ~95 ms trickle display.
+  useEffect(() => {
+    const incoming = hud.recentVisualEvents;
+    if (incoming.length === 0) {
+      if (pendingRef.current.length > 0 || visibleRows.length > 0) {
+        pendingRef.current = [];
+        seenSeqRef.current = 0;
+        seenObjRef.current = new WeakSet();
+        setVisibleRows([]);
+        setPendingCount(0);
+      }
+      return;
+    }
+
+    const firstKind = getVisualEventKind(incoming[0]);
+    const firstSeq = firstKind
+      ? ((incoming[0] as Record<string, { seq?: number }>)[firstKind]?.seq ?? 0)
+      : 0;
+    const lastKind = getVisualEventKind(incoming[incoming.length - 1]);
+    const lastSeq = lastKind
+      ? ((incoming[incoming.length - 1] as Record<string, { seq?: number }>)[lastKind]?.seq ?? 0)
+      : 0;
+
+    if (lastSeq > 0 && lastSeq < seenSeqRef.current) {
+      // Scenario reset / cursor reset rolled sequence backwards.
+      pendingRef.current = [];
+      seenSeqRef.current = 0;
+      seenObjRef.current = new WeakSet();
+      setVisibleRows([]);
+    } else if (firstSeq > seenSeqRef.current && seenSeqRef.current > 0 && incoming.length > MAX_DISPLAY_EVENTS) {
+      // Large jump after reconnect: start from newest window.
+      seenSeqRef.current = 0;
+    }
+
+    for (const ev of incoming) {
+      const k = getVisualEventKind(ev);
+      if (!k) continue;
+      const s = (ev as Record<string, { seq?: number }>)[k]?.seq ?? 0;
+      if (s > 0) {
+        if (s <= seenSeqRef.current) continue;
+        seenSeqRef.current = s;
+      } else {
+        if (seenObjRef.current.has(ev)) continue;
+        seenObjRef.current.add(ev);
+      }
+      pendingRef.current.push(ev);
+    }
+
+    if (pendingRef.current.length > MAX_PENDING_EVENTS) {
+      pendingRef.current.splice(0, pendingRef.current.length - MAX_PENDING_EVENTS);
+    }
+    setPendingCount(pendingRef.current.length);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hud.recentVisualEvents]);
+
+  // Smooth ~95 ms trickle timer (pauses auto-prepend while cursor hovers log list).
+  useEffect(() => {
+    const id = globalThis.setInterval(() => {
+      if (isHoveredRef.current) return;
+      if (pendingRef.current.length === 0) return;
+      const nextEv = pendingRef.current.shift();
+      if (!nextEv) return;
+      rowCounterRef.current += 1;
+      const row = formatVisualEvent(nextEv, rowCounterRef.current);
+      if (row) {
+        setVisibleRows((prev) => [row, ...prev].slice(0, MAX_DISPLAY_EVENTS));
+      }
+      setPendingCount(pendingRef.current.length);
+    }, TRICKLE_INTERVAL_MS);
+    return () => globalThis.clearInterval(id);
+  }, []);
+
+  // Track per-relay transition from paused/held -> draining emerald countdown.
+  useEffect(() => {
+    const now = Date.now();
+    let changed = false;
+    const nextDrain: [boolean, boolean, boolean, boolean] = [false, false, false, false];
+    for (let i = 0; i < 4; i++) {
+      const isPaused = pausedQueues.includes(RELAY_PODS[i].queue);
+      const held = relayHeldCounts[i];
+      const wasPaused = prevPausedRef.current[i];
+      const wasHeld = prevHeldRef.current[i];
+      if ((wasPaused && !isPaused) || (!isPaused && held < wasHeld && wasHeld > 0)) {
+        drainUntilRef.current[i] = now + DRAIN_FLASH_MS;
+      }
+      prevPausedRef.current[i] = isPaused;
+      prevHeldRef.current[i] = held;
+      const active = !isPaused && (held > 0 || now < drainUntilRef.current[i]);
+      nextDrain[i] = active;
+      if (active !== drainActive[i]) changed = true;
+    }
+    if (changed) {
+      setDrainActive(nextDrain);
+    }
+    const pendingClear = nextDrain.some((v, idx) => v && relayHeldCounts[idx] === 0);
+    if (pendingClear) {
+      const t = globalThis.setTimeout(() => {
+        const cur = Date.now();
+        setDrainActive([
+          relayHeldCounts[0] > 0 || cur < drainUntilRef.current[0],
+          relayHeldCounts[1] > 0 || cur < drainUntilRef.current[1],
+          relayHeldCounts[2] > 0 || cur < drainUntilRef.current[2],
+          relayHeldCounts[3] > 0 || cur < drainUntilRef.current[3],
+        ]);
+      }, DRAIN_FLASH_MS + 40);
+      return () => globalThis.clearTimeout(t);
+    }
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pausedQueues, relayHeldCounts]);
 
   const lostCount = isLive
     ? (stats?.invariant_violations ?? snap?.violations.length ?? 0)
@@ -228,16 +385,7 @@ export function LiveStreamFeed({ hud, onInspectWorkflow }: LiveStreamFeedProps) 
     ? (stats?.double_executions ?? snap?.double_executions ?? 0)
     : (snap?.double_executions ?? 0);
   const hasFault = lostCount > 0 || dupCount > 0;
-
-  const rows = useMemo(() => {
-    const slice = hud.recentVisualEvents.slice(-MAX_DISPLAY_EVENTS);
-    const out: FormattedEventRow[] = [];
-    for (let i = slice.length - 1; i >= 0; i -= 1) {
-      const row = formatVisualEvent(slice[i], i);
-      if (row) out.push(row);
-    }
-    return out;
-  }, [hud.recentVisualEvents]);
+  const rows = visibleRows;
 
   if (minimized) {
     return (
@@ -265,6 +413,9 @@ export function LiveStreamFeed({ hud, onInspectWorkflow }: LiveStreamFeedProps) 
     );
   }
 
+  const wasmTopLevelSent = snap
+    ? snap.payments.submitted + snap.orders.submitted + snap.docs.submitted + snap.batches.submitted
+    : 0;
   const activeFlows = snap
     ? snap.payments.active + snap.orders.active + snap.docs.active + snap.batches.active
     : 0;
@@ -320,6 +471,11 @@ export function LiveStreamFeed({ hud, onInspectWorkflow }: LiveStreamFeedProps) 
           <span className={styles.headerMeta}>
             {isLive ? "Live Events" : "WASM Events"} · {rows.length}
           </span>
+          {isHovered && pendingCount > 0 && (
+            <span className={styles.hoverPausedBadge}>
+              PAUSED ON HOVER · {pendingCount} NEW
+            </span>
+          )}
         </div>
         <button
           type="button"
@@ -381,7 +537,7 @@ export function LiveStreamFeed({ hud, onInspectWorkflow }: LiveStreamFeedProps) 
             <span className={styles.metric}>
               <span className={styles.metricLabel}>SENT</span>
               <span className={styles.metricValue}>
-                {snap ? formatCompact(snap.total_workflows) : "—"}
+                {snap ? formatCompact(wasmTopLevelSent) : "—"}
               </span>
             </span>
             <span
@@ -419,7 +575,60 @@ export function LiveStreamFeed({ hud, onInspectWorkflow }: LiveStreamFeedProps) 
         )}
       </div>
 
-      <div className={styles.list} role="log" aria-live="polite" aria-label="Streaming workflow events">
+      <div className={styles.backlogStrip} aria-label="Per-relay queue backlog and drain meters">
+        {RELAY_PODS.map((pod, idx) => {
+          const isPaused = pausedQueues.includes(pod.queue);
+          const held = relayHeldCounts[idx];
+          const isDraining = !isPaused && (held > 0 || drainActive[idx]);
+          const pct = isPaused && held === 0 ? 100 : Math.min(100, Math.round((held / 6) * 100));
+          const label = isPaused
+            ? held > 0
+              ? `${held} HELD`
+              : "PAUSED"
+            : isDraining
+              ? held > 0
+                ? `DRAIN ${held}`
+                : "DRAINING"
+              : "0 ✓";
+          return (
+            <div
+              key={pod.id}
+              className={`${styles.backlogCell}${
+                isPaused
+                  ? ` ${styles.backlogPaused}`
+                  : isDraining
+                    ? ` ${styles.backlogDraining}`
+                    : ""
+              }`}
+              title={`${pod.name} (${pod.queue}): ${label}`}
+            >
+              <span className={styles.backlogName}>R{idx + 1}</span>
+              <span className={styles.backlogTrack} aria-hidden="true">
+                <span
+                  className={`${styles.backlogFill}${
+                    isPaused
+                      ? ` ${styles.backlogFillAmber}`
+                      : isDraining
+                        ? ` ${styles.backlogFillEmerald}`
+                        : ` ${styles.backlogFillIdle}`
+                  }`}
+                  style={{ width: `${isPaused || isDraining ? Math.max(14, pct) : 0}%` }}
+                />
+              </span>
+              <span className={styles.backlogCount}>{label}</span>
+            </div>
+          );
+        })}
+      </div>
+
+      <div
+        className={styles.list}
+        role="log"
+        aria-live="polite"
+        aria-label="Streaming workflow events"
+        onMouseEnter={() => setIsHovered(true)}
+        onMouseLeave={() => setIsHovered(false)}
+      >
         {rows.length === 0 ? (
           <div className={styles.empty}>
             {hud.connected

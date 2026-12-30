@@ -1,6 +1,7 @@
 export const MAX_BODY_BYTES = 64 * 1024;
 export const WRITE_LIMIT_PER_MIN = 20;
 export const WRITE_WINDOW_MS = 60_000;
+export const MAX_RATE_LIMIT_BUCKETS = 4096;
 export const UPSTREAM_TIMEOUT_MS = 5_000;
 export const DEFAULT_QUEUE_AUTO_RESUME_MS = 15_000;
 
@@ -41,8 +42,9 @@ type ValidationResult =
   | { ok: true; upstreamPath: string; pausedQueue?: string; resumedQueue?: string }
   | { ok: false; status: 400 | 403; reason: string };
 
-export function createRateLimiter(): RateLimiter {
+export function createRateLimiter(maxBuckets = MAX_RATE_LIMIT_BUCKETS): RateLimiter {
   const buckets = new Map<string, number[]>();
+  const hardCap = Math.max(1, Math.floor(maxBuckets));
 
   return {
     check(ip, nowMs, limit = WRITE_LIMIT_PER_MIN, windowMs = WRITE_WINDOW_MS) {
@@ -57,15 +59,26 @@ export function createRateLimiter(): RateLimiter {
         return { allowed: false, retryAfterSec };
       }
 
-      active.push(nowMs);
-      buckets.set(ip, active);
-
-      if (buckets.size > 1024) {
+      if (!buckets.has(ip) && buckets.size >= hardCap) {
         for (const [key, list] of buckets.entries()) {
           const fresh = list.filter((ts) => ts > cutoff);
           if (fresh.length === 0) buckets.delete(key);
           else buckets.set(key, fresh);
         }
+        while (buckets.size >= hardCap) {
+          const oldestKey = buckets.keys().next().value;
+          if (oldestKey === undefined) break;
+          buckets.delete(oldestKey);
+        }
+      }
+
+      active.push(nowMs);
+      buckets.set(ip, active);
+
+      while (buckets.size > hardCap) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        buckets.delete(oldestKey);
       }
 
       return { allowed: true, retryAfterSec: 0 };
@@ -219,14 +232,19 @@ function normalizeUpstreamBase(rawUrl: string): string | null {
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
 }
 
+/**
+ * Resolve client IP preferring the trusted reverse-proxy `x-forwarded-for` header
+ * (leftmost hop; Railway's edge proxy overwrites/prepends the client IP and must sit
+ * in front of this server). Falls back to `x-real-ip` only when `x-forwarded-for` is absent.
+ */
 function extractClientIp(request: Request): string {
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp.slice(0, 64);
   const forwarded = request.headers.get("x-forwarded-for");
   if (forwarded) {
     const first = forwarded.split(",")[0]?.trim();
     if (first) return first.slice(0, 64);
   }
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp.slice(0, 64);
   return "local";
 }
 

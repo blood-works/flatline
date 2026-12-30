@@ -45,7 +45,7 @@ export interface SimController {
   setScenario(scenario: ScenarioId, seed?: number): Promise<void>;
   setSpeed(speed: SimSpeed): void;
   setPaused(paused: boolean): void;
-  triggerAction(action: SimAction): Promise<void>;
+  triggerAction(action: SimAction): Promise<boolean>;
   inspectWorkflow(workflowId: string): Promise<void>;
   clearSelection(): void;
   highlightService(serviceId: string | null): void;
@@ -383,18 +383,20 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
     },
 
     async triggerAction(action) {
-      if (disposed || !activeSource) return;
+      if (disposed || !activeSource) return false;
       const gen = switchGen;
       try {
-        await activeSource.triggerAction(action);
+        const res = await activeSource.triggerAction(action);
         if (!disposed && gen === switchGen) {
           scheduleHudEmit(true);
         }
+        return res !== null;
       } catch (err) {
         if (!disposed && gen === switchGen) {
           state = { ...state, error: err instanceof Error ? err.message : String(err) };
           scheduleHudEmit(true);
         }
+        return false;
       }
     },
 

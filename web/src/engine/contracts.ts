@@ -251,6 +251,7 @@ export type SimAction =
   | { kind: "crash_pod"; podIdx: number; workerTarget?: string }
   | { kind: "power_cut" }
   | { kind: "dup_webhook" }
+  | { kind: "comms_jam"; queue: string }
   | { kind: "toggle_queue"; queue: string; paused?: boolean }
   | { kind: "spawn_mission"; familyIdx: number }
   | {

@@ -16,14 +16,14 @@ import {
   PACKET_SPEED_HOP3,
   PACKET_SPEED_RETURN,
   PALETTE,
+  POD_ANCHORS,
   TRAIL_POOL_CAPACITY,
   VAULT_META,
   advancePathwayPacket,
   allocateRingSlot,
-  computeArcControlPoints,
   computeStaggeredReleaseDelay,
   createRingPool,
-  evaluateCubicBezier,
+  evaluateGroundFiberPoint,
   resetRingPool,
   resolveConduitState,
   type PathwayStepOut,
@@ -57,12 +57,12 @@ export interface ArcsRig {
     onRelayPass: (podIdx: number, wfId: string) => void,
     onConsumerPass: (consumerIdx: number, wfId: string) => void,
     onVaultPass: (wfId: string) => void,
-    shouldAutoSpawnLeg: (wfId: string, legBit: number) => boolean,
   ): void;
   releaseRelayQueue(podIdx: number): void;
   releaseConsumerQueue(consumerIdx: number): void;
   releaseAllQueues(): void;
   getHeldCount(podIdx: number): number;
+  getRelayHeldCounts(out: [number, number, number, number]): void;
   getConsumerHeldCount(consumerIdx: number): number;
   getTotalHeldCount(): number;
   update(dt: number, elapsedSec: number, podPositions: readonly [Vec3Like, Vec3Like, Vec3Like, Vec3Like]): void;
@@ -72,8 +72,8 @@ export interface ArcsRig {
 }
 
 const CONDUIT_COUNT = 12; // 4 Hop 1 + 4 Hop 2 + 4 Hop 3
-const CONDUIT_SEGS = 14;
-const CONDUIT_TOTAL_INST = CONDUIT_COUNT * CONDUIT_SEGS; // 168
+const CONDUIT_SEGS = 24;
+const CONDUIT_TOTAL_INST = CONDUIT_COUNT * CONDUIT_SEGS; // 288
 const CONDUIT_TICKS_PER_PATH = 2;
 const CONDUIT_TICK_TOTAL = CONDUIT_COUNT * CONDUIT_TICKS_PER_PATH; // 24
 
@@ -89,13 +89,15 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
 
   // Hoisted scratch objects — ZERO allocations inside update()/spawnArc()/pickMission().
   const _mat = new THREE.Matrix4();
+  const _basisMat = new THREE.Matrix4();
   const _pos = new THREE.Vector3();
   const _posB = new THREE.Vector3();
   const _mid = new THREE.Vector3();
   const _nextPos = new THREE.Vector3();
   const _dir = new THREE.Vector3();
+  const _right = new THREE.Vector3();
+  const _up2 = new THREE.Vector3();
   const _yAxis = new THREE.Vector3(0, 1, 0);
-  const _zAxis = new THREE.Vector3(0, 0, 1);
   const _quat = new THREE.Quaternion();
   const _scale = new THREE.Vector3(1, 1, 1);
   const _color = new THREE.Color();
@@ -113,15 +115,34 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
   const _vaultTop: Vec3Like = { x: 0, y: VAULT_META.deckY - 0.3, z: 0 };
   const _stepOut: PathwayStepOut = { t: 0, delaySec: 0, held: 0, completed: 0, resuming: 0 };
 
+  function alignFlatTangent(fwd: THREE.Vector3, outQuat: THREE.Quaternion): void {
+    const lenSq = fwd.lengthSq();
+    if (lenSq < 1e-6) {
+      outQuat.identity();
+      return;
+    }
+    fwd.multiplyScalar(1 / Math.sqrt(lenSq));
+    _right.crossVectors(_yAxis, fwd);
+    const rLenSq = _right.lengthSq();
+    if (rLenSq < 1e-6) {
+      _right.set(1, 0, 0);
+    } else {
+      _right.multiplyScalar(1 / Math.sqrt(rLenSq));
+    }
+    _up2.crossVectors(fwd, _right).normalize();
+    _basisMat.makeBasis(_right, _up2, fwd);
+    outQuat.setFromRotationMatrix(_basisMat);
+  }
+
   // =========================================================================
-  // 1. Permanent Illuminated 3D Network Conduits (3 draw calls + 1 return line)
+  // 1. Datadog-Style Flat Ground-Hugging Fiber Conduits (3 dc + 1 return rail)
   // =========================================================================
-  const conduitCoreGeo = track(new THREE.CylinderGeometry(0.085, 0.085, 1.0, 6));
+  const conduitCoreGeo = track(new THREE.BoxGeometry(0.16, 0.042, 1.0));
   const conduitCoreMat = track(
     new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.92,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       toneMapped: false,
@@ -133,7 +154,7 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
   conduitCoreMesh.setColorAt(0, _color.setHex(PALETTE.cyan));
   if (conduitCoreMesh.instanceColor) conduitCoreMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
 
-  const conduitGlowGeo = track(new THREE.CylinderGeometry(0.24, 0.24, 1.0, 6));
+  const conduitGlowGeo = track(new THREE.BoxGeometry(0.52, 0.018, 1.0));
   const conduitGlowMat = track(
     new THREE.MeshBasicMaterial({
       color: 0xffffff,
@@ -150,13 +171,15 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
   conduitGlowMesh.setColorAt(0, _color.setHex(PALETTE.cyan));
   if (conduitGlowMesh.instanceColor) conduitGlowMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
 
-  // Subtle flowing guide beads along active conduits showing left-to-right routing clearly.
-  const tickGeo = track(new THREE.SphereGeometry(0.145, 8, 6));
+  // Subtle elongated light-pulse beads gliding flat along active ground conduits.
+  const tickGeo = track(new THREE.CapsuleGeometry(0.065, 0.28, 4, 8));
+  tickGeo.rotateX(Math.PI / 2);
+  tickGeo.scale(1.0, 0.52, 1.0);
   const tickMat = track(
     new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.88,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       toneMapped: false,
@@ -168,7 +191,7 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
   conduitTickMesh.setColorAt(0, _color.setHex(PALETTE.cyan));
   if (conduitTickMesh.instanceColor) conduitTickMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
 
-  // Subtle lower-elevation parallel return rails (vertex-colored, 1 draw call).
+  // Parallel ground return ACK fiber lane (offset horizontally right-hand side, 1 draw call).
   const returnPosArr = new Float32Array(RETURN_RAIL_VERT_COUNT * 3);
   const returnColArr = new Float32Array(RETURN_RAIL_VERT_COUNT * 3);
   const returnGeo = track(new THREE.BufferGeometry());
@@ -182,7 +205,7 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
     new THREE.LineBasicMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.55,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     }),
@@ -193,7 +216,7 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
   scene.add(conduitCoreMesh, conduitGlowMesh, conduitTickMesh, inboundReturnLines);
 
   // =========================================================================
-  // 2. Clean Luminous Rounded/Geometric Data Packets (4 draw calls)
+  // 2. Elongated Flat Luminous Light-Pulse Capsules on Ground Fibers (4 dc)
   // =========================================================================
   const sharedPulseMat = track(
     new THREE.MeshBasicMaterial({
@@ -202,15 +225,19 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
     }),
   );
 
-  // Family 0 (Logistics / Payments) -> Rounded capsule pill
-  const geoPayment = track(new THREE.CapsuleGeometry(0.22, 0.28, 6, 12));
+  // Family 0 (Logistics / Payments) -> sleek flat elongated capsule
+  const geoPayment = track(new THREE.CapsuleGeometry(0.14, 0.72, 6, 10));
   geoPayment.rotateX(Math.PI / 2);
-  // Family 1 (Supply / Orders) -> Clean rounded-feel data tile
-  const geoOrder = track(new THREE.BoxGeometry(0.46, 0.34, 0.56));
-  // Family 2 (CAS / Docs) -> Smooth luminous orb (no missile dart!)
-  const geoDoc = track(new THREE.SphereGeometry(0.31, 12, 10));
-  // Family 3 (Sector / Batch) -> Geometric crystal node
-  const geoBatch = track(new THREE.IcosahedronGeometry(0.34, 1));
+  geoPayment.scale(1.0, 0.52, 1.0);
+  // Family 1 (Supply / Orders) -> sleek flat rectangular pulse bar
+  const geoOrder = track(new THREE.BoxGeometry(0.28, 0.13, 0.88));
+  // Family 2 (CAS / Docs) -> sleek flat lozenge pulse
+  const geoDoc = track(new THREE.CapsuleGeometry(0.15, 0.54, 6, 10));
+  geoDoc.rotateX(Math.PI / 2);
+  geoDoc.scale(1.08, 0.5, 1.0);
+  // Family 3 (Sector / Batch) -> sleek stretched flat diamond pulse
+  const geoBatch = track(new THREE.OctahedronGeometry(0.2, 0));
+  geoBatch.scale(0.92, 0.48, 2.3);
 
   const silhouetteMeshes: [THREE.InstancedMesh, THREE.InstancedMesh, THREE.InstancedMesh, THREE.InstancedMesh] = [
     track(new THREE.InstancedMesh(geoPayment, sharedPulseMat, ARC_POOL_CAPACITY)),
@@ -227,13 +254,15 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
     scene.add(m);
   }
 
-  // Subtle spherical trail dots (1 draw call) — hidden on held/stopped packets.
-  const trailGeo = track(new THREE.SphereGeometry(0.105, 8, 6));
+  // Flat low-profile elongated trail streaks gliding flush behind moving packets.
+  const trailGeo = track(new THREE.CapsuleGeometry(0.055, 0.34, 4, 6));
+  trailGeo.rotateX(Math.PI / 2);
+  trailGeo.scale(1.0, 0.42, 1.0);
   const trailMat = track(
     new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.68,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       toneMapped: false,
@@ -301,7 +330,6 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
   let onRelayPassCb: ((podIdx: number, wfId: string) => void) | null = null;
   let onConsumerPassCb: ((consumerIdx: number, wfId: string) => void) | null = null;
   let onVaultPassCb: ((wfId: string) => void) | null = null;
-  let shouldAutoSpawnLegCb: ((wfId: string, legBit: number) => boolean) | null = null;
 
   function spawnArcRaw(
     fx: number,
@@ -415,24 +443,24 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
 
       if (hop === HOP_EMITTER_TO_HUB) {
         _p0.x = EMITTERS[fam].position.x;
-        _p0.y = EMITTERS[fam].position.y + 0.45;
+        _p0.y = EMITTERS[fam].position.y;
         _p0.z = EMITTERS[fam].position.z;
-        _p3.x = _vaultTop.x;
-        _p3.y = _vaultTop.y;
-        _p3.z = _vaultTop.z;
+        _p3.x = VAULT_META.position.x;
+        _p3.y = VAULT_META.position.y;
+        _p3.z = VAULT_META.position.z;
       } else if (hop === HOP_HUB_TO_RELAY) {
-        _p0.x = _vaultTop.x;
-        _p0.y = _vaultTop.y;
-        _p0.z = _vaultTop.z;
-        _p3.x = podPositions[relayIdx].x;
-        _p3.y = podPositions[relayIdx].y + 0.4;
-        _p3.z = podPositions[relayIdx].z;
+        _p0.x = VAULT_META.position.x;
+        _p0.y = VAULT_META.position.y;
+        _p0.z = VAULT_META.position.z;
+        _p3.x = POD_ANCHORS[relayIdx].x;
+        _p3.y = POD_ANCHORS[relayIdx].y;
+        _p3.z = POD_ANCHORS[relayIdx].z;
       } else {
-        _p0.x = podPositions[relayIdx].x;
-        _p0.y = podPositions[relayIdx].y + 0.4;
-        _p0.z = podPositions[relayIdx].z;
+        _p0.x = POD_ANCHORS[relayIdx].x;
+        _p0.y = POD_ANCHORS[relayIdx].y;
+        _p0.z = POD_ANCHORS[relayIdx].z;
         _p3.x = CONSUMERS[fam].position.x;
-        _p3.y = CONSUMERS[fam].position.y + 0.45;
+        _p3.y = CONSUMERS[fam].position.y;
         _p3.z = CONSUMERS[fam].position.z;
       }
 
@@ -454,36 +482,29 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
         _color.setHex(PALETTE.emerald).multiplyScalar(1.18);
       }
 
-      computeArcControlPoints(_p0, _p3, "outbound", laneOffset, _p1, _p2);
-
       for (let s = 0; s < CONDUIT_SEGS; s++) {
         const t0 = s / CONDUIT_SEGS;
         const t1 = (s + 1) / CONDUIT_SEGS;
-        evaluateCubicBezier(_p0, _p1, _p2, _p3, t0, _segA);
-        evaluateCubicBezier(_p0, _p1, _p2, _p3, t1, _segB);
+        evaluateGroundFiberPoint(_p0, _p3, "outbound", laneOffset, t0, _p1, _p2, _segA);
+        evaluateGroundFiberPoint(_p0, _p3, "outbound", laneOffset, t1, _p1, _p2, _segB);
 
         _pos.set(_segA.x, _segA.y, _segA.z);
         _posB.set(_segB.x, _segB.y, _segB.z);
         _mid.addVectors(_pos, _posB).multiplyScalar(0.5);
         _dir.subVectors(_posB, _pos);
         const segLen = _dir.length();
-        if (segLen > 1e-4) {
-          _dir.multiplyScalar(1 / segLen);
-          _quat.setFromUnitVectors(_yAxis, _dir);
-        } else {
-          _quat.identity();
-        }
+        alignFlatTangent(_dir, _quat);
 
         const isDown = state === CONDUIT_STATE_DOWN;
         const isRec = state === CONDUIT_STATE_RECOVERING;
-        const coreThick = isDown ? 1.15 : isRec ? 1.35 : 0.92;
-        const glowThick = isDown ? 1.3 : isRec ? 1.6 : 1.05;
+        const coreThick = isDown ? 1.25 : isRec ? 1.45 : 0.95;
+        const glowThick = isDown ? 1.35 : isRec ? 1.65 : 1.08;
 
-        _scale.set(coreThick, segLen * 1.06, coreThick);
+        _scale.set(coreThick, 1.0, Math.max(0.05, segLen * 1.05));
         _mat.compose(_mid, _quat, _scale);
         conduitCoreMesh.setMatrixAt(instIdx, _mat);
 
-        _scale.set(glowThick, segLen * 1.06, glowThick);
+        _scale.set(glowThick, 1.0, Math.max(0.05, segLen * 1.05));
         _mat.compose(_mid, _quat, _scale);
         conduitGlowMesh.setMatrixAt(instIdx, _mat);
 
@@ -501,7 +522,7 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
           conduitCoreMesh.setColorAt(instIdx, _colorB);
           conduitGlowMesh.setColorAt(instIdx, _colorB);
         } else {
-          const baseBoost = isDown ? 1.0 : 0.72;
+          const baseBoost = isDown ? 1.0 : 0.78;
           _colorB.copy(_color).multiplyScalar(baseBoost);
           conduitCoreMesh.setColorAt(instIdx, _colorB);
           _colorB.copy(_color).multiplyScalar(isDown ? 0.95 : 0.52);
@@ -510,34 +531,36 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
         instIdx++;
       }
 
-      // Two subtle moving guide beads on each conduit.
+      // Two elongated luminous guide capsules gliding flat along each ground fiber.
       for (let k = 0; k < CONDUIT_TICKS_PER_PATH; k++) {
         const bt = (conduitPhase[c] + k * 0.5) % 1;
-        evaluateCubicBezier(_p0, _p1, _p2, _p3, bt, _outPos);
-        _pos.set(_outPos.x, _outPos.y, _outPos.z);
-        _quat.identity();
-        const beadScale = state === CONDUIT_STATE_DOWN ? 0.001 : state === CONDUIT_STATE_RECOVERING ? 1.25 : 0.78;
+        evaluateGroundFiberPoint(_p0, _p3, "outbound", laneOffset, bt, _p1, _p2, _outPos);
+        evaluateGroundFiberPoint(_p0, _p3, "outbound", laneOffset, Math.min(1, bt + 0.03), _p1, _p2, _outAhead);
+        _pos.set(_outPos.x, _outPos.y + 0.04, _outPos.z);
+        _nextPos.set(_outAhead.x, _outAhead.y + 0.04, _outAhead.z);
+        _dir.subVectors(_nextPos, _pos);
+        alignFlatTangent(_dir, _quat);
+        const beadScale = state === CONDUIT_STATE_DOWN ? 0.001 : state === CONDUIT_STATE_RECOVERING ? 1.3 : 0.92;
         _scale.set(beadScale, beadScale, beadScale);
         _mat.compose(_pos, _quat, _scale);
         conduitTickMesh.setMatrixAt(tickIdx, _mat);
         _colorB.setHex(state === CONDUIT_STATE_RECOVERING ? PALETTE.whiteHot : FAMILY_COLORS[fam]);
-        if (state === CONDUIT_STATE_ACTIVE) _colorB.offsetHSL(0, 0, 0.14);
+        if (state === CONDUIT_STATE_ACTIVE) _colorB.offsetHSL(0, 0, 0.16);
         conduitTickMesh.setColorAt(tickIdx, _colorB);
         tickIdx++;
       }
 
-      // Parallel lower-elevation return ACK rail (reversed direction: Consumer->Relay->Hub->Emitter).
-      computeArcControlPoints(_p3, _p0, "inbound", 0, _p1, _p2);
+      // Parallel ground return ACK lane (offset horizontally right-hand side of reversed travel).
       if (state === CONDUIT_STATE_DOWN) {
-        _colorB.setHex(PALETTE.crimson).multiplyScalar(0.32 * redPulse);
+        _colorB.setHex(PALETTE.crimson).multiplyScalar(0.38 * redPulse);
       } else if (state === CONDUIT_STATE_RECOVERING) {
         _colorB.setHex(PALETTE.emerald).multiplyScalar(0.95);
       } else {
-        _colorB.setHex(PALETTE.emerald).multiplyScalar(0.34);
+        _colorB.setHex(PALETTE.emerald).multiplyScalar(0.45);
       }
       for (let s = 0; s < CONDUIT_SEGS; s++) {
-        evaluateCubicBezier(_p3, _p1, _p2, _p0, s / CONDUIT_SEGS, _segA);
-        evaluateCubicBezier(_p3, _p1, _p2, _p0, (s + 1) / CONDUIT_SEGS, _segB);
+        evaluateGroundFiberPoint(_p3, _p0, "inbound", 0, s / CONDUIT_SEGS, _p1, _p2, _segA);
+        evaluateGroundFiberPoint(_p3, _p0, "inbound", 0, (s + 1) / CONDUIT_SEGS, _p1, _p2, _segB);
         returnPosArr[retVertPtr] = _segA.x;
         returnPosArr[retVertPtr + 1] = _segA.y;
         returnPosArr[retVertPtr + 2] = _segA.z;
@@ -635,11 +658,10 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
       hubRecoverFlag = recovering;
     },
 
-    setHopCallbacks(onRelayPass, onConsumerPass, onVaultPass, shouldAutoSpawnLeg): void {
+    setHopCallbacks(onRelayPass, onConsumerPass, onVaultPass): void {
       onRelayPassCb = onRelayPass;
       onConsumerPassCb = onConsumerPass;
       onVaultPassCb = onVaultPass;
-      shouldAutoSpawnLegCb = shouldAutoSpawnLeg;
     },
 
     releaseRelayQueue(podIdx: number): void {
@@ -740,6 +762,13 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
       return heldCountByRelay[r];
     },
 
+    getRelayHeldCounts(out: [number, number, number, number]): void {
+      out[0] = heldCountByRelay[0] + heldCountByConsumer[0];
+      out[1] = heldCountByRelay[1] + heldCountByConsumer[1];
+      out[2] = heldCountByRelay[2] + heldCountByConsumer[2];
+      out[3] = heldCountByRelay[3] + heldCountByConsumer[3];
+    },
+
     getConsumerHeldCount(consumerIdx: number): number {
       const c = ((consumerIdx | 0) % 4 + 4) % 4;
       return heldCountByConsumer[c];
@@ -796,96 +825,15 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
         resumingArr[i] = _stepOut.resuming;
 
         if (_stepOut.completed === 1) {
-          const fam = familyArr[i];
-          const wasAuto = autoContinueArr[i] === 1;
-          const wasResuming = resumingArr[i] === 1;
           const wfId = workflowIds[i];
-          const col = wasResuming ? PALETTE.emerald : colorArr[i];
           active[i] = 0;
 
           if (hop === HOP_EMITTER_TO_HUB) {
             onVaultPassCb?.(wfId);
-            // Mandatory 3-hop chain: Leg 1 -> Leg 2 (Hub -> Relay `fam`) unless an explicit PodClaimed already launched it!
-            const allowChain = wasAuto || (shouldAutoSpawnLegCb ? shouldAutoSpawnLegCb(wfId, 2) : true);
-            const allowCap = !relayDownArr[fam] || heldCountByRelay[fam] < 6;
-            if (allowChain && allowCap) {
-              spawnArcRaw(
-                _vaultTop.x,
-                _vaultTop.y,
-                _vaultTop.z,
-                podPositions[fam].x,
-                podPositions[fam].y + 0.4,
-                podPositions[fam].z,
-                fam,
-                0,
-                HOP_HUB_TO_RELAY,
-                fam,
-                -1,
-                fam,
-                0,
-                PACKET_SPEED_HOP2,
-                0,
-                col,
-                wfId,
-                1,
-                wasResuming ? 1 : 0,
-              );
-            }
           } else if (hop === HOP_HUB_TO_RELAY) {
-            // Pulse Relay halo visibly every time a message passes through it!
             onRelayPassCb?.(targetRelay, wfId);
-            const allowChain = wasAuto || wasResuming;
-            const wantLeg3 = shouldAutoSpawnLegCb ? shouldAutoSpawnLegCb(wfId, 4) : true;
-            const allowCap = !consumerDownArr[targetRelay] || heldCountByConsumer[targetRelay] < 6;
-            if (allowChain && (wasResuming || wantLeg3) && allowCap) {
-              spawnArcRaw(
-                podPositions[targetRelay].x,
-                podPositions[targetRelay].y + 0.4,
-                podPositions[targetRelay].z,
-                CONSUMERS[targetRelay].position.x,
-                CONSUMERS[targetRelay].position.y + 0.45,
-                CONSUMERS[targetRelay].position.z,
-                fam,
-                0,
-                HOP_RELAY_TO_CONSUMER,
-                targetRelay,
-                targetRelay,
-                -1,
-                0,
-                PACKET_SPEED_HOP3,
-                0,
-                col,
-                wfId,
-                wasAuto ? 1 : 0,
-                wasResuming ? 1 : 0,
-              );
-            }
           } else if (hop === HOP_RELAY_TO_CONSUMER) {
             onConsumerPassCb?.(targetRelay, wfId);
-            // Subtle return ACK along the lower parallel rail once delivered!
-            if (wasAuto) {
-              spawnArcRaw(
-                CONSUMERS[targetRelay].position.x,
-                CONSUMERS[targetRelay].position.y + 0.25,
-                CONSUMERS[targetRelay].position.z,
-                _vaultTop.x,
-                _vaultTop.y - 0.5,
-                _vaultTop.z,
-                fam,
-                1,
-                HOP_RETURN_ACK,
-                targetRelay,
-                -1,
-                -1,
-                0,
-                PACKET_SPEED_RETURN,
-                0.08,
-                PALETTE.emerald,
-                wfId,
-                0,
-                wasResuming ? 1 : 0,
-              );
-            }
           }
           continue;
         }
@@ -929,30 +877,25 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
 
         const t = tArr[i];
         const direction = dirArr[i] === 0 ? "outbound" : "inbound";
-        computeArcControlPoints(_p0, _p3, direction, laneArr[i], _p1, _p2);
-        evaluateCubicBezier(_p0, _p1, _p2, _p3, t, _outPos);
+        const lift = dirArr[i] === 0 ? 0.08 : 0.06;
+        evaluateGroundFiberPoint(_p0, _p3, direction, laneArr[i], t, _p1, _p2, _outPos);
         const tAhead = Math.min(1, t + 0.035);
-        evaluateCubicBezier(_p0, _p1, _p2, _p3, tAhead, _outAhead);
+        evaluateGroundFiberPoint(_p0, _p3, direction, laneArr[i], tAhead, _p1, _p2, _outAhead);
 
         curX[i] = _outPos.x;
-        curY[i] = _outPos.y;
+        curY[i] = _outPos.y + lift;
         curZ[i] = _outPos.z;
 
-        _pos.set(_outPos.x, _outPos.y, _outPos.z);
-        _nextPos.set(_outAhead.x, _outAhead.y, _outAhead.z);
+        _pos.set(_outPos.x, _outPos.y + lift, _outPos.z);
+        _nextPos.set(_outAhead.x, _outAhead.y + lift, _outAhead.z);
         _dir.subVectors(_nextPos, _pos);
-        if (_dir.lengthSq() > 1e-6) {
-          _dir.normalize();
-          _quat.setFromUnitVectors(_zAxis, _dir);
-        } else {
-          _quat.identity();
-        }
+        alignFlatTangent(_dir, _quat);
 
         const isHeld = heldArr[i] === 1;
         const isResuming = resumingArr[i] === 1;
         const envScale = isHeld ? 1.0 : t < 0.08 ? t / 0.08 : t > 0.9 ? (1 - t) / 0.1 : 1;
-        const pulseScale = isHeld ? 1.06 + amberPulse * 0.14 : 1.0;
-        const size = (dirArr[i] === 0 ? 1.04 : 0.82) * (0.48 + 0.52 * envScale) * pulseScale;
+        const pulseScale = isHeld ? 1.08 + amberPulse * 0.14 : 1.0;
+        const size = (dirArr[i] === 0 ? 1.06 : 0.84) * (0.55 + 0.45 * envScale) * pulseScale;
         _scale.set(size, size, size);
         _mat.compose(_pos, _quat, _scale);
 
@@ -968,23 +911,22 @@ export function createArcs(scene: THREE.Scene): ArcsRig {
           _color.setHex(PALETTE.emerald).lerp(_colorB.setHex(0x6ee7b7), 0.35);
         } else {
           _color.setHex(colorArr[i]);
-          if (dirArr[i] === 1) _color.offsetHSL(0, 0.04, 0.12);
+          if (dirArr[i] === 1) _color.offsetHSL(0, 0.04, 0.14);
         }
         mesh.setColorAt(dstIdx, _color);
 
-        // Two subtle spherical trail dots behind moving packets only (stationary when held).
+        // Two flat elongated light-streak trails flush behind moving packets only.
         if (!isHeld) {
           for (let seg = 1; seg <= 2 && trailCount < TRAIL_POOL_CAPACITY; seg++) {
-            const tt = t - seg * 0.05;
+            const tt = t - seg * 0.048;
             if (tt <= 0) continue;
-            evaluateCubicBezier(_p0, _p1, _p2, _p3, tt, _outAhead);
-            _pos.set(_outAhead.x, _outAhead.y, _outAhead.z);
-            _quat.identity();
-            const dotScale = (seg === 1 ? 0.92 : 0.56) * envScale;
+            evaluateGroundFiberPoint(_p0, _p3, direction, laneArr[i], tt, _p1, _p2, _outAhead);
+            _pos.set(_outAhead.x, _outAhead.y + lift * 0.7, _outAhead.z);
+            const dotScale = (seg === 1 ? 0.92 : 0.58) * envScale;
             _scale.set(dotScale, dotScale, dotScale);
             _mat.compose(_pos, _quat, _scale);
             trailMesh.setMatrixAt(trailCount, _mat);
-            _colorB.copy(_color).multiplyScalar(seg === 1 ? 0.82 : 0.42);
+            _colorB.copy(_color).multiplyScalar(seg === 1 ? 0.78 : 0.42);
             trailMesh.setColorAt(trailCount, _colorB);
             trailCount++;
           }

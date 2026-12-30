@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   EMITTERS,
   VAULT_META,
+  POD_ANCHORS,
   RELAY_PODS,
   CONSUMERS,
   LOGISTICS_BASE_POSITIONS,
@@ -15,7 +16,7 @@ import {
   resolveLandmarkTarget,
   isValidViewportSize,
   computeArcControlPoints,
-  evaluateCubicBezier,
+  evaluateGroundFiberPoint,
   createRingPool,
   allocateRingSlot,
   isRingSlotActive,
@@ -151,14 +152,15 @@ assert.deepEqual(resolveLandmarkTarget("consumer-2"), { kind: "consumer", index:
 assert.equal(resolveLandmarkTarget(null), null);
 assert.equal(resolveLandmarkTarget("nonexistent-node"), null);
 
-// 4. Outbound vs inbound cubic Bezier arcs stay strictly separated in altitude at t = 0.5
-//    across every leg (Emitter->Vault, Vault->Pod, Pod->Consumer, Consumer->Vault, Vault->Emitter).
+// 4. Datadog-style flat ground-hugging fiber paths stay 0.08..0.35 above terrain
+//    and maintain >= 0.25 horizontal lateral separation between outbound and inbound lanes.
 const outP1 = { x: 0, y: 0, z: 0 };
 const outP2 = { x: 0, y: 0, z: 0 };
 const inP1 = { x: 0, y: 0, z: 0 };
 const inP2 = { x: 0, y: 0, z: 0 };
 const outMid = { x: 0, y: 0, z: 0 };
 const inMid = { x: 0, y: 0, z: 0 };
+const samplePt = { x: 0, y: 0, z: 0 };
 const podPos = { x: 0, y: 0, z: 0 };
 
 const pairs = [];
@@ -176,21 +178,41 @@ for (let i = 0; i < RELAY_PODS.length; i++) {
 for (const [a, b, label] of pairs) {
   computeArcControlPoints(a, b, "outbound", 0, outP1, outP2);
   computeArcControlPoints(b, a, "inbound", 0, inP1, inP2);
-  evaluateCubicBezier(a, outP1, outP2, b, 0.5, outMid);
-  evaluateCubicBezier(b, inP1, inP2, a, 0.5, inMid);
+  evaluateGroundFiberPoint(a, b, "outbound", 0, 0.5, outP1, outP2, outMid);
+  evaluateGroundFiberPoint(b, a, "inbound", 0, 0.5, inP1, inP2, inMid);
   assertFiniteVec3(outMid, `${label} outbound midpoint`);
   assertFiniteVec3(inMid, `${label} inbound midpoint`);
+
+  // Strict horizontal lateral separation >= 0.25 between outbound and inbound ground tracks.
+  const lateralSep = Math.hypot(outMid.x - inMid.x, outMid.z - inMid.z);
   assert.ok(
-    outMid.y > inMid.y + 1.5,
-    `altitude separation violated for ${label}: outbound.y=${outMid.y} <= inbound.y=${inMid.y} + 1.5`,
+    lateralSep >= 0.25,
+    `lateral ground fiber separation violated for ${label}: ${lateralSep.toFixed(3)} < 0.25`,
   );
-  // Endpoints must match exactly at t=0 and t=1
+
+  // Ground clearance strictly within [0.08, 0.35] above terrain along the entire fiber path.
+  for (const t of [0, 0.1, 0.25, 0.5, 0.75, 0.9, 1]) {
+    evaluateGroundFiberPoint(a, b, "outbound", 0, t, outP1, outP2, samplePt);
+    const outClear = samplePt.y - sampleTerrainHeight(samplePt.x, samplePt.z);
+    assert.ok(
+      outClear >= 0.08 && outClear <= 0.35,
+      `outbound ground clearance out of range for ${label}@t=${t}: ${outClear.toFixed(3)}`,
+    );
+    evaluateGroundFiberPoint(b, a, "inbound", 0, t, inP1, inP2, samplePt);
+    const inClear = samplePt.y - sampleTerrainHeight(samplePt.x, samplePt.z);
+    assert.ok(
+      inClear >= 0.08 && inClear <= 0.35,
+      `inbound ground clearance out of range for ${label}@t=${t}: ${inClear.toFixed(3)}`,
+    );
+  }
+
+  // Endpoints must match exactly in (x, z) at t=0 and t=1
   const start = { x: 0, y: 0, z: 0 };
   const end = { x: 0, y: 0, z: 0 };
-  evaluateCubicBezier(a, outP1, outP2, b, 0, start);
-  evaluateCubicBezier(a, outP1, outP2, b, 1, end);
-  assert.ok(Math.abs(start.x - a.x) < 1e-9 && Math.abs(start.y - a.y) < 1e-9 && Math.abs(start.z - a.z) < 1e-9);
-  assert.ok(Math.abs(end.x - b.x) < 1e-9 && Math.abs(end.y - b.y) < 1e-9 && Math.abs(end.z - b.z) < 1e-9);
+  evaluateGroundFiberPoint(a, b, "outbound", 0, 0, outP1, outP2, start);
+  evaluateGroundFiberPoint(a, b, "outbound", 0, 1, outP1, outP2, end);
+  assert.ok(Math.abs(start.x - a.x) < 1e-9 && Math.abs(start.z - a.z) < 1e-9);
+  assert.ok(Math.abs(end.x - b.x) < 1e-9 && Math.abs(end.z - b.z) < 1e-9);
 }
 
 // 5. ResizeObserver zero-size guard.
@@ -257,12 +279,16 @@ for (let i = 0; i < ringPts.length; i += 3) {
 }
 assert.ok(minClearance >= 0.079, `expected clearance >= 0.08, got ${minClearance}`);
 
-// 8. Non-crossing left-to-right relay fan geometry across time (zero 360° spaghetti).
+// 8. Fixed ground-anchored non-crossing relays: conduits terminate & start at exact POD_ANCHORS[i] (x, z).
 for (const tSec of [0, 15, 60, 180]) {
   let prevZ = Number.NEGATIVE_INFINITY;
   for (let i = 0; i < RELAY_PODS.length; i++) {
     const p = { x: 0, y: 0, z: 0 };
     getPodWorldPosition(i, tSec, p);
+    assert.ok(
+      Math.hypot(p.x - POD_ANCHORS[i].x, p.z - POD_ANCHORS[i].z) < 0.001,
+      `relay-${i} drifted off POD_ANCHORS[${i}] at t=${tSec}`,
+    );
     assert.ok(
       p.x > VAULT_META.position.x + 8 && p.x < CONSUMERS[i].position.x - 8,
       `relay-${i} must stay between Hub and Endpoint at t=${tSec} (got x=${p.x})`,
@@ -273,6 +299,29 @@ for (const tSec of [0, 15, 60, 180]) {
     );
     prevZ = p.z;
   }
+}
+
+for (let i = 0; i < RELAY_PODS.length; i++) {
+  const hop2End = { x: 0, y: 0, z: 0 };
+  const hop3Start = { x: 0, y: 0, z: 0 };
+  evaluateGroundFiberPoint(VAULT_META.position, POD_ANCHORS[i], "outbound", 0, 1, outP1, outP2, hop2End);
+  evaluateGroundFiberPoint(POD_ANCHORS[i], CONSUMERS[i].position, "outbound", 0, 0, outP1, outP2, hop3Start);
+  assert.ok(
+    Math.hypot(hop2End.x - POD_ANCHORS[i].x, hop2End.z - POD_ANCHORS[i].z) < 0.001,
+    `Hop-2 must terminate at exact center of Relay ${i}`,
+  );
+  assert.ok(
+    Math.hypot(hop3Start.x - POD_ANCHORS[i].x, hop3Start.z - POD_ANCHORS[i].z) < 0.001,
+    `Hop-3 must start at exact center of Relay ${i}`,
+  );
+  assert.ok(
+    Math.abs(hop2End.y - (sampleTerrainHeight(POD_ANCHORS[i].x, POD_ANCHORS[i].z) + 0.16)) < 1e-6,
+    `Hop-2 end y must sit flush at terrain + 0.16 at Relay ${i}`,
+  );
+  assert.ok(
+    Math.abs(hop3Start.y - (sampleTerrainHeight(POD_ANCHORS[i].x, POD_ANCHORS[i].z) + 0.16)) < 1e-6,
+    `Hop-3 start y must sit flush at terrain + 0.16 at Relay ${i}`,
+  );
 }
 
 // 9. Calm readable leg speeds (~1.2–1.8s per leg).

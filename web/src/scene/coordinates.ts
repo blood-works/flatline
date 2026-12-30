@@ -204,6 +204,14 @@ export const VAULT_META: VaultMeta = {
 const RELAY_X = 12.2;
 const RELAY_Z: readonly [number, number, number, number] = [-12.0, -4.0, 4.0, 12.0];
 
+/** Fixed ground anchor positions for all 4 Relay pads (zero drifting/orbiting). */
+export const POD_ANCHORS: readonly [Vec3Like, Vec3Like, Vec3Like, Vec3Like] = [
+  { x: RELAY_X, y: sampleTerrainHeight(RELAY_X, RELAY_Z[0]), z: RELAY_Z[0] },
+  { x: RELAY_X, y: sampleTerrainHeight(RELAY_X, RELAY_Z[1]), z: RELAY_Z[1] },
+  { x: RELAY_X, y: sampleTerrainHeight(RELAY_X, RELAY_Z[2]), z: RELAY_Z[2] },
+  { x: RELAY_X, y: sampleTerrainHeight(RELAY_X, RELAY_Z[3]), z: RELAY_Z[3] },
+];
+
 export const RELAY_PODS: readonly RelayPodMeta[] = [
   {
     id: "pod-0",
@@ -217,7 +225,7 @@ export const RELAY_PODS: readonly RelayPodMeta[] = [
     anchorZ: RELAY_Z[0],
     baseAngle: Math.atan2(RELAY_Z[0], RELAY_X),
     orbitRadius: Math.hypot(RELAY_X, RELAY_Z[0]),
-    baseY: 2.85,
+    baseY: POD_ANCHORS[0].y + 0.36,
   },
   {
     id: "pod-1",
@@ -231,7 +239,7 @@ export const RELAY_PODS: readonly RelayPodMeta[] = [
     anchorZ: RELAY_Z[1],
     baseAngle: Math.atan2(RELAY_Z[1], RELAY_X),
     orbitRadius: Math.hypot(RELAY_X, RELAY_Z[1]),
-    baseY: 2.85,
+    baseY: POD_ANCHORS[1].y + 0.36,
   },
   {
     id: "pod-2",
@@ -245,7 +253,7 @@ export const RELAY_PODS: readonly RelayPodMeta[] = [
     anchorZ: RELAY_Z[2],
     baseAngle: Math.atan2(RELAY_Z[2], RELAY_X),
     orbitRadius: Math.hypot(RELAY_X, RELAY_Z[2]),
-    baseY: 2.85,
+    baseY: POD_ANCHORS[2].y + 0.36,
   },
   {
     id: "pod-3",
@@ -259,7 +267,7 @@ export const RELAY_PODS: readonly RelayPodMeta[] = [
     anchorZ: RELAY_Z[3],
     baseAngle: Math.atan2(RELAY_Z[3], RELAY_X),
     orbitRadius: Math.hypot(RELAY_X, RELAY_Z[3]),
-    baseY: 2.85,
+    baseY: POD_ANCHORS[3].y + 0.36,
   },
 ];
 
@@ -319,17 +327,18 @@ export const DEPOT_RACK_POSITIONS: readonly Vec3Like[] = Array.from({ length: 6 
 });
 
 /**
- * Computes the deterministic world position of a hovering Relay Node at elapsed time `tSec`.
- * Positioned in a non-crossing left-to-right fan between the Comms Hub and Destination Data Centres.
+ * Returns the fixed ground-anchored world position of Relay Node `podIdx`.
+ * Anchored firmly to `POD_ANCHORS[podIdx]` (zero drifting/orbiting) so Hop-2 and
+ * Hop-3 ground fiber conduits always meet cleanly under the exact center of the pad.
  * Writes directly into `out` to avoid per-frame allocations.
  */
-export function getPodWorldPosition(podIdx: number, elapsedSec: number, out: Vec3Like): Vec3Like {
+export function getPodWorldPosition(podIdx: number, _elapsedSec: number, out: Vec3Like): Vec3Like {
   const safeIdx = ((podIdx | 0) % 4 + 4) % 4;
+  const anchor = POD_ANCHORS[safeIdx];
   const meta = RELAY_PODS[safeIdx];
-  const phase = safeIdx * 1.57;
-  out.x = meta.anchorX + Math.sin(elapsedSec * 0.55 + phase) * 0.08;
-  out.z = meta.anchorZ + Math.cos(elapsedSec * 0.48 + phase) * 0.08;
-  out.y = meta.baseY + Math.sin(elapsedSec * 1.35 + phase) * 0.14;
+  out.x = anchor.x;
+  out.z = anchor.z;
+  out.y = meta.baseY;
   return out;
 }
 
@@ -433,9 +442,15 @@ export function isValidViewportSize(width: number, height: number): boolean {
   return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
 }
 
+export const GROUND_FIBER_OUTBOUND_CLEARANCE = 0.16;
+export const GROUND_FIBER_INBOUND_CLEARANCE = 0.11;
+export const GROUND_FIBER_LATERAL_OFFSET = 0.42;
+
 /**
- * Computes cubic Bezier control points enforcing strict vertical separation
- * between sleek elevated forward fiber pathways and lower parallel return rails.
+ * Computes flat, ground-hugging cubic Bezier control points like Datadog 3D Cloud
+ * Map circuit traces. Outbound and inbound lanes both offset to the right of their
+ * travel direction (`+0.42 * perp`), guaranteeing clean horizontal separation with
+ * zero high-altitude sky arcs.
  */
 export function computeArcControlPoints(
   from: Vec3Like,
@@ -452,19 +467,47 @@ export function computeArcControlPoints(
   const perpX = -dz * invLen;
   const perpZ = dx * invLen;
 
-  const baseMaxY = Math.max(from.y, to.y);
   const isOutbound = direction === "outbound";
-  const lift1 = isOutbound ? 3.15 + horizDist * 0.068 : 0.55 + horizDist * 0.014;
-  const lift2 = isOutbound ? 3.05 + horizDist * 0.068 : 0.55 + horizDist * 0.014;
-  const lateralBow = (isOutbound ? 0.42 : -0.52) + laneOffset;
+  const clearance = isOutbound ? GROUND_FIBER_OUTBOUND_CLEARANCE : GROUND_FIBER_INBOUND_CLEARANCE;
+  const lateralBow = GROUND_FIBER_LATERAL_OFFSET + laneOffset;
 
-  outP1.x = from.x + dx * 0.32 + perpX * lateralBow;
-  outP1.y = baseMaxY + lift1;
-  outP1.z = from.z + dz * 0.32 + perpZ * lateralBow;
+  outP1.x = from.x + dx * 0.28 + perpX * lateralBow;
+  outP1.z = from.z + dz * 0.28 + perpZ * lateralBow;
+  outP1.y = sampleTerrainHeight(outP1.x, outP1.z) + clearance;
 
-  outP2.x = from.x + dx * 0.68 + perpX * lateralBow * 0.7;
-  outP2.y = baseMaxY + lift2;
-  outP2.z = from.z + dz * 0.68 + perpZ * lateralBow * 0.7;
+  outP2.x = from.x + dx * 0.72 + perpX * lateralBow;
+  outP2.z = from.z + dz * 0.72 + perpZ * lateralBow;
+  outP2.y = sampleTerrainHeight(outP2.x, outP2.z) + clearance;
+}
+
+/**
+ * Evaluates a sleek flat ground-hugging fiber-optic track draped directly over
+ * `sampleTerrainHeight(x, z)` at parameter `t` in `[0, 1]`. Zero allocations.
+ */
+export function evaluateGroundFiberPoint(
+  from: Vec3Like,
+  to: Vec3Like,
+  direction: "outbound" | "inbound",
+  laneOffset: number,
+  t: number,
+  outP1: Vec3Like,
+  outP2: Vec3Like,
+  out: Vec3Like,
+): Vec3Like {
+  computeArcControlPoints(from, to, direction, laneOffset, outP1, outP2);
+  const u = 1 - t;
+  const uu = u * u;
+  const tt = t * t;
+  const w0 = uu * u;
+  const w1 = 3 * uu * t;
+  const w2 = 3 * u * tt;
+  const w3 = tt * t;
+  out.x = w0 * from.x + w1 * outP1.x + w2 * outP2.x + w3 * to.x;
+  out.z = w0 * from.z + w1 * outP1.z + w2 * outP2.z + w3 * to.z;
+  const clearance =
+    direction === "outbound" ? GROUND_FIBER_OUTBOUND_CLEARANCE : GROUND_FIBER_INBOUND_CLEARANCE;
+  out.y = sampleTerrainHeight(out.x, out.z) + clearance;
+  return out;
 }
 
 // ============================================================================

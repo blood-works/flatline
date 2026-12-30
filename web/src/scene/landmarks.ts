@@ -640,21 +640,23 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
       vaultHlMat.color.setHex(vaultHighlighted ? PALETTE.cyan : dipFactor > 0.25 ? PALETTE.crimson : PALETTE.contourMajor);
       vaultHlMat.opacity = vaultHighlighted ? 0.92 : 0.36 * powerScale;
 
-      // Update 4 Hovering Relay Nodes & holographic lease halos
+      // Update 4 Ground-Anchored Relay Nodes & holographic lease halos
       for (let i = 0; i < 4; i++) {
         podCrashFlash[i] = Math.max(0, podCrashFlash[i] - clampedDt * 1.25);
         relayPulse[i] = Math.max(0, relayPulse[i] - clampedDt * 2.2);
         const p = getPodWorldPosition(i, elapsedSec, podPositions[i]);
+        const groundY = sampleTerrainHeight(p.x, p.z);
         const hl = (highlight?.kind === "pod" && highlight.index === i) || hoverPodIdx === i ? 1 : 0;
 
-        _pos.set(p.x, p.y, p.z);
-        _euler.set(0, elapsedSec * 0.45 + i, 0);
+        // Grounded hexagonal relay station pad sitting squarely over the fiber junction.
+        _pos.set(p.x, groundY + 0.36, p.z);
+        _euler.set(0, 0, 0);
         _quat.setFromEuler(_euler);
-        _scale.set(1, 1, 1);
+        _scale.set(1.08, 1.0, 1.08);
         _mat.compose(_pos, _quat, _scale);
         podHulls.setMatrixAt(i, _mat);
 
-        _pos.set(p.x, p.y + 0.72, p.z);
+        _pos.set(p.x, groundY + 1.18 + Math.sin(elapsedSec * 2.4 + i) * 0.06, p.z);
         _euler.set(elapsedSec * 1.2, elapsedSec * 1.8 + i, 0);
         _quat.setFromEuler(_euler);
         const capScale =
@@ -681,7 +683,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
         }
         podCaps.setColorAt(i, _color);
 
-        _pos.set(p.x, p.y - 0.34, p.z);
+        _pos.set(p.x, groundY + 0.19, p.z);
         _quat.identity();
         const rScale = 1 + hl * 0.16 + relayPulse[i] * 0.24;
         _scale.set(rScale, 1, rScale);
@@ -702,7 +704,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
         podHls.setColorAt(i, _color);
 
         const halo = leaseHalos[i];
-        halo.position.set(p.x, p.y - 0.25, p.z);
+        halo.position.set(p.x, groundY + 0.22, p.z);
         const u = leaseHaloMats[i].uniforms;
         u.uPct.value = podLeasePct[i];
         u.uActive.value = Math.min(1, (podRecovering[i] ? 1.0 : Math.max(podActive[i], relayPulse[i])) * powerScale);

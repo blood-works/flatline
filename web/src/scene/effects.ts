@@ -31,6 +31,10 @@ export interface EffectsRig {
   triggerPowerCut(holdSec?: number): void;
   setRelayOfflineMarker(podIdx: number, offline: boolean): void;
   setConsumerOfflineMarker(consumerIdx: number, offline: boolean): void;
+  reconcileShields(
+    unknownPendingCount: number,
+    missions: readonly { workflow_id: string; unknown_intents: number }[],
+  ): void;
   hasActiveShieldOnPod(podIdx: number): boolean;
   getShieldWorkflowOnPod(podIdx: number): string | null;
   update(
@@ -466,6 +470,46 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
     setConsumerOfflineMarker(consumerIdx: number, offline: boolean): void {
       const idx = ((consumerIdx | 0) % 4 + 4) % 4;
       consumerOfflineArr[idx] = offline ? 1 : 0;
+    },
+
+    reconcileShields(
+      unknownPendingCount: number,
+      missions: readonly { workflow_id: string; unknown_intents: number }[],
+    ): void {
+      if (unknownPendingCount === 0) {
+        for (let i = 0; i < SHIELD_POOL_CAPACITY; i++) {
+          if (shActive[i] && shDissolve[i] === 0) {
+            shDissolve[i] = 0.01;
+          }
+        }
+        return;
+      }
+
+      let totalUnknownInMissions = 0;
+      for (let m = 0; m < missions.length; m++) {
+        if (missions[m].unknown_intents > 0) {
+          totalUnknownInMissions += missions[m].unknown_intents;
+        }
+      }
+      const listCoversAllUnknowns = totalUnknownInMissions >= unknownPendingCount;
+
+      for (let i = 0; i < SHIELD_POOL_CAPACITY; i++) {
+        if (!shActive[i] || shDissolve[i] !== 0) continue;
+        const wf = shWf[i];
+        if (!wf) continue;
+        let foundInMissions = false;
+        let stillUnknown = false;
+        for (let m = 0; m < missions.length; m++) {
+          if (missions[m].workflow_id === wf) {
+            foundInMissions = true;
+            stillUnknown = missions[m].unknown_intents > 0;
+            break;
+          }
+        }
+        if ((foundInMissions && !stillUnknown) || (!foundInMissions && listCoversAllUnknowns)) {
+          shDissolve[i] = 0.01;
+        }
+      }
     },
 
     hasActiveShieldOnPod(podIdx: number): boolean {
