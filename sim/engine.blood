@@ -1,0 +1,1476 @@
+namespace flatline.sim
+
+priv const SIM_WALL_BASE_NS: i64 = 1_700_000_000_000_000_000
+priv const SIM_SIGNAL_LEASE_NS: u64 = 5_000_000_000
+priv const SIM_HARD_CRASH_LEASE_NS: u64 = 5_000_000_000
+priv const SIM_LIST_LIMIT: u64 = 100_000
+priv const MAX_RECENT_SUBMISSIONS: u64 = 12
+priv const MAX_DRAIN_ROUNDS: u64 = 256
+priv const MAX_FAULT_RETRY_ATTEMPTS: u64 = 8
+
+@derive(Eq, Show)
+priv enum PendingSubmission {
+    Payment(PaymentSagaSubmit)
+    Order(OrderFulfillmentSubmit)
+    Doc(DocPipelineSubmit)
+    Batch(BatchEtlSubmit)
+}
+
+priv struct QueueSlot {
+    config: flatline.runner.QueueConfig
+    limiter: Option<ratelimit.Limiter>
+}
+
+priv struct CachedCounters {
+    total_workflows: u64 = 0
+    total_transitions: u64 = 0
+    payments: FlowCounters = FlowCounters {}
+    orders: FlowCounters = FlowCounters {}
+    docs: FlowCounters = FlowCounters {}
+    batches: FlowCounters = FlowCounters {}
+    batch_children: FlowCounters = FlowCounters {}
+    unknown_pending: u64 = 0
+    dlq_pending: u64 = 0
+}
+
+/// Steppable, deterministic VOPR simulation session owning the RNG, external truth table,
+/// fault injector, per-queue rate limiters, retry budget, and continuous invariant tracking.
+pub linear struct Session {
+    priv config: Config
+    priv rng: Rng
+    priv world: ExternalWorld
+    priv faults: FaultInjector
+    priv queues: Vec<QueueSlot>
+    priv retry_budget: schedule.RetryBudget
+    priv tick: u64
+    priv next_seq: u64
+    priv top_level_submitted: u64
+    priv tracked_ids: Vec<str>
+    priv tracked_index: std.BTreeMap<str, bool>
+    priv retry_submissions: Vec<PendingSubmission>
+    priv recent_submissions: Vec<PendingSubmission>
+    priv webhook_decided: std.BTreeMap<str, bool>
+    priv early_webhook_sent: std.BTreeMap<str, bool>
+    priv dup_post_webhook_sent: std.BTreeMap<str, bool>
+    priv paused_queues: Vec<str>
+    priv pause_storm_active: bool
+    priv auto_unpause_at_tick: u64
+    priv pending_spike_burst: u64
+    priv pending_hard_crashes: u64
+    priv hard_crashes_injected: u64
+    priv duplicate_submissions_deduped: u64
+    priv duplicate_webhooks_ignored: u64
+    priv reconciliations: u64
+    priv dlq_replays: u64
+    priv store_faults_injected: u64
+    priv disk_crashes_survived: u64
+    priv spikes_injected: u64
+    priv last_event: str
+    priv cached: CachedCounters
+    priv violations: Vec<InvariantViolation>
+}
+
+priv fn is_store_fault_injected(err: flatline.workflow.StoreError) -> bool {
+    err is .FaultInjected { .. }
+}
+
+priv fn is_workflow_fault_injected(err: flatline.workflow.WorkflowError) -> bool {
+    match err {
+        .Store(se) => is_store_fault_injected(se)
+        _ => false
+    }
+}
+
+priv fn is_runner_fault_injected(err: flatline.runner.RunnerError) -> bool {
+    match err {
+        .Workflow(we) => is_workflow_fault_injected(we)
+        _ => false
+    }
+}
+
+priv fn all_sim_queues() -> Vec<str> {
+    [
+        QUEUE_PAYMENTS
+        QUEUE_ORDERS
+        QUEUE_DOCS
+        QUEUE_BATCH_PARENT
+        QUEUE_BATCH_CHILD
+    ]
+}
+
+priv fn record_tracked_id(mut s: Session, workflow_id: str) {
+    if !workflow_id.is_empty() && !s.tracked_index.contains(workflow_id) {
+        s.tracked_index.insert(workflow_id.clone(), true)
+        s.tracked_ids.push(workflow_id.clone())
+    }
+}
+
+priv fn push_recent_submission(mut s: Session, sub: PendingSubmission) {
+    if s.recent_submissions.len() >= MAX_RECENT_SUBMISSIONS {
+        let trimmed: Vec<PendingSubmission> = Vec.with_capacity(MAX_RECENT_SUBMISSIONS)
+        for idx in 1u64..s.recent_submissions.len() {
+            trimmed.push(s.recent_submissions[idx].clone())
+        }
+        s.recent_submissions = trimmed
+    }
+    s.recent_submissions.push(sub.clone())
+}
+
+priv fn make_next_submission(mut s: Session) -> PendingSubmission {
+    let seq = s.next_seq
+    s.next_seq = std.u64.saturating_add(s.next_seq, 1)
+
+    // Guarantee all 4 workflow families appear in the first 4 submissions.
+    let kind: u64 = if seq <= 4 {
+        (seq - 1) % 4
+    } else {
+        let roll = s.rng.range(100)
+        if roll < 30 {
+            0
+        } else if roll < 55 {
+            1
+        } else if roll < 80 {
+            2
+        } else {
+            3
+        }
+    }
+
+    match kind {
+        0 => {
+            let from_account = s.rng.range(BANK_ACCOUNT_COUNT)
+            let offset = 1 + s.rng.range(BANK_ACCOUNT_COUNT - 1)
+            let to_account = (from_account + offset) % BANK_ACCOUNT_COUNT
+            let amount = 250 + s.rng.range(2_500)
+            let transfer_id = "s${s.config.seed}-tx-$seq"
+            PendingSubmission.Payment(PaymentSagaSubmit {
+                transfer_id: transfer_id.clone()
+                from_account
+                to_account
+                amount
+                clearing_sla_ns: s.config.clearing_sla_ns
+                dedupe_key: .Some("dk:pay:$transfer_id")
+            })
+        }
+        1 => {
+            let sku_id = s.rng.range(SKU_COUNT)
+            let quantity = 1 + s.rng.range(4)
+            let unit_price = 500 + s.rng.range(4_500)
+            let amount_cents = std.u64.saturating_mul(quantity, unit_price)
+            let order_id = "s${s.config.seed}-ord-$seq"
+            PendingSubmission.Order(OrderFulfillmentSubmit {
+                order_id: order_id.clone()
+                sku_id
+                quantity
+                amount_cents
+                dedupe_key: .Some("dk:ord:$order_id")
+            })
+        }
+        2 => {
+            let doc_id = "s${s.config.seed}-doc-$seq"
+            let bucket = s.rng.range(100)
+            let (fast_bps, fallback_bps): (u16, u16) = if bucket < 35 {
+                let hi = (8_600 + s.rng.range(1_300)).to_u16()
+                (hi, 9_200u16)
+            } else if bucket < 60 {
+                let mid = (5_500 + s.rng.range(2_900)).to_u16()
+                let hi = (8_600 + s.rng.range(1_200)).to_u16()
+                (mid, hi)
+            } else if bucket < 85 {
+                let mid1 = (5_500 + s.rng.range(2_900)).to_u16()
+                let mid2 = (5_200 + s.rng.range(3_200)).to_u16()
+                (mid1, mid2)
+            } else {
+                let lo1 = (2_000 + s.rng.range(2_800)).to_u16()
+                let lo2 = (1_500 + s.rng.range(3_200)).to_u16()
+                (lo1, lo2)
+            }
+            PendingSubmission.Doc(DocPipelineSubmit {
+                doc_id: doc_id.clone()
+                fast_confidence_bps: fast_bps
+                fallback_confidence_bps: fallback_bps
+                review_sla_ns: s.config.review_sla_ns
+                dedupe_key: .Some("dk:doc:$doc_id")
+            })
+        }
+        _ => {
+            let batch_id = "s${s.config.seed}-batch-$seq"
+            let expected_children = 2 + s.rng.range(4)
+            PendingSubmission.Batch(BatchEtlSubmit {
+                batch_id: batch_id.clone()
+                expected_children
+                dedupe_key: .Some("dk:batch:$batch_id")
+            })
+        }
+    }
+}
+
+priv fn dispatch_submission(
+    sub: PendingSubmission,
+) -> SubmitResult needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    match sub {
+        .Payment(req) => submit_payment_saga(req)?
+        .Order(req) => submit_order_fulfillment(req)?
+        .Doc(req) => submit_doc_pipeline(req)?
+        .Batch(req) => submit_batch_etl(req)?
+    }
+}
+
+priv fn maybe_arm_batch_dlq(mut s: Session, sub: PendingSubmission) {
+    if sub is .Batch(_) {
+        let should_dlq = match s.config.profile {
+            .Steady => s.batches_dlq_candidate()
+            .BurstSpike | .ChaosStorm | .Combined => {
+                s.cached.batches.submitted == 0 || s.rng.chance_pct(35)
+            }
+        }
+        if should_dlq {
+            s.faults.push_activity_fault("process_batch_item", ForcedFault.DeadLetter)
+        }
+    }
+}
+
+priv fn Session.batches_dlq_candidate(mut s: Session) -> bool {
+    s.rng.chance_pct(20)
+}
+
+priv fn submit_or_queue_retry(
+    mut s: Session,
+    sub: PendingSubmission,
+    is_intentional_duplicate: bool,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    if !is_intentional_duplicate {
+        maybe_arm_batch_dlq(mut s, sub)
+    }
+    let res = try dispatch_submission(sub)
+    match res {
+        .Ok(submit_res) => {
+            record_tracked_id(mut s, submit_res.workflow_id)
+            if is_intentional_duplicate {
+                if submit_res.deduplicated {
+                    s.duplicate_submissions_deduped = std.u64.saturating_add(
+                        s.duplicate_submissions_deduped,
+                        1,
+                    )
+                }
+            } else {
+                s.top_level_submitted = std.u64.saturating_add(s.top_level_submitted, 1)
+                push_recent_submission(mut s, sub)
+                s.last_event = "submitted ${submit_res.workflow_id}"
+            }
+        }
+        .Err(err) => {
+            if is_workflow_fault_injected(err) {
+                if !is_intentional_duplicate {
+                    s.retry_submissions.push(sub.clone())
+                }
+                s.last_event = "recovered transient store fault on submit"
+            } else {
+                fail Error.Workflow(err)
+            }
+        }
+    }
+}
+
+priv fn retry_pending_submissions(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    if s.retry_submissions.is_empty() {
+        return
+    }
+    let pending = std.mem.take(mut s.retry_submissions)
+    for sub in pending {
+        let res = try dispatch_submission(sub)
+        match res {
+            .Ok(submit_res) => {
+                record_tracked_id(mut s, submit_res.workflow_id)
+                s.top_level_submitted = std.u64.saturating_add(s.top_level_submitted, 1)
+                push_recent_submission(mut s, sub)
+                s.last_event = "retried submit ${submit_res.workflow_id}"
+            }
+            .Err(err) => {
+                if is_workflow_fault_injected(err) {
+                    s.retry_submissions.push(sub.clone())
+                } else {
+                    fail Error.Workflow(err)
+                }
+            }
+        }
+    }
+}
+
+priv fn compute_tick_submission_budget(mut s: Session) -> u64 {
+    if s.pending_spike_burst > 0 {
+        let take = std.num.min(s.pending_spike_burst, 4)
+        s.pending_spike_burst -= take
+        return take
+    }
+    let in_flight_submissions = std.u64.saturating_add(
+        s.top_level_submitted,
+        s.retry_submissions.len(),
+    )
+    if in_flight_submissions >= s.config.target_workflows {
+        return 0
+    }
+    let remaining = s.config.target_workflows - in_flight_submissions
+    let desired: u64 = match s.config.profile {
+        .Steady => {
+            let active_window = std.num.max((s.config.total_ticks * 3) / 4, 1)
+            let target_by_now = std.u64.saturating_add(
+                std.u64.saturating_mul(s.tick, s.config.target_workflows) / active_window,
+                1,
+            )
+            if in_flight_submissions < target_by_now {
+                std.num.min(target_by_now - in_flight_submissions, 2)
+            } else {
+                0
+            }
+        }
+        .BurstSpike => {
+            if s.tick == 1 || s.tick % 10 == 0 {
+                4
+            } else if s.tick % 4 == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        .ChaosStorm => {
+            if s.tick <= 4 || s.tick % 8 == 0 {
+                2
+            } else if s.tick % 2 == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        .Combined => {
+            if s.tick == 1 || s.tick % 12 == 0 {
+                3
+            } else if s.tick % 2 == 0 {
+                1
+            } else {
+                0
+            }
+        }
+    }
+    std.num.min(desired, remaining)
+}
+
+priv fn arm_transient_store_fault(
+    mut s: Session,
+    mem: flatline.workflow.MemoryStore,
+    has_submit: bool,
+) {
+    if s.config.fault_config.store_fault_pct == 0 {
+        return
+    }
+    if !s.rng.chance_pct(s.config.fault_config.store_fault_pct) {
+        return
+    }
+    let op = match s.rng.range(11) {
+        0 => if has_submit { "create_workflow" } else { "claim_next_due" }
+        1 => "commit_transition"
+        2 => "update_intent"
+        3 => "claim_next_due"
+        4 => "claim_pending_signals"
+        5 => "claim_due_timers"
+        6 => "recover_expired"
+        7 => "ack_signal"
+        8 => "commit_noop_transition"
+        9 => "enqueue_signal"
+        _ => "record_child_outcome"
+    }
+    mem.fail_next(op)
+    s.store_faults_injected = std.u64.saturating_add(s.store_faults_injected, 1)
+    s.last_event = "injected transient store fault: $op"
+}
+
+priv fn set_queue_paused_tolerant(
+    queue: str,
+    paused: bool,
+    now_ns: u64,
+) needs { flatline.workflow.Store } fails { Error } {
+    for _ in 0u64..MAX_FAULT_RETRY_ATTEMPTS {
+        let res = try flatline.workflow.Store.set_queue_paused(queue, paused, now_ns)
+        match res {
+            .Ok(()) => return
+            .Err(err) => {
+                if !is_store_fault_injected(err) {
+                    fail Error.Store(err)
+                }
+            }
+        }
+    }
+}
+
+priv fn resume_all_queues(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let now_ns = wall_now_ns()
+    for q in all_sim_queues() {
+        set_queue_paused_tolerant(q, false, now_ns)?
+    }
+    s.paused_queues = []
+    s.pause_storm_active = false
+    s.auto_unpause_at_tick = 0
+}
+
+priv fn step_queue_pause_storm(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    if s.auto_unpause_at_tick > 0 && s.tick >= s.auto_unpause_at_tick {
+        resume_all_queues(mut s)?
+        s.last_event = "queue pause storm resumed"
+        return
+    }
+    if s.pause_storm_active || s.config.fault_config.queue_pause_pct == 0 {
+        return
+    }
+    if !s.rng.chance_pct(s.config.fault_config.queue_pause_pct) {
+        return
+    }
+    let now_ns = wall_now_ns()
+    let queues = all_sim_queues()
+    let idx1 = s.rng.range(queues.len())
+    let idx2 = (idx1 + 1) % queues.len()
+    set_queue_paused_tolerant(queues[idx1], true, now_ns)?
+    set_queue_paused_tolerant(queues[idx2], true, now_ns)?
+    s.paused_queues = [queues[idx1].clone(), queues[idx2].clone()]
+    s.pause_storm_active = true
+    s.auto_unpause_at_tick = std.u64.saturating_add(s.tick, 2 + s.rng.range(3))
+    s.last_event = "paused queues [${queues[idx1]}, ${queues[idx2]}]"
+}
+
+priv fn simulate_hard_sigkill_crash(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let should_crash = if s.pending_hard_crashes > 0 {
+        s.pending_hard_crashes -= 1
+        true
+    } else {
+        let hard_pct = s.config.fault_config.crash_pct / 2
+        let forced_periodic = match s.config.profile {
+            .ChaosStorm | .Combined => s.tick % 10 == 0
+            .BurstSpike => s.tick % 16 == 0
+            .Steady => false
+        }
+        forced_periodic || s.rng.chance_pct(hard_pct)
+    }
+    if !should_crash {
+        return
+    }
+
+    let now_ns = wall_now_ns()
+    let queues = all_sim_queues()
+    let start_idx = s.rng.range(queues.len())
+    for offset in 0u64..queues.len() {
+        let q = queues[(start_idx + offset) % queues.len()]
+        let claim_res = try flatline.workflow.Store.claim_next_due(
+            q,
+            "sim-sigkill-worker",
+            now_ns,
+            SIM_HARD_CRASH_LEASE_NS,
+        )
+        match claim_res {
+            .Ok(.Some(intent)) => {
+                s.hard_crashes_injected = std.u64.saturating_add(s.hard_crashes_injected, 1)
+                let after_effect = s.rng.chance_pct(50)
+                if after_effect {
+                    let _ = execute_world_intent(
+                        s.world,
+                        intent.idempotency_key,
+                        intent.activity_name,
+                        intent.payload_json,
+                    )
+                    s.last_event = "SIGKILL after effect on ${intent.activity_name} (lease will expire)"
+                } else {
+                    s.last_event = "SIGKILL before effect on ${intent.activity_name} (lease will expire)"
+                }
+                return
+            }
+            .Ok(.None) => {}
+            .Err(err) => {
+                if !is_store_fault_injected(err) {
+                    fail Error.Store(err)
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn poll_slot_once(
+    mut slot: QueueSlot,
+    budget: schedule.RetryBudget,
+    worker_id: str,
+    use_limiter: bool,
+    entropy: u64,
+) -> flatline.runner.Stats needs {
+    flatline.workflow.Store,
+    flatline.runner.ActivityExecutor,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let reservation: Option<ratelimit.Reservation> = if use_limiter {
+        let taken = std.mem.replace(mut slot.limiter, .None)
+        match move taken {
+            .Some(lim) => {
+                let now_ns = wall_now_ns()
+                let decision = lim.reserve(now_ns, 0)
+                slot.limiter = .Some(move lim)
+                match decision {
+                    .Reserved(r) => .Some(r)
+                    .Denied { .. } | .ExceedsBurst => {
+                        return flatline.runner.Stats { rate_limited: 1 }
+                    }
+                }
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    let poll_res = try flatline.runner.poll_queue_once(
+        slot.config,
+        worker_id,
+        .None,
+        .Some(budget),
+        entropy,
+    )
+    match poll_res {
+        .Ok(stats) => {
+            if stats.claimed == 0 {
+                if reservation is .Some(r) {
+                    let taken = std.mem.replace(mut slot.limiter, .None)
+                    if taken is .Some(lim) {
+                        lim.cancel(r.ready_at_ns, r)
+                        slot.limiter = .Some(move lim)
+                    }
+                }
+            }
+            stats
+        }
+        .Err(err) => {
+            if reservation is .Some(r) {
+                let taken = std.mem.replace(mut slot.limiter, .None)
+                if taken is .Some(lim) {
+                    lim.cancel(r.ready_at_ns, r)
+                    slot.limiter = .Some(move lim)
+                }
+            }
+            if is_runner_fault_injected(err) {
+                return flatline.runner.Stats {}
+            }
+            fail Error.Runner(err)
+        }
+    }
+}
+
+priv fn run_maintenance_and_workers(
+    mut s: Session,
+    use_limiter: bool,
+    passes_per_queue: u64,
+    worker_prefix: str,
+) -> u64 needs {
+    flatline.workflow.Store,
+    flatline.runner.ActivityExecutor,
+    flatline.runner.WorkflowDriver,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let activity_count: u64 = 0
+
+    let reap_res = try flatline.runner.run_reaper_once(128)
+    match reap_res {
+        .Ok(n) => { activity_count = std.u64.saturating_add(activity_count, n) }
+        .Err(err) => {
+            if !is_runner_fault_injected(err) {
+                fail Error.Runner(err)
+            }
+        }
+    }
+
+    let timer_res = try flatline.runner.run_timer_sweep_once(128)
+    match timer_res {
+        .Ok(n) => { activity_count = std.u64.saturating_add(activity_count, n) }
+        .Err(err) => {
+            if !is_runner_fault_injected(err) {
+                fail Error.Runner(err)
+            }
+        }
+    }
+
+    let pump1_res = try flatline.runner.run_signal_pump_once(
+        "$worker_prefix:signals",
+        SIM_SIGNAL_LEASE_NS,
+        128,
+    )
+    match pump1_res {
+        .Ok(pr) => { activity_count = std.u64.saturating_add(activity_count, pr.delivered) }
+        .Err(err) => {
+            if !is_runner_fault_injected(err) {
+                fail Error.Runner(err)
+            }
+        }
+    }
+
+    let passes = std.num.max(passes_per_queue, 1)
+    for _ in 0u64..passes {
+        let claimed_this_pass: u64 = 0
+        for q_idx in 0u64..s.queues.len() {
+            let entropy = s.rng.next_u64()
+            let stats = poll_slot_once(
+                mut s.queues[q_idx],
+                s.retry_budget,
+                "$worker_prefix:q$q_idx",
+                use_limiter,
+                entropy,
+            )?
+            claimed_this_pass = std.u64.saturating_add(claimed_this_pass, stats.claimed)
+            activity_count = std.u64.saturating_add(activity_count, stats.claimed)
+        }
+        if claimed_this_pass == 0 {
+            break
+        }
+    }
+
+    let pump2_res = try flatline.runner.run_signal_pump_once(
+        "$worker_prefix:signals",
+        SIM_SIGNAL_LEASE_NS,
+        128,
+    )
+    match pump2_res {
+        .Ok(pr) => { activity_count = std.u64.saturating_add(activity_count, pr.delivered) }
+        .Err(err) => {
+            if !is_runner_fault_injected(err) {
+                fail Error.Runner(err)
+            }
+        }
+    }
+
+    activity_count
+}
+
+priv fn send_clearing_webhook_tolerant(
+    workflow_id: str,
+    signal_id: str,
+    settled: bool,
+    reason: str,
+) -> Option<bool> needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let res = try send_clearing_webhook(workflow_id, signal_id, settled, reason)
+    match res {
+        .Ok(inserted) => .Some(inserted)
+        .Err(err) => {
+            if is_workflow_fault_injected(err) {
+                .None
+            } else {
+                fail Error.Workflow(err)
+            }
+        }
+    }
+}
+
+priv fn send_doc_webhook_tolerant(
+    workflow_id: str,
+    signal_id: str,
+    approved: bool,
+    reviewer: str,
+    text_or_reason: str,
+) -> Option<bool> needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let res = try send_doc_review_webhook(workflow_id, signal_id, approved, reviewer, text_or_reason)
+    match res {
+        .Ok(inserted) => .Some(inserted)
+        .Err(err) => {
+            if is_workflow_fault_injected(err) {
+                .None
+            } else {
+                fail Error.Workflow(err)
+            }
+        }
+    }
+}
+
+priv fn drive_external_webhooks(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: SIM_LIST_LIMIT
+    }) catch {
+        err => {
+            if is_store_fault_injected(err) {
+                return
+            }
+            fail Error.Store(err)
+        }
+    }
+
+    for env in workflows {
+        let wf_id = env.workflow_id
+        if env.workflow_type == WF_PAYMENT_SAGA {
+            if env.status_tag == "Debiting"
+                && !s.early_webhook_sent.contains(wf_id)
+                && s.rng.chance_pct(s.config.fault_config.duplicate_webhook_pct)
+            {
+                let sent = send_clearing_webhook_tolerant(
+                    wf_id,
+                    "wh-clr-early:$wf_id",
+                    true,
+                    "",
+                )?
+                if sent.is_some() {
+                    s.early_webhook_sent.insert(wf_id.clone(), true)
+                    s.duplicate_webhooks_ignored = std.u64.saturating_add(
+                        s.duplicate_webhooks_ignored,
+                        1,
+                    )
+                }
+            } else if env.status_tag == "Clearing" && !s.webhook_decided.contains(wf_id) {
+                let loaded = try load_payment_saga_state(wf_id)
+                let .Ok((_, st)) = loaded else {
+                    continue
+                }
+                if !st.clearing_submitted {
+                    continue
+                }
+                let roll = s.rng.range(100)
+                if roll < 65 {
+                    let sig_id = "wh-clr:$wf_id:1"
+                    if send_clearing_webhook_tolerant(wf_id, sig_id, true, "")?.is_some() {
+                        s.webhook_decided.insert(wf_id.clone(), true)
+                        if s.rng.chance_pct(s.config.fault_config.duplicate_webhook_pct) {
+                            if send_clearing_webhook_tolerant(wf_id, sig_id, true, "")? is .Some(false) {
+                                s.duplicate_webhooks_ignored = std.u64.saturating_add(
+                                    s.duplicate_webhooks_ignored,
+                                    1,
+                                )
+                            }
+                        }
+                    }
+                } else if roll < 85 {
+                    let sig_id = "wh-clr:$wf_id:1"
+                    if send_clearing_webhook_tolerant(
+                        wf_id,
+                        sig_id,
+                        false,
+                        "clearing_rejected",
+                    )?.is_some() {
+                        s.webhook_decided.insert(wf_id.clone(), true)
+                    }
+                } else {
+                    // Drop external webhook so the clearing SLA timer handles rollback.
+                    s.webhook_decided.insert(wf_id.clone(), true)
+                }
+            } else if env.status_tag == "Settled"
+                && !s.dup_post_webhook_sent.contains(wf_id)
+                && s.rng.chance_pct(s.config.fault_config.duplicate_webhook_pct)
+            {
+                let sent = send_clearing_webhook_tolerant(
+                    wf_id,
+                    "wh-clr-late:$wf_id",
+                    true,
+                    "",
+                )?
+                if sent.is_some() {
+                    s.dup_post_webhook_sent.insert(wf_id.clone(), true)
+                    s.duplicate_webhooks_ignored = std.u64.saturating_add(
+                        s.duplicate_webhooks_ignored,
+                        1,
+                    )
+                }
+            }
+        } else if env.workflow_type == WF_DOC_PIPELINE
+            && env.status_tag == "HumanReview"
+            && !s.webhook_decided.contains(wf_id)
+        {
+            let roll = s.rng.range(100)
+            if roll < 55 {
+                let sig_id = "wh-doc:$wf_id:1"
+                if send_doc_webhook_tolerant(
+                    wf_id,
+                    sig_id,
+                    true,
+                    "sim-reviewer",
+                    "approved:$wf_id",
+                )?.is_some() {
+                    s.webhook_decided.insert(wf_id.clone(), true)
+                    if s.rng.chance_pct(s.config.fault_config.duplicate_webhook_pct) {
+                        if send_doc_webhook_tolerant(
+                            wf_id,
+                            sig_id,
+                            true,
+                            "sim-reviewer",
+                            "approved:$wf_id",
+                        )? is .Some(false) {
+                            s.duplicate_webhooks_ignored = std.u64.saturating_add(
+                                s.duplicate_webhooks_ignored,
+                                1,
+                            )
+                        }
+                    }
+                }
+            } else if roll < 80 {
+                let sig_id = "wh-doc:$wf_id:1"
+                if send_doc_webhook_tolerant(
+                    wf_id,
+                    sig_id,
+                    false,
+                    "sim-reviewer",
+                    "rejected_by_human",
+                )?.is_some() {
+                    s.webhook_decided.insert(wf_id.clone(), true)
+                }
+            } else {
+                // Drop human review webhook so the review SLA timer escalates cleanly.
+                s.webhook_decided.insert(wf_id.clone(), true)
+            }
+        }
+    }
+}
+
+priv fn reconcile_and_replay_once(
+    mut s: Session,
+) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let actions: u64 = 0
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: SIM_LIST_LIMIT
+    }) catch {
+        err => {
+            if is_store_fault_injected(err) {
+                return 0
+            }
+            fail Error.Store(err)
+        }
+    }
+
+    for env in workflows {
+        record_tracked_id(mut s, env.workflow_id)
+        let intents_res = try flatline.workflow.Store.list_intents(env.workflow_id)
+        let .Ok(intents) = intents_res else {
+            continue
+        }
+        for intent in intents {
+            if intent.status != flatline.workflow.ActivityStatus.UnknownOutcome {
+                continue
+            }
+            let outcome = match s.world.check_execution(intent.idempotency_key) {
+                .Some(exec) => match exec.truth {
+                    .Succeeded => flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
+                        output_json: exec.output_json
+                    }
+                    .Failed => flatline.workflow.ReconciliationOutcome.ConfirmedFailed {
+                        detail: exec.error_detail
+                    }
+                    .NotExecuted => flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted
+                }
+                .None => flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted
+            }
+            let rec_res = try flatline.workflow.reconcile_intent(intent.idempotency_key, outcome)
+            match rec_res {
+                .Ok(_) => {
+                    s.reconciliations = std.u64.saturating_add(s.reconciliations, 1)
+                    actions = std.u64.saturating_add(actions, 1)
+                    s.last_event = "reconciled ${intent.activity_name}"
+                }
+                .Err(err) => {
+                    if !is_workflow_fault_injected(err) {
+                        fail Error.Workflow(err)
+                    }
+                }
+            }
+        }
+    }
+
+    let dlq_res = try flatline.workflow.Store.list_dead_letters(.None, 128)
+    let .Ok(dlqs) = dlq_res else {
+        return actions
+    }
+    for dlq in dlqs {
+        let rep_res = try flatline.workflow.replay_dead_letter(
+            dlq.idempotency_key,
+            "sim_operator_replay",
+        )
+        match rep_res {
+            .Ok(_) => {
+                s.dlq_replays = std.u64.saturating_add(s.dlq_replays, 1)
+                actions = std.u64.saturating_add(actions, 1)
+                s.last_event = "replayed DLQ ${dlq.activity_name}"
+            }
+            .Err(err) => {
+                if !is_workflow_fault_injected(err) {
+                    fail Error.Workflow(err)
+                }
+            }
+        }
+    }
+
+    actions
+}
+
+priv fn tally_flow(mut c: FlowCounters, workflow_type: str, status_tag: str) {
+    c.submitted = std.u64.saturating_add(c.submitted, 1)
+    match workflow_type {
+        "sim.payment.saga" => {
+            if status_tag == "Settled" {
+                c.completed = std.u64.saturating_add(c.completed, 1)
+            } else if status_tag == "Compensated" {
+                c.compensated = std.u64.saturating_add(c.compensated, 1)
+            } else if status_tag == "Escalated" {
+                c.escalated = std.u64.saturating_add(c.escalated, 1)
+            } else {
+                c.active = std.u64.saturating_add(c.active, 1)
+            }
+        }
+        "sim.order.fulfillment" => {
+            if status_tag == "Completed" {
+                c.completed = std.u64.saturating_add(c.completed, 1)
+            } else if status_tag == "Compensated" {
+                c.compensated = std.u64.saturating_add(c.compensated, 1)
+            } else if status_tag == "Escalated" {
+                c.escalated = std.u64.saturating_add(c.escalated, 1)
+            } else {
+                c.active = std.u64.saturating_add(c.active, 1)
+            }
+        }
+        "sim.doc.pipeline" => {
+            if status_tag == "Indexed" {
+                c.completed = std.u64.saturating_add(c.completed, 1)
+            } else if status_tag == "Rejected" {
+                c.rejected = std.u64.saturating_add(c.rejected, 1)
+            } else if status_tag == "Escalated" {
+                c.escalated = std.u64.saturating_add(c.escalated, 1)
+            } else {
+                c.active = std.u64.saturating_add(c.active, 1)
+            }
+        }
+        "sim.batch.etl" => {
+            if status_tag == "Converged" {
+                c.completed = std.u64.saturating_add(c.completed, 1)
+            } else if status_tag == "Escalated" {
+                c.escalated = std.u64.saturating_add(c.escalated, 1)
+            } else {
+                c.active = std.u64.saturating_add(c.active, 1)
+            }
+        }
+        "sim.batch.child" => {
+            if status_tag == "Succeeded" {
+                c.completed = std.u64.saturating_add(c.completed, 1)
+            } else if status_tag == "Failed" {
+                c.rejected = std.u64.saturating_add(c.rejected, 1)
+            } else {
+                c.active = std.u64.saturating_add(c.active, 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn refresh_cached_counters(
+    mut s: Session,
+) -> (bool, u64) needs { flatline.workflow.Store } fails { Error } {
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: SIM_LIST_LIMIT
+    }) catch {
+        err => fail Error.Store(err)
+    }
+
+    let next = CachedCounters {}
+    let all_terminal = true
+    let active_intents: u64 = 0
+
+    for env in workflows {
+        record_tracked_id(mut s, env.workflow_id)
+        next.total_workflows = std.u64.saturating_add(next.total_workflows, 1)
+        next.total_transitions = std.u64.saturating_add(next.total_transitions, env.revision)
+        if !is_terminal_status(env.workflow_type, env.status_tag) {
+            all_terminal = false
+        }
+        match env.workflow_type {
+            "sim.payment.saga" => tally_flow(mut next.payments, env.workflow_type, env.status_tag)
+            "sim.order.fulfillment" => tally_flow(mut next.orders, env.workflow_type, env.status_tag)
+            "sim.doc.pipeline" => tally_flow(mut next.docs, env.workflow_type, env.status_tag)
+            "sim.batch.etl" => tally_flow(mut next.batches, env.workflow_type, env.status_tag)
+            "sim.batch.child" => tally_flow(mut next.batch_children, env.workflow_type, env.status_tag)
+            _ => {}
+        }
+
+        let intents = flatline.workflow.Store.list_intents(env.workflow_id) catch {
+            err => fail Error.Store(err)
+        }
+        for intent in intents {
+            match intent.status {
+                .Pending | .InFlight => {
+                    active_intents = std.u64.saturating_add(active_intents, 1)
+                }
+                .UnknownOutcome => {
+                    next.unknown_pending = std.u64.saturating_add(next.unknown_pending, 1)
+                    active_intents = std.u64.saturating_add(active_intents, 1)
+                }
+                .DeadLetter => {
+                    next.dlq_pending = std.u64.saturating_add(next.dlq_pending, 1)
+                    active_intents = std.u64.saturating_add(active_intents, 1)
+                }
+                .Succeeded | .Failed => {}
+            }
+        }
+    }
+
+    s.cached = next
+    (all_terminal, active_intents)
+}
+
+/// Construct a new deterministic VOPR `Session` from `config`.
+pub fn Session.new(config: Config) -> Session fails { Error } {
+    if config.worker_concurrency == 0 {
+        fail Error.InvalidConfig { detail: "worker_concurrency must be > 0" }
+    }
+    let queue_configs = default_queue_configs(10_000_000, config.rate_limit_per_sec) catch {
+        err => fail Error.InvalidConfig { detail: "invalid queue retry policy: ${std.text.show(err)}" }
+    }
+    let slots: Vec<QueueSlot> = Vec.with_capacity(queue_configs.len())
+    for qc in queue_configs {
+        let lim: Option<ratelimit.Limiter> = match qc.rate_limit {
+            .Some(rl_cfg) => .Some(ratelimit.Limiter.new(rl_cfg))
+            .None => .None
+        }
+        slots.push(QueueSlot { config: qc.clone(), limiter: lim })
+    }
+
+    let world = ExternalWorld.new(config.seed)
+    let faults = FaultInjector.new(config.seed, config.fault_config)
+    let retry_budget = schedule.RetryBudget.with_initial(64, 64, 2)
+
+    Session {
+        config: config.clone()
+        rng: Rng.new(config.seed)
+        world
+        faults
+        queues: slots
+        retry_budget
+        tick: 0
+        next_seq: 1
+        top_level_submitted: 0
+        tracked_ids: []
+        tracked_index: std.BTreeMap.new()
+        retry_submissions: []
+        recent_submissions: []
+        webhook_decided: std.BTreeMap.new()
+        early_webhook_sent: std.BTreeMap.new()
+        dup_post_webhook_sent: std.BTreeMap.new()
+        paused_queues: []
+        pause_storm_active: false
+        auto_unpause_at_tick: 0
+        pending_spike_burst: 0
+        pending_hard_crashes: 0
+        hard_crashes_injected: 0
+        duplicate_submissions_deduped: 0
+        duplicate_webhooks_ignored: 0
+        reconciliations: 0
+        dlq_replays: 0
+        store_faults_injected: 0
+        disk_crashes_survived: 0
+        spikes_injected: 0
+        last_event: "initialized"
+        cached: CachedCounters {}
+        violations: []
+    }
+}
+
+/// Share a handle to the session's `ExternalWorld` for wiring `Executor` and `Driver` layers.
+pub fn Session.world_handle(s: Session) -> ExternalWorld {
+    s.world.share()
+}
+
+/// Share a handle to the session's `FaultInjector` for wiring the `Executor` layer.
+pub fn Session.faults_handle(s: Session) -> FaultInjector {
+    s.faults.share()
+}
+
+/// Record a survived simulated disk crash / power-cut restart (used by `SimFs` crash harnesses).
+pub fn Session.record_disk_crash(mut s: Session) {
+    s.disk_crashes_survived = std.u64.saturating_add(s.disk_crashes_survived, 1)
+    s.last_event = "survived disk crash #${s.disk_crashes_survived}"
+}
+
+/// Queue an interactive burst spike of new workflows to be submitted on upcoming ticks.
+pub fn Session.inject_traffic_spike(mut s: Session) {
+    s.pending_spike_burst = std.u64.saturating_add(s.pending_spike_burst, 6)
+    s.spikes_injected = std.u64.saturating_add(s.spikes_injected, 1)
+    s.last_event = "traffic spike #${s.spikes_injected} injected"
+}
+
+/// Queue an interactive crash wave injecting both `UnknownOutcome` and abandoned-lease crashes.
+pub fn Session.inject_crash_wave(mut s: Session) {
+    s.faults.trigger_crash_wave(4)
+    s.pending_hard_crashes = std.u64.saturating_add(s.pending_hard_crashes, 2)
+    s.last_event = "crash wave injected"
+}
+
+/// Immediately run an operator reconciliation (`UnknownOutcome` -> `ExternalWorld` truth) and DLQ replay wave.
+pub fn Session.run_reconcile_and_replay_wave(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let actions = reconcile_and_replay_once(mut s)?
+    s.last_event = "operator wave resolved $actions item(s)"
+}
+
+/// Toggle an interactive queue pause storm across all simulation queues.
+pub fn Session.toggle_queue_pause_storm(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    if s.pause_storm_active {
+        resume_all_queues(mut s)?
+        s.last_event = "queue pause storm cleared"
+    } else {
+        let now_ns = wall_now_ns()
+        let queues = all_sim_queues()
+        for q in queues {
+            set_queue_paused_tolerant(q, true, now_ns)?
+        }
+        s.paused_queues = queues
+        s.pause_storm_active = true
+        s.auto_unpause_at_tick = 0
+        s.last_event = "queue pause storm active"
+    }
+}
+
+/// Advance the simulation by one deterministic virtual tick, driving traffic, fault injection,
+/// queue polling, timers, webhooks, periodic reconciliation/DLQ replay, and continuous invariant checks.
+/// Returns `true` while ticks remain and no invariant violation has occurred.
+pub fn Session.step_tick(
+    mut s: Session,
+    allow_store_faults: bool,
+    mem_store: Option<view flatline.workflow.MemoryStore>,
+) -> bool needs {
+    flatline.workflow.Store,
+    flatline.runner.ActivityExecutor,
+    flatline.runner.WorkflowDriver,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+} fails { Error } {
+    let advance_ns = if s.config.tick_advance_ns > 0 {
+        s.config.tick_advance_ns
+    } else {
+        1_000_000_000
+    }
+    std.sim.ClockCtrl.advance(advance_ns)
+    s.tick = std.u64.saturating_add(s.tick, 1)
+
+    // 1. Retry any submissions deferred by a prior transient store fault.
+    retry_pending_submissions(mut s)?
+
+    // 2. Submit new workflows and optional duplicate POST retries.
+    let to_submit = compute_tick_submission_budget(mut s)
+    if allow_store_faults {
+        if mem_store is .Some(mem) {
+            arm_transient_store_fault(mut s, mem, to_submit > 0)
+        }
+    }
+    for _ in 0u64..to_submit {
+        let sub = make_next_submission(mut s)
+        submit_or_queue_retry(mut s, sub, false)?
+    }
+    if !s.recent_submissions.is_empty()
+        && s.rng.chance_pct(s.config.fault_config.duplicate_submit_pct)
+    {
+        let dup_idx = s.rng.range(s.recent_submissions.len())
+        let dup_sub = s.recent_submissions[dup_idx].clone()
+        submit_or_queue_retry(mut s, dup_sub, true)?
+    }
+
+    // 3. Queue pause/resume storm and abandoned-lease SIGKILL crashes.
+    step_queue_pause_storm(mut s)?
+    simulate_hard_sigkill_crash(mut s)?
+
+    // 4. Maintenance loops + bounded multi-queue worker execution.
+    let _ = run_maintenance_and_workers(
+        mut s,
+        true,
+        s.config.worker_concurrency,
+        "sim-w",
+    )?
+
+    // 5. Deliver external settlement and human-review webhooks (including duplicates/out-of-order).
+    drive_external_webhooks(mut s)?
+
+    // 6. Periodic reconciliation and DLQ replay wave.
+    if s.tick % 4 == 0 {
+        let _ = reconcile_and_replay_once(mut s)?
+    }
+
+    // 7. Refresh counters and run periodic continuous invariant checks (without store faults armed).
+    if s.tick % 5 == 0 || s.tick >= s.config.total_ticks {
+        let _ = refresh_cached_counters(mut s)?
+        let found = verify_invariants(s.world, s.tracked_ids, s.tick, false)?
+        if !found.is_empty() {
+            for v in move found {
+                s.violations.push(move v)
+            }
+            s.last_event = "invariant violation detected at tick ${s.tick}"
+            return false
+        }
+    }
+
+    s.tick < s.config.total_ticks
+}
+
+/// Disable faults, resume all paused queues, drain all workflows/intents/timers/signals to terminal
+/// convergence, run the full 6-invariant oracle with `require_drained: true`, and return `Report`.
+pub fn Session.drain_and_verify(
+    mut s: Session,
+) -> Report needs {
+    flatline.workflow.Store,
+    flatline.runner.ActivityExecutor,
+    flatline.runner.WorkflowDriver,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+} fails { Error } {
+    s.faults.clear_faults()
+    s.pending_hard_crashes = 0
+    s.pending_spike_burst = 0
+    resume_all_queues(mut s)?
+
+    for _ in 0u64..MAX_FAULT_RETRY_ATTEMPTS {
+        if s.retry_submissions.is_empty() {
+            break
+        }
+        retry_pending_submissions(mut s)?
+    }
+
+    let idle_streak: u64 = 0
+    for _ in 0u64..MAX_DRAIN_ROUNDS {
+        let step_ns: u64 = if idle_streak == 0 {
+            1_000_000_000
+        } else if idle_streak == 1 {
+            std.u64.saturating_add(SIM_HARD_CRASH_LEASE_NS, 1_000_000_000)
+        } else {
+            std.u64.saturating_add(
+                std.num.max(s.config.clearing_sla_ns, s.config.review_sla_ns),
+                10_000_000_000,
+            )
+        }
+        std.sim.ClockCtrl.advance(step_ns)
+
+        let actions = run_maintenance_and_workers(mut s, false, 16, "sim-drain")?
+        let rec_actions = reconcile_and_replay_once(mut s)?
+        let post_actions = run_maintenance_and_workers(mut s, false, 16, "sim-drain")?
+        let total_actions = std.u64.saturating_add(
+            std.u64.saturating_add(actions, rec_actions),
+            post_actions,
+        )
+
+        let (all_terminal, active_intents) = refresh_cached_counters(mut s)?
+        if all_terminal && active_intents == 0 && total_actions == 0 {
+            // Confirm no due timers or pending signals remain before exiting drain.
+            let extra = run_maintenance_and_workers(mut s, false, 4, "sim-drain")?
+            if extra == 0 {
+                break
+            }
+        }
+        if total_actions == 0 {
+            idle_streak = std.u64.saturating_add(idle_streak, 1)
+        } else {
+            idle_streak = 0
+        }
+    }
+
+    let _ = refresh_cached_counters(mut s)?
+    let final_violations = verify_invariants(s.world, s.tracked_ids, s.tick, true)?
+    for v in move final_violations {
+        s.violations.push(move v)
+    }
+
+    let snap = s.world.snapshot()
+    let fstats = s.faults.stats()
+    let drained = s.violations.is_empty()
+    s.last_event = if drained { "drained and verified" } else { "drain verification failed" }
+
+    Report {
+        seed: s.config.seed
+        profile: s.config.profile
+        backend: s.config.backend
+        ticks_executed: s.tick
+        virtual_now_ns: wall_now_ns()
+        total_workflows: s.cached.total_workflows
+        total_transitions: s.cached.total_transitions
+        payments: s.cached.payments
+        orders: s.cached.orders
+        docs: s.cached.docs
+        batches: s.cached.batches
+        batch_children: s.cached.batch_children
+        duplicate_submissions_deduped: s.duplicate_submissions_deduped
+        duplicate_webhooks_ignored: s.duplicate_webhooks_ignored
+        worker_crashes_injected: std.u64.saturating_add(
+            fstats.crashes_injected,
+            s.hard_crashes_injected,
+        )
+        unknown_outcomes_reconciled: s.reconciliations
+        dlq_replays: s.dlq_replays
+        store_faults_injected: s.store_faults_injected
+        disk_crashes_survived: s.disk_crashes_survived
+        double_executions: snap.double_executions
+        bank_total: snap.bank_total
+        bank_pending_clearing: snap.pending_clearing
+        total_stock: snap.total_stock
+        stock_available: snap.stock_available
+        stock_reserved: snap.stock_reserved
+        stock_shipped: snap.stock_shipped
+        indexed_docs: snap.indexed_docs_count
+        batch_items_processed: snap.batch_items_processed
+        drained
+        prometheus_bytes: 0
+        violations: s.violations.clone()
+    }
+}
+
+/// Capture an in-memory live telemetry snapshot for interactive dashboards and observers.
+pub fn Session.live_snapshot(s: Session) -> LiveSnapshot {
+    let snap = s.world.snapshot()
+    let virtual_now = std.u64.saturating_add(
+        if SIM_WALL_BASE_NS < 0 { 0 } else { SIM_WALL_BASE_NS.to_u64() },
+        std.u64.saturating_mul(s.tick, s.config.tick_advance_ns),
+    )
+    LiveSnapshot {
+        seed: s.config.seed
+        profile: s.config.profile
+        backend: s.config.backend
+        tick: s.tick
+        total_ticks: s.config.total_ticks
+        virtual_now_ns: virtual_now
+        total_workflows: s.cached.total_workflows
+        target_workflows: s.config.target_workflows
+        payments: s.cached.payments
+        orders: s.cached.orders
+        docs: s.cached.docs
+        batches: s.cached.batches
+        bank_total: snap.bank_total
+        bank_pending_clearing: snap.pending_clearing
+        stock_available: snap.stock_available
+        stock_reserved: snap.stock_reserved
+        stock_shipped: snap.stock_shipped
+        double_executions: snap.double_executions
+        unknown_outcomes_pending: s.cached.unknown_pending
+        unknown_outcomes_reconciled: s.reconciliations
+        dlq_pending: s.cached.dlq_pending
+        dlq_replayed: s.dlq_replays
+        disk_crashes_survived: s.disk_crashes_survived
+        queue_pause_storm_active: s.pause_storm_active
+        last_event: s.last_event.clone()
+        violations: s.violations.clone()
+    }
+}
+
+/// Consume `Session` and release all owned linear resources (`ExternalWorld`, `FaultInjector`, `RetryBudget`).
+pub fn Session.close(move s: Session) {
+    let Session {
+        world,
+        faults,
+        retry_budget,
+        ..
+    } = move s
+    ExternalWorld.close(move world)
+    FaultInjector.close(move faults)
+    schedule.RetryBudget.close(move retry_budget)
+}
+
+priv fn run_memory_instrumented(
+    mut session: Session,
+    mem: flatline.workflow.MemoryStore,
+    recorder: flatline.telemetry.Recorder,
+) -> Report needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        provide {
+            Executor(session.world_handle(), session.faults_handle()),
+            Driver(session.world_handle()),
+        } {
+            std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+
+            while session.step_tick(true, .Some(mem))? {}
+
+            let report = session.drain_and_verify()?
+            let prom = recorder.export_prometheus()
+            if prom.is_empty()
+                || !prom.contains("flatline_transitions_total")
+                || !prom.contains("flatline_intents_claimed_total")
+            {
+                report.violations.push(InvariantViolation {
+                    invariant_name: "telemetry_prometheus_non_empty"
+                    workflow_id: ""
+                    tick: report.ticks_executed
+                    detail: "Store.Instrumented Prometheus export was empty or missing Flatline metrics"
+                })
+                report.drained = false
+            }
+            report.prometheus_bytes = prom.len()
+            report
+        }
+    }
+}
+
+/// Run a self-contained deterministic VOPR simulation over `Store.Memory` wrapped in
+/// `flatline.telemetry.Store.Instrumented`, verifying Prometheus export and all 6 invariants.
+pub fn run_memory(config: Config) -> Report needs { std.tasks.Tasks } fails { Error } {
+    let cfg = config.clone()
+    cfg.backend = BackendKind.Memory
+
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim" },
+        cfg.seed,
+    ) catch {
+        err => fail Error.InvalidConfig { detail: "telemetry recorder init failed: ${std.text.show(err)}" }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = Session.new(cfg)?
+    defer Session.close(move session)
+
+    provide { std.sim.SimClockStore(), std.Log.Null } {
+        provide { std.sim.SimClock, flatline.workflow.Store.Memory(mem.handle()) } {
+            run_memory_instrumented(mut session, mem, recorder)?
+        }
+    }
+}
+
+/// Execute a deterministic multi-seed VOPR campaign across `[seed_start, seed_end)` on `Store.Memory`,
+/// failing immediately with `Error.InvariantFailed` and exact seed + violation detail on any failure.
+pub fn run_campaign(
+    base_config: Config,
+    seed_start: u64,
+    seed_end: u64,
+) -> Vec<Report> needs { std.tasks.Tasks } fails { Error } {
+    if seed_start >= seed_end {
+        fail Error.InvalidConfig {
+            detail: "seed_start ($seed_start) must be strictly less than seed_end ($seed_end)"
+        }
+    }
+    let reports: Vec<Report> = Vec.with_capacity(seed_end - seed_start)
+    for seed in seed_start..seed_end {
+        let cfg = base_config.clone()
+        cfg.seed = seed
+        cfg.backend = BackendKind.Memory
+        let report = run_memory(cfg)?
+        if !report.violations.is_empty() || !report.drained {
+            fail Error.InvariantFailed {
+                seed
+                profile: base_config.profile
+                backend: BackendKind.Memory
+                violations: report.violations
+            }
+        }
+        reports.push(report)
+    }
+    reports
+}

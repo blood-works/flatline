@@ -1,0 +1,525 @@
+namespace flatline.sim.vopr_tests
+
+priv fn has_violation(
+    violations: [flatline.sim.InvariantViolation],
+    name: str,
+) -> bool {
+    for v in violations {
+        if v.invariant_name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_test_config(
+    seed: u64,
+    profile: flatline.sim.TrafficProfile,
+    total_ticks: u64,
+    target_workflows: u64,
+    rate_limit_per_sec: u64,
+) -> flatline.sim.Config {
+    let cfg = flatline.sim.Config.for_profile(seed, profile, flatline.sim.BackendKind.Memory)
+    cfg.total_ticks = total_ticks
+    cfg.target_workflows = target_workflows
+    cfg.rate_limit_per_sec = rate_limit_per_sec
+    cfg
+}
+
+test "oracle negative: catches deliberate double execution" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.ExternalWorld.new(11)
+    defer flatline.sim.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        let sub = flatline.sim.submit_payment_saga(flatline.sim.PaymentSagaSubmit {
+            transfer_id: "neg-dup-1"
+            from_account: 0
+            to_account: 1
+            amount: 500
+        })?
+        world.inject_duplicate_for_test("dup-key-neg-1")
+
+        let violations = flatline.sim.verify_invariants(world, [sub.workflow_id], 1, false)?
+        assert has_violation(violations, "no_double_execution")
+    }
+}
+
+test "oracle negative: catches bank balance conservation leak" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.ExternalWorld.new(12)
+    defer flatline.sim.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        world.corrupt_bank_balance_for_test(0, 1_250)
+
+        let violations = flatline.sim.verify_invariants(world, [], 2, false)?
+        assert has_violation(violations, "money_conserved")
+    }
+}
+
+test "oracle negative: catches sku inventory conservation leak" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.ExternalWorld.new(13)
+    defer flatline.sim.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        world.corrupt_sku_stock_for_test(2, 5)
+
+        let violations = flatline.sim.verify_invariants(world, [], 3, false)?
+        assert has_violation(violations, "inventory_conserved")
+    }
+}
+
+test "oracle negative: catches non-drained workflow when require_drained is true" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.ExternalWorld.new(14)
+    defer flatline.sim.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        let sub = flatline.sim.submit_payment_saga(flatline.sim.PaymentSagaSubmit {
+            transfer_id: "neg-undrained-1"
+            from_account: 0
+            to_account: 1
+            amount: 1_000
+        })?
+
+        let violations = flatline.sim.verify_invariants(world, [sub.workflow_id], 4, true)?
+        assert has_violation(violations, "liveness_drained")
+    }
+}
+
+test "oracle negative: catches store status tag mismatch and orphaned intent on terminal workflow" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.ExternalWorld.new(15)
+    defer flatline.sim.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        let sub = flatline.sim.submit_payment_saga(flatline.sim.PaymentSagaSubmit {
+            transfer_id: "neg-store-1"
+            from_account: 0
+            to_account: 1
+            amount: 750
+        })?
+        // Force a corrupt transition with bogus terminal status_tag while state is still Debiting
+        // and the debit_source intent is still Pending.
+        let env = flatline.workflow.Store.load_workflow(sub.workflow_id)?
+        let corrupt = env.clone()
+        corrupt.revision = env.revision + 1
+        corrupt.status_tag = "Settled"
+        flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+            expected_revision: env.revision
+            next: corrupt
+            audit: flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: sub.workflow_id.clone()
+                revision: env.revision + 1
+                at_ns: 1_700_000_000_000_000_001
+                kind: flatline.workflow.AuditKind.TransitionAccepted
+                event_name: "CorruptForceSettled"
+            }
+        })?
+
+        let violations = flatline.sim.verify_invariants(world, [sub.workflow_id], 5, false)?
+        assert has_violation(violations, "store_invariants")
+    }
+}
+
+test "oracle negative: catches silent retry and false reconciliation on UnknownOutcome" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.ExternalWorld.new(16)
+    defer flatline.sim.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        let sub = flatline.sim.submit_payment_saga(flatline.sim.PaymentSagaSubmit {
+            transfer_id: "neg-unknown-1"
+            from_account: 0
+            to_account: 1
+            amount: 500
+        })?
+        let intents = flatline.workflow.Store.list_intents(sub.workflow_id)?
+        assert intents.len() == 1
+        let key = intents[0].idempotency_key.clone()
+
+        // Case A: silent completion out of UnknownOutcome without ActivityReconciled.
+        flatline.workflow.Store.append_audit(
+            sub.workflow_id,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: sub.workflow_id.clone()
+                revision: 1
+                at_ns: 1_700_000_000_000_000_001
+                kind: flatline.workflow.AuditKind.ActivityUnknownOutcome
+                idempotency_key: key.clone()
+            },
+        )?
+        flatline.workflow.Store.append_audit(
+            sub.workflow_id,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: sub.workflow_id.clone()
+                revision: 1
+                at_ns: 1_700_000_000_000_000_002
+                kind: flatline.workflow.AuditKind.ActivityCompleted
+                idempotency_key: key.clone()
+            },
+        )?
+        let v1 = flatline.sim.verify_invariants(world, [sub.workflow_id], 6, false)?
+        assert has_violation(v1, "unknown_outcome_soundness")
+
+        // Case B: false confirmed_succeeded reconciliation contradicting ExternalWorld.NotExecuted.
+        let sub2 = flatline.sim.submit_payment_saga(flatline.sim.PaymentSagaSubmit {
+            transfer_id: "neg-unknown-2"
+            from_account: 2
+            to_account: 3
+            amount: 600
+        })?
+        let intents2 = flatline.workflow.Store.list_intents(sub2.workflow_id)?
+        let key2 = intents2[0].idempotency_key.clone()
+        flatline.workflow.Store.append_audit(
+            sub2.workflow_id,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: sub2.workflow_id.clone()
+                revision: 1
+                at_ns: 1_700_000_000_000_000_003
+                kind: flatline.workflow.AuditKind.ActivityUnknownOutcome
+                idempotency_key: key2.clone()
+            },
+        )?
+        flatline.workflow.Store.append_audit(
+            sub2.workflow_id,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: sub2.workflow_id.clone()
+                revision: 1
+                at_ns: 1_700_000_000_000_000_004
+                kind: flatline.workflow.AuditKind.ActivityReconciled
+                detail: "confirmed_succeeded"
+                idempotency_key: key2.clone()
+            },
+        )?
+        let v2 = flatline.sim.verify_invariants(world, [sub2.workflow_id], 7, false)?
+        assert has_violation(v2, "unknown_outcome_soundness")
+    }
+}
+
+test "vopr extreme chaos stress: heavy store faults, tight rate limit, escalations, and default config" {
+    provide { std.tasks.PoolTasks } {
+        // 1. Default-size Combined config (120 ticks, 40 workflows).
+        let default_cfg = flatline.sim.Config.for_profile(
+            99,
+            flatline.sim.TrafficProfile.Combined,
+            flatline.sim.BackendKind.Memory,
+        )
+        let default_report = flatline.sim.run_memory(default_cfg)?
+        assert default_report.violations.is_empty()
+        assert default_report.drained
+        assert default_report.double_executions == 0
+        assert default_report.bank_total == flatline.sim.INITIAL_BANK_TOTAL
+        assert default_report.total_stock == flatline.sim.INITIAL_TOTAL_STOCK
+        assert default_report.total_workflows >= 40
+        assert default_report.prometheus_bytes > 0
+
+        // 2. Extreme chaos storm hammering MemoryStore.fail_next (35%), crashes (30%),
+        // permanent failures (24% -> exercises Escalated payment/order/batch compensation paths!),
+        // pause storms (20%), and tight rate limiting (50/s).
+        let extreme = flatline.sim.Config {
+            seed: 9_001
+            profile: flatline.sim.TrafficProfile.ChaosStorm
+            backend: flatline.sim.BackendKind.Memory
+            total_ticks: 80
+            target_workflows: 36
+            fault_config: flatline.sim.FaultConfig {
+                crash_pct: 15
+                crash_after_effect_pct: 15
+                transient_fail_pct: 20
+                permanent_fail_pct: 24
+                duplicate_submit_pct: 25
+                duplicate_webhook_pct: 25
+                queue_pause_pct: 20
+                store_fault_pct: 35
+                disk_crash_interval: 0
+            }
+            rate_limit_per_sec: 50
+            worker_concurrency: 2
+        }
+        let ex_report = flatline.sim.run_memory(extreme)?
+        assert ex_report.violations.is_empty()
+        assert ex_report.drained
+        assert ex_report.double_executions == 0
+        assert ex_report.bank_total == flatline.sim.INITIAL_BANK_TOTAL
+        assert ex_report.total_stock == flatline.sim.INITIAL_TOTAL_STOCK
+        assert ex_report.store_faults_injected >= 10
+        assert ex_report.worker_crashes_injected >= 5
+        assert ex_report.unknown_outcomes_reconciled >= 5
+        assert ex_report.prometheus_bytes > 0
+    }
+}
+
+test "vopr deterministic replay: identical seed and profile produce bit-for-bit equal report" {
+    let cfg = make_test_config(42, flatline.sim.TrafficProfile.Combined, 60, 24, 120)
+    provide { std.tasks.PoolTasks } {
+        let r1 = flatline.sim.run_memory(cfg.clone())?
+        let r2 = flatline.sim.run_memory(cfg)?
+
+        assert r1 == r2
+        assert r1.violations.is_empty()
+        assert r1.drained
+        assert r1.double_executions == 0
+        assert r1.bank_total == flatline.sim.INITIAL_BANK_TOTAL
+        assert r1.total_stock == flatline.sim.INITIAL_TOTAL_STOCK
+        assert r1.prometheus_bytes > 0
+        assert r1.total_workflows >= 24
+        assert r1.total_transitions > 0
+        assert r1.payments.submitted > 0
+        assert r1.orders.submitted > 0
+        assert r1.docs.submitted > 0
+        assert r1.batches.submitted > 0
+        assert r1.batch_children.submitted > 0
+        assert r1.worker_crashes_injected > 0
+        assert r1.unknown_outcomes_reconciled > 0
+        assert r1.store_faults_injected > 0
+    }
+}
+
+test "vopr steppable session supports interactive chaos controls and full drain" {
+    let cfg = make_test_config(77, flatline.sim.TrafficProfile.Steady, 30, 14, 150)
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let session = flatline.sim.Session.new(cfg)?
+    defer flatline.sim.Session.close(move session)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.Executor(session.world_handle(), session.faults_handle()),
+        flatline.sim.Driver(session.world_handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+
+        for i in 0u64..10 {
+            let _ = session.step_tick(true, .Some(mem))?
+            if i == 3 {
+                session.inject_traffic_spike()
+                session.inject_crash_wave()
+            }
+            if i == 5 {
+                session.toggle_queue_pause_storm()?
+                let mid = session.live_snapshot()
+                assert mid.queue_pause_storm_active
+            }
+            if i == 7 {
+                session.toggle_queue_pause_storm()?
+                session.run_reconcile_and_replay_wave()?
+            }
+        }
+        session.record_disk_crash()
+        let live = session.live_snapshot()
+        assert live.tick == 10
+        assert live.disk_crashes_survived == 1
+        assert live.violations.is_empty()
+
+        let report = session.drain_and_verify()?
+        assert report.violations.is_empty()
+        assert report.drained
+        assert report.double_executions == 0
+        assert report.bank_total == flatline.sim.INITIAL_BANK_TOTAL
+        assert report.total_stock == flatline.sim.INITIAL_TOTAL_STOCK
+        assert report.disk_crashes_survived == 1
+        assert report.worker_crashes_injected > 0
+        assert report.unknown_outcomes_reconciled > 0
+    }
+}
+
+test "vopr multi-seed campaign sweeps 16 seeds across all 4 profiles with zero violations" {
+    let profiles = [
+        (flatline.sim.TrafficProfile.Steady, 1u64, 5u64, 0u64),
+        (flatline.sim.TrafficProfile.BurstSpike, 101u64, 105u64, 100u64),
+        (flatline.sim.TrafficProfile.ChaosStorm, 201u64, 205u64, 120u64),
+        (flatline.sim.TrafficProfile.Combined, 301u64, 305u64, 120u64),
+    ]
+
+    let total_runs: u64 = 0
+    let total_reconciled: u64 = 0
+    let total_dlq_replays: u64 = 0
+    let total_store_faults: u64 = 0
+    let total_dup_submits: u64 = 0
+    let total_dup_webhooks: u64 = 0
+
+    provide { std.tasks.PoolTasks } {
+        for item in profiles {
+            let (profile, seed_start, seed_end, rate_limit) = item
+            let base_cfg = make_test_config(seed_start, profile, 45, 16, rate_limit)
+            let reports = flatline.sim.run_campaign(base_cfg, seed_start, seed_end)?
+            assert reports.len() == seed_end - seed_start
+            for r in reports {
+                total_runs += 1
+                assert r.violations.is_empty()
+                assert r.drained
+                assert r.double_executions == 0
+                assert r.bank_total == flatline.sim.INITIAL_BANK_TOTAL
+                assert r.total_stock == flatline.sim.INITIAL_TOTAL_STOCK
+                assert r.prometheus_bytes > 0
+                assert r.payments.submitted > 0
+                assert r.orders.submitted > 0
+                assert r.docs.submitted > 0
+                assert r.batches.submitted > 0
+                assert r.batch_children.submitted > 0
+                total_reconciled += r.unknown_outcomes_reconciled
+                total_dlq_replays += r.dlq_replays
+                total_store_faults += r.store_faults_injected
+                total_dup_submits += r.duplicate_submissions_deduped
+                total_dup_webhooks += r.duplicate_webhooks_ignored
+            }
+        }
+    }
+
+    assert total_runs == 16
+    assert total_reconciled > 0
+    assert total_dlq_replays > 0
+    assert total_store_faults > 0
+    assert total_dup_submits > 0
+    assert total_dup_webhooks > 0
+}
+
+test "oracle verifies exact bank escrow and sku reservation conservation for escalated sagas" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let cfg = make_test_config(555, flatline.sim.TrafficProfile.Steady, 0, 0, 0)
+    let session = flatline.sim.Session.new(cfg)?
+    defer flatline.sim.Session.close(move session)
+
+    // Inject permanent failures on forward credit + refund compensation (Payment -> Escalated),
+    // ship + release_stock compensation (Order -> Escalated), and prepare_batch (Batch -> Escalated).
+    let faults = session.faults_handle()
+    defer flatline.sim.FaultInjector.close(move faults)
+    faults.clear_faults()
+    faults.push_activity_fault("credit_destination", flatline.sim.ForcedFault.PermanentFailure)
+    faults.push_activity_fault("refund_debit", flatline.sim.ForcedFault.PermanentFailure)
+    faults.push_activity_fault("ship_order", flatline.sim.ForcedFault.PermanentFailure)
+    faults.push_activity_fault("release_stock", flatline.sim.ForcedFault.PermanentFailure)
+    faults.push_activity_fault("prepare_batch", flatline.sim.ForcedFault.PermanentFailure)
+
+    let world = session.world_handle()
+    defer flatline.sim.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.Executor(session.world_handle(), session.faults_handle()),
+        flatline.sim.Driver(session.world_handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+
+        let p = flatline.sim.submit_payment_saga(flatline.sim.PaymentSagaSubmit {
+            transfer_id: "esc-pay-1"
+            from_account: 0
+            to_account: 1
+            amount: 3_000
+        })?
+        let o = flatline.sim.submit_order_fulfillment(flatline.sim.OrderFulfillmentSubmit {
+            order_id: "esc-ord-1"
+            sku_id: 3
+            quantity: 7
+            amount_cents: 14_000
+        })?
+        let b = flatline.sim.submit_batch_etl(flatline.sim.BatchEtlSubmit {
+            batch_id: "esc-batch-1"
+            expected_children: 3
+        })?
+
+        // Drive to escalation with the scripted faults still active via step_tick.
+        for _ in 0u64..15 {
+            let _ = session.step_tick(false, .None)?
+        }
+
+        let (_, ps) = flatline.sim.load_payment_saga_state(p.workflow_id)?
+        assert ps.phase == flatline.sim.PaymentPhase.Escalated
+        let (_, os) = flatline.sim.load_order_fulfillment_state(o.workflow_id)?
+        assert os.phase == flatline.sim.OrderPhase.Escalated
+        let (_, bs) = flatline.sim.load_batch_parent_state(b.workflow_id)?
+        assert bs.phase == flatline.sim.BatchParentPhase.Escalated
+
+        let report = session.drain_and_verify()?
+        assert report.violations.is_empty()
+        assert report.drained
+        assert report.bank_total == flatline.sim.INITIAL_BANK_TOTAL
+        assert report.bank_pending_clearing == 3_000
+        assert report.total_stock == flatline.sim.INITIAL_TOTAL_STOCK
+        assert report.stock_reserved == 7
+        assert report.payments.escalated == 1
+        assert report.orders.escalated == 1
+        assert report.batches.escalated == 1
+
+        // Now corrupt SKU 3 by 1 unit and prove oracle catches the discrepancy immediately.
+        world.corrupt_sku_stock_for_test(3, 1)
+        let after_corrupt = flatline.sim.verify_invariants(
+            world,
+            [p.workflow_id, o.workflow_id, b.workflow_id],
+            20,
+            true,
+        )?
+        assert has_violation(after_corrupt, "inventory_conserved")
+    }
+}
+
+test "vopr config validation rejects zero worker_concurrency and inverted campaign ranges" {
+    let bad_cfg = make_test_config(1, flatline.sim.TrafficProfile.Steady, 10, 4, 0)
+    bad_cfg.worker_concurrency = 0
+    let bad_session = try flatline.sim.Session.new(bad_cfg)
+    match move bad_session {
+        .Ok(s) => {
+            flatline.sim.Session.close(move s)
+            assert false
+        }
+        .Err(flatline.sim.Error.InvalidConfig { .. }) => {}
+        .Err(_) => assert false
+    }
+
+    let ok_cfg = make_test_config(1, flatline.sim.TrafficProfile.Steady, 10, 4, 0)
+    provide { std.tasks.PoolTasks } {
+        let bad_campaign = try flatline.sim.run_campaign(ok_cfg, 10, 10)
+        assert bad_campaign is .Err(flatline.sim.Error.InvalidConfig { .. })
+    }
+}
