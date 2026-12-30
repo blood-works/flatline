@@ -1283,6 +1283,14 @@ pub fn Session.toggle_queue_pause_storm(
     }
 }
 
+priv fn effective_tick_advance_ns(config: Config) -> u64 {
+    if config.tick_advance_ns > 0 {
+        config.tick_advance_ns
+    } else {
+        1_000_000_000
+    }
+}
+
 /// Advance the simulation by one deterministic virtual tick, driving traffic, fault injection,
 /// queue polling, timers, webhooks, periodic reconciliation/DLQ replay, and continuous invariant checks.
 /// Returns `true` while ticks remain and no invariant violation has occurred.
@@ -1298,12 +1306,7 @@ pub fn Session.step_tick(
     std.sim.ClockCtrl,
     std.tasks.Tasks,
 } fails { Error } {
-    let advance_ns = if s.config.tick_advance_ns > 0 {
-        s.config.tick_advance_ns
-    } else {
-        1_000_000_000
-    }
-    std.sim.ClockCtrl.advance(advance_ns)
+    std.sim.ClockCtrl.advance(effective_tick_advance_ns(s.config))
     s.tick = std.u64.saturating_add(s.tick, 1)
 
     // 1. Retry any submissions deferred by a prior transient store fault.
@@ -1516,7 +1519,7 @@ pub fn Session.live_snapshot(s: Session) -> LiveSnapshot {
     let snap = s.world.snapshot()
     let virtual_now = std.u64.saturating_add(
         if SIM_WALL_BASE_NS < 0 { 0 } else { SIM_WALL_BASE_NS.to_u64() },
-        std.u64.saturating_mul(s.tick, s.config.tick_advance_ns),
+        std.u64.saturating_mul(s.tick, effective_tick_advance_ns(s.config)),
     )
     LiveSnapshot {
         seed: s.config.seed
@@ -1777,6 +1780,23 @@ pub fn run_simfs_crash(config: Config) -> Report needs { std.tasks.Tasks } fails
                 }
                 keep_running = more
                 if should_crash {
+                    let cut_state = std.sim.Disk.run(std.sim.SimOp.CutState) catch {
+                        err => fail Error.Io {
+                            detail: "SimDisk CutState failed: ${std.text.show(err)}"
+                        }
+                    }
+                    match cut_state {
+                        .Cut { hit, edges } => {
+                            if !hit {
+                                fail Error.Io {
+                                    detail: "SimDisk Cut was not hit during bsqlite close (edges=$edges)"
+                                }
+                            }
+                        }
+                        _ => fail Error.Io {
+                            detail: "SimDisk CutState returned unexpected output"
+                        }
+                    }
                     let crash_seed = crash_rng.next_u64()
                     let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: crash_seed }) catch {
                         err => fail Error.Io {
@@ -2174,11 +2194,13 @@ pub fn run_campaign(
             }
         }
         if !report.violations.is_empty() || !report.drained {
+            let violations = report.violations.clone()
             fail Error.InvariantFailed {
                 seed
                 profile: base_config.profile
                 backend: base_config.backend
-                violations: report.violations
+                violations
+                report: .Some(report)
             }
         }
         reports.push(report)

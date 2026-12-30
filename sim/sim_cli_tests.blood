@@ -347,13 +347,19 @@ test "pure update_ui reducer and map_key_event handle all chaos hotkeys and snap
     assert state.tick_ms < prev_ms
     assert state.take_commands() == [UiCommand.SetTickMs(state.tick_ms)]
 
-    // '-' slows down (increases tick_ms, clamped at MAX_TICK_MS).
+    // '-' slows down (increases tick_ms, clamped at MAX_TICK_MS, saturating against u64::MAX).
     let minus_ev = terminal.Event.Key { code: '-', mods: 0, kind: terminal.KEY_PRESS }
     assert map_key_event(minus_ev) == .Some(UiMsg.SlowDown)
     let faster_ms = state.tick_ms
     assert update_ui(mut state, UiMsg.SlowDown) == tui.Action.Redraw
     assert state.tick_ms > faster_ms
     assert state.take_commands() == [UiCommand.SetTickMs(state.tick_ms)]
+
+    let sat_state = UiState.new(cfg, MAX_TICK_MS)
+    sat_state.tick_ms = std.u64.MAX
+    assert update_ui(mut sat_state, UiMsg.SlowDown) == tui.Action.Redraw
+    assert sat_state.tick_ms == MAX_TICK_MS
+    assert sat_state.take_commands() == [UiCommand.SetTickMs(MAX_TICK_MS)]
 
     // Snapshot and Completed messages update live state cleanly.
     let snap = make_sample_live_snapshot(BackendKind.SimFs)
@@ -531,6 +537,322 @@ test "tui worker failures render FAILED and SIMULATION ERROR, exit non-zero with
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         assert finalize_tui_exit(1i32, done_state, cfg) == 1u8
+    }
+}
+
+test "multi-seed campaign attributes exact failing seed, preserves prior passing seeds, uses truthful report, and emits replay stderr" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.tasks.PoolTasks,
+    } {
+        // 1. Direct run_campaign populates Error.InvariantFailed.report with the real failing Report.
+        let empty_cfg = Config.for_profile(42, TrafficProfile.Steady, BackendKind.Memory)
+        empty_cfg.total_ticks = 1
+        empty_cfg.target_workflows = 0
+        let direct_res = try run_campaign(empty_cfg, 42, 43)
+        match move direct_res {
+            .Err(Error.InvariantFailed { seed, profile, backend, violations, report }) => {
+                assert seed == 42
+                assert profile == TrafficProfile.Steady
+                assert backend == BackendKind.Memory
+                assert !violations.is_empty()
+                let .Some(real_report) = move report else {
+                    assert false
+                    return
+                }
+                assert real_report.seed == 42
+                assert real_report.ticks_executed == 1
+                assert real_report.total_workflows == 0
+                assert !real_report.drained
+                assert real_report.violations == violations
+            }
+            _ => assert false
+        }
+
+        // 2. Multi-seed JSON campaign (10:13): seed 10 passes via real run_campaign, seed 11 fails
+        //    Error.InvariantFailed with non-default truthful report, seed 12 is never executed.
+        let base_cfg = Config.for_profile(10, TrafficProfile.Combined, BackendKind.SimFs)
+        base_cfg.total_ticks = 20
+        base_cfg.target_workflows = 8
+        base_cfg.fault_config.disk_crash_interval = 10
+
+        let fake_violation = InvariantViolation {
+            invariant_name: "money_conserved"
+            workflow_id: "pay:tx-11"
+            tick: 17
+            detail: "bank total drifted to 799500"
+        }
+        let truthful_fail_report = Report {
+            seed: 11
+            profile: TrafficProfile.Combined
+            backend: BackendKind.SimFs
+            ticks_executed: 17
+            total_workflows: 9
+            total_transitions: 23
+            double_executions: 2
+            bank_total: 799_500
+            total_stock: 237
+            stock_available: 230
+            stock_reserved: 4
+            stock_shipped: 3
+            disk_crashes_survived: 1
+            drained: false
+            violations: [fake_violation.clone()]
+        }
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_json = execute_campaign_seeds(
+            TrafficProfile.Combined,
+            BackendKind.SimFs,
+            base_cfg.clone(),
+            10,
+            13,
+            true,
+        ) { cfg, s, e =>
+            if s == 10 {
+                try run_campaign(cfg, s, e)
+            } else if s == 11 {
+                .Err(Error.InvariantFailed {
+                    seed: 11
+                    profile: TrafficProfile.Combined
+                    backend: BackendKind.SimFs
+                    violations: [fake_violation.clone()]
+                    report: .Some(truthful_fail_report.clone())
+                })
+            } else {
+                assert false
+                .Ok([])
+            }
+        }
+        assert rc_json == 1u8
+
+        let json_out = std.json.decode<RunOutput>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert json_out.seed_start == 10
+        assert json_out.seed_end == 13
+        assert json_out.seeds_run == 2
+        assert !json_out.all_drained
+        assert json_out.total_violations == 1
+        assert json_out.total_double_executions == 2
+        assert json_out.replay_command
+            == .Some("flatline-sim run --seed 11 --profile combined --store simfs")
+        assert json_out.results.len() == 2
+        // Seed 10 prior passing result is preserved.
+        assert json_out.results[0].seed == 10
+        assert json_out.results[0].drained
+        assert json_out.results[0].violations.is_empty()
+        assert json_out.results[0].bank_total == INITIAL_BANK_TOTAL
+        // Seed 11 carries the REAL failing Report metrics (never fabricated defaults).
+        assert json_out.results[1].seed == 11
+        assert !json_out.results[1].drained
+        assert json_out.results[1].ticks_executed == 17
+        assert json_out.results[1].total_workflows == 9
+        assert json_out.results[1].double_executions == 2
+        assert json_out.results[1].bank_total == 799_500
+        assert json_out.results[1].total_stock == 237
+        assert json_out.results[1].violations.len() == 1
+        assert json_out.results[1].violations[0].invariant_name == "money_conserved"
+
+        let json_err = std.sys.Stdio.Capture.stderr_text()?
+        assert json_err.contains("replay: flatline-sim run --seed 11 --profile combined --store simfs")
+
+        // 3. Text output mode also reports truthful failing metrics and exact replay command.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_text = execute_campaign_seeds(
+            TrafficProfile.Combined,
+            BackendKind.SimFs,
+            base_cfg.clone(),
+            10,
+            13,
+            false,
+        ) { cfg, s, e =>
+            if s == 10 {
+                try run_campaign(cfg, s, e)
+            } else if s == 11 {
+                .Err(Error.InvariantFailed {
+                    seed: 11
+                    profile: TrafficProfile.Combined
+                    backend: BackendKind.SimFs
+                    violations: [fake_violation.clone()]
+                    report: .Some(truthful_fail_report.clone())
+                })
+            } else {
+                assert false
+                .Ok([])
+            }
+        }
+        assert rc_text == 1u8
+        let text_out = std.sys.Stdio.Capture.stdout_text()?
+        assert text_out.contains("FAIL")
+        assert text_out.contains("bank=799500/800000")
+        assert text_out.contains("stock=237/240")
+        assert text_out.contains("VIOLATION [money_conserved]")
+        assert std.sys.Stdio.Capture.stderr_text()?
+            .contains("replay: flatline-sim run --seed 11 --profile combined --store simfs")
+
+        // 4. Non-InvariantFailed error on seed 11 attributes seed 11 (NOT seed_start 10) on stderr.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_io = execute_campaign_seeds(
+            TrafficProfile.Combined,
+            BackendKind.SimFs,
+            base_cfg,
+            10,
+            13,
+            true,
+        ) { cfg, s, e =>
+            if s == 10 {
+                try run_campaign(cfg, s, e)
+            } else if s == 11 {
+                .Err(Error.Io { detail: "injected disk fault on seed 11" })
+            } else {
+                assert false
+                .Ok([])
+            }
+        }
+        assert rc_io == 1u8
+        let io_err = std.sys.Stdio.Capture.stderr_text()?
+        assert io_err.contains("injected disk fault on seed 11")
+        assert io_err.contains("replay: flatline-sim run --seed 11 --profile combined --store simfs")
+        assert !io_err.contains("--seed 10")
+    }
+}
+
+test "headless execute_run_command runs real TempDir sqlite, rejects zero ticks/workflows and missing pg, and emits replay on failure" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.TlsRoots.Empty,
+        crypto.Unaudited,
+        tls.Disabled,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("flatline-sim-cli-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Real TempDir SQLite multi-seed JSON run succeeds cleanly.
+        let db_path = tmp.join("cli-sim.db")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_sqlite = execute_run_command(
+            "steady",
+            1,
+            .Some("3:5"),
+            .Some(24),
+            .Some(10),
+            "sqlite",
+            .Some(db_path),
+            .None,
+            true,
+        )
+        assert rc_sqlite == 0u8
+        let sq_out = std.json.decode<RunOutput>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sq_out.store == "sqlite"
+        assert sq_out.seed_start == 3
+        assert sq_out.seed_end == 5
+        assert sq_out.seeds_run == 2
+        assert sq_out.all_drained
+        assert sq_out.total_violations == 0
+        assert sq_out.total_double_executions == 0
+        assert sq_out.replay_command == .None
+        assert sq_out.results.len() == 2
+        assert sq_out.results[0].seed == 3
+        assert sq_out.results[0].bank_total == INITIAL_BANK_TOTAL
+        assert sq_out.results[1].seed == 4
+        assert sq_out.results[1].total_stock == INITIAL_TOTAL_STOCK
+
+        // 2. --ticks 0 and --workflows 0 are rejected cleanly.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_ticks = execute_run_command(
+            "steady",
+            1,
+            .None,
+            .Some(0),
+            .Some(10),
+            "memory",
+            .None,
+            .None,
+            false,
+        )
+        assert rc_ticks == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--ticks must be > 0")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_wf = execute_run_command(
+            "steady",
+            1,
+            .None,
+            .Some(10),
+            .Some(0),
+            "memory",
+            .None,
+            .None,
+            false,
+        )
+        assert rc_wf == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--workflows must be > 0")
+
+        // 3. Missing or empty --pg is rejected cleanly.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_pg_none = execute_run_command(
+            "combined",
+            1,
+            .None,
+            .None,
+            .None,
+            "pg",
+            .None,
+            .None,
+            false,
+        )
+        assert rc_pg_none == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--store pg requires --pg")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_pg_empty = execute_run_command(
+            "combined",
+            1,
+            .None,
+            .None,
+            .None,
+            "pg",
+            .None,
+            .Some(""),
+            false,
+        )
+        assert rc_pg_empty == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--store pg requires --pg")
+
+        // 4. Failure path on --store sqlite emits both error: and exact replay: on stderr.
+        let bad_sqlite_path = tmp.join("cli-sim.db/fail.db")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_sq_fail = execute_run_command(
+            "steady",
+            1,
+            .Some("5:8"),
+            .Some(10),
+            .Some(4),
+            "sqlite",
+            .Some(bad_sqlite_path),
+            .None,
+            false,
+        )
+        assert rc_sq_fail == 1u8
+        let sq_fail_err = std.sys.Stdio.Capture.stderr_text()?
+        assert sq_fail_err.contains("error:")
+        assert sq_fail_err.contains("replay: flatline-sim run --seed 5 --profile steady --store sqlite")
     }
 }
 
