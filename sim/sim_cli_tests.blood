@@ -424,3 +424,113 @@ test "render_dashboard fits 80x24 with sanitized text, invariant badge, 4 flows,
         assert !terminal.has_term_hazard(app.row(r))
     }
 }
+
+test "tui worker failures render FAILED and SIMULATION ERROR, exit non-zero with replay command, and lock out post-finish chaos hotkeys" {
+    let cfg = Config.for_profile(7, TrafficProfile.Combined, BackendKind.SimFs)
+    let snap = make_sample_live_snapshot(BackendKind.SimFs)
+
+    // 1. Post-Completed state ignores all simulation-control hotkeys while keeping Quit active.
+    let done_state = UiState.new(cfg, DEFAULT_TICK_MS)
+    assert update_ui(mut done_state, UiMsg.Completed {
+        message: "Drained cleanly"
+        snapshot: snap.clone()
+    }) == tui.Action.Redraw
+    assert done_state.finished
+    assert !done_state.failed
+    let orig_done_banner = done_state.status_banner.clone()
+    let orig_done_paused = done_state.paused
+    let orig_done_tick_ms = done_state.tick_ms
+
+    let control_msgs: Vec<UiMsg> = [
+        UiMsg.TogglePause,
+        UiMsg.InjectSpike,
+        UiMsg.InjectCrashWave,
+        UiMsg.RunReconcileAndReplay,
+        UiMsg.ToggleQueuePauseStorm,
+        UiMsg.InjectDiskCrash,
+        UiMsg.SpeedUp,
+        UiMsg.SlowDown,
+    ]
+    for m in control_msgs {
+        assert update_ui(mut done_state, m.clone()) == tui.Action.None
+    }
+    assert done_state.take_commands().is_empty()
+    assert done_state.status_banner == orig_done_banner
+    assert done_state.paused == orig_done_paused
+    assert done_state.tick_ms == orig_done_tick_ms
+    assert update_ui(mut done_state, UiMsg.Quit) == tui.Action.Quit
+    assert done_state.take_commands() == [UiCommand.Stop]
+
+    // 2. Worker failure sets failed=true, renders FAILED + [SIMULATION ERROR], never masks as DRAINED/OK, and locks out hotkeys.
+    let fail_state = UiState.new(cfg, DEFAULT_TICK_MS)
+    fail_state.snapshot = snap.clone()
+    assert update_ui(mut fail_state, UiMsg.Failed {
+        message: "SimFs disk error\x1b[31m\r\nSPOOF\x1b[0m"
+    }) == tui.Action.Redraw
+    assert fail_state.finished
+    assert fail_state.failed
+    let orig_fail_banner = fail_state.status_banner.clone()
+    let orig_fail_paused = fail_state.paused
+    let orig_fail_tick_ms = fail_state.tick_ms
+
+    for m in control_msgs {
+        assert update_ui(mut fail_state, m.clone()) == tui.Action.None
+    }
+    assert fail_state.take_commands().is_empty()
+    assert fail_state.status_banner == orig_fail_banner
+    assert fail_state.paused == orig_fail_paused
+    assert fail_state.tick_ms == orig_fail_tick_ms
+
+    let fail_rendered = render_dashboard(fail_state, 80, 24)
+    assert fail_rendered.contains("FAILED")
+    assert fail_rendered.contains("[SIMULATION ERROR]")
+    assert !fail_rendered.contains("ALL 6 INVARIANTS OK")
+    assert !fail_rendered.contains("DRAINED")
+    assert !fail_rendered.contains("\x1b")
+    assert !fail_rendered.contains("[31m")
+
+    let app = tui.TestApp.new<UiMsg>(80, 24)
+    let _ = app.draw { mut v => draw_dashboard(fail_state, mut v) }
+    for r in 0u64..24u64 {
+        assert !terminal.has_term_hazard(app.row(r))
+    }
+
+    assert update_ui(mut fail_state, UiMsg.Quit) == tui.Action.Quit
+    assert fail_state.take_commands() == [UiCommand.Stop]
+
+    // 3. finalize_tui_exit returns 0 only on healthy exit and returns 1 + exact replay command on failure or invariant violations.
+    provide { std.sys.Stdio.Capture } {
+        let expected_replay = "replay: flatline-sim run --seed 7 --profile combined --store simfs"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert finalize_tui_exit(0i32, done_state, cfg) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("ALL 6 INVARIANTS OK")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert finalize_tui_exit(0i32, fail_state, cfg) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("[SIMULATION ERROR]")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(expected_replay)
+
+        let viol_state = UiState.new(cfg, DEFAULT_TICK_MS)
+        viol_state.snapshot = snap
+        viol_state.snapshot.violations.push(InvariantViolation {
+            invariant_name: "money_conserved"
+            workflow_id: "wf-7"
+            tick: 42
+            detail: "bank drift"
+        })
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert finalize_tui_exit(0i32, viol_state, cfg) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("INVARIANT VIOLATION")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(expected_replay)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert finalize_tui_exit(1i32, done_state, cfg) == 1u8
+    }
+}
+
