@@ -169,6 +169,14 @@ pub struct OcrOutput {
 }
 
 @derive(Eq, Show, std.Json)
+priv struct OcrProgress {
+    doc_id: str
+    tier: u8
+    pages_done: u64
+    total_pages: u64
+}
+
+@derive(Eq, Show, std.Json)
 priv struct IndexDocPayload {
     doc_id: str
     text: str
@@ -235,6 +243,169 @@ priv fn identity_upcast(_ver: u32, raw: str) -> str {
 priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
     let ts = std.sys.Clock.wall()
     if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+priv fn map_store_err_wf(err: flatline.workflow.StoreError) -> flatline.workflow.WorkflowError {
+    match err {
+        .NotReady { idempotency_key, next_attempt_at_ns } => {
+            flatline.workflow.WorkflowError.IntentNotReady {
+                idempotency_key: idempotency_key.clone()
+                next_attempt_at_ns
+            }
+        }
+        .NotClaimable { idempotency_key, status } => {
+            flatline.workflow.WorkflowError.IntentNotClaimable {
+                idempotency_key: idempotency_key.clone()
+                status
+            }
+        }
+        .QueuePaused { queue } => {
+            flatline.workflow.WorkflowError.QueuePaused { queue: queue.clone() }
+        }
+        _ => flatline.workflow.WorkflowError.Store(err.clone())
+    }
+}
+
+priv fn load_workflow_decoded<S: std.Json>(
+    workflow_id: str,
+) -> (flatline.workflow.SnapshotEnvelope, S) needs { flatline.workflow.Store } fails { flatline.workflow.WorkflowError } {
+    let env = flatline.workflow.Store.load_workflow(workflow_id) catch {
+        err => fail map_store_err_wf(err)
+    }
+    let state = flatline.workflow.decode_snapshot_with_upcast<S>(
+        env,
+        FLOW_SCHEMA_VERSION,
+        identity_upcast,
+    ) catch {
+        err => fail flatline.workflow.WorkflowError.Envelope(err)
+    }
+    (env, state)
+}
+
+priv fn commit_stepped_transition<S: std.Json, Cmd>(
+    env: flatline.workflow.SnapshotEnvelope,
+    event_name: str,
+    move transition: flatline.state.Transition<S, Cmd>,
+    options: flatline.workflow.ApplyEventOptions,
+    now_ns: u64,
+    encode_cmd: Cmd -> flatline.workflow.CommandSpec,
+) -> flatline.state.Transition<S, Cmd> needs { flatline.workflow.Store } fails { flatline.workflow.WorkflowError } {
+    match transition {
+        .Accepted(decision) => {
+            let next_revision = std.u64.saturating_add(env.revision, 1)
+            let next_status_tag = if options.status_tag.is_empty() {
+                env.status_tag.clone()
+            } else {
+                options.status_tag.clone()
+            }
+            let next_env = flatline.workflow.SnapshotEnvelope {
+                workflow_id: env.workflow_id.clone()
+                workflow_type: env.workflow_type.clone()
+                parent_workflow_id: env.parent_workflow_id.clone()
+                barrier_id: env.barrier_id.clone()
+                dedupe_key: env.dedupe_key.clone()
+                status_tag: next_status_tag
+                schema_version: FLOW_SCHEMA_VERSION
+                revision: next_revision
+                state_json: std.json.encode(decision.next)
+                created_at_ns: env.created_at_ns
+                updated_at_ns: now_ns
+            }
+
+            let intents: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(decision.commands.len())
+            for cmd_index in 0u64..decision.commands.len() {
+                let spec = encode_cmd(decision.commands[cmd_index])
+                let key = flatline.workflow.new_idempotency_key(
+                    env.workflow_id,
+                    next_revision,
+                    cmd_index,
+                    spec.activity_name,
+                ) catch {
+                    err => fail flatline.workflow.WorkflowError.Key(err)
+                }
+                intents.push(flatline.workflow.ActivityIntent {
+                    idempotency_key: key
+                    workflow_id: env.workflow_id.clone()
+                    workflow_revision: next_revision
+                    cmd_index
+                    queue: spec.queue
+                    priority: spec.priority
+                    activity_name: spec.activity_name
+                    payload_json: spec.payload_json
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: now_ns
+                    created_at_ns: now_ns
+                    updated_at_ns: now_ns
+                })
+            }
+
+            let audit = flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: env.workflow_id.clone()
+                revision: next_revision
+                at_ns: now_ns
+                kind: flatline.workflow.AuditKind.TransitionAccepted
+                event_name: event_name.clone()
+            }
+
+            let req = flatline.workflow.CommitTransitionRequest {
+                expected_revision: env.revision
+                next: next_env
+                intents
+                timers: options.timers.clone()
+                cancel_timer_ids: options.cancel_timer_ids.clone()
+                barrier: options.barrier.clone()
+                ack_signal_id: options.ack_signal_id.clone()
+                audit
+            }
+            flatline.workflow.Store.commit_transition(req) catch {
+                err => fail map_store_err_wf(err)
+            }
+            transition
+        }
+        .Ignored { reason, .. } => {
+            let audit = flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: env.workflow_id.clone()
+                revision: env.revision
+                at_ns: now_ns
+                kind: flatline.workflow.AuditKind.TransitionIgnored
+                event_name: event_name.clone()
+                detail: reason.clone()
+            }
+            flatline.workflow.Store.commit_noop_transition(
+                env.workflow_id,
+                env.revision,
+                options.ack_signal_id,
+                audit,
+                now_ns,
+            ) catch {
+                err => fail map_store_err_wf(err)
+            }
+            transition
+        }
+        .Rejected { reason, .. } => {
+            let audit = flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: env.workflow_id.clone()
+                revision: env.revision
+                at_ns: now_ns
+                kind: flatline.workflow.AuditKind.TransitionRejected
+                event_name: event_name.clone()
+                detail: reason.clone()
+            }
+            flatline.workflow.Store.commit_noop_transition(
+                env.workflow_id,
+                env.revision,
+                options.ack_signal_id,
+                audit,
+                now_ns,
+            ) catch {
+                err => fail map_store_err_wf(err)
+            }
+            transition
+        }
+    }
 }
 
 priv fn decode_json_wf<T: std.Json>(raw: str) -> T fails { flatline.workflow.WorkflowError } {
@@ -1707,6 +1878,8 @@ pub enum BatchParentPhase {
     CompletedPartial
     @verify.Statechart(terminal: true)
     Converged
+    @verify.Statechart(terminal: true)
+    Escalated
 }
 
 /// Durable state of a converging fan-out/fan-in batch ETL coordinator.
@@ -1721,6 +1894,7 @@ pub struct BatchParentState {
         expected_total: 1
         submitted: 0
     }
+    pub failure_reason: str = ""
 }
 
 /// Domain events applied to `BatchParentMachine`.
@@ -1728,6 +1902,7 @@ pub struct BatchParentState {
 pub enum BatchParentEvent {
     Submit { batch_id: str, barrier_id: str, expected_children: u64 }
     BatchPrepared
+    PrepareFailed { reason: str }
     BarrierReported(flatline.patterns.BatchReport)
 }
 
@@ -1757,6 +1932,7 @@ pub fn batch_parent_phase_tag(phase: BatchParentPhase) -> str {
         .WaitingBarrier => "WaitingBarrier"
         .CompletedPartial => "CompletedPartial"
         .Converged => "Converged"
+        .Escalated => "Escalated"
     }
 }
 
@@ -1813,6 +1989,15 @@ impl flatline.state.Machine<BatchParentState, BatchParentEvent, BatchParentCmd> 
                     .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
                 }
             }
+            .PrepareFailed { reason } => {
+                if s.phase != BatchParentPhase.Ingesting {
+                    return flatline.state.ignore(s.clone(), "unexpected PrepareFailed")
+                }
+                let next = s.clone()
+                next.phase = BatchParentPhase.Escalated
+                next.failure_reason = non_blank_reason(reason, "prepare_batch failed")
+                flatline.state.accept_quiet(move next)
+            }
             .BarrierReported(report) => {
                 if s.phase != BatchParentPhase.WaitingBarrier && s.phase != BatchParentPhase.CompletedPartial {
                     return flatline.state.ignore(s.clone(), "barrier report ignored in current phase")
@@ -1849,6 +2034,7 @@ impl flatline.state.Machine<BatchParentState, BatchParentEvent, BatchParentCmd> 
             }
             .Ingesting => {
                 out.push(BatchParentEvent.BatchPrepared)
+                out.push(BatchParentEvent.PrepareFailed { reason: "prepare_failed" })
             }
             .WaitingBarrier => {
                 out.push(BatchParentEvent.BarrierReported(flatline.patterns.BatchReport {
@@ -1904,7 +2090,7 @@ impl flatline.state.Machine<BatchParentState, BatchParentEvent, BatchParentCmd> 
                     _ => {}
                 }
             }
-            .Converged => {}
+            .Converged | .Escalated => {}
         }
     }
 
@@ -1912,6 +2098,7 @@ impl flatline.state.Machine<BatchParentState, BatchParentEvent, BatchParentCmd> 
         match e {
             .Submit { .. } => "Submit"
             .BatchPrepared => "BatchPrepared"
+            .PrepareFailed { .. } => "PrepareFailed"
             .BarrierReported(_) => "BarrierReported"
         }
     }
@@ -1930,12 +2117,24 @@ impl flatline.state.Machine<BatchParentState, BatchParentEvent, BatchParentCmd> 
                         detail: "Pending/Ingesting parent must hold Ingesting BatchTracker"
                     })
                 }
+                if !s.failure_reason.is_empty() {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_stray_failure_reason"
+                        detail: "Non-escalated batch parent must not hold failure_reason"
+                    })
+                }
             }
             .WaitingBarrier => {
                 if s.tracker.phase() != flatline.patterns.BatchPhase.WaitingBarrier {
                     out.push(flatline.state.InvariantViolation {
                         name: "batch_parent_phase_alignment"
                         detail: "WaitingBarrier parent must hold WaitingBarrier BatchTracker"
+                    })
+                }
+                if !s.failure_reason.is_empty() {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_stray_failure_reason"
+                        detail: "Non-escalated batch parent must not hold failure_reason"
                     })
                 }
             }
@@ -1948,12 +2147,38 @@ impl flatline.state.Machine<BatchParentState, BatchParentEvent, BatchParentCmd> 
                         detail: "CompletedPartial parent must have remaining dead_lettered children"
                     })
                 }
+                if !s.failure_reason.is_empty() {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_stray_failure_reason"
+                        detail: "Non-escalated batch parent must not hold failure_reason"
+                    })
+                }
             }
             .Converged => {
                 if !s.tracker.is_fully_converged() {
                     out.push(flatline.state.InvariantViolation {
                         name: "batch_parent_converged_requires_zero_dlq"
                         detail: "Converged parent must satisfy tracker.is_fully_converged()"
+                    })
+                }
+                if !s.failure_reason.is_empty() {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_stray_failure_reason"
+                        detail: "Non-escalated batch parent must not hold failure_reason"
+                    })
+                }
+            }
+            .Escalated => {
+                if s.tracker.phase() != flatline.patterns.BatchPhase.Ingesting {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_escalated_phase_alignment"
+                        detail: "Escalated batch parent must remain in Ingesting tracker phase"
+                    })
+                }
+                if is_blank_text(s.failure_reason) {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_escalated_requires_reason"
+                        detail: "Escalated batch parent must record non-empty failure_reason"
                     })
                 }
             }
@@ -2199,7 +2424,7 @@ pub fn is_terminal_status(workflow_type: str, status_tag: str) -> bool {
         "sim.doc.pipeline" => {
             status_tag == "Indexed" || status_tag == "Rejected" || status_tag == "Escalated"
         }
-        "sim.batch.etl" => status_tag == "Converged"
+        "sim.batch.etl" => status_tag == "Converged" || status_tag == "Escalated"
         "sim.batch.child" => status_tag == "Succeeded" || status_tag == "Failed"
         _ => false
     }
@@ -2558,7 +2783,12 @@ pub fn submit_batch_etl(
         }
         .Deduplicated { existing_workflow_id, envelope } => {
             let status_tag = if envelope.revision == 0 || envelope.status_tag == pending_tag {
-                apply_batch_submit(existing_workflow_id, barrier_id, req)?
+                let effective_barrier_id = if !envelope.barrier_id.is_empty() {
+                    envelope.barrier_id.clone()
+                } else {
+                    barrier_id.clone()
+                }
+                apply_batch_submit(existing_workflow_id, effective_barrier_id, req)?
             } else {
                 envelope.status_tag.clone()
             }
@@ -2841,8 +3071,18 @@ priv fn execute_world_activity(
             let .Ok(p) = try std.json.decode<OcrPayload>(ctx.payload_json) else {
                 return .Err("invalid ocr payload")
             }
-            ctx.report_progress("{\"doc_id\":\"${p.doc_id}\",\"tier\":${p.tier},\"pages_done\":1,\"total_pages\":2}")
-            ctx.report_progress("{\"doc_id\":\"${p.doc_id}\",\"tier\":${p.tier},\"pages_done\":2,\"total_pages\":2}")
+            ctx.report_progress(std.json.encode(OcrProgress {
+                doc_id: p.doc_id.clone()
+                tier: p.tier
+                pages_done: 1
+                total_pages: 2
+            }))
+            ctx.report_progress(std.json.encode(OcrProgress {
+                doc_id: p.doc_id.clone()
+                tier: p.tier
+                pages_done: 2
+                total_pages: 2
+            }))
             world.execute_ocr(key, p.doc_id, p.tier, p.confidence_bps)
         }
         "index_doc" => {
@@ -3001,17 +3241,17 @@ priv fn deliver_payment_signal(
         return
     }
 
-    let (_, cur) = load_payment_saga_state(workflow_id)?
-    let preview = PaymentSagaMachine {}.step(cur, event)
+    let (env, cur) = load_workflow_decoded<PaymentSagaState>(workflow_id)?
+    let now_ns = wall_now_ns()
+    let event_name = PaymentSagaMachine {}.event_name(event)
+    let transition = PaymentSagaMachine {}.step(cur, event)
     let timers: Vec<flatline.workflow.TimerRecord> = []
     let cancel_timer_ids: Vec<str> = []
     let status_tag = payment_phase_tag(cur.phase)
-    let settling_transfer_id = ""
 
-    if preview is .Accepted(d) {
+    if transition is .Accepted(d) {
         status_tag = payment_phase_tag(d.next.phase)
         if !cur.clearing_submitted && d.next.clearing_submitted && !d.next.sla_timer_id.is_empty() {
-            let now_ns = wall_now_ns()
             timers.push(flatline.workflow.TimerRecord {
                 timer_id: d.next.sla_timer_id.clone()
                 workflow_id: workflow_id.clone()
@@ -3030,34 +3270,25 @@ priv fn deliver_payment_signal(
         {
             cancel_timer_ids.push(cur.sla_timer_id.clone())
         }
-        if d.next.phase == PaymentPhase.Settled {
-            settling_transfer_id = d.next.transfer_id.clone()
-        }
     }
 
-    let applied = flatline.workflow.apply_event<
-        PaymentSagaMachine,
-        PaymentSagaState,
-        PaymentSagaEvent,
-        PaymentSagaCmd,
-    >(
-        PaymentSagaMachine {},
-        workflow_id,
-        FLOW_SCHEMA_VERSION,
-        event,
+    let committed = commit_stepped_transition(
+        env,
+        event_name,
+        move transition,
         flatline.workflow.ApplyEventOptions {
             status_tag
             ack_signal_id: .Some(signal.signal_id.clone())
             timers
             cancel_timer_ids
         },
-        identity_upcast,
+        now_ns,
         encode_payment_cmd,
     )?
 
-    if applied.transition is .Accepted(d) {
-        if d.next.phase == PaymentPhase.Settled && !settling_transfer_id.is_empty() {
-            let _ = world.finalize_clearing(settling_transfer_id)
+    if committed is .Accepted(d) {
+        if d.next.phase == PaymentPhase.Settled && !d.next.transfer_id.is_empty() {
+            let _ = world.finalize_clearing(d.next.transfer_id)
         }
     }
 }
@@ -3129,29 +3360,25 @@ priv fn deliver_order_signal(
         return
     }
 
-    let (_, cur) = load_order_fulfillment_state(workflow_id)?
-    let preview = OrderFulfillmentMachine {}.step(cur, event)
-    let status_tag = match preview {
+    let (env, cur) = load_workflow_decoded<OrderFulfillmentState>(workflow_id)?
+    let now_ns = wall_now_ns()
+    let event_name = OrderFulfillmentMachine {}.event_name(event)
+    let transition = OrderFulfillmentMachine {}.step(cur, event)
+    let status_tag = match transition {
         .Accepted(d) => order_phase_tag(d.next.phase)
         .Ignored { state, .. } => order_phase_tag(state.phase)
         .Rejected { state, .. } => order_phase_tag(state.phase)
     }
 
-    let _ = flatline.workflow.apply_event<
-        OrderFulfillmentMachine,
-        OrderFulfillmentState,
-        OrderFulfillmentEvent,
-        OrderFulfillmentCmd,
-    >(
-        OrderFulfillmentMachine {},
-        workflow_id,
-        FLOW_SCHEMA_VERSION,
-        event,
+    let _ = commit_stepped_transition(
+        env,
+        event_name,
+        move transition,
         flatline.workflow.ApplyEventOptions {
             status_tag
             ack_signal_id: .Some(signal.signal_id.clone())
         },
-        identity_upcast,
+        now_ns,
         encode_order_cmd,
     )?
 }
@@ -3214,16 +3441,17 @@ priv fn deliver_doc_signal(
         return
     }
 
-    let (_, cur) = load_doc_pipeline_state(workflow_id)?
-    let preview = DocPipelineMachine {}.step(cur, event)
+    let (env, cur) = load_workflow_decoded<DocPipelineState>(workflow_id)?
+    let now_ns = wall_now_ns()
+    let event_name = DocPipelineMachine {}.event_name(event)
+    let transition = DocPipelineMachine {}.step(cur, event)
     let timers: Vec<flatline.workflow.TimerRecord> = []
     let cancel_timer_ids: Vec<str> = []
     let status_tag = doc_phase_tag(cur.phase)
 
-    if preview is .Accepted(d) {
+    if transition is .Accepted(d) {
         status_tag = doc_phase_tag(d.next.phase)
         if d.next.phase == DocPhase.HumanReview && !d.next.sla_timer_id.is_empty() {
-            let now_ns = wall_now_ns()
             timers.push(flatline.workflow.TimerRecord {
                 timer_id: d.next.sla_timer_id.clone()
                 workflow_id: workflow_id.clone()
@@ -3244,23 +3472,17 @@ priv fn deliver_doc_signal(
         }
     }
 
-    let _ = flatline.workflow.apply_event<
-        DocPipelineMachine,
-        DocPipelineState,
-        DocPipelineEvent,
-        DocPipelineCmd,
-    >(
-        DocPipelineMachine {},
-        workflow_id,
-        FLOW_SCHEMA_VERSION,
-        event,
+    let _ = commit_stepped_transition(
+        env,
+        event_name,
+        move transition,
         flatline.workflow.ApplyEventOptions {
             status_tag
             ack_signal_id: .Some(signal.signal_id.clone())
             timers
             cancel_timer_ids
         },
-        identity_upcast,
+        now_ns,
         encode_doc_cmd,
     )?
 }
@@ -3275,9 +3497,10 @@ priv fn deliver_batch_parent_signal(
             flatline.workflow.ack_signal(signal.signal_id)?
             return
         }
-        let (_, cur) = load_batch_parent_state(workflow_id)?
-        // Crash-safe 3-step sequence:
-        // 1. Atomically transition Ingesting -> WaitingBarrier with the BatchBarrier (unacked).
+        let (env, cur) = load_workflow_decoded<BatchParentState>(workflow_id)?
+        // Crash-safe 3-step single-load OCC sequence:
+        // 1. Atomically transition Ingesting -> WaitingBarrier with the BatchBarrier (unacked),
+        //    pinned to `env.revision` so concurrent transitions fail with `Conflict` and retry.
         // 2. Idempotently spawn all N child workflows.
         // 3. Acknowledge the prepare_batch signal once all children exist.
         if cur.phase == BatchParentPhase.Ingesting {
@@ -3290,28 +3513,61 @@ priv fn deliver_batch_parent_signal(
                 created_at_ns: now_ns
                 updated_at_ns: now_ns
             }
-            let _ = flatline.workflow.apply_event<
-                BatchParentMachine,
-                BatchParentState,
-                BatchParentEvent,
-                BatchParentCmd,
-            >(
-                BatchParentMachine {},
-                workflow_id,
-                FLOW_SCHEMA_VERSION,
-                BatchParentEvent.BatchPrepared,
+            let transition = BatchParentMachine {}.step(cur, BatchParentEvent.BatchPrepared)
+            let status_tag = match transition {
+                .Accepted(d) => batch_parent_phase_tag(d.next.phase)
+                .Ignored { state, .. } => batch_parent_phase_tag(state.phase)
+                .Rejected { state, .. } => batch_parent_phase_tag(state.phase)
+            }
+            let _ = commit_stepped_transition(
+                env,
+                "BatchPrepared",
+                move transition,
                 flatline.workflow.ApplyEventOptions {
-                    status_tag: batch_parent_phase_tag(BatchParentPhase.WaitingBarrier)
+                    status_tag
                     barrier: .Some(barrier)
                 },
-                identity_upcast,
+                now_ns,
                 encode_batch_parent_cmd,
             )?
         }
-        for i in 0u64..cur.expected_children {
-            submit_batch_child_idempotent(workflow_id, cur.batch_id, cur.barrier_id, i)?
+        if cur.phase != BatchParentPhase.Pending && cur.phase != BatchParentPhase.Escalated {
+            for i in 0u64..cur.expected_children {
+                submit_batch_child_idempotent(workflow_id, cur.batch_id, cur.barrier_id, i)?
+            }
         }
         flatline.workflow.ack_signal(signal.signal_id)?
+        return
+    }
+
+    if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED
+        || signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
+    {
+        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        if intent.activity_name != "prepare_batch" {
+            flatline.workflow.ack_signal(signal.signal_id)?
+            return
+        }
+        let event = BatchParentEvent.PrepareFailed { reason: intent.error_detail }
+        let (env, cur) = load_workflow_decoded<BatchParentState>(workflow_id)?
+        let now_ns = wall_now_ns()
+        let transition = BatchParentMachine {}.step(cur, event)
+        let status_tag = match transition {
+            .Accepted(d) => batch_parent_phase_tag(d.next.phase)
+            .Ignored { state, .. } => batch_parent_phase_tag(state.phase)
+            .Rejected { state, .. } => batch_parent_phase_tag(state.phase)
+        }
+        let _ = commit_stepped_transition(
+            env,
+            "PrepareFailed",
+            move transition,
+            flatline.workflow.ApplyEventOptions {
+                status_tag
+                ack_signal_id: .Some(signal.signal_id.clone())
+            },
+            now_ns,
+            encode_batch_parent_cmd,
+        )?
         return
     }
 
@@ -3325,28 +3581,23 @@ priv fn deliver_batch_parent_signal(
             revision: barrier.revision
         }
         let event = BatchParentEvent.BarrierReported(report)
-        let (_, cur) = load_batch_parent_state(workflow_id)?
-        let preview = BatchParentMachine {}.step(cur, event)
-        let status_tag = match preview {
+        let (env, cur) = load_workflow_decoded<BatchParentState>(workflow_id)?
+        let now_ns = wall_now_ns()
+        let transition = BatchParentMachine {}.step(cur, event)
+        let status_tag = match transition {
             .Accepted(d) => batch_parent_phase_tag(d.next.phase)
             .Ignored { state, .. } => batch_parent_phase_tag(state.phase)
             .Rejected { state, .. } => batch_parent_phase_tag(state.phase)
         }
-        let _ = flatline.workflow.apply_event<
-            BatchParentMachine,
-            BatchParentState,
-            BatchParentEvent,
-            BatchParentCmd,
-        >(
-            BatchParentMachine {},
-            workflow_id,
-            FLOW_SCHEMA_VERSION,
-            event,
+        let _ = commit_stepped_transition(
+            env,
+            "BarrierReported",
+            move transition,
             flatline.workflow.ApplyEventOptions {
                 status_tag
                 ack_signal_id: .Some(signal.signal_id.clone())
             },
-            identity_upcast,
+            now_ns,
             encode_batch_parent_cmd,
         )?
         return
@@ -3355,11 +3606,23 @@ priv fn deliver_batch_parent_signal(
     flatline.workflow.ack_signal(signal.signal_id)?
 }
 
+priv fn child_phase_matches_outcome(
+    phase: BatchChildPhase,
+    outcome: flatline.workflow.ChildOutcome,
+) -> bool {
+    match (phase, outcome) {
+        (.Succeeded, .Succeeded) => true
+        (.Failed, .Failed) => true
+        (.DeadLettered, .DeadLettered) => true
+        _ => false
+    }
+}
+
 priv fn deliver_batch_child_signal(
     workflow_id: str,
     signal: flatline.workflow.SignalRecord,
 ) needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
-    let (event, barrier_outcome): (BatchChildEvent, Option<flatline.workflow.ChildOutcome>) =
+    let (event, barrier_outcome): (BatchChildEvent, flatline.workflow.ChildOutcome) =
         if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
             let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
             if intent.activity_name != "process_batch_item" {
@@ -3369,13 +3632,13 @@ priv fn deliver_batch_child_signal(
             let out = decode_json_wf<BatchItemOutput>(intent.output_json)?
             (
                 BatchChildEvent.ItemSucceeded { result_ref: out.result_ref },
-                .Some(flatline.workflow.ChildOutcome.Succeeded),
+                flatline.workflow.ChildOutcome.Succeeded,
             )
         } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED {
             let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
             (
                 BatchChildEvent.ItemFailed { reason: intent.error_detail },
-                .Some(flatline.workflow.ChildOutcome.Failed),
+                flatline.workflow.ChildOutcome.Failed,
             )
         } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER {
             let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
@@ -3384,50 +3647,66 @@ priv fn deliver_batch_child_signal(
                     idempotency_key: intent.idempotency_key
                     reason: intent.error_detail
                 },
-                .Some(flatline.workflow.ChildOutcome.DeadLettered),
+                flatline.workflow.ChildOutcome.DeadLettered,
             )
         } else {
             flatline.workflow.ack_signal(signal.signal_id)?
             return
         }
 
-    let (_, cur) = load_batch_child_state(workflow_id)?
-    let preview = BatchChildMachine {}.step(cur, event)
-    let status_tag = match preview {
+    let (env, cur) = load_workflow_decoded<BatchChildState>(workflow_id)?
+    let now_ns = wall_now_ns()
+    let event_name = BatchChildMachine {}.event_name(event)
+    let transition = BatchChildMachine {}.step(cur, event)
+    let status_tag = match transition {
         .Accepted(d) => batch_child_phase_tag(d.next.phase)
         .Ignored { state, .. } => batch_child_phase_tag(state.phase)
         .Rejected { state, .. } => batch_child_phase_tag(state.phase)
     }
 
-    // Report idempotent child outcome to BatchBarrier BEFORE committing & acking signal
-    // so a mid-delivery power cut never leaves a terminal child unreported to its barrier.
-    if preview is .Accepted(_) {
-        if barrier_outcome is .Some(outcome) {
-            if !cur.barrier_id.is_empty() {
-                let _ = flatline.workflow.complete_child_workflow(
-                    cur.barrier_id,
-                    workflow_id,
-                    outcome,
-                )?
-            }
+    // Crash-safe, OCC-fenced 3-step sequence:
+    // 1. If Accepted: commit child state transition pinned to `env.revision` (unacked) so any
+    //    concurrent revision advance fails with `Conflict` before touching the barrier.
+    // 2. Call idempotent `complete_child_workflow` once the transition is durably committed (or on
+    //    redelivery when `cur.phase` already matches `barrier_outcome`).
+    // 3. Acknowledge the signal (or commit noop + ack when `Ignored`/`Rejected`).
+    if transition is .Accepted(_) {
+        let _ = commit_stepped_transition(
+            env,
+            event_name,
+            move transition,
+            flatline.workflow.ApplyEventOptions { status_tag },
+            now_ns,
+            encode_batch_child_cmd,
+        )?
+        if !cur.barrier_id.is_empty() {
+            let _ = flatline.workflow.complete_child_workflow(
+                cur.barrier_id,
+                workflow_id,
+                barrier_outcome,
+            )?
         }
+        flatline.workflow.ack_signal(signal.signal_id)?
+        return
     }
 
-    let _ = flatline.workflow.apply_event<
-        BatchChildMachine,
-        BatchChildState,
-        BatchChildEvent,
-        BatchChildCmd,
-    >(
-        BatchChildMachine {},
-        workflow_id,
-        FLOW_SCHEMA_VERSION,
-        event,
+    if child_phase_matches_outcome(cur.phase, barrier_outcome) && !cur.barrier_id.is_empty() {
+        let _ = flatline.workflow.complete_child_workflow(
+            cur.barrier_id,
+            workflow_id,
+            barrier_outcome,
+        )?
+    }
+
+    let _ = commit_stepped_transition(
+        env,
+        event_name,
+        move transition,
         flatline.workflow.ApplyEventOptions {
             status_tag
             ack_signal_id: .Some(signal.signal_id.clone())
         },
-        identity_upcast,
+        now_ns,
         encode_batch_child_cmd,
     )?
 }
