@@ -1,0 +1,1348 @@
+namespace flatline.sim
+
+/// Minimum allowed live TUI tick interval in milliseconds.
+pub const MIN_TICK_MS: u64 = 10
+/// Maximum allowed live TUI tick interval in milliseconds.
+pub const MAX_TICK_MS: u64 = 2_000
+/// Default live TUI tick interval in milliseconds.
+pub const DEFAULT_TICK_MS: u64 = 120
+
+/// Commands sent from the pure Elm-style TUI reducer to the background `Session` worker fiber.
+@derive(Copy, Eq, Show)
+pub enum UiCommand {
+    SetPaused(bool)
+    InjectSpike
+    InjectCrashWave
+    RunReconcileAndReplay
+    ToggleQueuePauseStorm
+    InjectDiskCrash
+    SetTickMs(u64)
+    Stop
+}
+
+/// Interactive keyboard, button, and background-worker messages handled by `update_ui`.
+@derive(Eq, Show)
+pub enum UiMsg {
+    TogglePause
+    InjectSpike
+    InjectCrashWave
+    RunReconcileAndReplay
+    ToggleQueuePauseStorm
+    InjectDiskCrash
+    SpeedUp
+    SlowDown
+    Snapshot(LiveSnapshot)
+    Completed { message: str, snapshot: LiveSnapshot }
+    Failed { message: str }
+    Quit
+}
+
+/// Pure retained UI state for the TigerBeetle-style live VOPR terminal visualizer.
+@derive(Eq, Show)
+pub struct UiState {
+    pub snapshot: LiveSnapshot
+    pub paused: bool = false
+    pub tick_ms: u64 = DEFAULT_TICK_MS
+    pub finished: bool = false
+    pub status_banner: str = ""
+    pub pending_commands: Vec<UiCommand> = []
+}
+
+@derive(Copy)
+priv struct WorkerLoopState {
+    paused: bool
+    tick_ms: u64
+    finished: bool
+    stopped: bool
+}
+
+priv fn clamp_tick_ms(ms: u64) -> u64 {
+    std.num.clamp(ms, MIN_TICK_MS, MAX_TICK_MS)
+}
+
+priv fn sanitize_inline(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    terminal.push_sanitized(mut out, s, false)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn truncate_sanitized(s: str, max_bytes: u64) -> str {
+    let clean = sanitize_inline(s)
+    if clean.len() <= max_bytes {
+        return clean
+    }
+    let end = clean.floor_char_boundary(max_bytes)
+    let prefix: view str = clean[..end]
+    prefix.to_owned()
+}
+
+priv fn format_profile_label(profile: TrafficProfile) -> str {
+    match profile {
+        .Steady => "Steady"
+        .BurstSpike => "BurstSpike"
+        .ChaosStorm => "ChaosStorm"
+        .Combined => "Combined"
+    }
+}
+
+priv fn format_backend_label(backend: BackendKind) -> str {
+    match backend {
+        .Memory => "Memory"
+        .Sqlite => "Sqlite"
+        .SimFs => "SimFs"
+        .Postgres => "Postgres"
+    }
+}
+
+priv fn flow_done_count(c: FlowCounters) -> u64 {
+    std.u64.saturating_add(
+        std.u64.saturating_add(c.completed, c.compensated),
+        std.u64.saturating_add(c.escalated, c.rejected),
+    )
+}
+
+priv fn ascii_progress_bar(done: u64, total: u64, slots: u64) -> str {
+    let filled: u64 = if total == 0 || slots == 0 {
+        0
+    } else {
+        let clamped = std.num.min(done, total)
+        if clamped == total {
+            slots
+        } else if clamped <= std.u64.MAX / slots {
+            (clamped * slots) / total
+        } else {
+            std.num.min(clamped / std.num.max(total / slots, 1), slots)
+        }
+    }
+    let out = "["
+    for idx in 0u64..slots {
+        if idx < filled {
+            out.push("#")
+        } else {
+            out.push(".")
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn compute_permille(done: u64, total: u64) -> u16 {
+    if total == 0 {
+        return 0u16
+    }
+    let clamped = std.num.min(done, total)
+    if clamped == total {
+        return 1000u16
+    }
+    if clamped <= std.u64.MAX / 1000u64 {
+        ((clamped * 1000u64) / total).to_u16()
+    } else {
+        std.num.min(clamped / std.num.max(total / 1000u64, 1), 1000u64).to_u16()
+    }
+}
+
+/// Construct initial `UiState` from `config` and `tick_ms`.
+pub fn UiState.new(config: Config, tick_ms: u64) -> UiState {
+    UiState {
+        snapshot: LiveSnapshot {
+            seed: config.seed
+            profile: config.profile
+            backend: config.backend
+            tick: 0
+            total_ticks: config.total_ticks
+            virtual_now_ns: if SIM_WALL_BASE_NS < 0 { 0 } else { SIM_WALL_BASE_NS.to_u64() }
+            total_workflows: 0
+            target_workflows: config.target_workflows
+            last_event: "starting simulation"
+        }
+        paused: false
+        tick_ms: clamp_tick_ms(tick_ms)
+        finished: false
+        status_banner: ""
+        pending_commands: []
+    }
+}
+
+/// Drain queued `UiCommand`s emitted by `update_ui`.
+pub fn UiState.take_commands(mut state: UiState) -> Vec<UiCommand> {
+    std.mem.take(mut state.pending_commands)
+}
+
+/// Map a terminal keyboard event to an interactive `UiMsg`, if bound.
+pub fn map_key_event(ev: terminal.Event) -> Option<UiMsg> {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev)
+        || tui.matches_chord(tui.chord('q', 0u8), ev)
+        || tui.matches_chord(tui.chord('Q', 0u8), ev)
+    {
+        return .Some(UiMsg.Quit)
+    }
+    if tui.matches_chord(tui.chord(' ', 0u8), ev) {
+        return .Some(UiMsg.TogglePause)
+    }
+    if tui.matches_chord(tui.chord('s', 0u8), ev) || tui.matches_chord(tui.chord('S', 0u8), ev) {
+        return .Some(UiMsg.InjectSpike)
+    }
+    if tui.matches_chord(tui.chord('c', 0u8), ev) || tui.matches_chord(tui.chord('C', 0u8), ev) {
+        return .Some(UiMsg.InjectCrashWave)
+    }
+    if tui.matches_chord(tui.chord('r', 0u8), ev) || tui.matches_chord(tui.chord('R', 0u8), ev) {
+        return .Some(UiMsg.RunReconcileAndReplay)
+    }
+    if tui.matches_chord(tui.chord('p', 0u8), ev) || tui.matches_chord(tui.chord('P', 0u8), ev) {
+        return .Some(UiMsg.ToggleQueuePauseStorm)
+    }
+    if tui.matches_chord(tui.chord('d', 0u8), ev) || tui.matches_chord(tui.chord('D', 0u8), ev) {
+        return .Some(UiMsg.InjectDiskCrash)
+    }
+    if tui.matches_chord(tui.chord('+', 0u8), ev)
+        || tui.matches_chord(tui.chord('+', terminal.MOD_SHIFT), ev)
+        || tui.matches_chord(tui.chord('=', 0u8), ev)
+    {
+        return .Some(UiMsg.SpeedUp)
+    }
+    if tui.matches_chord(tui.chord('-', 0u8), ev)
+        || tui.matches_chord(tui.chord('_', 0u8), ev)
+        || tui.matches_chord(tui.chord('_', terminal.MOD_SHIFT), ev)
+    {
+        return .Some(UiMsg.SlowDown)
+    }
+    .None
+}
+
+/// Pure Elm-style state reducer updating `UiState` and queueing `UiCommand`s for the worker fiber.
+pub fn update_ui(mut state: UiState, move msg: UiMsg) -> tui.Action {
+    match move msg {
+        .TogglePause => {
+            state.paused = !state.paused
+            state.status_banner = if state.paused {
+                "Simulation paused (Space to resume)"
+            } else {
+                "Simulation resumed"
+            }
+            state.pending_commands.push(UiCommand.SetPaused(state.paused))
+            tui.Action.Redraw
+        }
+        .InjectSpike => {
+            state.status_banner = "Injecting 10x traffic spike burst..."
+            state.pending_commands.push(UiCommand.InjectSpike)
+            tui.Action.Redraw
+        }
+        .InjectCrashWave => {
+            state.status_banner = "Injecting worker crash wave..."
+            state.pending_commands.push(UiCommand.InjectCrashWave)
+            tui.Action.Redraw
+        }
+        .RunReconcileAndReplay => {
+            state.status_banner = "Running UnknownOutcome reconciliation + DLQ replay wave..."
+            state.pending_commands.push(UiCommand.RunReconcileAndReplay)
+            tui.Action.Redraw
+        }
+        .ToggleQueuePauseStorm => {
+            state.status_banner = if state.snapshot.queue_pause_storm_active {
+                "Clearing queue pause storm..."
+            } else {
+                "Triggering queue pause storm..."
+            }
+            state.pending_commands.push(UiCommand.ToggleQueuePauseStorm)
+            tui.Action.Redraw
+        }
+        .InjectDiskCrash => {
+            if state.snapshot.backend == BackendKind.SimFs {
+                state.status_banner = "Injecting SimFs power-cut crash & WAL recovery..."
+                state.pending_commands.push(UiCommand.InjectDiskCrash)
+            } else {
+                state.status_banner = "Disk power-cut requires --store simfs"
+            }
+            tui.Action.Redraw
+        }
+        .SpeedUp => {
+            let next = if state.tick_ms <= MIN_TICK_MS {
+                MIN_TICK_MS
+            } else {
+                std.num.max(MIN_TICK_MS, state.tick_ms / 2)
+            }
+            state.tick_ms = next
+            state.status_banner = "Tick interval: ${state.tick_ms}ms"
+            state.pending_commands.push(UiCommand.SetTickMs(state.tick_ms))
+            tui.Action.Redraw
+        }
+        .SlowDown => {
+            let doubled = std.u64.saturating_mul(state.tick_ms, 2)
+            let next = std.num.min(MAX_TICK_MS, std.num.max(doubled, state.tick_ms + 10))
+            state.tick_ms = next
+            state.status_banner = "Tick interval: ${state.tick_ms}ms"
+            state.pending_commands.push(UiCommand.SetTickMs(state.tick_ms))
+            tui.Action.Redraw
+        }
+        .Snapshot(snap) => {
+            state.snapshot = snap
+            tui.Action.Redraw
+        }
+        .Completed { message, snapshot } => {
+            state.snapshot = snapshot
+            state.finished = true
+            state.status_banner = message
+            tui.Action.Redraw
+        }
+        .Failed { message } => {
+            state.finished = true
+            state.status_banner = message
+            tui.Action.Redraw
+        }
+        .Quit => {
+            state.pending_commands.push(UiCommand.Stop)
+            tui.Action.Quit
+        }
+    }
+}
+
+priv fn draw_flow_line(
+    mut v: tui.View<UiMsg>,
+    label: str,
+    c: FlowCounters,
+    show_rejected: bool,
+) {
+    let th = v.theme()
+    let done = flow_done_count(c)
+    let total = std.num.max(c.submitted, std.u64.saturating_add(done, c.active))
+    let bar = ascii_progress_bar(done, total, 10)
+    let line = if show_rejected {
+        "$label $bar act:${c.active} ok:${c.completed} esc:${c.escalated} rej:${c.rejected}"
+    } else {
+        "$label $bar act:${c.active} ok:${c.completed} cmp:${c.compensated} esc:${c.escalated}"
+    }
+    let fg = if c.escalated > 0 {
+        th.warn.foreground
+    } else if c.active == 0 && done > 0 {
+        th.ok.foreground
+    } else {
+        th.text.foreground
+    }
+    v.text(line, tui.TextOptions {
+        foreground: fg
+        background: ui.tokens.PackedColor.default()
+    })
+}
+
+/// Render the sanitized TigerBeetle-style live VOPR dashboard into a `tui.View<UiMsg>`.
+pub fn draw_dashboard(state: UiState, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let snap = state.snapshot
+    let has_violations = !snap.violations.is_empty()
+
+    let mode_tag = if has_violations {
+        "HALTED"
+    } else if state.finished {
+        "DRAINED"
+    } else if state.paused {
+        "PAUSED"
+    } else {
+        "RUNNING"
+    }
+
+    let vclock_s = snap.virtual_now_ns / 1_000_000_000
+    let stock_total = std.u64.saturating_add(
+        std.u64.saturating_add(snap.stock_available, snap.stock_reserved),
+        snap.stock_shipped,
+    )
+    let bank_ok = snap.bank_total == INITIAL_BANK_TOTAL
+    let stock_ok = stock_total == INITIAL_TOTAL_STOCK
+    let double_ok = snap.double_executions == 0
+
+    v.col(tui.Box {
+        width: .Fill
+        height: .Fill
+        gap: 0
+        background: ui.tokens.PackedColor.default()
+    }) { mut v =>
+        // Row 0: Header + Live Invariant Status Badge
+        v.row(tui.Box {
+            width: .Fill
+            justify: .SpaceBetween
+            background: ui.tokens.PackedColor.default()
+        }) { mut v =>
+            v.text(
+                "FLATLINE VOPR | seed=${snap.seed} | ${format_profile_label(snap.profile)} | ${format_backend_label(snap.backend)}",
+                tui.TextOptions {
+                    foreground: th.title.foreground
+                    background: ui.tokens.PackedColor.default()
+                    bold: true
+                },
+            )
+            if has_violations {
+                v.text(
+                    "[INVARIANT VIOLATION: ${snap.violations.len()}]",
+                    tui.TextOptions {
+                        foreground: th.danger.foreground
+                        background: ui.tokens.PackedColor.default()
+                        bold: true
+                    },
+                )
+            } else {
+                v.text(
+                    "[ALL 6 INVARIANTS OK]",
+                    tui.TextOptions {
+                        foreground: th.ok.foreground
+                        background: ui.tokens.PackedColor.default()
+                        bold: true
+                    },
+                )
+            }
+        }
+
+        // Row 1: Virtual Clock, Tick/Workflow Progress, Speed, Run State
+        v.text(
+            "tick=${snap.tick}/${snap.total_ticks} | wf=${snap.total_workflows}/${snap.target_workflows} | vclock=${vclock_s}s | ${state.tick_ms}ms | $mode_tag",
+            tui.TextOptions {
+                foreground: if state.paused { th.warn.foreground } else { th.accent.foreground }
+                background: ui.tokens.PackedColor.default()
+            },
+        )
+
+        // Row 2
+        v.divider()
+
+        // Rows 3..7: 4-Flow Live Progress Panel
+        v.text("WORKFLOW FAMILIES", tui.TextOptions {
+            foreground: th.title.foreground
+            background: ui.tokens.PackedColor.default()
+            bold: true
+        })
+        draw_flow_line(mut v, "Payment Saga     ", snap.payments, false)
+        draw_flow_line(mut v, "Order Fulfillment", snap.orders, false)
+        draw_flow_line(mut v, "Doc Pipeline     ", snap.docs, true)
+        draw_flow_line(mut v, "Batch ETL        ", snap.batches, false)
+
+        // Row 8
+        v.divider()
+
+        // Rows 9..13: Conservation & Safety Ledger
+        v.text("CONSERVATION & SAFETY LEDGER", tui.TextOptions {
+            foreground: th.title.foreground
+            background: ui.tokens.PackedColor.default()
+            bold: true
+        })
+        v.text(
+            "Bank Total: ${snap.bank_total} / ${INITIAL_BANK_TOTAL} (escrow:${snap.bank_pending_clearing}) ${if bank_ok { "[OK]" } else { "[DRIFT]" }}",
+            tui.TextOptions {
+                foreground: if bank_ok { th.ok.foreground } else { th.danger.foreground }
+                background: ui.tokens.PackedColor.default()
+            },
+        )
+        v.text(
+            "SKU Stock : $stock_total / ${INITIAL_TOTAL_STOCK} (avail:${snap.stock_available} res:${snap.stock_reserved} ship:${snap.stock_shipped}) ${if stock_ok { "[OK]" } else { "[DRIFT]" }}",
+            tui.TextOptions {
+                foreground: if stock_ok { th.ok.foreground } else { th.danger.foreground }
+                background: ui.tokens.PackedColor.default()
+            },
+        )
+        v.text(
+            "Double-Executions: ${snap.double_executions} | Disk Crashes Survived: ${snap.disk_crashes_survived}",
+            tui.TextOptions {
+                foreground: if double_ok { th.ok.foreground } else { th.danger.foreground }
+                background: ui.tokens.PackedColor.default()
+            },
+        )
+        v.text(
+            "UnknownOutcome: pend=${snap.unknown_outcomes_pending} rec=${snap.unknown_outcomes_reconciled} | DLQ: pend=${snap.dlq_pending} replayed=${snap.dlq_replayed}",
+            tui.TextOptions {
+                foreground: if snap.unknown_outcomes_pending > 0 || snap.dlq_pending > 0 {
+                    th.warn.foreground
+                } else {
+                    th.text.foreground
+                }
+                background: ui.tokens.PackedColor.default()
+            },
+        )
+
+        // Row 14
+        v.divider()
+
+        // Rows 15..18: Queue & Chaos Telemetry + Tick Progress Bar
+        v.text("QUEUE & CHAOS TELEMETRY", tui.TextOptions {
+            foreground: th.title.foreground
+            background: ui.tokens.PackedColor.default()
+            bold: true
+        })
+        let storm_label = if snap.queue_pause_storm_active { "ACTIVE" } else { "OFF" }
+        let clean_event = truncate_sanitized(snap.last_event, 48)
+        v.text(
+            "Pause Storm: $storm_label | Last: $clean_event",
+            tui.TextOptions {
+                foreground: if snap.queue_pause_storm_active { th.warn.foreground } else { th.text.foreground }
+                background: ui.tokens.PackedColor.default()
+            },
+        )
+        if has_violations {
+            let first_v = snap.violations[0]
+            let detail = truncate_sanitized("${first_v.invariant_name}: ${first_v.detail}", 66)
+            v.text(
+                "VIOLATION: $detail",
+                tui.TextOptions {
+                    foreground: th.danger.foreground
+                    background: ui.tokens.PackedColor.default()
+                    bold: true
+                },
+            )
+        } else if !state.status_banner.is_empty() {
+            let clean_banner = truncate_sanitized(state.status_banner, 70)
+            v.text(
+                "Status: $clean_banner",
+                tui.TextOptions {
+                    foreground: th.warn.foreground
+                    background: ui.tokens.PackedColor.default()
+                },
+            )
+        } else {
+            v.text(
+                "Status: live oracle active (6 invariants verified continuously)",
+                tui.TextOptions {
+                    foreground: th.quiet.foreground
+                    background: ui.tokens.PackedColor.default()
+                },
+            )
+        }
+        v.progress(tui.ProgressOptions {
+            foreground: if has_violations { th.danger.foreground } else { th.accent.foreground }
+            background: ui.tokens.PackedColor.default()
+            track_color: th.raised
+            width: .Fill
+            permille: compute_permille(snap.tick, snap.total_ticks)
+        })
+
+        // Row 19
+        v.divider()
+
+        // Rows 20..21: Hotkey Legend Bar
+        v.text(
+            "[Space] Pause/Resume [s] 10x Spike [c] Crash Wave [r] Reconcile+Replay",
+            tui.TextOptions {
+                foreground: th.quiet.foreground
+                background: ui.tokens.PackedColor.default()
+            },
+        )
+        v.text(
+            "[p] Queue Pause Storm [d] SimFs Crash [+/-] Speed [q] Quit",
+            tui.TextOptions {
+                foreground: th.quiet.foreground
+                background: ui.tokens.PackedColor.default()
+            },
+        )
+    }
+}
+
+/// Render `UiState` into a plain sanitized terminal buffer snapshot of `(width, height)` cells.
+pub fn render_dashboard(state: UiState, width: u16, height: u16) -> str {
+    let app = tui.TestApp.new<UiMsg>(width, height)
+    let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+    app.text()
+}
+
+priv fn dispatch_ui_msg(
+    mut state: UiState,
+    move msg: UiMsg,
+    cmd_sink: std.sync.Sink<UiCommand>,
+) -> tui.Action {
+    let act = update_ui(mut state, move msg)
+    let cmds = state.take_commands()
+    for cmd in cmds {
+        let _ = cmd_sink.try_send(cmd)
+    }
+    act
+}
+
+priv fn handle_live_event(
+    mut state: UiState,
+    ev: terminal.Event,
+    cmd_sink: std.sync.Sink<UiCommand>,
+) -> tui.Action {
+    let .Some(msg) = map_key_event(ev) else {
+        return tui.Action.None
+    }
+    dispatch_ui_msg(mut state, move msg, cmd_sink)
+}
+
+priv fn emit_msg(
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+    move msg: UiMsg,
+) needs { terminal.TermWakeSys } {
+    let _ = msg_sink.try_send(move msg)
+    let _ = waker.wake()
+}
+
+priv fn refresh_live_counters_tolerant(
+    mut session: Session,
+) needs { flatline.workflow.Store } fails { Error } {
+    let res = try refresh_cached_counters(mut session)
+    match res {
+        .Ok(_) => ()
+        .Err(Error.Store(se)) if is_store_fault_injected(se) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn apply_worker_command(
+    mut session: Session,
+    mut loop_state: WorkerLoopState,
+    cmd: UiCommand,
+    allow_disk_crash: bool,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) -> bool needs { flatline.workflow.Store, std.sys.Clock, terminal.TermWakeSys } fails { Error } {
+    match cmd {
+        .SetPaused(p) => {
+            loop_state.paused = p
+            false
+        }
+        .InjectSpike => {
+            session.inject_traffic_spike()
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            false
+        }
+        .InjectCrashWave => {
+            session.inject_crash_wave()
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            false
+        }
+        .RunReconcileAndReplay => {
+            session.run_reconcile_and_replay_wave()?
+            refresh_live_counters_tolerant(mut session)?
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            false
+        }
+        .ToggleQueuePauseStorm => {
+            session.toggle_queue_pause_storm()?
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            false
+        }
+        .InjectDiskCrash => allow_disk_crash
+        .SetTickMs(ms) => {
+            loop_state.tick_ms = clamp_tick_ms(ms)
+            false
+        }
+        .Stop => {
+            loop_state.stopped = true
+            false
+        }
+    }
+}
+
+priv fn drive_tui_phase(
+    mut session: Session,
+    mut loop_state: WorkerLoopState,
+    allow_store_faults: bool,
+    mem_store: Option<view flatline.workflow.MemoryStore>,
+    allow_disk_crash: bool,
+    disk_crash_interval: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) -> bool needs {
+    flatline.workflow.Store,
+    flatline.runner.ActivityExecutor,
+    flatline.runner.WorkflowDriver,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} fails { Error } {
+    let ticks_in_phase: u64 = 0
+
+    while !loop_state.stopped {
+        // 1. Drain all pending interactive commands immediately.
+        loop {
+            match cmd_ch.try_recv() {
+                .Ok(cmd) => {
+                    let trigger_crash = apply_worker_command(
+                        mut session,
+                        mut loop_state,
+                        cmd,
+                        allow_disk_crash,
+                        msg_sink,
+                        waker,
+                    )?
+                    if trigger_crash {
+                        return true
+                    }
+                    if loop_state.stopped {
+                        return false
+                    }
+                }
+                .Err(.Empty) => break
+                .Err(.Closed) => {
+                    loop_state.stopped = true
+                    return false
+                }
+            }
+        }
+
+        // 2. While paused or finished, block cleanly until a command arrives or channel closes.
+        if loop_state.paused || loop_state.finished {
+            let next = try cmd_ch.recv()
+            match next {
+                .Ok(cmd) => {
+                    let trigger_crash = apply_worker_command(
+                        mut session,
+                        mut loop_state,
+                        cmd,
+                        allow_disk_crash,
+                        msg_sink,
+                        waker,
+                    )?
+                    if trigger_crash {
+                        return true
+                    }
+                }
+                .Err(_) => {
+                    loop_state.stopped = true
+                    return false
+                }
+            }
+            continue
+        }
+
+        // 3. Advance one real deterministic simulation tick.
+        let keep_stepping = session.step_tick(allow_store_faults, mem_store)?
+        ticks_in_phase = std.u64.saturating_add(ticks_in_phase, 1)
+        refresh_live_counters_tolerant(mut session)?
+        let snap = session.live_snapshot()
+        emit_msg(msg_sink, waker, UiMsg.Snapshot(snap.clone()))
+
+        if !keep_stepping {
+            if snap.violations.is_empty() {
+                let report = session.drain_and_verify()?
+                let final_snap = session.live_snapshot()
+                let done_msg = if report.violations.is_empty() && report.drained {
+                    "Drained & verified: ${report.total_workflows} workflows, 0 violations"
+                } else {
+                    "Verification failed: ${report.violations.len()} invariant violation(s)"
+                }
+                loop_state.finished = true
+                emit_msg(msg_sink, waker, UiMsg.Completed {
+                    message: done_msg
+                    snapshot: final_snap
+                })
+            } else {
+                loop_state.finished = true
+                emit_msg(msg_sink, waker, UiMsg.Completed {
+                    message: "Halted on invariant violation at tick ${snap.tick}"
+                    snapshot: snap
+                })
+            }
+            continue
+        }
+
+        // 4. Periodic SimFs power-cut crash cadence when enabled.
+        if allow_disk_crash && disk_crash_interval > 0 && ticks_in_phase >= disk_crash_interval {
+            return true
+        }
+
+        // 5. Wait tick_ms for the next tick while staying instantaneously responsive to hotkeys.
+        let wait_ns = std.u64.saturating_mul(clamp_tick_ms(loop_state.tick_ms), 1_000_000)
+        match cmd_ch.recv_timeout(wait_ns) {
+            .Ok(cmd) => {
+                let trigger_crash = apply_worker_command(
+                    mut session,
+                    mut loop_state,
+                    cmd,
+                    allow_disk_crash,
+                    msg_sink,
+                    waker,
+                )?
+                if trigger_crash {
+                    return true
+                }
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => {
+                loop_state.stopped = true
+                return false
+            }
+        }
+    }
+
+    false
+}
+
+priv fn drive_tui_instrumented(
+    mut session: Session,
+    recorder: flatline.telemetry.Recorder,
+    mut loop_state: WorkerLoopState,
+    allow_store_faults: bool,
+    mem_store: Option<view flatline.workflow.MemoryStore>,
+    allow_disk_crash: bool,
+    disk_crash_interval: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) -> bool needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+    terminal.TermWakeSys,
+} fails { Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        provide {
+            Executor(session.world_handle(), session.faults_handle()),
+            Driver(session.world_handle()),
+        } {
+            drive_tui_phase(
+                mut session,
+                mut loop_state,
+                allow_store_faults,
+                mem_store,
+                allow_disk_crash,
+                disk_crash_interval,
+                cmd_ch,
+                msg_sink,
+                waker,
+            )?
+        }
+    }
+}
+
+priv fn run_memory_tui_worker(
+    config: Config,
+    init_tick_ms: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim.tui" },
+        config.seed,
+    ) catch {
+        err => {
+            emit_msg(msg_sink, waker, UiMsg.Failed {
+                message: "Telemetry init failed: ${sanitize_inline(std.text.show(err))}"
+            })
+            return
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = Session.new(config) catch {
+        err => {
+            emit_msg(msg_sink, waker, UiMsg.Failed {
+                message: "Session init failed: ${sanitize_inline(std.text.show(err))}"
+            })
+            return
+        }
+    }
+    defer Session.close(move session)
+
+    let loop_state = WorkerLoopState {
+        paused: false
+        tick_ms: clamp_tick_ms(init_tick_ms)
+        finished: false
+        stopped: false
+    }
+
+    provide { std.sim.SimClockStore(), std.Log.Null } {
+        provide { std.sim.SimClock, flatline.workflow.Store.Memory(mem.handle()) } {
+            std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            let res = try drive_tui_instrumented(
+                mut session,
+                recorder,
+                mut loop_state,
+                true,
+                .Some(mem),
+                false,
+                0,
+                cmd_ch,
+                msg_sink,
+                waker,
+            )
+            if res is .Err(err) {
+                emit_msg(msg_sink, waker, UiMsg.Failed {
+                    message: "Simulation error: ${sanitize_inline(std.text.show(err))}"
+                })
+            }
+        }
+    }
+}
+
+priv fn run_store_tui_worker(
+    config: Config,
+    init_tick_ms: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) needs { flatline.workflow.Store, std.tasks.Tasks, terminal.TermWakeSys } {
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim.tui" },
+        config.seed,
+    ) catch {
+        err => {
+            emit_msg(msg_sink, waker, UiMsg.Failed {
+                message: "Telemetry init failed: ${sanitize_inline(std.text.show(err))}"
+            })
+            return
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = Session.new(config) catch {
+        err => {
+            emit_msg(msg_sink, waker, UiMsg.Failed {
+                message: "Session init failed: ${sanitize_inline(std.text.show(err))}"
+            })
+            return
+        }
+    }
+    defer Session.close(move session)
+
+    let loop_state = WorkerLoopState {
+        paused: false
+        tick_ms: clamp_tick_ms(init_tick_ms)
+        finished: false
+        stopped: false
+    }
+
+    provide { std.sim.SimClockStore(), std.Log.Null } {
+        provide { std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            let res = try drive_tui_instrumented(
+                mut session,
+                recorder,
+                mut loop_state,
+                false,
+                .None,
+                false,
+                0,
+                cmd_ch,
+                msg_sink,
+                waker,
+            )
+            if res is .Err(err) {
+                emit_msg(msg_sink, waker, UiMsg.Failed {
+                    message: "Simulation error: ${sanitize_inline(std.text.show(err))}"
+                })
+            }
+        }
+    }
+}
+
+priv fn run_simfs_tui_phase_instrumented(
+    mut session: Session,
+    recorder: flatline.telemetry.Recorder,
+    mut loop_state: WorkerLoopState,
+    crash_interval: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) -> bool needs {
+    flatline.workflow.Store,
+    std.sim.Disk,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+    terminal.TermWakeSys,
+} fails { Error } {
+    let trigger_crash = drive_tui_instrumented(
+        mut session,
+        recorder,
+        mut loop_state,
+        false,
+        .None,
+        true,
+        crash_interval,
+        cmd_ch,
+        msg_sink,
+        waker,
+    )?
+    if trigger_crash && !loop_state.stopped {
+        // Persist a live InFlight lease right before sudden power cut when work is due.
+        simulate_hard_sigkill_crash_with_ttl(
+            mut session,
+            SIM_HARD_CRASH_LEASE_NS,
+            true,
+        )?
+        // Arm Cut so Store.close aborts wal_close, leaving uncheckpointed WAL frames.
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 1, before: true }) catch {
+            err => fail Error.Io {
+                detail: "SimDisk Cut arm failed: ${std.text.show(err)}"
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn run_simfs_tui_phase_on_fs(
+    mut session: Session,
+    recorder: flatline.telemetry.Recorder,
+    mut loop_state: WorkerLoopState,
+    crash_interval: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) -> bool needs {
+    std.sys.Fs,
+    std.sim.Disk,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+    terminal.TermWakeSys,
+} fails { Error } {
+    let store = flatline.store.sqlite.Store.open(SIMFS_DB_PATH) catch {
+        err => fail Error.Store(err)
+    }
+    defer flatline.store.sqlite.Store.close(move store)
+
+    provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        run_simfs_tui_phase_instrumented(
+            mut session,
+            recorder,
+            mut loop_state,
+            crash_interval,
+            cmd_ch,
+            msg_sink,
+            waker,
+        )?
+    }
+}
+
+priv fn run_simfs_tui_worker(
+    config: Config,
+    init_tick_ms: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim.tui.simfs" },
+        config.seed,
+    ) catch {
+        err => {
+            emit_msg(msg_sink, waker, UiMsg.Failed {
+                message: "Telemetry init failed: ${sanitize_inline(std.text.show(err))}"
+            })
+            return
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = Session.new(config) catch {
+        err => {
+            emit_msg(msg_sink, waker, UiMsg.Failed {
+                message: "Session init failed: ${sanitize_inline(std.text.show(err))}"
+            })
+            return
+        }
+    }
+    defer Session.close(move session)
+
+    let crash_interval = config.fault_config.disk_crash_interval
+    let crash_rng = Rng.new(std.u64.wrapping_add(config.seed, 0xD15C_C4A5_0000_0001))
+    let loop_state = WorkerLoopState {
+        paused: false
+        tick_ms: clamp_tick_ms(init_tick_ms)
+        finished: false
+        stopped: false
+    }
+
+    provide { std.sim.SimDisk(), std.sim.SimClockStore(), std.Log.Null } {
+        provide { std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+
+            while !loop_state.stopped {
+                let phase_res = try {
+                    provide { std.sys.SimFs } {
+                        run_simfs_tui_phase_on_fs(
+                            mut session,
+                            recorder,
+                            mut loop_state,
+                            crash_interval,
+                            cmd_ch,
+                            msg_sink,
+                            waker,
+                        )?
+                    }
+                }
+                match phase_res {
+                    .Ok(need_crash) => {
+                        if need_crash && !loop_state.stopped {
+                            let crash_seed = crash_rng.next_u64()
+                            let crash_res = try std.sim.Disk.run(
+                                std.sim.SimOp.CutCrash { seed: crash_seed },
+                            )
+                            match crash_res {
+                                .Ok(_) => {
+                                    session.record_disk_crash()
+                                    emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+                                }
+                                .Err(err) => {
+                                    loop_state.stopped = true
+                                    emit_msg(msg_sink, waker, UiMsg.Failed {
+                                        message: "SimDisk CutCrash failed: ${sanitize_inline(std.text.show(err))}"
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        loop_state.stopped = true
+                        emit_msg(msg_sink, waker, UiMsg.Failed {
+                            message: "SimFs error: ${sanitize_inline(std.text.show(err))}"
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn launch_tui_with_worker(
+    config: Config,
+    tick_ms: u64,
+    mode: u8,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    if !wch.is_open() {
+        return 1u8
+    }
+
+    let state = UiState.new(config, tick_ms)
+    let cmd_ch = std.sync.Channel.unbounded<UiCommand>()
+    defer std.sync.Channel.release(move cmd_ch)
+    let cmd_sink = cmd_ch.sink()
+    defer std.sync.Sink.release(move cmd_sink)
+    let msg_ch = std.sync.Channel.unbounded<UiMsg>()
+    defer std.sync.Channel.release(move msg_ch)
+    let msg_sink = msg_ch.sink()
+    defer std.sync.Sink.release(move msg_sink)
+    let waker = wch.waker()
+
+    let run_cfg = tui.RunConfig {
+        title: "Flatline VOPR Simulator"
+        tick_ms: 0u64
+    }
+    let rt = tui.Runtime.new<UiMsg>(
+        80u16,
+        24u16,
+        ui.tokens.Theme.Dark,
+        terminal.caps_from_env(),
+        run_cfg,
+    )
+
+    let worker_cfg = config.clone()
+    let worker_tick_ms = clamp_tick_ms(tick_ms)
+    let rc: i32 = 0i32
+    scope {
+        let worker = fork {
+            if mode == 1u8 {
+                run_simfs_tui_worker(worker_cfg, worker_tick_ms, cmd_ch, msg_sink, waker)
+            } else {
+                run_memory_tui_worker(worker_cfg, worker_tick_ms, cmd_ch, msg_sink, waker)
+            }
+        }
+
+        rc = tui.run(
+            mut rt,
+            mut state,
+            run_cfg,
+            wch,
+            msg_ch,
+            { mut st, mut v => draw_dashboard(st, mut v) },
+            { mut st, move msg => dispatch_ui_msg(mut st, move msg, cmd_sink) },
+            { mut st, ev, _ => handle_live_event(mut st, ev, cmd_sink) },
+        )
+
+        let _ = cmd_sink.try_send(UiCommand.Stop)
+        cmd_sink.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+
+    if rc == 0i32 {
+        write_stdout_line(render_dashboard(state, 80u16, 24u16)) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: failed to write final dashboard summary: ${sanitize_inline(std.text.show(err))}")
+                return 1u8
+            }
+        }
+        0u8
+    } else {
+        1u8
+    }
+}
+
+priv fn launch_tui_on_provided_store(
+    config: Config,
+    tick_ms: u64,
+) -> u8 needs {
+    flatline.workflow.Store,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    if !wch.is_open() {
+        return 1u8
+    }
+
+    let state = UiState.new(config, tick_ms)
+    let cmd_ch = std.sync.Channel.unbounded<UiCommand>()
+    defer std.sync.Channel.release(move cmd_ch)
+    let cmd_sink = cmd_ch.sink()
+    defer std.sync.Sink.release(move cmd_sink)
+    let msg_ch = std.sync.Channel.unbounded<UiMsg>()
+    defer std.sync.Channel.release(move msg_ch)
+    let msg_sink = msg_ch.sink()
+    defer std.sync.Sink.release(move msg_sink)
+    let waker = wch.waker()
+
+    let run_cfg = tui.RunConfig {
+        title: "Flatline VOPR Simulator"
+        tick_ms: 0u64
+    }
+    let rt = tui.Runtime.new<UiMsg>(
+        80u16,
+        24u16,
+        ui.tokens.Theme.Dark,
+        terminal.caps_from_env(),
+        run_cfg,
+    )
+
+    let worker_cfg = config.clone()
+    let worker_tick_ms = clamp_tick_ms(tick_ms)
+    let rc: i32 = 0i32
+    scope {
+        let worker = fork {
+            run_store_tui_worker(worker_cfg, worker_tick_ms, cmd_ch, msg_sink, waker)
+        }
+
+        rc = tui.run(
+            mut rt,
+            mut state,
+            run_cfg,
+            wch,
+            msg_ch,
+            { mut st, mut v => draw_dashboard(st, mut v) },
+            { mut st, move msg => dispatch_ui_msg(mut st, move msg, cmd_sink) },
+            { mut st, ev, _ => handle_live_event(mut st, ev, cmd_sink) },
+        )
+
+        let _ = cmd_sink.try_send(UiCommand.Stop)
+        cmd_sink.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+
+    if rc == 0i32 {
+        write_stdout_line(render_dashboard(state, 80u16, 24u16)) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: failed to write final dashboard summary: ${sanitize_inline(std.text.show(err))}")
+                return 1u8
+            }
+        }
+        0u8
+    } else {
+        1u8
+    }
+}
+
+/// Launch the interactive TigerBeetle-style live VOPR terminal visualizer driving a real
+/// background `Session` fiber over the configured storage backend.
+pub fn run_live_tui(
+    config: Config,
+    tick_ms: u64,
+    sqlite_path: str,
+    pg_url: str,
+) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    match config.backend {
+        .Memory => launch_tui_with_worker(config, tick_ms, 0u8)
+        .SimFs => launch_tui_with_worker(config, tick_ms, 1u8)
+        .Sqlite => {
+            if sqlite_path.is_empty() {
+                std.sys.Stdio.eprintln("error: --store sqlite requires --sqlite <PATH> (or FLATLINE_SQLITE_PATH)")
+                return 1u8
+            }
+            let store = flatline.store.sqlite.Store.open(sqlite_path) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: failed to open SQLite store: ${sanitize_inline(std.text.show(err))}")
+                    return 1u8
+                }
+            }
+            defer flatline.store.sqlite.Store.close(move store)
+            store.clear() catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: failed to reset SQLite store: ${sanitize_inline(std.text.show(err))}")
+                    return 1u8
+                }
+            }
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                launch_tui_on_provided_store(config, tick_ms)
+            }
+        }
+        .Postgres => {
+            if pg_url.is_empty() {
+                std.sys.Stdio.eprintln("error: --store pg requires --pg <URL> (or FLATLINE_PG_URL)")
+                return 1u8
+            }
+            let store = flatline.store.pg.Store.open_url(pg_url) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: failed to open PostgreSQL store: ${sanitize_inline(std.text.show(err))}")
+                    return 1u8
+                }
+            }
+            defer flatline.store.pg.Store.close(move store)
+            store.clear() catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: failed to reset PostgreSQL store: ${sanitize_inline(std.text.show(err))}")
+                    return 1u8
+                }
+            }
+            provide { flatline.store.pg.Store.Postgres(store) } {
+                launch_tui_on_provided_store(config, tick_ms)
+            }
+        }
+    }
+}
