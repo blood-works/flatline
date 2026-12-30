@@ -1,0 +1,710 @@
+namespace flatline.cli
+
+priv fn test_now_ns() -> u64 {
+    1_700_000_000_000_000_000
+}
+
+priv fn make_seed_envelope(
+    workflow_id: str,
+    workflow_type: str,
+    status_tag: str,
+    revision: u64,
+    now_ns: u64,
+) -> flatline.workflow.SnapshotEnvelope {
+    flatline.workflow.SnapshotEnvelope {
+        workflow_id: workflow_id.clone()
+        workflow_type: workflow_type.clone()
+        status_tag: status_tag.clone()
+        schema_version: 1
+        revision
+        state_json: "{\"step\":\"running\"}"
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+}
+
+priv fn make_seed_audit(
+    workflow_id: str,
+    revision: u64,
+    kind: flatline.workflow.AuditKind,
+    now_ns: u64,
+) -> flatline.workflow.AuditEntry {
+    flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision
+        at_ns: now_ns
+        kind
+        event_name: "seed"
+    }
+}
+
+priv fn seed_cli_store_fixture(now_ns: u64) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError, flatline.workflow.KeyError } {
+    let wf_id = "wf-cli-1"
+    let env0 = make_seed_envelope(wf_id, "ingestion", "running", 1, now_ns)
+    let _ = flatline.workflow.Store.create_workflow(
+        env0,
+        .None,
+        make_seed_audit(wf_id, 1, .Initialized, now_ns),
+    )?
+
+    let dlq_key = flatline.workflow.make_idempotency_key(wf_id, 2, 0, "extract_text")?
+    let unk_key = flatline.workflow.make_idempotency_key(wf_id, 2, 1, "call_llm")?
+
+    let dlq_intent = flatline.workflow.ActivityIntent {
+        idempotency_key: dlq_key.clone()
+        workflow_id: wf_id.clone()
+        workflow_revision: 2
+        cmd_index: 0
+        queue: "ocr"
+        activity_name: "extract_text"
+        payload_json: "{\"doc\":\"a.pdf\"}"
+        status: .Pending
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let unk_intent = flatline.workflow.ActivityIntent {
+        idempotency_key: unk_key.clone()
+        workflow_id: wf_id.clone()
+        workflow_revision: 2
+        cmd_index: 1
+        queue: "llm"
+        activity_name: "call_llm"
+        payload_json: "{\"prompt\":\"hi\"}"
+        status: .Pending
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let barrier = flatline.workflow.BatchBarrier {
+        barrier_id: "bar-cli-1"
+        parent_workflow_id: wf_id.clone()
+        completion_event: "batch.done"
+        total: 3
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 1
+        next: make_seed_envelope(wf_id, "ingestion", "waiting_activities", 2, now_ns + 10)
+        intents: [dlq_intent, unk_intent]
+        barrier: .Some(barrier)
+        audit: make_seed_audit(wf_id, 2, .TransitionAccepted, now_ns + 10)
+    })?
+
+    let _ = flatline.workflow.Store.record_child_outcome("bar-cli-1", "child-1", .Succeeded, now_ns + 20)?
+    let _ = flatline.workflow.Store.record_child_outcome("bar-cli-1", "child-2", .Failed, now_ns + 25)?
+
+    // Move dlq_key to DeadLetter via fenced claim -> update.
+    let claimed_dlq = flatline.workflow.Store.claim_intent(dlq_key, "worker-1", now_ns + 30, 5_000_000_000)?
+    let dead_intent = flatline.workflow.ActivityIntent {
+        status: .DeadLetter
+        retry_attempt: 3
+        lease_owner: ""
+        lease_expires_at_ns: 0
+        error_detail: "ocr timeout"
+        updated_at_ns: now_ns + 40
+        ..claimed_dlq
+    }
+    flatline.workflow.Store.update_intent(
+        claimed_dlq.attempt,
+        "worker-1",
+        dead_intent,
+        make_seed_audit(wf_id, 2, .ActivityDeadLettered, now_ns + 40),
+    )?
+
+    // Move unk_key to UnknownOutcome via claim -> recover_expired.
+    let _ = flatline.workflow.Store.claim_intent(unk_key, "worker-2", now_ns + 50, 1_000_000_000)?
+    let recovered = flatline.workflow.Store.recover_expired(.Some(wf_id), now_ns + 2_000_000_000, 10)?
+    assert recovered.len() == 1
+}
+
+priv fn require_pg_url() -> str needs { std.sys.Env, std.test.Asserts } {
+    let .Some(url) = std.sys.Env.var("FLATLINE_PG_URL") else {
+        assert false
+        return ""
+    }
+    assert !url.is_empty()
+    url
+}
+
+priv fn prepare_isolated_pg_url(
+    base_url: str,
+    schema_name: str,
+) -> str needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { flatline.workflow.StoreError } {
+    let cfg = pg.Config.from_url(base_url) catch {
+        err => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+    }
+    let pool = sql.pg.Pool.open(sql.pg.PoolConfig { pg: cfg, max_size: 1 }) catch {
+        err => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+    }
+    let lease_res = try pool.acquire()
+    match move lease_res {
+        .Ok(lease) => {
+            let qres = try lease.conn.simple_query(
+                "DROP SCHEMA IF EXISTS \"$schema_name\" CASCADE; CREATE SCHEMA \"$schema_name\";",
+            )
+            sql.pg.Pool.release(pool, move lease)
+            sql.pg.Pool.close(move pool)
+            match qres {
+                .Ok(_) => {
+                    if base_url.contains("?") {
+                        "${base_url}&options=-c%20search_path%3D${schema_name}"
+                    } else {
+                        "${base_url}?options=-c%20search_path%3D${schema_name}"
+                    }
+                }
+                .Err(err) => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+            }
+        }
+        .Err(err) => {
+            sql.pg.Pool.close(move pool)
+            fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+        }
+    }
+}
+
+test "cli parses subcommands, rejects ambiguous or missing backend, and validates reconcile outcomes" {
+    let a_wf = cli.parse_versioned<Args>("flatline", "0.1.0", [
+        "--sqlite", "state.db", "--json", "workflows", "--workflow-type", "ingestion", "--limit", "25",
+    ])?
+    assert a_wf.sqlite == .Some("state.db")
+    assert a_wf.pg == .None
+    assert a_wf.json
+    assert a_wf.command == Subcommand.Workflows {
+        workflow_type: .Some("ingestion")
+        status_tag: .None
+        parent_workflow_id: .None
+        limit: 25
+    }
+
+    let a_ins = cli.parse_versioned<Args>("flatline", "0.1.0", ["--sqlite", "state.db", "inspect", "wf-1"])?
+    assert a_ins.command == Subcommand.Inspect { workflow_id: "wf-1" }
+
+    let a_bar = cli.parse_versioned<Args>("flatline", "0.1.0", ["--sqlite", "state.db", "barrier", "bar-1"])?
+    assert a_bar.command == Subcommand.Barrier { barrier_id: "bar-1" }
+
+    let a_dlq = cli.parse_versioned<Args>("flatline", "0.1.0", ["--sqlite", "state.db", "dlq", "--queue", "ocr", "--limit", "10"])?
+    assert a_dlq.command == Subcommand.Dlq { queue: .Some("ocr"), limit: 10 }
+
+    let a_unk = cli.parse_versioned<Args>("flatline", "0.1.0", ["--sqlite", "state.db", "unknown", "--workflow-id", "wf-1", "--queue", "llm"])?
+    assert a_unk.command == Subcommand.Unknown {
+        workflow_id: .Some("wf-1")
+        queue: .Some("llm")
+        limit: 100
+        scan_limit: 1000
+    }
+
+    let a_rec = cli.parse_versioned<Args>("flatline", "0.1.0", [
+        "--sqlite", "state.db", "reconcile", "key-1", "--outcome", "succeeded", "--output-json", "{\"ok\":true}",
+    ])?
+    assert a_rec.command == Subcommand.Reconcile {
+        idempotency_key: "key-1"
+        outcome: "succeeded"
+        output_json: "{\"ok\":true}"
+        detail: ""
+    }
+
+    let a_rep = cli.parse_versioned<Args>("flatline", "0.1.0", [
+        "--sqlite", "state.db", "replay", "key-1", "--reason", "manual-retry",
+    ])?
+    assert a_rep.command == Subcommand.Replay {
+        idempotency_key: "key-1"
+        reason: "manual-retry"
+    }
+
+    let a_rdlq = cli.parse_versioned<Args>("flatline", "0.1.0", [
+        "--sqlite", "state.db", "replay-dlq", "--queue", "ocr", "--limit", "50", "--dry-run",
+    ])?
+    assert a_rdlq.command == Subcommand.ReplayDlq {
+        queue: .Some("ocr")
+        limit: 50
+        reason: ""
+        dry_run: true
+    }
+
+    let a_qp = cli.parse_versioned<Args>("flatline", "0.1.0", ["--sqlite", "state.db", "queue-pause", "ocr"])?
+    assert a_qp.command == Subcommand.QueuePause { queue: "ocr" }
+
+    let a_qr = cli.parse_versioned<Args>("flatline", "0.1.0", ["--sqlite", "state.db", "queue-resume", "ocr"])?
+    assert a_qr.command == Subcommand.QueueResume { queue: "ocr" }
+
+    let a_qs = cli.parse_versioned<Args>("flatline", "0.1.0", ["--sqlite", "state.db", "queue-status", "ocr"])?
+    assert a_qs.command == Subcommand.QueueStatus { queue: "ocr" }
+
+    let a_tui = cli.parse_versioned<Args>("flatline", "0.1.0", [
+        "--pg", "postgres://localhost/db", "tui", "--queue", "llm", "--barrier-id", "bar-1",
+    ])?
+    assert a_tui.command == Subcommand.Tui {
+        queue: .Some("llm")
+        barrier_id: .Some("bar-1")
+    }
+
+    // Backend resolution: reject neither, reject both, accept single.
+    assert (try resolve_backend(.None, .None)) is .Err(Error.Usage(_))
+    assert (try resolve_backend(.Some("a.db"), .Some("postgres://localhost/db"))) is .Err(Error.Usage(_))
+    assert (try resolve_backend(.Some(""), .None)) is .Err(Error.Usage(_))
+    assert resolve_backend(.Some("a.db"), .None)? == BackendTarget.Sqlite("a.db")
+    assert resolve_backend(.None, .Some("postgres://localhost/db"))? == BackendTarget.Postgres("postgres://localhost/db")
+
+    // Reconciliation outcome parsing & JSON validation.
+    assert (try parse_reconciliation_outcome("bogus", "", "")) is .Err(Error.Usage(_))
+    assert (try parse_reconciliation_outcome("succeeded", "{bad json", "")) is .Err(Error.Usage(_))
+    assert (try parse_reconciliation_outcome("succeeded", "", "")) is .Err(Error.Usage(_))
+    assert (try parse_reconciliation_outcome("succeeded", "{\"ok\":true} trailing", "")) is .Err(Error.Usage(_))
+    assert parse_reconciliation_outcome("succeeded", "{\"ok\":true}", "")? == flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
+        output_json: "{\"ok\":true}"
+    }
+    assert parse_reconciliation_outcome("not-executed", "", "")? == flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted
+    assert parse_reconciliation_outcome("failed", "", "upstream 500")? == flatline.workflow.ReconciliationOutcome.ConfirmedFailed {
+        detail: "upstream 500"
+    }
+}
+
+test "cli subcommands execute against SQLite store with text and json output" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let tmp = std.r#test.TempDir.with_prefix("flatline-cli-test-")?
+        defer {
+            let _ = try std.r#test.TempDir.close(move tmp)
+        }
+        let db_path = std.path.join(tmp.path(), "ops.db")
+
+        let store = flatline.store.sqlite.SqliteStore.open(db_path)?
+        defer flatline.store.sqlite.SqliteStore.close(move store)
+
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let now_ns = test_now_ns()
+            seed_cli_store_fixture(now_ns)?
+            let dlq_key = flatline.workflow.make_idempotency_key("wf-cli-1", 2, 0, "extract_text")?
+            let unk_key = flatline.workflow.make_idempotency_key("wf-cli-1", 2, 1, "call_llm")?
+
+            // 1. Workflows (--json decodes Vec<SnapshotEnvelope>)
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_wf = execute_command(
+                Subcommand.Workflows { workflow_type: .Some("ingestion"), limit: 50 },
+                true,
+            )
+            assert rc_wf == 0
+            let wf_out = std.sys.Stdio.Capture.stdout_text()?
+            let decoded_wfs = std.json.decode<Vec<flatline.workflow.SnapshotEnvelope>>(wf_out)?
+            assert decoded_wfs.len() == 1
+            assert decoded_wfs[0].workflow_id == "wf-cli-1"
+
+            // 2. Inspect (text shows snapshot, intents, audit entries)
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_ins = execute_command(Subcommand.Inspect { workflow_id: "wf-cli-1" }, false)
+            assert rc_ins == 0
+            let ins_out = std.sys.Stdio.Capture.stdout_text()?
+            assert ins_out.contains("wf-cli-1")
+            assert ins_out.contains("extract_text")
+            assert ins_out.contains("call_llm")
+            assert ins_out.contains("Audit")
+
+            // 3. Barrier (shows succeeded/failed/dead_lettered/total progress)
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_bar = execute_command(Subcommand.Barrier { barrier_id: "bar-cli-1" }, false)
+            assert rc_bar == 0
+            let bar_out = std.sys.Stdio.Capture.stdout_text()?
+            assert bar_out.contains("bar-cli-1")
+            assert bar_out.contains("succeeded=1")
+            assert bar_out.contains("failed=1")
+            assert bar_out.contains("dead_lettered=0")
+            assert bar_out.contains("total=3")
+
+            // 4. Dlq and Unknown list expected keys
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_dlq = execute_command(Subcommand.Dlq { queue: .Some("ocr"), limit: 20 }, false)
+            assert rc_dlq == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains(dlq_key)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_unk = execute_command(
+                Subcommand.Unknown { workflow_id: .None, queue: .Some("llm"), limit: 20, scan_limit: 100 },
+                false,
+            )
+            assert rc_unk == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains(unk_key)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_unk_wf = execute_command(
+                Subcommand.Unknown { workflow_id: .Some("wf-cli-1"), queue: .None, limit: 20, scan_limit: 100 },
+                true,
+            )
+            assert rc_unk_wf == 0
+            let decoded_unks = std.json.decode<Vec<flatline.workflow.ActivityIntent>>(
+                std.sys.Stdio.Capture.stdout_text()?,
+            )?
+            assert decoded_unks.len() == 1
+            assert decoded_unks[0].idempotency_key == unk_key
+
+            // 5. Reconcile (--outcome succeeded --output-json '{"ok":true}')
+            // Verify intent transitions to Succeeded AND outbox signal is enqueued.
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_rec = execute_command(
+                Subcommand.Reconcile {
+                    idempotency_key: unk_key.clone()
+                    outcome: "succeeded"
+                    output_json: "{\"ok\":true}"
+                    detail: ""
+                },
+                true,
+            )
+            assert rc_rec == 0
+            let rec_intent = std.json.decode<flatline.workflow.ActivityIntent>(
+                std.sys.Stdio.Capture.stdout_text()?,
+            )?
+            assert rec_intent.status == flatline.workflow.ActivityStatus.Succeeded
+            assert rec_intent.output_json == "{\"ok\":true}"
+
+            let signals = flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-cli-1"),
+                "cli-test-checker",
+                now_ns + 5_000_000_000,
+                60_000_000_000,
+                20,
+            )?
+            let found_succeeded_signal = false
+            for sig in signals {
+                if sig.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
+                    found_succeeded_signal = true
+                }
+            }
+            assert found_succeeded_signal
+
+            // 6. ReplayDlq dry_run=true leaves DeadLetter; dry_run=false replays to Pending with retry_attempt == 0.
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_dry = execute_command(
+                Subcommand.ReplayDlq {
+                    queue: .Some("ocr")
+                    limit: 50
+                    reason: "preview"
+                    dry_run: true
+                },
+                true,
+            )
+            assert rc_dry == 0
+            assert flatline.workflow.Store.load_intent(dlq_key)?.status == flatline.workflow.ActivityStatus.DeadLetter
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_live = execute_command(
+                Subcommand.ReplayDlq {
+                    queue: .Some("ocr")
+                    limit: 50
+                    reason: "ops-replay"
+                    dry_run: false
+                },
+                true,
+            )
+            assert rc_live == 0
+            let replayed_intent = flatline.workflow.Store.load_intent(dlq_key)?
+            assert replayed_intent.status == flatline.workflow.ActivityStatus.Pending
+            assert replayed_intent.retry_attempt == 0
+
+            // 6b. Single-intent Replay subcommand also transitions DeadLetter -> Pending with retry_attempt == 0.
+            let claimed_again = flatline.workflow.Store.claim_intent(dlq_key, "worker-3", now_ns + 6_000_000_000, 5_000_000_000)?
+            flatline.workflow.Store.update_intent(
+                claimed_again.attempt,
+                "worker-3",
+                flatline.workflow.ActivityIntent {
+                    status: .DeadLetter
+                    retry_attempt: 2
+                    lease_owner: ""
+                    lease_expires_at_ns: 0
+                    error_detail: "second failure"
+                    updated_at_ns: now_ns + 6_000_000_010
+                    ..claimed_again
+                },
+                make_seed_audit("wf-cli-1", 2, .ActivityDeadLettered, now_ns + 6_000_000_010),
+            )?
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_single = execute_command(
+                Subcommand.Replay {
+                    idempotency_key: dlq_key.clone()
+                    reason: "single-replay"
+                },
+                true,
+            )
+            assert rc_single == 0
+            let single_out = std.json.decode<flatline.workflow.ActivityIntent>(
+                std.sys.Stdio.Capture.stdout_text()?,
+            )?
+            assert single_out.status == flatline.workflow.ActivityStatus.Pending
+            assert single_out.retry_attempt == 0
+            assert single_out.attempt == claimed_again.attempt
+
+            // 7. QueuePause / QueueStatus / QueueResume
+            std.sys.Stdio.Capture.clear_stdout()
+            assert execute_command(Subcommand.QueuePause { queue: "ocr" }, false) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("paused")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert execute_command(Subcommand.QueueStatus { queue: "ocr" }, true) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"paused\":true")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert execute_command(Subcommand.QueueResume { queue: "ocr" }, true) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"paused\":false")
+
+            // 8. Missing workflow_id / barrier_id returns exit code 1 with error on stderr.
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert execute_command(Subcommand.Inspect { workflow_id: "wf-missing" }, false) == 1
+            assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert execute_command(Subcommand.Barrier { barrier_id: "bar-missing" }, false) == 1
+            assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+    }
+}
+
+test "tui operator dashboard renders sanitized state, handles empty lists, and executes reconcile and bulk replay" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let mem = flatline.workflow.MemoryStore.new()
+        defer flatline.workflow.MemoryStore.close(move mem)
+
+        provide { flatline.workflow.Store.Memory(mem.handle()) } {
+            let app = tui.TestApp.new<OperatorMsg>(100, 30)
+
+            // Part A: Empty store renders cleanly across all 4 tabs and ignores actions without trapping.
+            let empty_snap = load_operator_snapshot(.None, .None)?
+            let state = OperatorState {
+                workflows: empty_snap.workflows
+                dead_letters: empty_snap.dead_letters
+                unknown_outcomes: empty_snap.unknown_outcomes
+                watched_barrier: empty_snap.watched_barrier
+            }
+            let tabs: Vec<OperatorTab> = [.Workflows, .DeadLetters, .UnknownOutcomes, .Barriers]
+            for tab in tabs {
+                let (act, cmd) = update_operator_ui(mut state, .SelectTab(tab))
+                assert act == tui.Action.Redraw
+                assert cmd == .None
+                let _ = app.draw { mut v => draw_operator_ui(state, mut v) }
+                let frame = app.text()
+                assert !frame.is_empty()
+            }
+            let (act_row, cmd_row) = update_operator_ui(mut state, .SelectRow(99))
+            assert act_row == tui.Action.Redraw
+            assert cmd_row == .None
+            assert state.selected_idx == 0
+
+            let (_, cmd_rec_empty) = update_operator_ui(mut state, .RequestReconcileNotExecuted)
+            assert cmd_rec_empty == .None
+            let (_, cmd_rep_empty) = update_operator_ui(mut state, .RequestBulkReplayDlq)
+            assert cmd_rep_empty == .None
+
+            // Key handling: 'q' and Ctrl+C quit cleanly.
+            let q_ev = terminal.Event.Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS }
+            assert handle_operator_key(q_ev) == tui.Action.Quit
+            let ctrl_c_ev = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+            assert handle_operator_key(ctrl_c_ev) == tui.Action.Quit
+            let x_ev = terminal.Event.Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS }
+            assert handle_operator_key(x_ev) == tui.Action.None
+
+            // Part B: Populated store with ANSI escape payload in status_tag and error_detail.
+            let now_ns = test_now_ns()
+            let evil_tag = "\x1b[31mevil_status\x1b[0m"
+            let evil_err = "\x1b[31mevil_err\x1b[0m"
+            let wf_id = "wf-tui-1"
+            let _ = flatline.workflow.Store.create_workflow(
+                make_seed_envelope(wf_id, "pipeline", evil_tag, 1, now_ns),
+                .None,
+                make_seed_audit(wf_id, 1, .Initialized, now_ns),
+            )?
+            let dlq_key = flatline.workflow.make_idempotency_key(wf_id, 2, 0, "step_dlq")?
+            let unk_key = flatline.workflow.make_idempotency_key(wf_id, 2, 1, "step_unk")?
+            let dlq_intent = flatline.workflow.ActivityIntent {
+                idempotency_key: dlq_key.clone()
+                workflow_id: wf_id.clone()
+                workflow_revision: 2
+                cmd_index: 0
+                queue: "default"
+                activity_name: "step_dlq"
+                payload_json: "{}"
+                status: .Pending
+                created_at_ns: now_ns
+                updated_at_ns: now_ns
+            }
+            let unk_intent = flatline.workflow.ActivityIntent {
+                idempotency_key: unk_key.clone()
+                workflow_id: wf_id.clone()
+                workflow_revision: 2
+                cmd_index: 1
+                queue: "default"
+                activity_name: "step_unk"
+                payload_json: "{}"
+                status: .Pending
+                created_at_ns: now_ns
+                updated_at_ns: now_ns
+            }
+            let barrier = flatline.workflow.BatchBarrier {
+                barrier_id: "bar-tui-1"
+                parent_workflow_id: wf_id.clone()
+                completion_event: "batch.done"
+                total: 4
+                created_at_ns: now_ns
+                updated_at_ns: now_ns
+            }
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 1
+                next: make_seed_envelope(wf_id, "pipeline", evil_tag, 2, now_ns + 10)
+                intents: [dlq_intent, unk_intent]
+                barrier: .Some(barrier)
+                audit: make_seed_audit(wf_id, 2, .TransitionAccepted, now_ns + 10)
+            })?
+            let _ = flatline.workflow.Store.record_child_outcome("bar-tui-1", "c1", .Succeeded, now_ns + 15)?
+
+            let claimed_dlq = flatline.workflow.Store.claim_intent(dlq_key, "w1", now_ns + 20, 5_000_000_000)?
+            flatline.workflow.Store.update_intent(
+                claimed_dlq.attempt,
+                "w1",
+                flatline.workflow.ActivityIntent {
+                    status: .DeadLetter
+                    lease_owner: ""
+                    lease_expires_at_ns: 0
+                    error_detail: evil_err
+                    updated_at_ns: now_ns + 25
+                    ..claimed_dlq
+                },
+                make_seed_audit(wf_id, 2, .ActivityDeadLettered, now_ns + 25),
+            )?
+            let _ = flatline.workflow.Store.claim_intent(unk_key, "w2", now_ns + 30, 1_000_000_000)?
+            let _ = flatline.workflow.Store.recover_expired(.Some(wf_id), now_ns + 2_000_000_000, 10)?
+
+            state.barrier_id = .Some("bar-tui-1")
+            let loaded_msg = execute_store_command(.Refresh, .None, .Some("bar-tui-1"))
+            let _ = update_operator_ui(mut state, loaded_msg)
+
+            // Verify Workflows tab renders sanitized text without raw 0x1b escapes or CSI codes.
+            let _ = update_operator_ui(mut state, .SelectTab(.Workflows))
+            let _ = app.draw { mut v => draw_operator_ui(state, mut v) }
+            let wf_frame = app.text()
+            assert wf_frame.contains("evil_status")
+            assert !wf_frame.contains("\x1b")
+            assert !wf_frame.contains("[31m")
+            for r in 0..30 {
+                assert !terminal.has_term_hazard(app.row(r))
+            }
+
+            // Verify DeadLetters tab renders sanitized error_detail without raw 0x1b escapes or CSI codes.
+            let _ = update_operator_ui(mut state, .SelectTab(.DeadLetters))
+            let _ = app.draw { mut v => draw_operator_ui(state, mut v) }
+            let dlq_frame = app.text()
+            assert dlq_frame.contains("evil_err")
+            assert !dlq_frame.contains("\x1b")
+            assert !dlq_frame.contains("[31m")
+            for r in 0..30 {
+                assert !terminal.has_term_hazard(app.row(r))
+            }
+
+            // Verify Barriers tab renders barrier progress.
+            let _ = update_operator_ui(mut state, .SelectTab(.Barriers))
+            let _ = app.draw { mut v => draw_operator_ui(state, mut v) }
+            let bar_frame = app.text()
+            assert bar_frame.contains("bar-tui-1")
+            assert bar_frame.contains("1/4")
+
+            // Trigger RequestReconcileNotExecuted -> execute_store_command -> ActionCompleted (UnknownOutcome -> Pending).
+            let _ = update_operator_ui(mut state, .SelectTab(.UnknownOutcomes))
+            let (rec_act, rec_cmd_opt) = update_operator_ui(mut state, .RequestReconcileNotExecuted)
+            assert rec_act == tui.Action.Redraw
+            let .Some(rec_cmd) = rec_cmd_opt else {
+                assert false
+                return
+            }
+            let rec_reply = execute_store_command(rec_cmd, .None, .Some("bar-tui-1"))
+            assert rec_reply is OperatorMsg.ActionCompleted { .. }
+            let _ = update_operator_ui(mut state, rec_reply)
+            assert flatline.workflow.Store.load_intent(unk_key)?.status == flatline.workflow.ActivityStatus.Pending
+            assert state.unknown_outcomes.is_empty()
+
+            // Trigger RequestBulkReplayDlq -> execute_store_command -> ActionCompleted (DeadLetter -> Pending).
+            let _ = update_operator_ui(mut state, .SelectTab(.DeadLetters))
+            let (rep_act, rep_cmd_opt) = update_operator_ui(mut state, .RequestBulkReplayDlq)
+            assert rep_act == tui.Action.Redraw
+            let .Some(rep_cmd) = rep_cmd_opt else {
+                assert false
+                return
+            }
+            let rep_reply = execute_store_command(rep_cmd, .None, .Some("bar-tui-1"))
+            assert rep_reply is OperatorMsg.ActionCompleted { .. }
+            let _ = update_operator_ui(mut state, rep_reply)
+            assert flatline.workflow.Store.load_intent(dlq_key)?.status == flatline.workflow.ActivityStatus.Pending
+            assert state.dead_letters.is_empty()
+            assert state.status_banner.is_some()
+
+            // DismissStatus clears banner and Quit returns Action.Quit.
+            let (dismiss_act, dismiss_cmd) = update_operator_ui(mut state, .DismissStatus)
+            assert dismiss_act == tui.Action.Redraw
+            assert dismiss_cmd == .None
+            assert state.status_banner == .None
+            let (quit_act, quit_cmd) = update_operator_ui(mut state, .Quit)
+            assert quit_act == tui.Action.Quit
+            assert quit_cmd == .None
+        }
+    }
+}
+
+@tag("pg")
+test "cli commands execute cleanly against live Store.Postgres" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        std.sys.Stdio.Capture
+    } {
+        let base_url = require_pg_url()
+        let url = prepare_isolated_pg_url(base_url, "flatline_t_cli")?
+        let store = flatline.store.pg.PgStore.open_url(url)?
+        defer flatline.store.pg.PgStore.close(move store)
+
+        provide { flatline.store.pg.Store.Postgres(store) } {
+            let now_ns = test_now_ns()
+            seed_cli_store_fixture(now_ns)?
+            let dlq_key = flatline.workflow.make_idempotency_key("wf-cli-1", 2, 0, "extract_text")?
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_wf = execute_command(Subcommand.Workflows { limit: 50 }, true)
+            assert rc_wf == 0
+            let wfs = std.json.decode<Vec<flatline.workflow.SnapshotEnvelope>>(
+                std.sys.Stdio.Capture.stdout_text()?,
+            )?
+            assert wfs.len() == 1
+            assert wfs[0].workflow_id == "wf-cli-1"
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_replay = execute_command(
+                Subcommand.ReplayDlq {
+                    queue: .Some("ocr")
+                    limit: 50
+                    reason: "pg-cli-replay"
+                    dry_run: false
+                },
+                true,
+            )
+            assert rc_replay == 0
+            let replay_out = std.sys.Stdio.Capture.stdout_text()?
+            assert replay_out.contains(dlq_key)
+            assert flatline.workflow.Store.load_intent(dlq_key)?.status == flatline.workflow.ActivityStatus.Pending
+            assert flatline.workflow.Store.load_intent(dlq_key)?.retry_attempt == 0
+        }
+    }
+}

@@ -27,7 +27,9 @@ Instead of porting a Rust proc-macro framework (like Statig) or a TypeScript fib
 
 ## Architecture
 
-### Implemented & Verified (Milestones 1–4a)
+### Implemented & Verified (Milestones 1–4)
+
+All 10 workspace packages across core state machines, durable workflow execution, SQLite/PostgreSQL storage, bounded runner, reusable workflow patterns, and operational tooling (telemetry, HTTP admin API, and CLI/TUI) are implemented and verified:
 
 | Package | Path | Capabilities | Responsibility |
 | --- | --- | --- | --- |
@@ -38,10 +40,9 @@ Instead of porting a Rust proc-macro framework (like Statig) or a TypeScript fib
 | `flatline.store.pg` | `stores/pg/` | `caps: [.Clock, .Fs, .Net, .Random]` | Multi-worker durable 29-op `Store.Postgres` adapter on `pkg/pg` + `pkg/sql.pg.Pool` with advisory-locked idempotent schema initialization, `COLLATE "C"` ordering, XOR-biased order-preserving `u64 <-> i64` `BIGINT` codec, `FOR UPDATE SKIP LOCKED` concurrent claiming/recovery, PgBouncer `stmt_cache: .Off` support, full `flatline.store.conformance` verification, multi-worker concurrency proofs, and `flatline.runner` E2E tests. *(Uses `pkg/pg` — see pre-alpha crypto/TLS caution below.)* |
 | `flatline.runner` | `runner/` | `caps: [.Clock, .Scheduler]` | Bounded multi-queue worker runtime over `std.tasks`, `pkg/ratelimit`, and `pkg/schedule`: `ActivityExecutor`/`WorkflowDriver` `shareable service` hooks, linear `ActivityContext`, background lease heartbeating with lease-loss cancellation and `max_execution_ns` capping, pre-claim rate limiting with idle/paused refund, `RetryBudget` support, reaper/timer/signal loops with per-signal error isolation, and graceful mid-flight drain in `run_until_cancelled`. |
 | `flatline.patterns` | `patterns/` | `caps: []` | Pure, JSON-serializable, `pkg/verify`-embeddable workflow patterns: LIFO `SagaTracker<StepId>`, confidence-routed `RouteDecision<Stage>` + `ConfidencePolicy` (`evaluate_confidence_route`), and converging `BatchTracker`, backed by exhaustive `pkg/verify` proofs and end-to-end Legal Document Ingestion Pipeline and Financial Saga reference suites. |
-
-### Planned Milestone (M4b)
-
-- **Milestone 4b:** `flatline.telemetry` (`std.Log`/`pkg/metrics`/`pkg/otel`), `flatline.admin` (`pkg/http`), and `flatline.cli` (`cli`/`pkg/tui`).
+| `flatline.telemetry` | `ops/telemetry/` | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]` | Composable `Store.Observed` telemetry layer over `std.Log`, `pkg/metrics` (Prometheus text exposition), and `pkg/otel` (OTLP span export), verified against `flatline.store.conformance`. *(Uses `pkg/otel` and `pkg/http` — see pre-alpha crypto/TLS caution below.)* |
+| `flatline.admin` | `ops/admin/` | `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | Embeddable `@derive(http.Api)` HTTP/JSON administrative service (`Api`, `Api.Live`, `StatechartRegistry`) over `pkg/http` for workflow/audit/barrier/statechart inspection, DLQ & `UnknownOutcome` triage, explicit reconciliation, single/bulk DLQ replay, and queue pause/resume. *(Uses `pkg/http` — see pre-alpha crypto/TLS caution below.)* |
+| `flatline.cli` | `ops/cli/` | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Native SQLite/PostgreSQL operator CLI (`@derive(cli.Command)` with text & `--json` output) and interactive `pkg/tui` + `pkg/terminal` dashboard with sanitized untrusted text rendering and background `Store` worker fiber. *(Links `flatline.store.pg` / `pkg/pg` — see pre-alpha crypto/TLS caution below.)* |
 
 ## Core safety invariants
 
@@ -52,14 +53,14 @@ Instead of porting a Rust proc-macro framework (like Statig) or a TypeScript fib
 
 ## Status & maturity note
 
-Flatline targets **Blood `0.0.25`** (early pre-alpha; no backwards compatibility before 1.0, and Blood's crypto/TLS packages are unaudited). Core packages (`flatline.state`, `flatline.workflow`, `flatline.patterns`, and `flatline.runner`) are transport-agnostic and remain free of crypto/TLS dependencies. The optional `flatline.store.pg` adapter uses `pkg/pg`, whose SCRAM-SHA-256 authentication and optional TLS 1.3 rely on Blood `0.0.25`'s unaudited pre-alpha crypto/TLS; keep production TLS termination and external API workloads on established proxies/runtimes until Blood matures.
+Flatline targets **Blood `0.0.25`** (early pre-alpha; no backwards compatibility before 1.0, and Blood's crypto/TLS packages are unaudited). Core packages (`flatline.state`, `flatline.workflow`, `flatline.patterns`, and `flatline.runner`) are transport-agnostic and remain free of crypto/TLS dependencies. Optional transport and ops packages depend on Blood `0.0.25`'s `pkg/pg` (`flatline.store.pg`, `flatline.cli`), `pkg/http` (`flatline.admin`, `flatline.telemetry`), and `pkg/otel` (`flatline.telemetry`), whose SCRAM-SHA-256 authentication and optional TLS 1.3 rely on Blood `0.0.25`'s unaudited pre-alpha crypto/TLS; keep production TLS termination and external API workloads on established proxies/runtimes until Blood matures.
 
 ## Commands
 
 Run from the repository root:
 
 ```sh
-# Offline workspace check, lint, tests, VM fuzzing & release underflow guard
+# Offline workspace check, lint, tests, native CLI build, VM fuzzing & release underflow guard
 blood --frozen check
 blood --frozen lint
 blood --frozen lint --dead
@@ -68,6 +69,7 @@ BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:100
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm state/state_tests.blood
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --guard=underflow --skip-tag vm_only --skip-tag pg
+OUT="$(mktemp -d)/flatline" && blood --frozen build flatline.cli.main -o "$OUT" && rm -rf "$(dirname "$OUT")"
 
 # Live PostgreSQL 16 conformance, concurrency & runner E2E tests
 FLATLINE_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/flatline_test?sslmode=disable" BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --tag pg
@@ -81,6 +83,7 @@ FLATLINE_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/flatline_test?sslmo
 - Milestone 2 implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m2-sqlite-runner-plan.md](docs/superpowers/plans/2026-12-29-flatline-m2-sqlite-runner-plan.md)
 - Milestone 3 implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m3-patterns-plan.md](docs/superpowers/plans/2026-12-29-flatline-m3-patterns-plan.md)
 - Milestone 4a (`flatline.store.pg`) implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m4a-pg-store-plan.md](docs/superpowers/plans/2026-12-29-flatline-m4a-pg-store-plan.md)
+- Milestone 4b (`flatline.telemetry`, `flatline.admin`, `flatline.cli`) implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m4b-ops-suite-plan.md](docs/superpowers/plans/2026-12-29-flatline-m4b-ops-suite-plan.md)
 - Blood `0.0.25` ecosystem & constraint notes: [docs/blood-ecosystem.md](docs/blood-ecosystem.md)
 
 ## License
