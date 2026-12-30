@@ -1,0 +1,511 @@
+namespace flatline.sim.wasm
+
+priv const ABI_VERSION: u32 = 1
+priv const MAX_INPUT_BYTES: u32 = 1_048_576
+priv const MAX_ERROR_BYTES: u64 = 1024
+
+extern service ErrorSlot {
+    fn clear() = "flatline_sim_err_clear"
+    fn set(bytes: [u8]) = "flatline_sim_err_set"
+    fn len() -> u32 = "flatline_sim_err_len"
+    fn copy(mut dst: [u8]) -> u32 = "flatline_sim_err_copy"
+}
+
+extern service HostAlloc {
+    fn alloc(size: u32) -> u64 = "flatline_sim_buf_alloc"
+    fn free(ptr: u32, size: u32) = "flatline_sim_buf_free"
+}
+
+/// Owned linear session state stored inside a `std.hot` opaque handle across ABI calls.
+pub linear struct SessionBox {
+    priv session: flatline.sim.core.InteractiveSession
+    priv store_state: flatline.workflow.MemoryState
+    priv mono_ns: u64
+    priv wall_base_ns: i64
+}
+
+priv fn scenario_from_id(scenario_id: u32) -> Option<flatline.sim.core.ScenarioId> {
+    match scenario_id {
+        0 => .Some(flatline.sim.core.ScenarioId.GreenGrid)
+        1 => .Some(flatline.sim.core.ScenarioId.CommsBlackout)
+        2 => .Some(flatline.sim.core.ScenarioId.EwStorm)
+        3 => .Some(flatline.sim.core.ScenarioId.EmpPowerCut)
+        4 => .Some(flatline.sim.core.ScenarioId.Sandbox)
+        _ => .None
+    }
+}
+
+priv fn close_session_box(move st: SessionBox) {
+    let SessionBox { session, store_state, mono_ns, wall_base_ns } = move st
+    let mem = flatline.workflow.MemoryStore.from_state(move store_state)
+    defer flatline.workflow.MemoryStore.close(move mem)
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(wall_base_ns)
+        std.sim.ClockCtrl.set_step(0)
+        std.sim.ClockCtrl.set_mono(mono_ns)
+        flatline.sim.core.InteractiveSession.close(move session)
+    }
+}
+
+priv fn create_session_box(cfg: flatline.sim.core.Config) -> Result<u64, str> {
+    let session = flatline.sim.core.InteractiveSession.new(cfg)
+    let state = SessionBox {
+        session
+        store_state: flatline.workflow.MemoryState.new()
+        mono_ns: 0
+        wall_base_ns: flatline.sim.core.SIM_WALL_BASE_NS
+    }
+    match std.hot.try_box_new<SessionBox>(move state) {
+        .Ok(handle) => .Ok(handle)
+        .Err(unboxed) => {
+            close_session_box(move unboxed)
+            .Err("failed to allocate session handle")
+        }
+    }
+}
+
+priv fn create_session_from_id(scenario_id: u32, seed_lo: u32, seed_hi: u32) -> Result<u64, str> {
+    let .Some(scenario) = scenario_from_id(scenario_id) else {
+        return .Err("invalid scenario id: $scenario_id")
+    }
+    let seed = (seed_hi.to_u64() << 32) | seed_lo.to_u64()
+    let cfg = flatline.sim.core.Config.for_scenario(scenario, seed)
+    create_session_box(cfg)
+}
+
+priv fn create_session_from_json(raw_json: str) -> Result<u64, str> {
+    if raw_json.is_empty() {
+        return .Err("custom config JSON must not be empty")
+    }
+    let cfg = std.json.decode<flatline.sim.core.Config>(raw_json) catch {
+        err => return .Err("invalid custom config JSON: ${err.format()}")
+    }
+    create_session_box(cfg)
+}
+
+priv fn destroy_session_box(handle: u64) {
+    if handle == 0 {
+        return
+    }
+    let .Some(st) = std.hot.try_box_into_inner<SessionBox>(handle) else {
+        return
+    }
+    close_session_box(move st)
+}
+
+priv fn restore_session_box(
+    handle: u64,
+    move session: flatline.sim.core.InteractiveSession,
+    move store_state: flatline.workflow.MemoryState,
+    mono_ns: u64,
+    wall_base_ns: i64,
+) -> Result<(), str> {
+    let restored = SessionBox {
+        session
+        store_state
+        mono_ns
+        wall_base_ns
+    }
+    match std.hot.try_box_put<SessionBox>(handle, move restored) {
+        .None => .Ok(())
+        .Some(orphan) => {
+            close_session_box(move orphan)
+            .Err("session handle lost during call")
+        }
+    }
+}
+
+priv fn step_session_box(handle: u64, ticks: u32) -> Result<str, str> {
+    if handle == 0 {
+        return .Err("invalid or closed session handle")
+    }
+    if ticks == 0 {
+        return .Err("ticks must be >= 1")
+    }
+    let .Some(st) = std.hot.try_box_take<SessionBox>(handle) else {
+        return .Err("invalid or closed session handle")
+    }
+    let SessionBox { session, store_state, mono_ns, wall_base_ns } = move st
+    let mem = flatline.workflow.MemoryStore.from_state(move store_state)
+    let next_mono = mono_ns
+    let step_out: Result<str, str> = provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(wall_base_ns)
+        std.sim.ClockCtrl.set_step(0)
+        std.sim.ClockCtrl.set_mono(mono_ns)
+        let last_json: Option<str> = .None
+        let err_msg: Option<str> = .None
+        for _ in 0u32..ticks {
+            let res = try session.step_tick()
+            match res {
+                .Ok(frame) => {
+                    last_json = .Some(std.json.encode(frame))
+                }
+                .Err(err) => {
+                    err_msg = .Some("sim_step failed: ${std.text.show(err)}")
+                    break
+                }
+            }
+        }
+        next_mono = std.sim.ClockCtrl.peek_ns()
+        match err_msg {
+            .Some(msg) => .Err(msg)
+            .None => match last_json {
+                .Some(json) => .Ok(json)
+                .None => .Err("sim_step produced no frame")
+            }
+        }
+    }
+    let next_store_state = flatline.workflow.MemoryStore.into_state(move mem)
+    let put_res = restore_session_box(handle, move session, move next_store_state, next_mono, wall_base_ns)
+    if put_res is .Err(msg) {
+        return .Err(msg)
+    }
+    step_out
+}
+
+priv fn action_session_box(
+    handle: u64,
+    action_kind: u32,
+    arg0: u32,
+    text: str,
+) -> Result<str, str> {
+    if handle == 0 {
+        return .Err("invalid or closed session handle")
+    }
+    let .Some(st) = std.hot.try_box_take<SessionBox>(handle) else {
+        return .Err("invalid or closed session handle")
+    }
+    let SessionBox { session, store_state, mono_ns, wall_base_ns } = move st
+    let mem = flatline.workflow.MemoryStore.from_state(move store_state)
+    let next_mono = mono_ns
+    let act_out: Result<str, str> = provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(wall_base_ns)
+        std.sim.ClockCtrl.set_step(0)
+        std.sim.ClockCtrl.set_mono(mono_ns)
+        let res: Result<flatline.sim.core.FramePacket, str> = match action_kind {
+            0 => match try session.inject_crash_pod(arg0.to_u64()) {
+                .Ok(frame) => .Ok(frame)
+                .Err(err) => .Err("crash_pod failed: ${std.text.show(err)}")
+            }
+            1 => match try session.inject_vault_power_cut() {
+                .Ok(frame) => .Ok(frame)
+                .Err(err) => .Err("power_cut failed: ${std.text.show(err)}")
+            }
+            2 => match try session.inject_duplicate_webhook() {
+                .Ok(frame) => .Ok(frame)
+                .Err(err) => .Err("dup_webhook failed: ${std.text.show(err)}")
+            }
+            3 => match try session.toggle_queue_pause(text) {
+                .Ok(frame) => .Ok(frame)
+                .Err(err) => .Err("toggle_queue failed: ${std.text.show(err)}")
+            }
+            4 => match try session.spawn_mission(arg0.to_u64()) {
+                .Ok(frame) => .Ok(frame)
+                .Err(err) => .Err("spawn_mission failed: ${std.text.show(err)}")
+            }
+            _ => .Err("unknown action kind: $action_kind")
+        }
+        next_mono = std.sim.ClockCtrl.peek_ns()
+        match res {
+            .Ok(frame) => .Ok(std.json.encode(frame))
+            .Err(msg) => .Err(msg)
+        }
+    }
+    let next_store_state = flatline.workflow.MemoryStore.into_state(move mem)
+    let put_res = restore_session_box(handle, move session, move next_store_state, next_mono, wall_base_ns)
+    if put_res is .Err(msg) {
+        return .Err(msg)
+    }
+    act_out
+}
+
+priv fn inspect_session_box(handle: u64, workflow_id: str) -> Result<str, str> {
+    if handle == 0 {
+        return .Err("invalid or closed session handle")
+    }
+    if workflow_id.is_empty() {
+        return .Err("workflow_id must not be empty")
+    }
+    let .Some(st) = std.hot.try_box_take<SessionBox>(handle) else {
+        return .Err("invalid or closed session handle")
+    }
+    let SessionBox { session, store_state, mono_ns, wall_base_ns } = move st
+    let mem = flatline.workflow.MemoryStore.from_state(move store_state)
+    let insp_out: Result<str, str> = provide {
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        match try session.inspect_workflow(workflow_id) {
+            .Ok(detail) => .Ok(std.json.encode(detail))
+            .Err(err) => .Err("inspect_workflow failed: ${std.text.show(err)}")
+        }
+    }
+    let next_store_state = flatline.workflow.MemoryStore.into_state(move mem)
+    let put_res = restore_session_box(handle, move session, move next_store_state, mono_ns, wall_base_ns)
+    if put_res is .Err(msg) {
+        return .Err(msg)
+    }
+    insp_out
+}
+
+priv fn statecharts_json() -> str {
+    std.json.encode(flatline.sim.core.statechart_entries())
+}
+
+priv fn set_last_error(msg: str) needs { ErrorSlot } {
+    let end = msg.floor_char_boundary(std.num.min(msg.len(), MAX_ERROR_BYTES))
+    let clamped: view str = msg[..end]
+    let bytes = std.bytes.of_str(clamped)
+    ErrorSlot.set(bytes)
+}
+
+priv fn read_host_str(ptr: u32, len: u32) -> Result<str, str> needs { std.Unsafe } {
+    if len == 0 {
+        return .Ok("")
+    }
+    if ptr == 0 {
+        return .Err("null input buffer pointer")
+    }
+    if len > MAX_INPUT_BYTES {
+        return .Err("input buffer exceeds 1 MiB limit")
+    }
+    let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(ptr.to_u64())
+    let buf: Vec<u8> = Vec.with_capacity(len.to_u64())
+    for i in 0u64..len.to_u64() {
+        buf.push(p.read_at(i))
+    }
+    let text = std.text.from_utf8(buf) catch {
+        err => return .Err("invalid UTF-8 input at byte ${err.at}")
+    }
+    .Ok(text)
+}
+
+priv fn pack_bytes_buf(bytes: [u8]) -> u64 needs { std.Unsafe, HostAlloc } {
+    let n = bytes.len()
+    if n == 0 || n > std.u32.MAX.to_u64() {
+        return 0
+    }
+    let raw = HostAlloc.alloc(n.to_u32())
+    if raw == 0 {
+        return 0
+    }
+    if raw > std.u32.MAX.to_u64() {
+        return 0
+    }
+    let dst: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(raw)
+    for i in 0u64..n {
+        dst.write_at(i, bytes[i])
+    }
+    (raw << 32) | n
+}
+
+priv fn pack_str_buf(s: str) -> u64 needs { std.Unsafe, HostAlloc } {
+    let n = s.len()
+    if n == 0 || n > std.u32.MAX.to_u64() {
+        return 0
+    }
+    let raw = HostAlloc.alloc(n.to_u32())
+    if raw == 0 {
+        return 0
+    }
+    if raw > std.u32.MAX.to_u64() {
+        return 0
+    }
+    let dst: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(raw)
+    for i in 0u64..n {
+        dst.write_at(i, s.byte(i))
+    }
+    (raw << 32) | n
+}
+
+/// Return the `flatline.sim.wasm` binary ABI version (`1`).
+@export("sim_abi_version")
+pub fn sim_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Create a new interactive simulation session from `(scenario_id, seed_lo, seed_hi)`.
+/// Returns an opaque non-zero handle, or `0` on failure (check `sim_last_error()`).
+@export("sim_create")
+pub fn sim_create(scenario_id: u32, seed_lo: u32, seed_hi: u32) -> u64 {
+    provide { std.Unsafe, ErrorSlot } {
+        ErrorSlot.clear()
+        match create_session_from_id(scenario_id, seed_lo, seed_hi) {
+            .Ok(h) => h
+            .Err(msg) => {
+                set_last_error(msg)
+                0
+            }
+        }
+    }
+}
+
+/// Create a new interactive simulation session from a UTF-8 JSON `Config` buffer.
+/// Returns an opaque non-zero handle, or `0` on failure (check `sim_last_error()`).
+@export("sim_create_custom")
+pub fn sim_create_custom(cfg_ptr: u32, cfg_len: u32) -> u64 {
+    provide { std.Unsafe, ErrorSlot } {
+        ErrorSlot.clear()
+        let raw_json = match read_host_str(cfg_ptr, cfg_len) {
+            .Ok(s) => s
+            .Err(msg) => {
+                set_last_error(msg)
+                return 0
+            }
+        }
+        match create_session_from_json(raw_json) {
+            .Ok(h) => h
+            .Err(msg) => {
+                set_last_error(msg)
+                0
+            }
+        }
+    }
+}
+
+/// Destroy a simulation session handle, safely retiring open linear `DispatchTicket`s.
+/// Safe on `0`, invalid, or already-destroyed handles.
+@export("sim_destroy")
+pub fn sim_destroy(handle: u64) {
+    destroy_session_box(handle)
+}
+
+/// Advance the simulation by `ticks` virtual ticks and return a packed `(ptr << 32) | len`
+/// UTF-8 JSON `FramePacket` buffer (caller frees via `sim_free_buf`), or `0` on error.
+@export("sim_step")
+pub fn sim_step(handle: u64, ticks: u32) -> u64 {
+    provide { std.Unsafe, ErrorSlot, HostAlloc } {
+        ErrorSlot.clear()
+        match step_session_box(handle, ticks) {
+            .Ok(json) => {
+                let packed = pack_str_buf(json)
+                if packed == 0 && !json.is_empty() {
+                    set_last_error("failed to allocate output buffer")
+                }
+                packed
+            }
+            .Err(msg) => {
+                set_last_error(msg)
+                0
+            }
+        }
+    }
+}
+
+/// Execute an operator chaos/control action (`0=crash_pod`, `1=power_cut`, `2=dup_webhook`,
+/// `3=toggle_queue`, `4=spawn_mission`) and return a packed JSON `FramePacket`, or `0` on error.
+@export("sim_action")
+pub fn sim_action(
+    handle: u64,
+    action_kind: u32,
+    arg0: u32,
+    str_ptr: u32,
+    str_len: u32,
+) -> u64 {
+    provide { std.Unsafe, ErrorSlot, HostAlloc } {
+        ErrorSlot.clear()
+        let text = match read_host_str(str_ptr, str_len) {
+            .Ok(s) => s
+            .Err(msg) => {
+                set_last_error(msg)
+                return 0
+            }
+        }
+        match action_session_box(handle, action_kind, arg0, text) {
+            .Ok(json) => {
+                let packed = pack_str_buf(json)
+                if packed == 0 && !json.is_empty() {
+                    set_last_error("failed to allocate output buffer")
+                }
+                packed
+            }
+            .Err(msg) => {
+                set_last_error(msg)
+                0
+            }
+        }
+    }
+}
+
+/// Inspect a workflow's JSON state, audit log, and intent ledger, returning a packed
+/// UTF-8 JSON `WorkflowInspectDetail` buffer, or `0` on error.
+@export("sim_inspect")
+pub fn sim_inspect(handle: u64, id_ptr: u32, id_len: u32) -> u64 {
+    provide { std.Unsafe, ErrorSlot, HostAlloc } {
+        ErrorSlot.clear()
+        let wf_id = match read_host_str(id_ptr, id_len) {
+            .Ok(s) => s
+            .Err(msg) => {
+                set_last_error(msg)
+                return 0
+            }
+        }
+        match inspect_session_box(handle, wf_id) {
+            .Ok(json) => {
+                let packed = pack_str_buf(json)
+                if packed == 0 && !json.is_empty() {
+                    set_last_error("failed to allocate output buffer")
+                }
+                packed
+            }
+            .Err(msg) => {
+                set_last_error(msg)
+                0
+            }
+        }
+    }
+}
+
+/// Return derived Mermaid statecharts for all 4 simulated workflow families as a packed
+/// UTF-8 JSON array buffer (caller frees via `sim_free_buf`).
+@export("sim_statecharts")
+pub fn sim_statecharts() -> u64 {
+    provide { std.Unsafe, ErrorSlot, HostAlloc } {
+        ErrorSlot.clear()
+        let json = statecharts_json()
+        let packed = pack_str_buf(json)
+        if packed == 0 && !json.is_empty() {
+            set_last_error("failed to allocate statecharts output buffer")
+        }
+        packed
+    }
+}
+
+/// Return a freshly allocated copy of the last error message as a packed `(ptr << 32) | len`
+/// UTF-8 buffer (caller frees via `sim_free_buf`), or `0` when no error is recorded.
+@export("sim_last_error")
+pub fn sim_last_error() -> u64 {
+    provide { std.Unsafe, ErrorSlot, HostAlloc } {
+        let n = ErrorSlot.len()
+        if n == 0 {
+            return 0
+        }
+        let buf: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+        let copied = ErrorSlot.copy(mut buf)
+        if copied == 0 {
+            return 0
+        }
+        pack_bytes_buf(buf.view_of()[..copied.to_u64()])
+    }
+}
+
+/// Free a buffer previously returned by a `sim_*` export. Safe on `ptr == 0`.
+@export("sim_free_buf")
+pub fn sim_free_buf(ptr: u32, len: u32) {
+    provide { HostAlloc } {
+        if ptr != 0 {
+            HostAlloc.free(ptr, len)
+        }
+    }
+}

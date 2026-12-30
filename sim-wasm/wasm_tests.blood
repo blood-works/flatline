@@ -1,0 +1,188 @@
+namespace flatline.sim.wasm
+
+priv fn expect_ok_u64(res: Result<u64, str>) -> u64 needs { std.test.Asserts } {
+    match res {
+        .Ok(v) => v
+        .Err(msg) => {
+            assert msg == ""
+            0
+        }
+    }
+}
+
+priv fn expect_ok_str(move res: Result<str, str>) -> str needs { std.test.Asserts } {
+    match move res {
+        .Ok(v) => v
+        .Err(msg) => {
+            assert msg == ""
+            ""
+        }
+    }
+}
+
+priv fn assert_frame_json_conserved(
+    raw: str,
+) -> flatline.sim.core.FramePacket needs { std.test.Asserts } fails { std.json.Bad } {
+    let frame = std.json.decode<flatline.sim.core.FramePacket>(raw)?
+    assert frame.schema_version == 1
+    assert frame.source == "wasm"
+    assert frame.snapshot.violations.is_empty()
+    assert frame.snapshot.double_executions == 0
+    assert frame.snapshot.bank_total == flatline.sim.core.INITIAL_BANK_TOTAL
+    assert frame.snapshot.stock_available
+        + frame.snapshot.stock_reserved
+        + frame.snapshot.stock_shipped
+        == flatline.sim.core.INITIAL_TOTAL_STOCK
+    frame
+}
+
+priv fn has_pod_crashed(events: [flatline.sim.core.VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .PodCrashed { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_unknown_shield(events: [flatline.sim.core.VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .UnknownShieldRaised { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_power_cut(events: [flatline.sim.core.VisualEvent]) -> bool {
+    for ev in events {
+        if ev is .VaultPowerCut { .. } {
+            return true
+        }
+    }
+    false
+}
+
+test "boxed session runs all 5 scenarios with clock and store re-hydration" {
+    for sc_id in 0u32..5u32 {
+        let h = expect_ok_u64(create_session_from_id(sc_id, 42, 0))
+        assert h != 0
+        defer destroy_session_box(h)
+
+        let raw = expect_ok_str(step_session_box(h, 20))
+        let frame = assert_frame_json_conserved(raw)?
+        assert frame.snapshot.tick == 20
+        assert frame.snapshot.virtual_now_ns
+            == flatline.sim.core.SIM_WALL_BASE_NS.to_u64() + 20_000_000_000
+    }
+}
+
+test "boxed session actions, inspect, statecharts, and error restoration preserve handle" {
+    let charts_raw = statecharts_json()
+    let charts = std.json.decode<Vec<flatline.sim.core.StatechartEntry>>(charts_raw)?
+    assert charts.len() == 4
+    for entry in charts {
+        assert entry.mermaid.contains("stateDiagram-v2")
+    }
+
+    let h = expect_ok_u64(create_session_from_id(4, 77, 0))
+    assert h != 0
+    defer destroy_session_box(h)
+
+    // Spawn a Payment mission (family 0) and step until a Relay Pod holds a live ticket.
+    let spawn_raw = expect_ok_str(action_session_box(h, 4, 0, ""))
+    let spawn_frame = assert_frame_json_conserved(spawn_raw)?
+    assert spawn_frame.missions.len() == 1
+    let wf_id = spawn_frame.missions[0].workflow_id.clone()
+
+    let active_pod: Option<u32> = .None
+    for _ in 0u64..10 {
+        let step_raw = expect_ok_str(step_session_box(h, 1))
+        let frame = assert_frame_json_conserved(step_raw)?
+        for pod in frame.pods {
+            if pod.active {
+                active_pod = .Some(pod.pod_idx.to_u32())
+                break
+            }
+        }
+        if active_pod is .Some(_) {
+            break
+        }
+    }
+    let .Some(pod_idx) = active_pod else {
+        assert false
+        return
+    }
+
+    // Crash the active pod -> PodCrashed + UnknownShieldRaised.
+    let crash_raw = expect_ok_str(action_session_box(h, 0, pod_idx, ""))
+    let crash_frame = assert_frame_json_conserved(crash_raw)?
+    assert has_pod_crashed(crash_frame.events)
+    assert has_unknown_shield(crash_frame.events)
+
+    // Duplicate webhook injection degrades cleanly without trapping.
+    let dup_raw = expect_ok_str(action_session_box(h, 2, 0, ""))
+    let _ = assert_frame_json_conserved(dup_raw)?
+
+    // Toggle queue pause on and off.
+    let pause_raw = expect_ok_str(action_session_box(h, 3, 0, "sim.payments"))
+    let pause_frame = assert_frame_json_conserved(pause_raw)?
+    assert pause_frame.paused_queues.contains("sim.payments")
+    let resume_raw = expect_ok_str(action_session_box(h, 3, 0, "sim.payments"))
+    let resume_frame = assert_frame_json_conserved(resume_raw)?
+    assert !resume_frame.paused_queues.contains("sim.payments")
+
+    // Invalid queue name and unknown action return Err AND restore the session box!
+    let bad_q = action_session_box(h, 3, 0, "bogus.queue")
+    assert bad_q is .Err(_)
+    let bad_act = action_session_box(h, 99, 0, "")
+    assert bad_act is .Err(_)
+
+    // Power cut still works on the restored handle.
+    let cut_raw = expect_ok_str(action_session_box(h, 1, 0, ""))
+    let cut_frame = assert_frame_json_conserved(cut_raw)?
+    assert has_power_cut(cut_frame.events)
+    assert cut_frame.snapshot.disk_crashes_survived == 1
+
+    // Inspect existing workflow and missing workflow (still keeping handle alive).
+    let detail_raw = expect_ok_str(inspect_session_box(h, wf_id))
+    let detail = std.json.decode<flatline.sim.core.WorkflowInspectDetail>(detail_raw)?
+    assert detail.workflow_id == wf_id
+    assert !detail.audits.is_empty()
+    let missing = inspect_session_box(h, "does-not-exist")
+    assert missing is .Err(_)
+
+    // Handle remains live after recoverable errors.
+    let after_raw = expect_ok_str(step_session_box(h, 1))
+    let _ = assert_frame_json_conserved(after_raw)?
+}
+
+test "custom json, invalid handles, zero ticks, and double destroy fail cleanly" {
+    assert create_session_from_id(99, 0, 0) is .Err(_)
+    assert create_session_from_json("{bad") is .Err(_)
+    assert create_session_from_json("") is .Err(_)
+
+    let valid_cfg = flatline.sim.core.Config.for_scenario(
+        flatline.sim.core.ScenarioId.GreenGrid,
+        1234,
+    )
+    let encoded_cfg = std.json.encode(valid_cfg)
+    let h = expect_ok_u64(create_session_from_json(encoded_cfg))
+    assert h != 0
+
+    assert step_session_box(0, 1) is .Err(_)
+    assert step_session_box(999_999, 1) is .Err(_)
+    assert step_session_box(h, 0) is .Err(_)
+    assert action_session_box(0, 1, 0, "") is .Err(_)
+    assert inspect_session_box(0, "x") is .Err(_)
+
+    let ok_raw = expect_ok_str(step_session_box(h, 2))
+    let ok_frame = assert_frame_json_conserved(ok_raw)?
+    assert ok_frame.snapshot.tick == 2
+    assert ok_frame.snapshot.seed == 1234
+
+    // Double destroy is a safe no-op; subsequent step returns Err cleanly.
+    destroy_session_box(h)
+    destroy_session_box(h)
+    assert step_session_box(h, 1) is .Err(_)
+}
