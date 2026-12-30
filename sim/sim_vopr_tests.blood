@@ -523,3 +523,167 @@ test "vopr config validation rejects zero worker_concurrency and inverted campai
         assert bad_campaign is .Err(flatline.sim.Error.InvalidConfig { .. })
     }
 }
+
+test "oracle negative: catches leased InFlight unacked signal when require_drained is true" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.ExternalWorld.new(17)
+    defer flatline.sim.ExternalWorld.close(move world)
+    let faults = flatline.sim.FaultInjector.new(17, flatline.sim.FaultConfig {})
+    defer flatline.sim.FaultInjector.close(move faults)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.Executor(world.share(), faults.share()),
+        flatline.sim.Driver(world.share()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+
+        // Drive an order to Completed so workflow + intents are 100% terminal.
+        let sub = flatline.sim.submit_order_fulfillment(flatline.sim.OrderFulfillmentSubmit {
+            order_id: "neg-inflight-sig-1"
+            sku_id: 0
+            quantity: 1
+            amount_cents: 1_000
+        })?
+        let cfg = make_test_config(17, flatline.sim.TrafficProfile.Steady, 0, 0, 0)
+        let session = flatline.sim.Session.new(cfg)?
+        defer flatline.sim.Session.close(move session)
+        let _ = session.drain_and_verify()?
+        let (_, st) = flatline.sim.load_order_fulfillment_state(sub.workflow_id)?
+        assert st.phase == flatline.sim.OrderPhase.Completed
+
+        // Enqueue an extra signal and claim it with a long future lease (1 hour) without acking!
+        let _ = flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+            workflow_id: sub.workflow_id.clone()
+            signal_id: "sig-leased-unacked-1"
+            signal_name: "noop.stray"
+            payload_json: "{}"
+        })?
+        let leased = flatline.workflow.claim_signals(
+            .Some(sub.workflow_id.clone()),
+            "stray-worker",
+            3_600_000_000_000,
+            8,
+        )?
+        assert leased.len() == 1
+
+        // Even though now_ns < lease_expires_at_ns, require_drained MUST catch the InFlight signal!
+        let violations = flatline.sim.verify_invariants(world, [sub.workflow_id], 9, true)?
+        assert has_violation(violations, "liveness_drained")
+    }
+}
+
+test "oracle negative: catches ActivityIntent status mismatches against ExternalWorld truth" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.ExternalWorld.new(18)
+    defer flatline.sim.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+
+        // Case A: Pending intent whose key already Succeeded in ExternalWorld (unsafe re-queue).
+        let p1 = flatline.sim.submit_payment_saga(flatline.sim.PaymentSagaSubmit {
+            transfer_id: "neg-truth-pending"
+            from_account: 0
+            to_account: 1
+            amount: 500
+        })?
+        let intents1 = flatline.workflow.Store.list_intents(p1.workflow_id)?
+        let k1 = intents1[0].idempotency_key.clone()
+        assert world.execute_debit(k1, "neg-truth-pending", 0, 500).is_ok()
+        let v1 = flatline.sim.verify_invariants(world, [p1.workflow_id], 10, false)?
+        assert has_violation(v1, "unknown_outcome_soundness")
+
+        // Case B: Succeeded intent whose key was NotExecuted in ExternalWorld (phantom completion).
+        let p2 = flatline.sim.submit_payment_saga(flatline.sim.PaymentSagaSubmit {
+            transfer_id: "neg-truth-phantom"
+            from_account: 2
+            to_account: 3
+            amount: 500
+        })?
+        let intents2 = flatline.workflow.Store.list_intents(p2.workflow_id)?
+        let t2 = flatline.workflow.begin_activity(intents2[0].idempotency_key, "w-phantom", 5_000_000_000)?
+        let _ = flatline.workflow.complete_activity(move t2, r#"{"debit_ref":"fake"}"#)?
+        let v2 = flatline.sim.verify_invariants(world, [p2.workflow_id], 11, false)?
+        assert has_violation(v2, "store_invariants")
+
+        // Case C: Failed intent whose key actually Succeeded in ExternalWorld.
+        let p3 = flatline.sim.submit_payment_saga(flatline.sim.PaymentSagaSubmit {
+            transfer_id: "neg-truth-failed"
+            from_account: 4
+            to_account: 5
+            amount: 500
+        })?
+        let intents3 = flatline.workflow.Store.list_intents(p3.workflow_id)?
+        let k3 = intents3[0].idempotency_key.clone()
+        let policy = flatline.workflow.RetryPolicy.exponential_capped(
+            schedule.ms(10),
+            schedule.ms(50),
+            0,
+            .Equal,
+        )?
+        let t3 = flatline.workflow.begin_activity(k3, "w-fail", 5_000_000_000)?
+        assert world.execute_debit(k3, "neg-truth-failed", 4, 500).is_ok()
+        let _ = flatline.workflow.fail_activity(
+            move t3,
+            policy,
+            false,
+            flatline.workflow.FailureAction.MarkFailed,
+            "bogus failure after external commit",
+            1,
+            .None,
+        )?
+        let v3 = flatline.sim.verify_invariants(world, [p3.workflow_id], 12, false)?
+        assert has_violation(v3, "store_invariants")
+    }
+}
+
+test "oracle propagates non-NotFound store errors instead of misclassifying missing records" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.ExternalWorld.new(19)
+    defer flatline.sim.ExternalWorld.close(move world)
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimClock,
+        flatline.workflow.Store.Memory(mem.handle()),
+    } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        let sub = flatline.sim.submit_payment_saga(flatline.sim.PaymentSagaSubmit {
+            transfer_id: "neg-store-err-1"
+            from_account: 0
+            to_account: 1
+            amount: 500
+        })?
+
+        mem.fail_next("load_workflow")
+        let res = try flatline.sim.verify_invariants(world, [sub.workflow_id], 13, false)
+        assert res is .Err(flatline.sim.Error.Store(flatline.workflow.StoreError.FaultInjected { .. }))
+    }
+}
+
+test "vopr rate limiter genuinely triggers Denied backpressure and still drains cleanly" {
+    let cfg = make_test_config(888, flatline.sim.TrafficProfile.BurstSpike, 40, 24, 2)
+    cfg.tick_advance_ns = 100_000_000
+    cfg.worker_concurrency = 4
+    provide { std.tasks.PoolTasks } {
+        let report = flatline.sim.run_memory(cfg)?
+        assert report.rate_limited > 0
+        assert report.violations.is_empty()
+        assert report.drained
+        assert report.double_executions == 0
+        assert report.bank_total == flatline.sim.INITIAL_BANK_TOTAL
+        assert report.total_stock == flatline.sim.INITIAL_TOTAL_STOCK
+        assert report.prometheus_bytes > 0
+    }
+}

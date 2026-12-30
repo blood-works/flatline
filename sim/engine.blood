@@ -62,6 +62,7 @@ pub linear struct Session {
     priv duplicate_webhooks_ignored: u64
     priv reconciliations: u64
     priv dlq_replays: u64
+    priv rate_limited: u64
     priv store_faults_injected: u64
     priv disk_crashes_survived: u64
     priv spikes_injected: u64
@@ -391,6 +392,7 @@ priv fn set_queue_paused_tolerant(
     paused: bool,
     now_ns: u64,
 ) needs { flatline.workflow.Store } fails { Error } {
+    let last_err: Option<flatline.workflow.StoreError> = .None
     for _ in 0u64..MAX_FAULT_RETRY_ATTEMPTS {
         let res = try flatline.workflow.Store.set_queue_paused(queue, paused, now_ns)
         match res {
@@ -399,9 +401,16 @@ priv fn set_queue_paused_tolerant(
                 if !is_store_fault_injected(err) {
                     fail Error.Store(err)
                 }
+                last_err = .Some(err)
             }
         }
     }
+    if last_err is .Some(err) {
+        fail Error.Store(err)
+    }
+    fail Error.Store(flatline.workflow.StoreError.Backend {
+        detail: "set_queue_paused retries exhausted on queue '$queue'"
+    })
 }
 
 priv fn resume_all_queues(
@@ -506,7 +515,7 @@ priv fn poll_slot_once(
     worker_id: str,
     use_limiter: bool,
     entropy: u64,
-) -> flatline.runner.Stats needs {
+) -> (flatline.runner.Stats, bool) needs {
     flatline.workflow.Store,
     flatline.runner.ActivityExecutor,
     std.sys.Clock,
@@ -522,7 +531,7 @@ priv fn poll_slot_once(
                 match decision {
                     .Reserved(r) => .Some(r)
                     .Denied { .. } | .ExceedsBurst => {
-                        return flatline.runner.Stats { rate_limited: 1 }
+                        return (flatline.runner.Stats { rate_limited: 1 }, false)
                     }
                 }
             }
@@ -550,7 +559,7 @@ priv fn poll_slot_once(
                     }
                 }
             }
-            stats
+            (stats, false)
         }
         .Err(err) => {
             if reservation is .Some(r) {
@@ -561,7 +570,7 @@ priv fn poll_slot_once(
                 }
             }
             if is_runner_fault_injected(err) {
-                return flatline.runner.Stats {}
+                return (flatline.runner.Stats {}, true)
             }
             fail Error.Runner(err)
         }
@@ -586,7 +595,9 @@ priv fn run_maintenance_and_workers(
     match reap_res {
         .Ok(n) => { activity_count = std.u64.saturating_add(activity_count, n) }
         .Err(err) => {
-            if !is_runner_fault_injected(err) {
+            if is_runner_fault_injected(err) {
+                activity_count = std.u64.saturating_add(activity_count, 1)
+            } else {
                 fail Error.Runner(err)
             }
         }
@@ -596,7 +607,9 @@ priv fn run_maintenance_and_workers(
     match timer_res {
         .Ok(n) => { activity_count = std.u64.saturating_add(activity_count, n) }
         .Err(err) => {
-            if !is_runner_fault_injected(err) {
+            if is_runner_fault_injected(err) {
+                activity_count = std.u64.saturating_add(activity_count, 1)
+            } else {
                 fail Error.Runner(err)
             }
         }
@@ -608,9 +621,11 @@ priv fn run_maintenance_and_workers(
         128,
     )
     match pump1_res {
-        .Ok(pr) => { activity_count = std.u64.saturating_add(activity_count, pr.delivered) }
+        .Ok(pr) => { activity_count = std.u64.saturating_add(activity_count, pr.claimed) }
         .Err(err) => {
-            if !is_runner_fault_injected(err) {
+            if is_runner_fault_injected(err) {
+                activity_count = std.u64.saturating_add(activity_count, 1)
+            } else {
                 fail Error.Runner(err)
             }
         }
@@ -618,20 +633,25 @@ priv fn run_maintenance_and_workers(
 
     let passes = std.num.max(passes_per_queue, 1)
     for _ in 0u64..passes {
-        let claimed_this_pass: u64 = 0
+        let work_this_pass: u64 = 0
         for q_idx in 0u64..s.queues.len() {
             let entropy = s.rng.next_u64()
-            let stats = poll_slot_once(
+            let (stats, fault_consumed) = poll_slot_once(
                 mut s.queues[q_idx],
                 s.retry_budget,
                 "$worker_prefix:q$q_idx",
                 use_limiter,
                 entropy,
             )?
-            claimed_this_pass = std.u64.saturating_add(claimed_this_pass, stats.claimed)
+            s.rate_limited = std.u64.saturating_add(s.rate_limited, stats.rate_limited)
+            work_this_pass = std.u64.saturating_add(work_this_pass, stats.claimed)
             activity_count = std.u64.saturating_add(activity_count, stats.claimed)
+            if fault_consumed {
+                work_this_pass = std.u64.saturating_add(work_this_pass, 1)
+                activity_count = std.u64.saturating_add(activity_count, 1)
+            }
         }
-        if claimed_this_pass == 0 {
+        if work_this_pass == 0 {
             break
         }
     }
@@ -642,9 +662,11 @@ priv fn run_maintenance_and_workers(
         128,
     )
     match pump2_res {
-        .Ok(pr) => { activity_count = std.u64.saturating_add(activity_count, pr.delivered) }
+        .Ok(pr) => { activity_count = std.u64.saturating_add(activity_count, pr.claimed) }
         .Err(err) => {
-            if !is_runner_fault_injected(err) {
+            if is_runner_fault_injected(err) {
+                activity_count = std.u64.saturating_add(activity_count, 1)
+            } else {
                 fail Error.Runner(err)
             }
         }
@@ -727,9 +749,14 @@ priv fn drive_external_webhooks(
                     )
                 }
             } else if env.status_tag == "Clearing" && !s.webhook_decided.contains(wf_id) {
-                let loaded = try load_payment_saga_state(wf_id)
-                let .Ok((_, st)) = loaded else {
-                    continue
+                let (_, st) = match try load_payment_saga_state(wf_id) {
+                    .Ok(loaded) => loaded
+                    .Err(err) => {
+                        if is_workflow_fault_injected(err) {
+                            continue
+                        }
+                        fail Error.Workflow(err)
+                    }
                 }
                 if !st.clearing_submitted {
                     continue
@@ -838,7 +865,7 @@ priv fn reconcile_and_replay_once(
     }) catch {
         err => {
             if is_store_fault_injected(err) {
-                return 0
+                return 1
             }
             fail Error.Store(err)
         }
@@ -846,9 +873,15 @@ priv fn reconcile_and_replay_once(
 
     for env in workflows {
         record_tracked_id(mut s, env.workflow_id)
-        let intents_res = try flatline.workflow.Store.list_intents(env.workflow_id)
-        let .Ok(intents) = intents_res else {
-            continue
+        let intents = match try flatline.workflow.Store.list_intents(env.workflow_id) {
+            .Ok(list) => list
+            .Err(err) => {
+                if is_store_fault_injected(err) {
+                    actions = std.u64.saturating_add(actions, 1)
+                    continue
+                }
+                fail Error.Store(err)
+            }
         }
         for intent in intents {
             if intent.status != flatline.workflow.ActivityStatus.UnknownOutcome {
@@ -874,7 +907,9 @@ priv fn reconcile_and_replay_once(
                     s.last_event = "reconciled ${intent.activity_name}"
                 }
                 .Err(err) => {
-                    if !is_workflow_fault_injected(err) {
+                    if is_workflow_fault_injected(err) {
+                        actions = std.u64.saturating_add(actions, 1)
+                    } else {
                         fail Error.Workflow(err)
                     }
                 }
@@ -882,9 +917,14 @@ priv fn reconcile_and_replay_once(
         }
     }
 
-    let dlq_res = try flatline.workflow.Store.list_dead_letters(.None, 128)
-    let .Ok(dlqs) = dlq_res else {
-        return actions
+    let dlqs = match try flatline.workflow.Store.list_dead_letters(.None, 128) {
+        .Ok(list) => list
+        .Err(err) => {
+            if is_store_fault_injected(err) {
+                return std.u64.saturating_add(actions, 1)
+            }
+            fail Error.Store(err)
+        }
     }
     for dlq in dlqs {
         let rep_res = try flatline.workflow.replay_dead_letter(
@@ -898,7 +938,9 @@ priv fn reconcile_and_replay_once(
                 s.last_event = "replayed DLQ ${dlq.activity_name}"
             }
             .Err(err) => {
-                if !is_workflow_fault_injected(err) {
+                if is_workflow_fault_injected(err) {
+                    actions = std.u64.saturating_add(actions, 1)
+                } else {
                     fail Error.Workflow(err)
                 }
             }
@@ -1068,6 +1110,7 @@ pub fn Session.new(config: Config) -> Session fails { Error } {
         duplicate_webhooks_ignored: 0
         reconciliations: 0
         dlq_replays: 0
+        rate_limited: 0
         store_faults_injected: 0
         disk_crashes_survived: 0
         spikes_injected: 0
@@ -1239,13 +1282,27 @@ pub fn Session.drain_and_verify(
         }
         retry_pending_submissions(mut s)?
     }
+    if !s.retry_submissions.is_empty() {
+        push_violation(
+            mut s.violations,
+            "liveness_drained",
+            "",
+            s.tick,
+            "drain_and_verify failed to submit ${s.retry_submissions.len()} pending retry submission(s) after $MAX_FAULT_RETRY_ATTEMPTS attempts",
+        )
+    }
 
+    let lease_grace_ns = std.u64.saturating_add(
+        std.num.max(SIM_SIGNAL_LEASE_NS, SIM_HARD_CRASH_LEASE_NS),
+        1_000_000_000,
+    )
     let idle_streak: u64 = 0
+    let quiet_elapsed_ns: u64 = 0
     for _ in 0u64..MAX_DRAIN_ROUNDS {
         let step_ns: u64 = if idle_streak == 0 {
             1_000_000_000
         } else if idle_streak == 1 {
-            std.u64.saturating_add(SIM_HARD_CRASH_LEASE_NS, 1_000_000_000)
+            lease_grace_ns
         } else {
             std.u64.saturating_add(
                 std.num.max(s.config.clearing_sla_ns, s.config.review_sla_ns),
@@ -1264,15 +1321,22 @@ pub fn Session.drain_and_verify(
 
         let (all_terminal, active_intents) = refresh_cached_counters(mut s)?
         if all_terminal && active_intents == 0 && total_actions == 0 {
-            // Confirm no due timers or pending signals remain before exiting drain.
-            let extra = run_maintenance_and_workers(mut s, false, 4, "sim-drain")?
-            if extra == 0 {
-                break
+            quiet_elapsed_ns = std.u64.saturating_add(quiet_elapsed_ns, step_ns)
+            if quiet_elapsed_ns >= lease_grace_ns {
+                let extra = run_maintenance_and_workers(mut s, false, 4, "sim-drain")?
+                if extra == 0 {
+                    break
+                }
+                quiet_elapsed_ns = 0
+                idle_streak = 0
+                continue
             }
-        }
-        if total_actions == 0 {
+            idle_streak = std.u64.saturating_add(idle_streak, 1)
+        } else if total_actions == 0 {
+            quiet_elapsed_ns = 0
             idle_streak = std.u64.saturating_add(idle_streak, 1)
         } else {
+            quiet_elapsed_ns = 0
             idle_streak = 0
         }
     }
@@ -1309,6 +1373,7 @@ pub fn Session.drain_and_verify(
         )
         unknown_outcomes_reconciled: s.reconciliations
         dlq_replays: s.dlq_replays
+        rate_limited: s.rate_limited
         store_faults_injected: s.store_faults_injected
         disk_crashes_survived: s.disk_crashes_survived
         double_executions: snap.double_executions

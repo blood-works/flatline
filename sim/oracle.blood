@@ -387,6 +387,7 @@ priv fn check_intents_for_workflow(
             )
         }
 
+        let truth = world.check_truth(intent.idempotency_key)
         if world.check_execution(intent.idempotency_key) is .Some(exec) {
             if exec.execution_count > 1 {
                 push_violation(
@@ -397,6 +398,43 @@ priv fn check_intents_for_workflow(
                     "intent '${intent.idempotency_key}' executed ${exec.execution_count} times in ExternalWorld",
                 )
             }
+        }
+
+        match intent.status {
+            .Pending => {
+                if truth != ExternalTruth.NotExecuted {
+                    push_violation(
+                        mut out,
+                        "unknown_outcome_soundness",
+                        wf_id,
+                        tick,
+                        "Pending intent '${intent.idempotency_key}' already has ExternalWorld truth $truth (unsafe re-queue)",
+                    )
+                }
+            }
+            .Succeeded => {
+                if truth != ExternalTruth.Succeeded {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "Succeeded intent '${intent.idempotency_key}' disagrees with ExternalWorld truth $truth",
+                    )
+                }
+            }
+            .Failed => {
+                if truth == ExternalTruth.Succeeded {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "Failed intent '${intent.idempotency_key}' succeeded in ExternalWorld",
+                    )
+                }
+            }
+            .InFlight | .DeadLetter | .UnknownOutcome => {}
         }
 
         match intent.status {
@@ -521,16 +559,19 @@ priv fn check_batch_parent_barrier(
         return
     }
 
-    let barrier_res = try flatline.workflow.Store.load_barrier(st.barrier_id)
-    let .Ok(barrier) = barrier_res else {
-        push_violation(
-            mut out,
-            "store_invariants",
-            wf_id,
-            tick,
-            "missing BatchBarrier '${st.barrier_id}' for batch parent in phase ${st.phase}",
-        )
-        return
+    let barrier = match try flatline.workflow.Store.load_barrier(st.barrier_id) {
+        .Ok(b) => b
+        .Err(flatline.workflow.StoreError.NotFound { .. }) => {
+            push_violation(
+                mut out,
+                "store_invariants",
+                wf_id,
+                tick,
+                "missing BatchBarrier '${st.barrier_id}' for batch parent in phase ${st.phase}",
+            )
+            return
+        }
+        .Err(err) => fail Error.Store(err)
     }
 
     if barrier.parent_workflow_id != wf_id {
@@ -717,16 +758,19 @@ pub fn verify_invariants(
     let expected_escalated_reserved = Vec.filled(SKU_COUNT, 0u64)
 
     for wf_id in all_ids {
-        let env_res = try flatline.workflow.Store.load_workflow(wf_id)
-        let .Ok(env) = env_res else {
-            push_violation(
-                mut violations,
-                "store_invariants",
-                wf_id,
-                tick,
-                "tracked workflow_id not found in Store",
-            )
-            continue
+        let env = match try flatline.workflow.Store.load_workflow(wf_id) {
+            .Ok(e) => e
+            .Err(flatline.workflow.StoreError.NotFound { .. }) => {
+                push_violation(
+                    mut violations,
+                    "store_invariants",
+                    wf_id,
+                    tick,
+                    "tracked workflow_id not found in Store",
+                )
+                continue
+            }
+            .Err(err) => fail Error.Store(err)
         }
 
         let terminal = is_terminal_status(env.workflow_type, env.status_tag)
@@ -1095,10 +1139,12 @@ pub fn verify_invariants(
             )
         }
 
+        // Pass `std.u64.MAX - 1` as `now_ns` so even currently leased `InFlight` signals
+        // with future `lease_expires_at_ns` are surfaced as `liveness_drained` violations.
         let pending_signals = flatline.workflow.Store.claim_pending_signals(
             .None,
             "oracle:drain_probe",
-            now_ns,
+            std.u64.MAX - 1,
             1,
             16,
         ) catch {
