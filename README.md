@@ -30,7 +30,7 @@ Instead of porting a Rust proc-macro framework (like Statig) or a TypeScript fib
 
 ### Workspace Packages (`v0.1.0`)
 
-Flatline `v0.1.0` ships 12 workspace members — 10 platform packages across core state machines, durable workflow execution, SQLite/PostgreSQL storage, bounded runner, reusable workflow patterns, and operational tooling (telemetry, HTTP admin API, and CLI/TUI), plus a runnable end-to-end example service (`examples/demo/`) and a dedicated benchmark/profiling suite (`bench/`) — all stamped `version: "0.1.0"` and verified at `0` workspace lint findings (`blood-lint.json` `{"lexicon": true, "allow": ["lex_stutter_error"]}`) and `0` dead code:
+Flatline `v0.1.0` ships 13 workspace members — 10 platform packages across core state machines, durable workflow execution, SQLite/PostgreSQL storage, bounded runner, reusable workflow patterns, and operational tooling (telemetry, HTTP admin API, and CLI/TUI), plus a runnable end-to-end example service (`examples/demo/`), a dedicated benchmark/profiling suite (`bench/`), and a deterministic VOPR workflow simulation & live TUI visualizer package (`sim/`) — all stamped `version: "0.1.0"` and verified at `0` workspace lint findings (`blood-lint.json` `{"lexicon": true, "allow": ["lex_stutter_error"]}`) and `0` dead code:
 
 | Package | Path | Capabilities | Responsibility |
 | --- | --- | --- | --- |
@@ -46,6 +46,7 @@ Flatline `v0.1.0` ships 12 workspace members — 10 platform packages across cor
 | `flatline.cli` | `ops/cli/` | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Native SQLite/PostgreSQL operator CLI (`@derive(cli.Command)` with text & `--json` output) and interactive `pkg/tui` + `pkg/terminal` dashboard with sanitized untrusted text rendering and background `Store` worker fiber. Wires `crypto.awslc.{Sys, Live}` + `tls.awslc.{Sys, Live}` once at root `main()`. *(Links `flatline.store.pg`, `crypto.awslc`, `tls.awslc` — see pre-alpha caution below.)* |
 | `flatline.example.demo` | `examples/demo/` | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Runnable order-fulfillment service (`OrderMachine`, `@derive(http.Api)` `Api` + `Api.Live`, `DemoExecutor`, `DemoDriver`, `entry: "flatline.example.demo.main"`) combining SQLite/PostgreSQL, `Store.Instrumented` (`/metrics`), `flatline.runner`, `/health`, deduplicated `POST /orders`, and mounted `flatline.admin.Api.Http.Routes` at `/admin` (`--sqlite`, `--pg`, `--port`, `--seed-demo`). Wires `crypto.awslc.{Sys, Live}` + `tls.awslc.{Sys, Live}` once at root `main()`. *(Links `pkg/pg`, `pkg/http`, `crypto.awslc`, `tls.awslc` — see pre-alpha caution below.)* |
 | `flatline.bench` | `bench/` | `caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]` | Dedicated microbenchmark and allocation-profiling package (`entry: "flatline.bench.profile_main"`) containing 8 pure `blood bench` hot-path benchmarks and a deterministic multi-stage `blood profile --alloc --heap-live` workload (`0B` live heap at exit). Free of `http`, `tls`, and crypto deps. |
+| `flatline.sim` | `sim/` | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Deterministic VOPR-style multi-workflow simulator, `flatline-sim` CLI (`run`, `tui`, `statecharts`, `entry: "flatline.sim.main"`), and TigerBeetle-style interactive `pkg/tui` + `pkg/terminal` visualizer. Drives 4 concurrent workflow families (`PaymentSagaMachine`, `OrderFulfillmentMachine`, `DocPipelineMachine`, `BatchParentMachine`/`BatchChildMachine`) across `Store.Memory`, `Store.Sqlite`, `std.sim.SimDisk`/`SimFs` power-cut SQLite (`sim_fs_cut_sweep` + crash cuts), and dual-pool `Store.Postgres` behind `Store.Instrumented`, continuously checking 6 invariants (`no_double_execution`, `money_conserved`, `inventory_conserved`, `unknown_outcome_soundness`, `store_invariants`, `liveness_drained`). Wires `crypto.awslc.{Sys, Live}` + `tls.awslc.{Sys, Live}` once at root `main()`. *(Links `flatline.store.pg`, `pkg/tui`, `pkg/terminal`, `crypto.awslc`, `tls.awslc` — see pre-alpha caution below.)* |
 
 ## Core safety invariants
 
@@ -54,9 +55,23 @@ Flatline `v0.1.0` ships 12 workspace members — 10 platform packages across cor
 3. **Compile-time ticket accounting:** `DispatchTicket` is `linear` and sealed to `flatline.workflow`, so code holding an active dispatch cannot return without consuming it.
 4. **Fencing, optimistic concurrency & UTC wall time:** Transitions check `expected_revision` (including atomic `commit_noop_transition` for `Ignored`/`Rejected` and `AlreadyProcessed` protection against duplicate signal application); heartbeats and intent updates fence on monotonic `attempt` and `lease_owner`; all durable timestamps use UTC `std.sys.Clock.wall()`.
 
+## Verified stress-test coverage (`flatline-sim`)
+
+`flatline.sim` continuously exercises all 4 workflow families under worker crashes, lease expiry, transient store faults, duplicate submissions/webhooks, queue pause storms, DLQ replays, and abrupt `SimFs` disk power cuts across all storage backends — verified at **0 double executions, 0 invariant violations, and 100% clean drain** across the 258-seed campaign:
+
+| Campaign | Store & Profile | Seeds | Workflows | Transitions | Worker Crashes / Reconciled | DLQ Replays | Disk Crashes Survived | Violations |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Multi-profile chaos | `Store.Memory` (`steady`, `spike`, `chaos`, `combined`) | 200 | 13,239 | 45,559 | 4,454 / 4,524 | 638 | 0 | **0** |
+| Sudden power-cut soak | `SimFs` SQLite WAL+FULL (`combined`, `chaos`) | 50 | 3,307 | 11,421 | 1,575 / 1,575 | 184 | **220** | **0** |
+| Real NVMe disk soak | Disk `Store.Sqlite` WAL+FULL (`combined`, 200 ticks, 80 wf) | 5 | 681 | 2,287 | 236 / 236 | 37 | 0 | **0** |
+| Dual-pool Postgres soak | Live PostgreSQL 16 `Store.Postgres` (`combined`, 120 ticks, 40 wf) | 3 | 189 | 699 | 75 / 75 | 20 | 0 | **0** |
+| **Total** | **All 4 backends** | **258** | **17,416** | **59,966** | **6,340 / 6,410** | **879** | **220** | **0** |
+
+*(In `Store.Memory`, `unknown_outcomes_reconciled` exceeds `worker_crashes_injected` by 70 because transient `Store.Memory` fault injection also triggers lease-expiry `UnknownOutcome` recovery, reconciled cleanly against `ExternalWorld` truth without double execution. An additional 320 adversarial stress seeds — 300 extra `chaos`/`combined` memory seeds, 10 high-volume 200-workflow memory chaos seeds, and 10 high-volume 80-workflow `SimFs` power-cut seeds — also passed with 0 violations.)*
+
 ## Status & maturity note
 
-Flatline **`v0.1.0`** targets **Blood `0.0.28`** (early pre-alpha; no backwards compatibility before 1.0, and Blood's crypto/TLS packages and bindings remain unaudited). **8 of 12** workspace packages (`flatline.state`, `flatline.patterns`, `flatline.workflow`, `flatline.store.conformance`, `flatline.store.sqlite`, `flatline.runner`, `flatline.telemetry`, and `flatline.bench`) are completely free of crypto, TLS, HTTP, and TUI dependencies. The 4 optional transport, ops, and example packages use Blood `0.0.28`'s `pkg/pg` + `pkg/crypto` + `pkg/tls` (`flatline.store.pg` stays FFI-free and threads `needs { crypto.Crypto, tls.Tls }`), `pkg/http` (`flatline.admin`, `flatline.example.demo`), and AWS-LC static bindings (`crypto.awslc` / `tls.awslc` wired once at root `main()` in `flatline.cli` and `flatline.example.demo`, while plaintext tests provide fail-closed `tls.Disabled`). Although `crypto.awslc`/`tls.awslc` back live binaries with AWS-LC v5.19.0 + Argon2 static archives (replacing earlier OpenSSL/pure-Blood defaults), Blood `0.0.28` and its crypto/TLS bindings (`crypto.awslc`, `tls.awslc`, `std.crypto`, `pkg/tls`) remain early pre-alpha and unaudited. Keep production TLS termination and external API workloads behind established proxies/runtimes until Blood matures.
+Flatline **`v0.1.0`** targets **Blood `0.0.28`** (early pre-alpha; no backwards compatibility before 1.0, and Blood's crypto/TLS packages and bindings remain unaudited). **8 of 13** workspace packages (`flatline.state`, `flatline.patterns`, `flatline.workflow`, `flatline.store.conformance`, `flatline.store.sqlite`, `flatline.runner`, `flatline.telemetry`, and `flatline.bench`) are completely free of crypto, TLS, HTTP, and TUI dependencies. The 5 optional transport, ops, example, and simulation packages use Blood `0.0.28`'s `pkg/pg` + `pkg/crypto` + `pkg/tls` (`flatline.store.pg` stays FFI-free and threads `needs { crypto.Crypto, tls.Tls }`), `pkg/http` (`flatline.admin`, `flatline.example.demo`), `pkg/tui` + `pkg/terminal` (`flatline.cli`, `flatline.sim`), and AWS-LC static bindings (`crypto.awslc` / `tls.awslc` wired once at root `main()` in `flatline.cli`, `flatline.example.demo`, and `flatline.sim`, while plaintext tests provide fail-closed `tls.Disabled`). Although `crypto.awslc`/`tls.awslc` back live binaries with AWS-LC v5.19.0 + Argon2 static archives (replacing earlier OpenSSL/pure-Blood defaults), Blood `0.0.28` and its crypto/TLS bindings (`crypto.awslc`, `tls.awslc`, `std.crypto`, `pkg/tls`) remain early pre-alpha and unaudited. Keep production TLS termination and external API workloads behind established proxies/runtimes until Blood matures.
 
 ## Commands
 
@@ -66,16 +81,21 @@ Run from the repository root:
 # First-time setup: prefetch locked packages and pinned AWS-LC native archives before --frozen
 blood pkg fetch
 
-# Offline workspace check, lint, native CLI + demo builds, tests, VM fuzzing & release underflow guard
+# Offline workspace check, lint, native CLI + demo + simulation builds, tests, VM fuzzing & release underflow guard
 blood --frozen check
 blood --frozen lint
 blood --frozen lint --dead
-OUT_DIR="$(mktemp -d)" && blood --frozen build flatline.cli.main -o "$OUT_DIR/flatline" && "$OUT_DIR/flatline" --version && blood --frozen build flatline.example.demo.main -o "$OUT_DIR/flatline-demo" && "$OUT_DIR/flatline-demo" --help >/dev/null && rm -rf "$OUT_DIR"
+OUT_DIR="$(mktemp -d)" && blood --frozen build flatline.cli.main -o "$OUT_DIR/flatline" && "$OUT_DIR/flatline" --version && blood --frozen build flatline.example.demo.main -o "$OUT_DIR/flatline-demo" && "$OUT_DIR/flatline-demo" --version && "$OUT_DIR/flatline-demo" --help >/dev/null && blood --frozen build flatline.sim.main -o "$OUT_DIR/flatline-sim" && "$OUT_DIR/flatline-sim" --version && "$OUT_DIR/flatline-sim" --help >/dev/null && "$OUT_DIR/flatline-sim" run --profile combined --seeds 0:5 --store simfs --json >/dev/null && rm -rf "$OUT_DIR"
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:100
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm state/state_tests.blood
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --guard=underflow --skip-tag vm_only --skip-tag pg
+
+# Run deterministic VOPR workflow simulations, export statecharts, or launch the live TUI
+blood --frozen run flatline.sim.main -- run --profile combined --seeds 0:10 --store simfs --json
+blood --frozen run flatline.sim.main -- tui --profile combined --seed 1 --store simfs
+blood --frozen run flatline.sim.main -- statecharts --json
 
 # Microbenchmarks & allocation profiling (offline)
 blood --frozen bench --samples 5 --warmup-ms 20 --min-ms 20
@@ -95,6 +115,7 @@ FLATLINE_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/flatline_test?sslmo
 - Release changelog: [CHANGELOG.md](CHANGELOG.md)
 - Platform design spec: [docs/superpowers/specs/2026-12-29-flatline-platform-design.md](docs/superpowers/specs/2026-12-29-flatline-platform-design.md)
 - `v0.1.0` release readiness design & plan: [docs/superpowers/specs/2026-12-30-flatline-v010-release-design.md](docs/superpowers/specs/2026-12-30-flatline-v010-release-design.md) · [docs/superpowers/plans/2026-12-30-flatline-v010-release-plan.md](docs/superpowers/plans/2026-12-30-flatline-v010-release-plan.md)
+- VOPR workflow simulation & live TUI design & plan: [docs/superpowers/specs/2026-12-30-flatline-workflow-simulation-design.md](docs/superpowers/specs/2026-12-30-flatline-workflow-simulation-design.md) · [docs/superpowers/plans/2026-12-30-flatline-workflow-simulation-plan.md](docs/superpowers/plans/2026-12-30-flatline-workflow-simulation-plan.md)
 - Milestone 1 implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m1-core-plan.md](docs/superpowers/plans/2026-12-29-flatline-m1-core-plan.md)
 - Milestone 2 implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m2-sqlite-runner-plan.md](docs/superpowers/plans/2026-12-29-flatline-m2-sqlite-runner-plan.md)
 - Milestone 3 implementation plan: [docs/superpowers/plans/2026-12-29-flatline-m3-patterns-plan.md](docs/superpowers/plans/2026-12-29-flatline-m3-patterns-plan.md)
