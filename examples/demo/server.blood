@@ -1,0 +1,393 @@
+namespace flatline.example.demo
+
+/// JSON request payload for `POST /orders`.
+@derive(Eq, Show, std.Json)
+pub struct CreateOrderRequest {
+    pub order_id: str
+    pub customer_id: str
+    pub amount_cents: u64
+    pub simulate_crash_on_charge: bool = false
+}
+
+/// JSON response payload returned by `POST /orders`.
+@derive(Eq, Show, std.Json)
+pub struct CreateOrderResponse {
+    pub workflow_id: str
+    pub deduplicated: bool
+    pub status_tag: str
+}
+
+/// HTTP service exposing health, Prometheus metrics, deduplicated order submission, and the mounted Flatline admin API.
+@derive(http.Api)
+@http.Api(description: "Flatline order fulfillment demo API")
+pub service Api {
+    /// Health probe returning `"ok"`.
+    @http.get(path: "/health", description: "Liveness health check")
+    fn health() -> str
+
+    /// Export Flatline Prometheus metrics in text exposition format 0.0.4.
+    @http.get(path: "/metrics", description: "Prometheus metrics exposition")
+    fn metrics() -> http.With<str>
+
+    /// Create or idempotently deduplicate an order fulfillment workflow.
+    @http.post(path: "/orders", status: 201, description: "Submit an order fulfillment workflow")
+    @http.body(req)
+    fn create_order(req: CreateOrderRequest) -> CreateOrderResponse fails { flatline.admin.Error }
+
+    /// Mount the embeddable Flatline administrative API under `/admin`.
+    @http.mount(path: "/admin")
+    fn admin(mut r: http.At<flatline.admin.Api.Http.Routes>) -> http.Response
+}
+
+priv fn map_workflow_error(err: flatline.workflow.WorkflowError) -> flatline.admin.Error {
+    match err {
+        .Store(store_err) => match store_err {
+            .NotFound { key } => flatline.admin.Error.NotFound { key: key.clone() }
+            .InvalidState { detail } => flatline.admin.Error.BadRequest { detail: detail.clone() }
+            .AlreadyExists { .. }
+                | .AlreadyProcessed { .. }
+                | .Conflict { .. }
+                | .StaleAttempt { .. }
+                | .WrongLeaseOwner { .. }
+                | .NotReady { .. }
+                | .NotClaimable { .. }
+                | .QueuePaused { .. } => flatline.admin.Error.Conflict {
+                detail: std.text.show(store_err)
+            }
+            .FaultInjected { .. } | .Backend { .. } => flatline.admin.Error.Internal {
+                detail: "internal store error"
+            }
+        }
+        .Envelope(_) | .Key(_) | .Coordination(_) => flatline.admin.Error.BadRequest {
+            detail: std.text.show(err)
+        }
+        .IntentNotReady { .. } | .IntentNotClaimable { .. } | .QueuePaused { .. } => {
+            flatline.admin.Error.Conflict { detail: std.text.show(err) }
+        }
+    }
+}
+
+priv fn decode_json_workflow<T: std.Json>(raw: str) -> T fails { flatline.workflow.WorkflowError } {
+    std.json.decode<T>(raw) catch {
+        err => fail flatline.workflow.WorkflowError.Envelope(
+            flatline.workflow.EnvelopeError.DecodeFailed { detail: err.format() }
+        )
+    }
+}
+
+priv fn submit_order_workflow(
+    req: CreateOrderRequest,
+) -> CreateOrderResponse needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.admin.Error } {
+    if is_blank_text(req.order_id) {
+        fail flatline.admin.Error.BadRequest { detail: "order_id must not be empty" }
+    }
+    if is_blank_text(req.customer_id) {
+        fail flatline.admin.Error.BadRequest { detail: "customer_id must not be empty" }
+    }
+    if req.amount_cents == 0 {
+        fail flatline.admin.Error.BadRequest { detail: "amount_cents must be greater than 0" }
+    }
+
+    let workflow_id = "order:${req.order_id}"
+    let created = flatline.workflow.init_workflow_deduped<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+        OrderMachine {},
+        workflow_id,
+        ORDER_SCHEMA_VERSION,
+        flatline.workflow.InitWorkflowOptions {
+            workflow_type: WORKFLOW_TYPE
+            dedupe_key: .Some(workflow_id.clone())
+            status_tag: order_phase_tag(OrderPhase.Pending)
+        },
+    ) catch {
+        err => fail map_workflow_error(err)
+    }
+
+    match created {
+        .Created(_) => {
+            let next_tag = order_phase_tag(OrderPhase.Reserving)
+            let _ = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+                OrderMachine {},
+                workflow_id,
+                ORDER_SCHEMA_VERSION,
+                OrderEvent.Submit {
+                    order_id: req.order_id.clone()
+                    customer_id: req.customer_id.clone()
+                    amount_cents: req.amount_cents
+                    simulate_crash_on_charge: req.simulate_crash_on_charge
+                },
+                flatline.workflow.ApplyEventOptions { status_tag: next_tag.clone() },
+                identity_upcast,
+                encode_order_cmd,
+            ) catch {
+                err => fail map_workflow_error(err)
+            }
+            CreateOrderResponse {
+                workflow_id
+                deduplicated: false
+                status_tag: next_tag
+            }
+        }
+        .Deduplicated { existing_workflow_id, envelope } => CreateOrderResponse {
+            workflow_id: existing_workflow_id
+            deduplicated: true
+            status_tag: envelope.status_tag
+        }
+    }
+}
+
+/// Live `Api` layer backed by Flatline's durable `Store`, telemetry `Recorder`, and `StatechartRegistry`.
+pub layer Api.Live(
+    recorder: flatline.telemetry.Recorder,
+    charts: flatline.admin.StatechartRegistry,
+): Api needs { flatline.workflow.Store, std.sys.Clock } {
+    fn health() -> str {
+        "ok"
+    }
+
+    fn metrics() -> http.With<str> {
+        http.With.ok(recorder.export_prometheus())
+            .with_header("Content-Type", metrics.CONTENT_TYPE_PROMETHEUS)
+    }
+
+    fn create_order(req: CreateOrderRequest) -> CreateOrderResponse fails { flatline.admin.Error } {
+        submit_order_workflow(req)?
+    }
+
+    fn admin(mut r: http.At<flatline.admin.Api.Http.Routes>) -> http.Response {
+        provide { flatline.admin.Api.Live(charts) } {
+            flatline.admin.Api.Http.handle(mut r)
+        }
+    }
+}
+
+/// Demo `ActivityExecutor` executing inventory, payment (with optional `UnknownOutcome` simulation), shipping, and LIFO compensation activities.
+pub layer DemoExecutor: flatline.runner.ActivityExecutor {
+    fn execute(ctx: flatline.runner.ActivityContext) -> flatline.runner.ActivityOutcome {
+        match ctx.activity_name {
+            "reserve_inventory" => {
+                let res = try std.json.decode<ReserveInventoryPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid reserve_inventory payload"
+                    }
+                }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: std.json.encode(ReserveInventoryOutput {
+                        reservation_id: "res-${payload.order_id}"
+                    })
+                }
+            }
+            "charge_payment" => {
+                let res = try std.json.decode<ChargePaymentPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid charge_payment payload"
+                    }
+                }
+                if payload.simulate_crash_on_charge && ctx.attempt == 1 {
+                    return flatline.runner.ActivityOutcome.UnknownOutcome {
+                        reason: "simulated worker crash during payment capture for ${payload.order_id}"
+                    }
+                }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: std.json.encode(ChargePaymentOutput {
+                        payment_id: "pay-${payload.order_id}"
+                    })
+                }
+            }
+            "ship_order" => {
+                let res = try std.json.decode<ShipOrderPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid ship_order payload"
+                    }
+                }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: std.json.encode(ShipOrderOutput {
+                        tracking_id: "trk-${payload.order_id}"
+                    })
+                }
+            }
+            "refund_payment" => {
+                let res = try std.json.decode<RefundPaymentPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid refund_payment payload"
+                    }
+                }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: "{\"refunded\":\"${payload.payment_id}\",\"amount_cents\":${payload.amount_cents}}"
+                }
+            }
+            "release_inventory" => {
+                let res = try std.json.decode<ReleaseInventoryPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid release_inventory payload"
+                    }
+                }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: "{\"released\":\"${payload.reservation_id}\"}"
+                }
+            }
+            _ => flatline.runner.ActivityOutcome.TerminalFailure {
+                detail: "unknown demo activity: ${ctx.activity_name}"
+            }
+        }
+    }
+}
+
+/// Demo `WorkflowDriver` advancing `OrderMachine` from durable activity outbox signals.
+pub layer DemoDriver: flatline.runner.WorkflowDriver needs { flatline.workflow.Store, std.sys.Clock } {
+    fn deliver_signal(
+        workflow_id: str,
+        workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) fails { flatline.workflow.WorkflowError } {
+        if workflow_type != WORKFLOW_TYPE {
+            flatline.workflow.ack_signal(signal.signal_id)?
+            return
+        }
+
+        let event = if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
+            let intent = decode_json_workflow<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            match intent.activity_name {
+                "reserve_inventory" => {
+                    let out = decode_json_workflow<ReserveInventoryOutput>(intent.output_json)?
+                    OrderEvent.InventoryReserved { reservation_id: out.reservation_id }
+                }
+                "charge_payment" => {
+                    let out = decode_json_workflow<ChargePaymentOutput>(intent.output_json)?
+                    OrderEvent.PaymentCharged { payment_id: out.payment_id }
+                }
+                "ship_order" => {
+                    let out = decode_json_workflow<ShipOrderOutput>(intent.output_json)?
+                    OrderEvent.OrderShipped { tracking_id: out.tracking_id }
+                }
+                "refund_payment" => OrderEvent.CompensationSucceeded {
+                    step: OrderStep.ChargePayment
+                }
+                "release_inventory" => OrderEvent.CompensationSucceeded {
+                    step: OrderStep.ReserveInventory
+                }
+                _ => {
+                    flatline.workflow.ack_signal(signal.signal_id)?
+                    return
+                }
+            }
+        } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED
+            || signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
+        {
+            let intent = decode_json_workflow<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            match intent.activity_name {
+                "reserve_inventory" => OrderEvent.InventoryFailed { reason: intent.error_detail }
+                "charge_payment" => OrderEvent.PaymentFailed { reason: intent.error_detail }
+                "ship_order" => OrderEvent.ShippingFailed { reason: intent.error_detail }
+                "refund_payment" => OrderEvent.CompensationFailed {
+                    step: OrderStep.ChargePayment
+                    reason: intent.error_detail
+                }
+                "release_inventory" => OrderEvent.CompensationFailed {
+                    step: OrderStep.ReserveInventory
+                    reason: intent.error_detail
+                }
+                _ => {
+                    flatline.workflow.ack_signal(signal.signal_id)?
+                    return
+                }
+            }
+        } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME {
+            let intent = decode_json_workflow<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            match intent.activity_name {
+                "charge_payment" => OrderEvent.PaymentOutcomeUnknown {
+                    idempotency_key: intent.idempotency_key
+                }
+                "refund_payment" => OrderEvent.CompensationFailed {
+                    step: OrderStep.ChargePayment
+                    reason: "refund unknown outcome: ${intent.error_detail}"
+                }
+                "release_inventory" => OrderEvent.CompensationFailed {
+                    step: OrderStep.ReserveInventory
+                    reason: "release unknown outcome: ${intent.error_detail}"
+                }
+                _ => {
+                    flatline.workflow.ack_signal(signal.signal_id)?
+                    return
+                }
+            }
+        } else {
+            flatline.workflow.ack_signal(signal.signal_id)?
+            return
+        }
+
+        let (_, cur_state) = flatline.workflow.load_state<OrderState>(
+            workflow_id,
+            ORDER_SCHEMA_VERSION,
+            identity_upcast,
+        )?
+        let preview = OrderMachine {}.step(cur_state, event)
+        let next_tag = match preview {
+            .Accepted(decision) => order_phase_tag(decision.next.phase)
+            .Ignored { state, .. } => order_phase_tag(state.phase)
+            .Rejected { state, .. } => order_phase_tag(state.phase)
+        }
+
+        let _ = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {},
+            workflow_id,
+            ORDER_SCHEMA_VERSION,
+            event,
+            flatline.workflow.ApplyEventOptions {
+                status_tag: next_tag
+                ack_signal_id: .Some(signal.signal_id.clone())
+            },
+            identity_upcast,
+            encode_order_cmd,
+        )?
+    }
+}
+
+priv fn build_runner_config(
+    worker_id: str,
+    poll_interval_ns: u64,
+) -> flatline.runner.Config fails { schedule.Error } {
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(50),
+        schedule.ms(500),
+        3,
+        .Equal,
+    )?
+    flatline.runner.Config {
+        worker_id: worker_id.clone()
+        queues: [
+            flatline.runner.QueueConfig {
+                queue: "inventory"
+                max_concurrency: 2
+                lease_ttl_ns: 10_000_000_000
+                heartbeat_interval_ns: 3_000_000_000
+                retry_policy: policy.clone()
+                poll_interval_ns
+            }
+            flatline.runner.QueueConfig {
+                queue: "payments"
+                max_concurrency: 2
+                lease_ttl_ns: 10_000_000_000
+                heartbeat_interval_ns: 3_000_000_000
+                retry_policy: policy.clone()
+                poll_interval_ns
+            }
+            flatline.runner.QueueConfig {
+                queue: "shipping"
+                max_concurrency: 2
+                lease_ttl_ns: 10_000_000_000
+                heartbeat_interval_ns: 3_000_000_000
+                retry_policy: policy
+                poll_interval_ns
+            }
+        ]
+        reaper_interval_ns: std.num.max(poll_interval_ns * 5, 50_000_000)
+        timer_interval_ns: std.num.max(poll_interval_ns * 5, 50_000_000)
+        signal_interval_ns: poll_interval_ns
+        signal_lease_ttl_ns: 10_000_000_000
+    }
+}

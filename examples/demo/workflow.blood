@@ -1,0 +1,575 @@
+namespace flatline.example.demo
+
+/// Canonical workflow type identifier for the demo order fulfillment saga.
+pub const WORKFLOW_TYPE: str = "order.fulfillment"
+
+priv const ORDER_SCHEMA_VERSION: u32 = 1
+
+/// Coarse lifecycle phase of the order fulfillment workflow, projected into Mermaid statecharts.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, verify.Statechart)
+pub enum OrderPhase {
+    @verify.Statechart(initial: true)
+    Pending
+    Reserving
+    Charging
+    Shipping
+    @verify.Statechart(terminal: true)
+    Completed
+    Compensating
+    @verify.Statechart(terminal: true)
+    Compensated
+    @verify.Statechart(terminal: true)
+    Escalated
+}
+
+/// Forward saga steps tracked for exact LIFO compensation.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OrderStep {
+    ReserveInventory
+    ChargePayment
+    ShipOrder
+}
+
+/// Durable state of an order fulfillment workflow instance.
+@derive(Eq, Hash, Show, std.Json, verify.Statechart)
+pub struct OrderState {
+    @verify.Statechart(phase: true)
+    pub phase: OrderPhase = .Pending
+    pub order_id: str = ""
+    pub customer_id: str = ""
+    pub amount_cents: u64 = 0
+    pub simulate_crash_on_charge: bool = false
+    pub saga: flatline.patterns.SagaTracker<OrderStep>
+    pub reservation_id: str = ""
+    pub payment_id: str = ""
+    pub tracking_id: str = ""
+    pub unknown_charge_key: str = ""
+}
+
+/// Domain events applied to `OrderMachine`.
+@derive(Eq, Show)
+pub enum OrderEvent {
+    Submit {
+        order_id: str
+        customer_id: str
+        amount_cents: u64
+        simulate_crash_on_charge: bool = false
+    }
+    InventoryReserved { reservation_id: str }
+    InventoryFailed { reason: str }
+    PaymentCharged { payment_id: str }
+    PaymentFailed { reason: str }
+    PaymentOutcomeUnknown { idempotency_key: str }
+    OrderShipped { tracking_id: str }
+    ShippingFailed { reason: str }
+    CompensationSucceeded { step: OrderStep }
+    CompensationFailed { step: OrderStep, reason: str }
+}
+
+/// Side-effecting activity commands emitted by `OrderMachine`.
+@derive(Eq, Show)
+pub enum OrderCmd {
+    ReserveInventory {
+        order_id: str
+        customer_id: str
+        amount_cents: u64
+    }
+    ChargePayment {
+        order_id: str
+        customer_id: str
+        reservation_id: str
+        amount_cents: u64
+        simulate_crash_on_charge: bool
+    }
+    ShipOrder {
+        order_id: str
+        customer_id: str
+        reservation_id: str
+        payment_id: str
+    }
+    RefundPayment {
+        order_id: str
+        payment_id: str
+        amount_cents: u64
+    }
+    ReleaseInventory {
+        order_id: str
+        reservation_id: str
+    }
+}
+
+/// Pure, deterministic order fulfillment state machine over `SagaTracker<OrderStep>`.
+@derive(Copy, Eq, Show)
+pub struct OrderMachine {}
+
+@derive(Eq, Show, std.Json)
+priv struct ReserveInventoryPayload {
+    order_id: str
+    customer_id: str
+    amount_cents: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ReserveInventoryOutput {
+    reservation_id: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ChargePaymentPayload {
+    order_id: str
+    customer_id: str
+    reservation_id: str
+    amount_cents: u64
+    simulate_crash_on_charge: bool
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ChargePaymentOutput {
+    payment_id: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ShipOrderPayload {
+    order_id: str
+    customer_id: str
+    reservation_id: str
+    payment_id: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ShipOrderOutput {
+    tracking_id: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RefundPaymentPayload {
+    order_id: str
+    payment_id: str
+    amount_cents: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ReleaseInventoryPayload {
+    order_id: str
+    reservation_id: str
+}
+
+priv fn is_blank_text(text: str) -> bool {
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn non_blank_reason(reason: str, fallback: str) -> str {
+    if is_blank_text(reason) {
+        fallback.clone()
+    } else {
+        reason.clone()
+    }
+}
+
+priv fn order_phase_tag(phase: OrderPhase) -> str {
+    match phase {
+        .Pending => "Pending"
+        .Reserving => "Reserving"
+        .Charging => "Charging"
+        .Shipping => "Shipping"
+        .Completed => "Completed"
+        .Compensating => "Compensating"
+        .Compensated => "Compensated"
+        .Escalated => "Escalated"
+    }
+}
+
+priv fn identity_upcast(_ver: u32, raw: str) -> str {
+    raw.clone()
+}
+
+priv fn compensation_cmd_for(state: OrderState, step: OrderStep) -> Option<OrderCmd> {
+    match step {
+        .ChargePayment => .Some(OrderCmd.RefundPayment {
+            order_id: state.order_id.clone()
+            payment_id: state.payment_id.clone()
+            amount_cents: state.amount_cents
+        })
+        .ReserveInventory => .Some(OrderCmd.ReleaseInventory {
+            order_id: state.order_id.clone()
+            reservation_id: state.reservation_id.clone()
+        })
+        .ShipOrder => .None
+    }
+}
+
+priv fn start_compensation(
+    move prev: OrderState,
+    move next: OrderState,
+    reason: str,
+    fallback: str,
+) -> flatline.state.Transition<OrderState, OrderCmd> {
+    let why = non_blank_reason(reason, fallback)
+    let comp = try next.saga.begin_compensation(why)
+    match comp {
+        .Ok(.Compensate(step)) => {
+            let .Some(cmd) = compensation_cmd_for(next, step) else {
+                return flatline.state.reject(move prev, "unsupported compensation step")
+            }
+            next.phase = OrderPhase.Compensating
+            flatline.state.accept(move next, [move cmd])
+        }
+        .Ok(.AllCompensated) => {
+            next.phase = OrderPhase.Compensated
+            flatline.state.accept_quiet(move next)
+        }
+        .Err(err) => flatline.state.reject(move prev, std.text.show(err))
+    }
+}
+
+impl flatline.state.Machine<OrderState, OrderEvent, OrderCmd> for OrderMachine {
+    fn initial(_m: OrderMachine) -> OrderState {
+        OrderState {
+            saga: flatline.patterns.SagaTracker.new()
+        }
+    }
+
+    fn step(
+        _m: OrderMachine,
+        s: OrderState,
+        e: OrderEvent,
+    ) -> flatline.state.Transition<OrderState, OrderCmd> {
+        match e {
+            .Submit { order_id, customer_id, amount_cents, simulate_crash_on_charge } => {
+                if s.phase != OrderPhase.Pending {
+                    return flatline.state.ignore(s.clone(), "order already submitted")
+                }
+                if is_blank_text(order_id) || is_blank_text(customer_id) || amount_cents == 0 {
+                    return flatline.state.reject(s.clone(), "order_id, customer_id, and amount_cents > 0 are required")
+                }
+                let next = OrderState {
+                    phase: OrderPhase.Reserving
+                    order_id: order_id.clone()
+                    customer_id: customer_id.clone()
+                    amount_cents
+                    simulate_crash_on_charge
+                    saga: flatline.patterns.SagaTracker.new()
+                }
+                flatline.state.accept(
+                    move next,
+                    [OrderCmd.ReserveInventory {
+                        order_id: order_id.clone()
+                        customer_id: customer_id.clone()
+                        amount_cents
+                    }],
+                )
+            }
+            .InventoryReserved { reservation_id } => {
+                if s.phase != OrderPhase.Reserving {
+                    return flatline.state.ignore(s.clone(), "unexpected InventoryReserved")
+                }
+                if is_blank_text(reservation_id) {
+                    return flatline.state.reject(s.clone(), "reservation_id must not be blank")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(OrderStep.ReserveInventory)
+                match rec {
+                    .Ok(()) => {
+                        next.reservation_id = reservation_id.clone()
+                        next.phase = OrderPhase.Charging
+                        flatline.state.accept(
+                            move next,
+                            [OrderCmd.ChargePayment {
+                                order_id: s.order_id.clone()
+                                customer_id: s.customer_id.clone()
+                                reservation_id: reservation_id.clone()
+                                amount_cents: s.amount_cents
+                                simulate_crash_on_charge: s.simulate_crash_on_charge
+                            }],
+                        )
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .InventoryFailed { reason } => {
+                if s.phase != OrderPhase.Reserving {
+                    return flatline.state.ignore(s.clone(), "unexpected InventoryFailed")
+                }
+                let next = s.clone()
+                start_compensation(s.clone(), move next, reason, "inventory reservation failed")
+            }
+            .PaymentOutcomeUnknown { idempotency_key } => {
+                if s.phase != OrderPhase.Charging {
+                    return flatline.state.ignore(s.clone(), "unexpected PaymentOutcomeUnknown")
+                }
+                let next = s.clone()
+                next.unknown_charge_key = idempotency_key.clone()
+                flatline.state.accept_quiet(move next)
+            }
+            .PaymentCharged { payment_id } => {
+                if s.phase != OrderPhase.Charging {
+                    return flatline.state.ignore(s.clone(), "unexpected PaymentCharged")
+                }
+                if is_blank_text(payment_id) {
+                    return flatline.state.reject(s.clone(), "payment_id must not be blank")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(OrderStep.ChargePayment)
+                match rec {
+                    .Ok(()) => {
+                        next.payment_id = payment_id.clone()
+                        next.unknown_charge_key = ""
+                        next.phase = OrderPhase.Shipping
+                        flatline.state.accept(
+                            move next,
+                            [OrderCmd.ShipOrder {
+                                order_id: s.order_id.clone()
+                                customer_id: s.customer_id.clone()
+                                reservation_id: s.reservation_id.clone()
+                                payment_id: payment_id.clone()
+                            }],
+                        )
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .PaymentFailed { reason } => {
+                if s.phase != OrderPhase.Charging {
+                    return flatline.state.ignore(s.clone(), "unexpected PaymentFailed")
+                }
+                let next = s.clone()
+                next.unknown_charge_key = ""
+                start_compensation(s.clone(), move next, reason, "payment charge failed")
+            }
+            .OrderShipped { tracking_id } => {
+                if s.phase != OrderPhase.Shipping {
+                    return flatline.state.ignore(s.clone(), "unexpected OrderShipped")
+                }
+                if is_blank_text(tracking_id) {
+                    return flatline.state.reject(s.clone(), "tracking_id must not be blank")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(OrderStep.ShipOrder)
+                match rec {
+                    .Ok(()) => {
+                        let done = try next.saga.mark_completed()
+                        match done {
+                            .Ok(()) => {
+                                next.tracking_id = tracking_id.clone()
+                                next.phase = OrderPhase.Completed
+                                flatline.state.accept_quiet(move next)
+                            }
+                            .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                        }
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .ShippingFailed { reason } => {
+                if s.phase != OrderPhase.Shipping {
+                    return flatline.state.ignore(s.clone(), "unexpected ShippingFailed")
+                }
+                let next = s.clone()
+                start_compensation(s.clone(), move next, reason, "shipping failed")
+            }
+            .CompensationSucceeded { step } => {
+                if s.phase != OrderPhase.Compensating {
+                    return flatline.state.ignore(s.clone(), "unexpected CompensationSucceeded")
+                }
+                let next = s.clone()
+                let comp = try next.saga.complete_compensation(step)
+                match comp {
+                    .Ok(.Compensate(next_step)) => {
+                        let .Some(cmd) = compensation_cmd_for(next, next_step) else {
+                            return flatline.state.reject(s.clone(), "unsupported next compensation step")
+                        }
+                        next.phase = OrderPhase.Compensating
+                        flatline.state.accept(move next, [move cmd])
+                    }
+                    .Ok(.AllCompensated) => {
+                        next.phase = OrderPhase.Compensated
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .CompensationFailed { step, reason } => {
+                if s.phase != OrderPhase.Compensating {
+                    return flatline.state.ignore(s.clone(), "unexpected CompensationFailed")
+                }
+                let next = s.clone()
+                let why = non_blank_reason(reason, "compensation failed")
+                let esc = try next.saga.escalate_compensation(step, why)
+                match esc {
+                    .Ok(()) => {
+                        next.phase = OrderPhase.Escalated
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+        }
+    }
+
+    fn events(_m: OrderMachine, s: OrderState, mut out: Vec<OrderEvent>) {
+        match s.phase {
+            .Pending => {
+                out.push(OrderEvent.Submit {
+                    order_id: "ord-1"
+                    customer_id: "cust-1"
+                    amount_cents: 1000
+                    simulate_crash_on_charge: false
+                })
+            }
+            .Reserving => {
+                out.push(OrderEvent.InventoryReserved { reservation_id: "res-1" })
+                out.push(OrderEvent.InventoryFailed { reason: "out_of_stock" })
+            }
+            .Charging => {
+                if s.unknown_charge_key.is_empty() {
+                    out.push(OrderEvent.PaymentOutcomeUnknown {
+                        idempotency_key: "charge-key-1"
+                    })
+                }
+                out.push(OrderEvent.PaymentCharged { payment_id: "pay-1" })
+                out.push(OrderEvent.PaymentFailed { reason: "card_declined" })
+            }
+            .Shipping => {
+                out.push(OrderEvent.OrderShipped { tracking_id: "trk-1" })
+                out.push(OrderEvent.ShippingFailed { reason: "carrier_unavailable" })
+            }
+            .Compensating => {
+                if s.saga.pending_compensation() is .Some(active) {
+                    out.push(OrderEvent.CompensationSucceeded { step: active })
+                    out.push(OrderEvent.CompensationFailed {
+                        step: active
+                        reason: "rollback_failed"
+                    })
+                }
+            }
+            .Completed | .Compensated | .Escalated => {}
+        }
+    }
+
+    fn event_name(_m: OrderMachine, e: OrderEvent) -> str {
+        match e {
+            .Submit { .. } => "Submit"
+            .InventoryReserved { .. } => "InventoryReserved"
+            .InventoryFailed { .. } => "InventoryFailed"
+            .PaymentCharged { .. } => "PaymentCharged"
+            .PaymentFailed { .. } => "PaymentFailed"
+            .PaymentOutcomeUnknown { .. } => "PaymentOutcomeUnknown"
+            .OrderShipped { .. } => "OrderShipped"
+            .ShippingFailed { .. } => "ShippingFailed"
+            .CompensationSucceeded { .. } => "CompensationSucceeded"
+            .CompensationFailed { .. } => "CompensationFailed"
+        }
+    }
+
+    fn check_invariants(
+        _m: OrderMachine,
+        s: OrderState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.saga.check_invariants(mut out)
+
+        let expected_saga_phase = match s.phase {
+            .Pending | .Reserving | .Charging | .Shipping => flatline.patterns.SagaPhase.Running
+            .Completed => flatline.patterns.SagaPhase.Completed
+            .Compensating => flatline.patterns.SagaPhase.Compensating
+            .Compensated => flatline.patterns.SagaPhase.Compensated
+            .Escalated => flatline.patterns.SagaPhase.CompensationEscalated
+        }
+        if s.saga.phase != expected_saga_phase {
+            out.push(flatline.state.InvariantViolation {
+                name: "order_saga_phase_alignment"
+                detail: "OrderPhase does not match embedded SagaTracker phase"
+            })
+        }
+        if s.phase == OrderPhase.Completed && is_blank_text(s.tracking_id) {
+            out.push(flatline.state.InvariantViolation {
+                name: "completed_requires_tracking_id"
+                detail: "Completed order must record a non-empty tracking_id"
+            })
+        }
+        if s.phase != OrderPhase.Charging && !s.unknown_charge_key.is_empty() {
+            out.push(flatline.state.InvariantViolation {
+                name: "stray_unknown_charge_key"
+                detail: "unknown_charge_key may only be populated while Charging"
+            })
+        }
+    }
+}
+
+priv fn encode_order_cmd(cmd: OrderCmd) -> flatline.workflow.CommandSpec {
+    match cmd {
+        .ReserveInventory { order_id, customer_id, amount_cents } => flatline.workflow.CommandSpec {
+            queue: "inventory"
+            priority: 10
+            activity_name: "reserve_inventory"
+            payload_json: std.json.encode(ReserveInventoryPayload {
+                order_id: order_id.clone()
+                customer_id: customer_id.clone()
+                amount_cents
+            })
+        }
+        .ChargePayment {
+            order_id,
+            customer_id,
+            reservation_id,
+            amount_cents,
+            simulate_crash_on_charge,
+        } => flatline.workflow.CommandSpec {
+            queue: "payments"
+            priority: 10
+            activity_name: "charge_payment"
+            payload_json: std.json.encode(ChargePaymentPayload {
+                order_id: order_id.clone()
+                customer_id: customer_id.clone()
+                reservation_id: reservation_id.clone()
+                amount_cents
+                simulate_crash_on_charge
+            })
+        }
+        .ShipOrder { order_id, customer_id, reservation_id, payment_id } => flatline.workflow.CommandSpec {
+            queue: "shipping"
+            priority: 5
+            activity_name: "ship_order"
+            payload_json: std.json.encode(ShipOrderPayload {
+                order_id: order_id.clone()
+                customer_id: customer_id.clone()
+                reservation_id: reservation_id.clone()
+                payment_id: payment_id.clone()
+            })
+        }
+        .RefundPayment { order_id, payment_id, amount_cents } => flatline.workflow.CommandSpec {
+            queue: "payments"
+            priority: 20
+            activity_name: "refund_payment"
+            payload_json: std.json.encode(RefundPaymentPayload {
+                order_id: order_id.clone()
+                payment_id: payment_id.clone()
+                amount_cents
+            })
+        }
+        .ReleaseInventory { order_id, reservation_id } => flatline.workflow.CommandSpec {
+            queue: "inventory"
+            priority: 20
+            activity_name: "release_inventory"
+            payload_json: std.json.encode(ReleaseInventoryPayload {
+                order_id: order_id.clone()
+                reservation_id: reservation_id.clone()
+            })
+        }
+    }
+}
+
+/// Explore `OrderMachine` exhaustively via `pkg/verify` and render its Mermaid `stateDiagram-v2`.
+pub fn render_order_statechart() -> str {
+    let sp = flatline.state.verify_spec<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+        OrderMachine {}
+    )
+    let found = sp.try_explore(.{ name: WORKFLOW_TYPE, deadlock: false })
+    verify.Spec.render_statechart(sp.model, WORKFLOW_TYPE, found)
+}

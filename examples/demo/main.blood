@@ -1,0 +1,356 @@
+namespace flatline.example.demo
+
+/// Command-line flags for the runnable `flatline-demo` example service.
+@derive(Eq, Show, cli.Command)
+@cli.Command(
+    name: "flatline-demo",
+    about: "Runnable Flatline order fulfillment service with background runner, Prometheus metrics, and mounted admin API",
+    version: "0.1.0",
+)
+pub struct Args {
+    @cli.Command(
+        long: "sqlite",
+        env: "FLATLINE_SQLITE_PATH",
+        value_name: "PATH",
+        help: "Path to SQLite store database (defaults to in-memory SQLite when --pg is omitted)",
+    )
+    pub sqlite: Option<str> = .None
+    @cli.Command(
+        long: "pg",
+        env: "FLATLINE_PG_URL",
+        value_name: "URL",
+        help: "PostgreSQL connection URL",
+    )
+    pub pg: Option<str> = .None
+    @cli.Command(
+        long: "port",
+        default: "8080",
+        value_name: "PORT",
+        help: "TCP port to bind on 127.0.0.1",
+    )
+    pub port: u16 = 8080
+    @cli.Command(
+        long: "seed-demo",
+        help: "Seed one normal order and one simulated-crash order on startup",
+    )
+    pub seed_demo: bool = false
+}
+
+priv enum StoreTarget {
+    MemorySqlite
+    FileSqlite(str)
+    Postgres(str)
+}
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.is_empty() => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn resolve_store_target(
+    sqlite: Option<str>,
+    pg: Option<str>,
+) -> std.Result<StoreTarget, str> {
+    match (sqlite, pg) {
+        (.Some(_), .Some(_)) => .Err(
+            "ambiguous store backend: specify only one of --sqlite / FLATLINE_SQLITE_PATH or --pg / FLATLINE_PG_URL",
+        )
+        (.Some(path), .None) => {
+            if path.is_empty() {
+                .Err("--sqlite path must not be empty")
+            } else {
+                .Ok(StoreTarget.FileSqlite(path.clone()))
+            }
+        }
+        (.None, .Some(url)) => {
+            if url.is_empty() {
+                .Err("--pg URL must not be empty")
+            } else {
+                .Ok(StoreTarget.Postgres(url.clone()))
+            }
+        }
+        (.None, .None) => .Ok(StoreTarget.MemorySqlite)
+    }
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_str(text)
+    if !text.ends_with("\n") {
+        out.push_byte('\n')
+    }
+    let res = try std.sys.Stdio.write_out(out.view_of())
+    if res is .Err(err) {
+        std.sys.Stdio.eprintln("warning: failed to write stdout: ${std.text.show(err)}")
+    }
+}
+
+priv fn close_signal_watcher_logged(
+    move watcher: std.sys.SignalWatcher,
+) needs { std.sys.Signals, std.sys.Stdio } {
+    let res = try std.sys.SignalWatcher.close(move watcher)
+    if res is .Err(err) {
+        std.sys.Stdio.eprintln("warning: failed to close signal watcher: ${std.text.show(err)}")
+    }
+}
+
+priv fn seed_sample_orders() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Stdio } {
+    let ok_res = try submit_order_workflow(CreateOrderRequest {
+        order_id: "demo-ok-1"
+        customer_id: "cust-alice"
+        amount_cents: 4999
+        simulate_crash_on_charge: false
+    })
+    match ok_res {
+        .Ok(resp) => write_stdout("seeded order: ${resp.workflow_id} (deduplicated=${resp.deduplicated})")
+        .Err(err) => std.sys.Stdio.eprintln("warning: failed to seed demo-ok-1: ${std.text.show(err)}")
+    }
+
+    let crash_res = try submit_order_workflow(CreateOrderRequest {
+        order_id: "demo-crash-1"
+        customer_id: "cust-bob"
+        amount_cents: 12900
+        simulate_crash_on_charge: true
+    })
+    match crash_res {
+        .Ok(resp) => write_stdout("seeded crash-demo order: ${resp.workflow_id} (deduplicated=${resp.deduplicated})")
+        .Err(err) => std.sys.Stdio.eprintln("warning: failed to seed demo-crash-1: ${std.text.show(err)}")
+    }
+}
+
+priv fn serve_demo(
+    port: u16,
+    seed_demo: bool,
+) -> u8 needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.Log,
+    std.tasks.Tasks,
+} {
+    let recorder = flatline.telemetry.Recorder.new(flatline.telemetry.Config {
+        service_name: "flatline-demo"
+        batch_config: otel.BatchConfig.default()
+    }) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: failed to initialize telemetry recorder: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let charts = flatline.admin.StatechartRegistry.new()
+    defer flatline.admin.StatechartRegistry.close(move charts)
+    charts.register(WORKFLOW_TYPE, render_order_statechart())
+
+    let runner_cfg = build_runner_config("flatline-demo-worker", 100_000_000) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: invalid runner retry schedule: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+
+    // Open process signal watcher before spawning runner worker fibers.
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: failed to install signal watcher: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    defer close_signal_watcher_logged(move signals)
+
+    let listener = http.listen(port) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: failed to bind TCP port $port: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        err => {
+            std.sys.Stdio.eprintln("warning: failed to read bound port: ${std.text.show(err)}")
+            port
+        }
+    }
+
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    provide {
+        flatline.telemetry.Store.Instrumented(recorder)
+        DemoExecutor
+        DemoDriver
+    } {
+        if seed_demo {
+            seed_sample_orders()
+        }
+
+        write_stdout("flatline-demo listening on http://127.0.0.1:$bound_port")
+        write_stdout("  GET  /health")
+        write_stdout("  GET  /metrics")
+        write_stdout("  POST /orders")
+        write_stdout("  GET  /admin/v1/workflows")
+        write_stdout("  GET  /admin/v1/statecharts/$WORKFLOW_TYPE")
+
+        let serve_err: Option<str> = .None
+        let runner_res: std.Result<flatline.runner.Stats, flatline.runner.RunnerError> =
+            .Ok(flatline.runner.Stats {})
+
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                defer r_stop.cancel()
+                flatline.runner.run_until_cancelled(runner_cfg, r_stop)?
+            }
+
+            provide {
+                Api.Live(recorder, charts)
+                Api.Http.App
+            } {
+                http.serve_on_signals(
+                    listener,
+                    signals,
+                    http.ServeOptions {
+                        tick_ms: .Some(250)
+                        drain_ms: 5000
+                    },
+                ) { _ms =>
+                    if shutdown.is_cancelled() {
+                        http.TickAction.Stop
+                    } else {
+                        http.TickAction.Continue
+                    }
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        serve_err = .Some("I/O error (${std.text.show(kind)}) on $path")
+                    }
+                    rc => {
+                        serve_err = .Some("route conflict: ${std.text.show(rc)}")
+                    }
+                }
+            }
+
+            shutdown.cancel()
+            runner_res = std.tasks.Task.join(move runner_task)
+        }
+
+        let exit_code: u8 = 0
+        if serve_err is .Some(msg) {
+            std.sys.Stdio.eprintln("error: HTTP server failed: $msg")
+            exit_code = 1
+        }
+        match runner_res {
+            .Ok(stats) => {
+                write_stdout(
+                    "flatline-demo drained cleanly (claimed=${stats.claimed}, succeeded=${stats.succeeded}, unknown=${stats.unknown_outcomes}, signals=${stats.signals_delivered})"
+                )
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: background runner failed: ${std.text.show(err)}")
+                exit_code = 1
+            }
+        }
+        exit_code
+    }
+}
+
+priv fn run_demo() -> u8 needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.Log,
+    std.tasks.Tasks,
+} {
+    let parsed = cli.parse_versioned<Args>("flatline-demo", "0.1.0", std.os.args()) catch {
+        u => return cli.report(move u)
+    }
+
+    let (sqlite_opt, pg_opt) = if parsed.sqlite.is_none() && parsed.pg.is_none() {
+        (env_non_empty("FLATLINE_SQLITE_PATH"), env_non_empty("FLATLINE_PG_URL"))
+    } else {
+        (parsed.sqlite, parsed.pg)
+    }
+
+    let target = match resolve_store_target(sqlite_opt, pg_opt) {
+        .Ok(t) => t
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    match target {
+        .MemorySqlite => {
+            let store = flatline.store.sqlite.Store.open_memory() catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: failed to open in-memory SQLite store: ${std.text.show(err)}")
+                    return 1u8
+                }
+            }
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                serve_demo(parsed.port, parsed.seed_demo)
+            }
+        }
+        .FileSqlite(path) => {
+            let store = flatline.store.sqlite.Store.open(path) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: failed to open SQLite store at $path: ${std.text.show(err)}")
+                    return 1u8
+                }
+            }
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                serve_demo(parsed.port, parsed.seed_demo)
+            }
+        }
+        .Postgres(url) => {
+            let store = flatline.store.pg.Store.open_url(url) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: failed to open PostgreSQL store: ${std.text.show(err)}")
+                    return 1u8
+                }
+            }
+            defer flatline.store.pg.Store.close(move store)
+            provide { flatline.store.pg.Store.Postgres(store) } {
+                serve_demo(parsed.port, parsed.seed_demo)
+            }
+        }
+    }
+}
+
+/// Entry point for the runnable `flatline-demo` example service.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs
+        std.sys.Clock.Live
+        std.sys.SystemProcess
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Signals.Live
+        std.sys.SystemEnv
+        std.sys.SystemStdio
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        std.Log.Null
+        std.tasks.PoolTasks
+    } {
+        run_demo()
+    }
+}

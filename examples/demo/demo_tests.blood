@@ -1,0 +1,345 @@
+namespace flatline.example.demo
+
+priv fn response_body_text(resp: http.Response) -> str {
+    match resp.body {
+        .Empty | .SizedEmpty(_) => ""
+        .Text(s) => s.clone()
+        .Bytes(bs) => std.text.from_utf8_slice(bs) ?? ""
+    }
+}
+
+priv fn wait_for_workflow_status(
+    admin_client: flatline.admin.Api.Http.Client,
+    workflow_id: str,
+    expected_status: str,
+    stop: std.tasks.CancelSource,
+) -> Option<flatline.admin.WorkflowDetail> needs { http.Call, std.tasks.Tasks } fails { http.ClientError } {
+    let tok = stop.token()
+    for _ in 0u64..400u64 {
+        let detail = admin_client.inspect_workflow(workflow_id)?
+        if detail.envelope.status_tag == expected_status {
+            return .Some(detail)
+        }
+        let cancelled = tok.wait_timeout(15_000_000)
+        if cancelled {
+            break
+        }
+    }
+    .None
+}
+
+priv fn wait_for_unknown_intent(
+    admin_client: flatline.admin.Api.Http.Client,
+    workflow_id: str,
+    stop: std.tasks.CancelSource,
+) -> Option<flatline.workflow.ActivityIntent> needs { http.Call, std.tasks.Tasks } fails { http.ClientError } {
+    let tok = stop.token()
+    for _ in 0u64..400u64 {
+        let unknowns = admin_client.list_unknown_outcomes(flatline.admin.UnknownOutcomeQuery {
+            workflow_id: .Some(workflow_id.clone())
+        })?
+        if !unknowns.is_empty() {
+            return .Some(unknowns[0].clone())
+        }
+        let cancelled = tok.wait_timeout(15_000_000)
+        if cancelled {
+            break
+        }
+    }
+    .None
+}
+
+test "demo order machine passes exhaustive verify proofs and renders mermaid statechart" {
+    let sp = flatline.state.verify_spec<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+        OrderMachine {}
+    )
+    let found = sp.try_explore(.{ name: WORKFLOW_TYPE, deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    assert found.space.states_len() >= 8
+    assert found.space.generated_edges() > 0
+
+    verify.Spec.try_campaign(
+        flatline.state.verify_spec<OrderMachine, OrderState, OrderEvent, OrderCmd>(OrderMachine {}),
+        .{
+            name: "order_fulfillment_campaign"
+            seed: 1
+            trials: 64
+            max_steps: 32
+        },
+    ).assert_ok()
+
+    let diagram = render_order_statechart()
+    assert !diagram.is_empty()
+    assert diagram.starts_with("stateDiagram-v2\n")
+    assert diagram.contains("Pending")
+    assert diagram.contains("Reserving")
+    assert diagram.contains("Charging")
+    assert diagram.contains("Shipping")
+    assert diagram.contains("Completed")
+    assert diagram.contains("Compensating")
+    assert diagram.contains("Compensated")
+    assert diagram.contains("Escalated")
+    assert !diagram.contains("NOT A PROOF")
+}
+
+test "demo api serves health, prometheus metrics, deduped orders, and mounted admin routes" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline-demo-test" },
+        7,
+    )?
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let charts = flatline.admin.StatechartRegistry.new()
+    defer flatline.admin.StatechartRegistry.close(move charts)
+    charts.register(WORKFLOW_TYPE, render_order_statechart())
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        flatline.workflow.Store.Memory(store.handle())
+        flatline.telemetry.Store.Instrumented(recorder)
+        Api.Live(recorder, charts)
+        Api.Http.App
+        http.Call.Loopback
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+
+        // GET /health -> 200 "ok"
+        let health_resp = http.call(http.Method.Get, "/health")
+        assert health_resp.status == 200
+        assert response_body_text(health_resp) == "ok"
+
+        let demo_client = Api.Http.Client { base: "http://local" }
+        assert demo_client.health()? == "ok"
+
+        // POST /orders twice with same order_id -> 201, first deduplicated=false, second deduplicated=true
+        let req = CreateOrderRequest {
+            order_id: "ord-dedupe-1"
+            customer_id: "cust-42"
+            amount_cents: 4500
+            simulate_crash_on_charge: false
+        }
+        let first_raw = http.call(
+            http.Method.Post,
+            "/orders",
+            "Content-Type: application/json",
+            std.json.encode(req),
+        )
+        assert first_raw.status == 201
+        let first = std.json.decode<CreateOrderResponse>(response_body_text(first_raw))?
+        assert !first.deduplicated
+        assert first.workflow_id == "order:ord-dedupe-1"
+        assert first.status_tag == "Reserving"
+
+        let second = demo_client.create_order(req)?
+        assert second.deduplicated
+        assert second.workflow_id == first.workflow_id
+        assert second.status_tag == "Reserving"
+
+        // Mounted admin routes under /admin/v1/...
+        let admin_client = flatline.admin.Api.Http.Client { base: "http://local/admin" }
+        let workflows = admin_client.list_workflows(flatline.admin.WorkflowListQuery {})?
+        assert workflows.len() == 1
+        assert workflows[0].workflow_id == first.workflow_id
+        assert workflows[0].workflow_type == WORKFLOW_TYPE
+
+        let chart = admin_client.get_statechart(WORKFLOW_TYPE)?
+        assert chart.workflow_type == WORKFLOW_TYPE
+        assert chart.mermaid.contains("stateDiagram-v2")
+        assert chart.mermaid.contains("Completed")
+
+        // GET /metrics -> 200, Prometheus content-type, flatline_transitions_total present
+        let metrics_raw = http.call(http.Method.Get, "/metrics")
+        assert metrics_raw.status == 200
+        assert metrics_raw.content_type.contains("text/plain; version=0.0.4")
+        let metrics_body = response_body_text(metrics_raw)
+        assert metrics_body.contains("flatline_transitions_total")
+
+        let metrics_with = demo_client.metrics()?
+        assert metrics_with.status == 200
+        assert metrics_with.header("Content-Type") == .Some(metrics.CONTENT_TYPE_PROMETHEUS)
+        assert metrics_with.body.contains("flatline_transitions_total")
+    }
+}
+
+test "demo runner completes normal order and parks crashed charge as UnknownOutcome until admin reconcile" {
+    provide {
+        std.sys.SystemFs
+        std.sys.SystemEnv
+        std.sys.Clock.Live
+        std.sys.Stdio.Null
+        std.tasks.PoolTasks
+    } {
+        let td = std.r#test.TempDir.with_prefix("flatline-demo-e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("demo_e2e.db")?
+
+        let store = flatline.store.sqlite.Store.open(db_path)?
+        defer flatline.store.sqlite.Store.close(move store)
+
+        let recorder = flatline.telemetry.Recorder.new_seeded(
+            flatline.telemetry.Config { service_name: "flatline-demo-e2e" },
+            99,
+        )?
+        defer flatline.telemetry.Recorder.close(move recorder)
+
+        let charts = flatline.admin.StatechartRegistry.new()
+        defer flatline.admin.StatechartRegistry.close(move charts)
+        charts.register(WORKFLOW_TYPE, render_order_statechart())
+
+        let shutdown = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move shutdown)
+
+        let runner_cfg = build_runner_config("demo-e2e-worker", 10_000_000)?
+
+        provide {
+            std.Log.Null
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+            flatline.telemetry.Store.Instrumented(recorder)
+            DemoExecutor
+            DemoDriver
+        } {
+            let run_res: std.Result<flatline.runner.Stats, flatline.runner.RunnerError> =
+                .Ok(flatline.runner.Stats {})
+
+            scope {
+                let runner_task = fork {
+                    let r_stop = shutdown.share()
+                    defer std.tasks.CancelSource.close(move r_stop)
+                    defer r_stop.cancel()
+                    flatline.runner.run_until_cancelled(runner_cfg, r_stop)?
+                }
+
+                let test_err: Option<str> = .None
+                provide {
+                    Api.Live(recorder, charts)
+                    Api.Http.App
+                    http.Call.Loopback
+                } {
+                    let demo_client = Api.Http.Client { base: "http://local" }
+                    let admin_client = flatline.admin.Api.Http.Client { base: "http://local/admin" }
+
+                    let scenario = try {
+                        // 1. Normal order drives Pending -> Reserving -> Charging -> Shipping -> Completed.
+                        let normal = demo_client.create_order(CreateOrderRequest {
+                            order_id: "ord-normal-1"
+                            customer_id: "cust-alice"
+                            amount_cents: 5000
+                            simulate_crash_on_charge: false
+                        })?
+                        assert !normal.deduplicated
+
+                        let .Some(normal_done) = wait_for_workflow_status(
+                            admin_client,
+                            normal.workflow_id,
+                            "Completed",
+                            shutdown,
+                        )? else {
+                            assert false
+                            return
+                        }
+                        assert normal_done.envelope.status_tag == "Completed"
+                        assert normal_done.intents.len() == 3
+                        for intent in normal_done.intents {
+                            assert intent.status == flatline.workflow.ActivityStatus.Succeeded
+                        }
+
+                        // 2. Crashed-charge order parks charge_payment in UnknownOutcome.
+                        let crashed = demo_client.create_order(CreateOrderRequest {
+                            order_id: "ord-crash-1"
+                            customer_id: "cust-bob"
+                            amount_cents: 12900
+                            simulate_crash_on_charge: true
+                        })?
+                        assert !crashed.deduplicated
+
+                        let .Some(unknown_intent) = wait_for_unknown_intent(
+                            admin_client,
+                            crashed.workflow_id,
+                            shutdown,
+                        )? else {
+                            assert false
+                            return
+                        }
+                        assert unknown_intent.activity_name == "charge_payment"
+                        assert unknown_intent.status == flatline.workflow.ActivityStatus.UnknownOutcome
+                        assert unknown_intent.attempt == 1
+
+                        let parked_detail = admin_client.inspect_workflow(crashed.workflow_id)?
+                        assert parked_detail.envelope.status_tag == "Charging"
+
+                        // 3. Reconcile via mounted POST /admin/v1/intents/reconcile (ConfirmedSucceeded).
+                        let reconciled = admin_client.reconcile_intent(flatline.admin.ReconcileRequest {
+                            idempotency_key: unknown_intent.idempotency_key.clone()
+                            outcome: .ConfirmedSucceeded {
+                                output_json: r#"{"payment_id":"pay-reconciled-ord-crash-1"}"#
+                            }
+                        })?
+                        assert reconciled.status == flatline.workflow.ActivityStatus.Succeeded
+
+                        // 4. Runner consumes the atomic outbox signal, executes ship_order, and completes.
+                        let .Some(crash_done) = wait_for_workflow_status(
+                            admin_client,
+                            crashed.workflow_id,
+                            "Completed",
+                            shutdown,
+                        )? else {
+                            assert false
+                            return
+                        }
+                        assert crash_done.envelope.status_tag == "Completed"
+                        assert crash_done.intents.len() == 3
+                        for intent in crash_done.intents {
+                            assert intent.status == flatline.workflow.ActivityStatus.Succeeded
+                        }
+
+                        // Prometheus metrics reflect transitions, claims, and unknown outcome.
+                        let metrics_with = demo_client.metrics()?
+                        assert metrics_with.status == 200
+                        assert metrics_with.body.contains("flatline_transitions_total")
+                        assert metrics_with.body.contains("flatline_intents_claimed_total")
+                        assert metrics_with.body.contains("flatline_unknown_outcomes_total")
+                    }
+                    if scenario is .Err(err) {
+                        test_err = .Some(std.text.show(err))
+                    }
+                }
+
+                shutdown.cancel()
+                run_res = std.tasks.Task.join(move runner_task)
+                let stats = run_res?
+                assert test_err == .None
+                assert stats.signal_errors == 0
+                assert stats.unknown_outcomes >= 1
+                assert stats.succeeded >= 5
+
+                let (_, normal_state) = flatline.workflow.load_state<OrderState>(
+                    "order:ord-normal-1",
+                    1,
+                    identity_upcast,
+                )?
+                assert normal_state.phase == OrderPhase.Completed
+                assert normal_state.reservation_id == "res-ord-normal-1"
+                assert normal_state.payment_id == "pay-ord-normal-1"
+                assert normal_state.tracking_id == "trk-ord-normal-1"
+                assert normal_state.saga.phase == flatline.patterns.SagaPhase.Completed
+
+                let (_, crash_state) = flatline.workflow.load_state<OrderState>(
+                    "order:ord-crash-1",
+                    1,
+                    identity_upcast,
+                )?
+                assert crash_state.phase == OrderPhase.Completed
+                assert crash_state.reservation_id == "res-ord-crash-1"
+                assert crash_state.payment_id == "pay-reconciled-ord-crash-1"
+                assert crash_state.tracking_id == "trk-ord-crash-1"
+                assert crash_state.unknown_charge_key.is_empty()
+                assert crash_state.saga.phase == flatline.patterns.SagaPhase.Completed
+            }
+        }
+    }
+}
