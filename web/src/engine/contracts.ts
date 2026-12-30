@@ -2,7 +2,7 @@ export type TrafficProfile = "Steady" | "BurstSpike" | "ChaosStorm" | "Combined"
 export type BackendKind = "Memory" | "Sqlite" | "SimFs" | "Postgres";
 export type ScenarioId = "GreenGrid" | "CommsBlackout" | "EwStorm" | "EmpPowerCut" | "Sandbox";
 export type SimMode = "wasm" | "live";
-export type SimSpeed = 0.5 | 1 | 2 | 4;
+export type SimSpeed = 0.25 | 0.5 | 1 | 2 | 4 | 8;
 
 export const SCENARIO_ID_CODE: Readonly<Record<ScenarioId, number>> = {
   GreenGrid: 0,
