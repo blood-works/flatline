@@ -12,7 +12,8 @@ try {
   if (file === "--source") process.stdout.write(m.source);
   else {
     const source = file ? readFileSync(file === "-" ? 0 : file,"utf8") : m.source;
-    const {version,wasm} = await compile(m,source);
+    // A cold Linux toolchain can take longer than the interactive job limit.
+    const {version,wasm} = await compile(m,source,{timeout:240_000});
     const result = await verify(m,Buffer.from(wasm,"base64"));
     const trace = play(m,result.table,events);
     console.log(JSON.stringify({id,version,scope:m.scope,...result,trace},null,2));
