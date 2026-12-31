@@ -1,0 +1,501 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum PaidAllocationMachine {
+    Open
+    Allocating(u64)
+    Collecting(u64, u64)
+    Investigating(u64, u64)
+    Releasing(u64)
+    Paid(u64, u64)
+    Closed
+    Review
+}
+
+// A payment result is correlated to this order and PaymentIntent before entry.
+// Allocation is a committed earmark, never a temporary hold that may expire.
+@derive(Copy, Eq, Show)
+priv enum AllocationEvent {
+    Start(u64)
+    Unavailable
+    Committed(u64)
+    Pending
+    Lost
+    Captured(u64, u64)
+    Cancelled
+    VerifiedCapture(u64, u64)
+    VerifiedCancellation
+    Released(u64)
+    ReleaseFailed
+}
+
+@derive(Copy, Eq, Show)
+priv enum AllocationEffect { Allocate, Confirm(u64), Release(u64), Ready(u64, u64), Stop, Alert }
+
+priv fn PaidAllocationMachine.step(s: PaidAllocationMachine, e: AllocationEvent)
+    -> flatline.state.Transition<PaidAllocationMachine, AllocationEffect> {
+    match s {
+        .Open => match e {
+            .Start(total) if total > 0 => flatline.state.accept(PaidAllocationMachine.Allocating(total), [AllocationEffect.Allocate])
+            _ => flatline.state.reject(s, "positive order total required")
+        }
+        .Allocating(total) => match e {
+            .Committed(stock) if stock > 0 =>
+                flatline.state.accept(PaidAllocationMachine.Collecting(total, stock), [AllocationEffect.Confirm(total)])
+            .Unavailable => flatline.state.accept(PaidAllocationMachine.Closed, [AllocationEffect.Stop])
+            _ => flatline.state.reject(s, "require final inventory evidence")
+        }
+        .Collecting(total, stock) | .Investigating(total, stock) => match e {
+            .Pending => flatline.state.ignore(s, "retain the allocation")
+            .Lost => flatline.state.accept_quiet(PaidAllocationMachine.Investigating(total, stock))
+            .Captured(amount, id) if s is .Collecting(_, _) && id > 0 && amount == total =>
+                flatline.state.accept(PaidAllocationMachine.Paid(stock, id), [AllocationEffect.Ready(stock, id)])
+            .VerifiedCapture(amount, id) if s is .Investigating(_, _) && id > 0 && amount == total =>
+                flatline.state.accept(PaidAllocationMachine.Paid(stock, id), [AllocationEffect.Ready(stock, id)])
+            .Cancelled if s is .Collecting(_, _) =>
+                flatline.state.accept(PaidAllocationMachine.Releasing(stock), [AllocationEffect.Release(stock)])
+            .VerifiedCancellation if s is .Investigating(_, _) =>
+                flatline.state.accept(PaidAllocationMachine.Releasing(stock), [AllocationEffect.Release(stock)])
+            _ => flatline.state.reject(s, "wrong amount, duplicate commitment or unverified outcome")
+        }
+        .Releasing(stock) => match e {
+            .Released(id) if id == stock => flatline.state.accept(PaidAllocationMachine.Closed, [AllocationEffect.Stop])
+            .ReleaseFailed => flatline.state.accept(PaidAllocationMachine.Review, [AllocationEffect.Alert])
+            _ => flatline.state.reject(s, "expected release of the original allocation")
+        }
+        .Paid(_, _) | .Closed | .Review => flatline.state.ignore(s, "allocation decision closed")
+    }
+}
+
+test "PaidAllocationMachine requires both commitments and never releases uncertain inventory" {
+    let start = PaidAllocationMachine.Open
+    assert start.step(.Start(0)).is_rejected()
+    let request = start.step(.Start(450))
+    assert request == flatline.state.accept(PaidAllocationMachine.Allocating(450), [AllocationEffect.Allocate])
+    let allocating = request.state_cloned()
+    assert allocating.step(.Captured(450, 71)).is_rejected()
+    assert allocating.step(.Unavailable) == flatline.state.accept(PaidAllocationMachine.Closed, [AllocationEffect.Stop])
+    let funded = allocating.step(.Committed(18))
+    assert funded == flatline.state.accept(PaidAllocationMachine.Collecting(450, 18), [AllocationEffect.Confirm(450)])
+    let waiting = funded.state_cloned()
+    assert waiting.step(.Committed(18)).is_rejected()
+    assert waiting.step(.Pending).is_ignored()
+    assert waiting.step(.Captured(449, 71)).is_rejected()
+    let paid = waiting.step(.Captured(450, 71))
+    assert paid == flatline.state.accept(PaidAllocationMachine.Paid(18, 71), [AllocationEffect.Ready(18, 71)])
+    assert paid.state_cloned().step(.Captured(450, 71)).is_ignored()
+    let check = waiting.step(.Lost).state_cloned()
+    assert check.step(.Cancelled).is_rejected()
+    assert check.step(.Captured(450, 71)).is_rejected()
+    assert check.step(.VerifiedCapture(450, 71)) == paid
+    let undo = check.step(.VerifiedCancellation)
+    assert undo == waiting.step(.Cancelled)
+    assert undo == flatline.state.accept(PaidAllocationMachine.Releasing(18), [AllocationEffect.Release(18)])
+    let release = undo.state_cloned()
+    assert release.step(.Released(19)).is_rejected()
+    assert release.step(.Released(18)) == flatline.state.accept(PaidAllocationMachine.Closed, [AllocationEffect.Stop])
+    assert release.step(.ReleaseFailed) == flatline.state.accept(PaidAllocationMachine.Review, [AllocationEffect.Alert])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ParcelDispatchMachine {
+    Ready
+    Labelling(u64, bool)
+    Waiting(u64, u64)
+    CheckingLabel(u64)
+    HandingOver(u64, u64)
+    CheckingCustody(u64, u64)
+    VerifyingDepot(u64)
+    Collected
+    Returned
+}
+
+@derive(Copy, Eq, Show)
+priv enum ParcelEvent {
+    Packed(u64)
+    BeforeSend(u64)
+    Due(u64, u64)
+    Label(u64)
+    Refused
+    Lost
+    VerifiedLabel(u64)
+    VerifiedRefusal
+    Scan(u64, u64)
+    VerifiedScan(u64, u64)
+    AtDepot(u64, bool)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ParcelEffect { BuyLabel(u64), Arm(u64), Collect(u64, u64), Shipped(u64), Depot(u64) }
+
+// One retry of a known pre-send outage. The scheduler supplies a persisted
+// absolute deadline. The retry resumes the same label identity.
+priv fn ParcelDispatchMachine.step(s: ParcelDispatchMachine, e: ParcelEvent)
+    -> flatline.state.Transition<ParcelDispatchMachine, ParcelEffect> {
+    match s {
+        .Ready => match e {
+            .Packed(p) if p > 0 => flatline.state.accept(ParcelDispatchMachine.Labelling(p, true), [ParcelEffect.BuyLabel(p)])
+            _ => flatline.state.reject(s, "need a sealed parcel")
+        }
+        .Labelling(p, budget) => match e {
+            .BeforeSend(due) if budget && due > 0 =>
+                flatline.state.accept(ParcelDispatchMachine.Waiting(p, due), [ParcelEffect.Arm(due)])
+            .BeforeSend(_) if !budget => flatline.state.accept_quiet(ParcelDispatchMachine.VerifyingDepot(p))
+            .Refused => flatline.state.accept_quiet(ParcelDispatchMachine.VerifyingDepot(p))
+            .Lost => flatline.state.accept_quiet(ParcelDispatchMachine.CheckingLabel(p))
+            .Label(label) if label > 0 =>
+                flatline.state.accept(ParcelDispatchMachine.HandingOver(p, label), [ParcelEffect.Collect(p, label)])
+            _ => flatline.state.reject(s, "expected matching label evidence")
+        }
+        .Waiting(p, due) => match e {
+            .Due(saved, now) if saved == due && now >= due =>
+                flatline.state.accept(ParcelDispatchMachine.Labelling(p, false), [ParcelEffect.BuyLabel(p)])
+            _ => flatline.state.reject(s, "stale or early retry timer")
+        }
+        .CheckingLabel(p) => match e {
+            .VerifiedLabel(label) if label > 0 =>
+                flatline.state.accept(ParcelDispatchMachine.HandingOver(p, label), [ParcelEffect.Collect(p, label)])
+            .VerifiedRefusal => flatline.state.accept_quiet(ParcelDispatchMachine.VerifyingDepot(p))
+            _ => flatline.state.reject(s, "reconcile the original label")
+        }
+        .HandingOver(p, label) => match e {
+            .Scan(serial, ref) if serial == p && ref == label =>
+                flatline.state.accept(ParcelDispatchMachine.Collected, [ParcelEffect.Shipped(p)])
+            .Lost => flatline.state.accept_quiet(ParcelDispatchMachine.CheckingCustody(p, label))
+            .Refused => flatline.state.accept_quiet(ParcelDispatchMachine.VerifyingDepot(p))
+            _ => flatline.state.reject(s, "expected carrier receipt for this parcel")
+        }
+        .CheckingCustody(p, label) => match e {
+            .VerifiedScan(serial, ref) if serial == p && ref == label =>
+                flatline.state.accept(ParcelDispatchMachine.Collected, [ParcelEffect.Shipped(p)])
+            .VerifiedRefusal => flatline.state.accept_quiet(ParcelDispatchMachine.VerifyingDepot(p))
+            _ => flatline.state.reject(s, "custody unresolved")
+        }
+        .VerifyingDepot(p) => match e {
+            .AtDepot(serial, closed) if serial == p && closed =>
+                flatline.state.accept(ParcelDispatchMachine.Returned, [ParcelEffect.Depot(p)])
+            _ => flatline.state.reject(s, "confirm possession and exclude future collection")
+        }
+        .Collected | .Returned => flatline.state.ignore(s, "parcel closed")
+    }
+}
+
+test "ParcelDispatchMachine permits one pre-send retry and preserves uncertain custody" {
+    let request = ParcelDispatchMachine.Ready.step(.Packed(64))
+    assert request == flatline.state.accept(ParcelDispatchMachine.Labelling(64, true), [ParcelEffect.BuyLabel(64)])
+    let buy = request.state_cloned()
+    let timer = buy.step(.BeforeSend(90))
+    assert timer == flatline.state.accept(ParcelDispatchMachine.Waiting(64, 90), [ParcelEffect.Arm(90)])
+    let waiting = timer.state_cloned()
+    assert waiting.step(.Due(91, 96)).is_rejected()
+    assert waiting.step(.Due(90, 89)).is_rejected()
+    let retry = waiting.step(.Due(90, 90))
+    assert retry == flatline.state.accept(ParcelDispatchMachine.Labelling(64, false), [ParcelEffect.BuyLabel(64)])
+    let depot = ParcelDispatchMachine.VerifyingDepot(64)
+    assert retry.state_cloned().step(.BeforeSend(120)) == flatline.state.accept_quiet(depot)
+    assert buy.step(.Refused).state_cloned() == depot
+    let lost = buy.step(.Lost).state_cloned()
+    assert lost.step(.BeforeSend(100)).is_rejected()
+    assert lost.step(.VerifiedRefusal).state_cloned() == depot
+    let handover = lost.step(.VerifiedLabel(22))
+    assert handover == buy.step(.Label(22))
+    assert handover == flatline.state.accept(ParcelDispatchMachine.HandingOver(64, 22), [ParcelEffect.Collect(64, 22)])
+    let sending = handover.state_cloned()
+    assert sending.step(.Refused).state_cloned() == depot
+    let check = sending.step(.Lost).state_cloned()
+    assert check.step(.AtDepot(64, true)).is_rejected()
+    assert check.step(.VerifiedScan(63, 22)).is_rejected()
+    assert check.step(.VerifiedScan(64, 23)).is_rejected()
+    let collected = check.step(.VerifiedScan(64, 22))
+    assert collected == sending.step(.Scan(64, 22))
+    assert collected == flatline.state.accept(ParcelDispatchMachine.Collected, [ParcelEffect.Shipped(64)])
+    assert check.step(.VerifiedRefusal).state_cloned() == depot
+    assert depot.step(.AtDepot(64, false)).is_rejected()
+    assert depot.step(.AtDepot(64, true)) == flatline.state.accept(ParcelDispatchMachine.Returned, [ParcelEffect.Depot(64)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DepotReversalMachine {
+    Locked
+    Refunding(DepotCase)
+    Checking(DepotCase)
+    Inspecting(DepotCase)
+    Restocking(DepotCase)
+    Reversed
+    Review
+}
+
+@derive(Copy, Eq, Show)
+priv struct DepotCase { parcel: u64, stock: u64, capture: u64, total: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum DepotEvent {
+    Begin(DepotCase, u64)
+    Paid(u64, u64)
+    Refused
+    Lost
+    VerifiedPaid(u64, u64)
+    VerifiedRefusal
+    Inspected(u64, bool)
+    Restored(u64)
+    StockFailed
+}
+
+@derive(Copy, Eq, Show)
+priv enum DepotEffect { Refund(u64, u64), Inspect(u64), Restock(u64), Done(u64), Alert(u64) }
+
+// Only a workflow with a confirmed return-to-depot receipt may start this case.
+// Customer reimbursement must not wait for goods to be fit for resale.
+priv fn DepotReversalMachine.step(s: DepotReversalMachine, e: DepotEvent)
+    -> flatline.state.Transition<DepotReversalMachine, DepotEffect> {
+    match s {
+        .Locked => match e {
+            .Begin(c, confirmed) if confirmed == c.parcel && c.parcel > 0 && c.stock > 0 && c.capture > 0 && c.total > 0 =>
+                flatline.state.accept(DepotReversalMachine.Refunding(c), [DepotEffect.Refund(c.capture, c.total)])
+            _ => flatline.state.reject(s, "invalid depot receipt or capture")
+        }
+        .Refunding(c) => match e {
+            .Paid(id, amount) if id == c.capture && amount == c.total =>
+                flatline.state.accept(DepotReversalMachine.Inspecting(c), [DepotEffect.Inspect(c.parcel)])
+            .Refused => flatline.state.accept(DepotReversalMachine.Review, [DepotEffect.Alert(c.parcel)])
+            .Lost => flatline.state.accept_quiet(DepotReversalMachine.Checking(c))
+            _ => flatline.state.reject(s, "need full refund receipt")
+        }
+        .Checking(c) => match e {
+            .VerifiedPaid(id, amount) if id == c.capture && amount == c.total =>
+                flatline.state.accept(DepotReversalMachine.Inspecting(c), [DepotEffect.Inspect(c.parcel)])
+            .VerifiedRefusal => flatline.state.accept(DepotReversalMachine.Review, [DepotEffect.Alert(c.parcel)])
+            _ => flatline.state.reject(s, "explicit reconciliation required")
+        }
+        .Inspecting(c) => match e {
+            .Inspected(parcel, true) if parcel == c.parcel =>
+                flatline.state.accept(DepotReversalMachine.Restocking(c), [DepotEffect.Restock(c.stock)])
+            .Inspected(parcel, false) if parcel == c.parcel =>
+                flatline.state.accept(DepotReversalMachine.Review, [DepotEffect.Alert(c.parcel)])
+            _ => flatline.state.reject(s, "require inspection of this parcel")
+        }
+        .Restocking(c) => match e {
+            .Restored(id) if id == c.stock =>
+                flatline.state.accept(DepotReversalMachine.Reversed, [DepotEffect.Done(c.parcel)])
+            .StockFailed => flatline.state.accept(DepotReversalMachine.Review, [DepotEffect.Alert(c.parcel)])
+            _ => flatline.state.reject(s, "wrong allocation receipt")
+        }
+        .Reversed | .Review => flatline.state.ignore(s, "reversal closed")
+    }
+}
+
+test "DepotReversalMachine separates reimbursement from inspected stock restoration" {
+    let c = DepotCase { parcel: 64, stock: 18, capture: 71, total: 450 }
+    let start = DepotReversalMachine.Locked
+    assert start.step(.Begin(c, 65)).is_rejected()
+    let request = start.step(.Begin(c, 64))
+    assert request == flatline.state.accept(DepotReversalMachine.Refunding(c), [DepotEffect.Refund(71, 450)])
+    let refund = request.state_cloned()
+    let alert = flatline.state.accept<DepotReversalMachine, DepotEffect>(DepotReversalMachine.Review, [DepotEffect.Alert(64)])
+    assert refund.step(.Refused) == alert
+    assert refund.step(.Paid(71, 449)).is_rejected()
+    let check = refund.step(.Lost).state_cloned()
+    assert check.step(.Paid(71, 450)).is_rejected()
+    assert check.step(.Begin(c, 64)).is_rejected()
+    assert check.step(.VerifiedRefusal) == alert
+    let paid = check.step(.VerifiedPaid(71, 450))
+    assert paid == refund.step(.Paid(71, 450))
+    assert paid == flatline.state.accept(DepotReversalMachine.Inspecting(c), [DepotEffect.Inspect(64)])
+    let inspect = paid.state_cloned()
+    assert inspect.step(.Inspected(65, true)).is_rejected()
+    assert inspect.step(.Inspected(64, false)) == alert
+    let approved = inspect.step(.Inspected(64, true))
+    assert approved == flatline.state.accept(DepotReversalMachine.Restocking(c), [DepotEffect.Restock(18)])
+    let restore = approved.state_cloned()
+    assert restore.step(.StockFailed) == alert
+    assert restore.step(.Restored(19)).is_rejected()
+    let done = restore.step(.Restored(18))
+    assert done == flatline.state.accept(DepotReversalMachine.Reversed, [DepotEffect.Done(64)])
+    assert done.state_cloned().step(.Restored(18)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum OrderSystem {
+    Open
+    Funding(StoreOrder)
+    Dispatching(StoreOrder, u64, u64)
+    Reversing(StoreOrder)
+    Shipped
+    Unpaid
+    Reversed
+    Review
+}
+
+// One immutable order revision, assigned one parcel serial before packing.
+// Authenticate child identity, round and evidence before applying a signal.
+@derive(Copy, Eq, Show)
+priv struct StoreOrder { id: u64, parcel: u64, total: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum OrderNotice {
+    Place(StoreOrder)
+    Paid(u64, u64, u64)
+    Unpaid(u64)
+    AllocationIncident(u64)
+    Collected(u64, u64)
+    Depot(u64, u64)
+    Reversed(u64, u64)
+    ReversalIncident(u64, u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum OrderEffect {
+    Allocate(StoreOrder)
+    Dispatch(StoreOrder, u64, u64)
+    Reverse(StoreOrder, u64, u64)
+    PublishTracking(u64, u64)
+    Alert(u64)
+}
+
+priv fn OrderSystem.step(s: OrderSystem, e: OrderNotice) -> flatline.state.Transition<OrderSystem, OrderEffect> {
+    match s {
+        .Open => match e {
+            .Place(o) if o.id > 0 && o.parcel > 0 && o.total > 0 =>
+                flatline.state.accept(OrderSystem.Funding(o), [OrderEffect.Allocate(o)])
+            _ => flatline.state.reject(s, "valid order required")
+        }
+        .Funding(o) => match e {
+            .Place(same) if same == o => flatline.state.ignore(s, "order already admitted")
+            .Paid(id, stock, capture) if id == o.id && stock > 0 && capture > 0 =>
+                flatline.state.accept(OrderSystem.Dispatching(o, stock, capture), [OrderEffect.Dispatch(o, stock, capture)])
+            .Unpaid(id) if id == o.id => flatline.state.accept_quiet(OrderSystem.Unpaid)
+            .AllocationIncident(id) if id == o.id => flatline.state.accept(OrderSystem.Review, [OrderEffect.Alert(id)])
+            _ => flatline.state.reject(s, "missing matching allocation decision")
+        }
+        .Dispatching(o, stock, capture) => match e {
+            .Paid(id, a, c) if id == o.id && a == stock && c == capture =>
+                flatline.state.ignore(s, "dispatch already requested")
+            .Collected(id, p) if id == o.id && p == o.parcel =>
+                flatline.state.accept(OrderSystem.Shipped, [OrderEffect.PublishTracking(id, p)])
+            .Depot(id, p) if id == o.id && p == o.parcel =>
+                flatline.state.accept(OrderSystem.Reversing(o), [OrderEffect.Reverse(o, stock, capture)])
+            _ => flatline.state.reject(s, "require final custody for this order and parcel")
+        }
+        .Reversing(o) => match e {
+            .Depot(id, p) if id == o.id && p == o.parcel => flatline.state.ignore(s, "reversal in progress")
+            .Reversed(id, p) if id == o.id && p == o.parcel => flatline.state.accept_quiet(OrderSystem.Reversed)
+            .ReversalIncident(id, p) if id == o.id && p == o.parcel =>
+                flatline.state.accept(OrderSystem.Review, [OrderEffect.Alert(id)])
+            _ => flatline.state.reject(s, "only a matching reversal result can close this case")
+        }
+        .Shipped | .Unpaid | .Reversed | .Review => flatline.state.ignore(s, "order closed")
+    }
+}
+
+test "OrderSystem consumes each child decision once and excludes cross-order evidence" {
+    let o = StoreOrder { id: 42, parcel: 64, total: 450 }
+    let start = OrderSystem.Open
+    assert start.step(.Paid(42, 18, 71)).is_rejected()
+    let admitted = start.step(.Place(o))
+    assert admitted == flatline.state.accept(OrderSystem.Funding(o), [OrderEffect.Allocate(o)])
+    let funding = admitted.state_cloned()
+    assert funding.step(.Place(o)).is_ignored()
+    assert funding.step(.Paid(43, 18, 71)).is_rejected()
+    assert funding.step(.Collected(42, 64)).is_rejected()
+    assert funding.step(.Unpaid(42)) == flatline.state.accept_quiet(OrderSystem.Unpaid)
+    let alert = flatline.state.accept<OrderSystem, OrderEffect>(OrderSystem.Review, [OrderEffect.Alert(42)])
+    assert funding.step(.AllocationIncident(42)) == alert
+    let dispatch = funding.step(.Paid(42, 18, 71))
+    assert dispatch == flatline.state.accept(OrderSystem.Dispatching(o, 18, 71), [OrderEffect.Dispatch(o, 18, 71)])
+    let sending = dispatch.state_cloned()
+    assert sending.step(.Paid(42, 18, 71)).is_ignored()
+    assert sending.step(.Paid(42, 18, 72)).is_rejected()
+    assert sending.step(.Depot(42, 65)).is_rejected()
+    assert sending.step(.Collected(43, 64)).is_rejected()
+    let shipped = sending.step(.Collected(42, 64))
+    assert shipped == flatline.state.accept(OrderSystem.Shipped, [OrderEffect.PublishTracking(42, 64)])
+    assert shipped.state_cloned().step(.Depot(42, 64)).is_ignored()
+    let reversal = sending.step(.Depot(42, 64))
+    assert reversal == flatline.state.accept(OrderSystem.Reversing(o), [OrderEffect.Reverse(o, 18, 71)])
+    let undo = reversal.state_cloned()
+    assert undo.step(.Depot(42, 64)).is_ignored()
+    assert undo.step(.Collected(42, 64)).is_rejected()
+    assert undo.step(.ReversalIncident(42, 64)) == alert
+    assert undo.step(.Reversed(42, 64)) == flatline.state.accept_quiet(OrderSystem.Reversed)
+}
+
+test "OrderSystem integration drives paid allocation, recovered custody and a separate depot reversal" {
+    // Each pass represents an independent order history. Keep the emitted
+    // command payload between steps, including the original capture and stock IDs.
+    for branch in 0u64..2 {
+        let o = StoreOrder { id: 42 + branch, parcel: 64 + branch, total: 450 }
+        let .Accepted(start) = OrderSystem.Open.step(.Place(o)) else { assert false
+            return }
+        assert start.commands.len() == 1
+        let .Allocate(order) = start.commands[0] else { assert false
+            return }
+        let alloc = PaidAllocationMachine.Open.step(.Start(order.total)).state_cloned()
+        let .Accepted(charge) = alloc.step(.Committed(18 + branch)) else { assert false
+            return }
+        assert charge.commands.len() == 1
+        let .Confirm(amount) = charge.commands[0] else { assert false
+            return }
+        let lost = charge.next.step(.Lost).state_cloned()
+        let .Accepted(paid) = lost.step(.VerifiedCapture(amount, 71 + branch)) else { assert false
+            return }
+        assert paid.commands.len() == 1
+        let .Ready(a, c) = paid.commands[0] else { assert false
+            return }
+        let .Accepted(send) = start.next.step(.Paid(order.id, a, c)) else { assert false
+            return }
+        assert send.commands.len() == 1
+        let .Dispatch(job, stock, capture) = send.commands[0] else { assert false
+            return }
+        assert job == o && stock == 18 + branch && capture == 71 + branch
+        let label = ParcelDispatchMachine.Ready.step(.Packed(job.parcel)).state_cloned()
+        let .Accepted(booking) = label.step(.Label(22)) else { assert false
+            return }
+        assert booking.commands.len() == 1
+        let .Collect(p, ref) = booking.commands[0] else { assert false
+            return }
+        let checking = booking.next.step(.Lost).state_cloned()
+        assert checking.step(.AtDepot(p, true)).is_rejected()
+        if branch == 0 {
+            let .Accepted(scan) = checking.step(.VerifiedScan(p, ref)) else { assert false
+            return }
+            assert scan.commands.len() == 1
+            let .Shipped(serial) = scan.commands[0] else { assert false
+            return }
+            let result = send.next.step(.Collected(job.id, serial))
+            assert result == flatline.state.accept(OrderSystem.Shipped, [OrderEffect.PublishTracking(42, 64)])
+        } else {
+            let refused = checking.step(.VerifiedRefusal).state_cloned()
+            let .Accepted(proof) = refused.step(.AtDepot(p, true)) else { assert false
+            return }
+            assert proof.commands.len() == 1
+            let .Depot(serial) = proof.commands[0] else { assert false
+            return }
+            let .Accepted(undo) = send.next.step(.Depot(job.id, serial)) else { assert false
+            return }
+            assert undo.commands.len() == 1
+            let .Reverse(original, token, charge_id) = undo.commands[0] else { assert false
+            return }
+            let case = DepotCase { parcel: original.parcel, stock: token, capture: charge_id, total: original.total }
+            let .Accepted(refund) = DepotReversalMachine.Locked.step(.Begin(case, serial)) else { assert false
+            return }
+            assert refund.commands.len() == 1
+            let .Refund(id, total) = refund.commands[0] else { assert false
+            return }
+            assert id == 72 && total == 450
+            let parked = refund.next.step(.Lost).state_cloned()
+            let inspect = parked.step(.VerifiedPaid(id, total)).state_cloned()
+            let .Accepted(restore) = inspect.step(.Inspected(serial, true)) else { assert false
+            return }
+            assert restore.commands.len() == 1
+            let .Restock(allocation) = restore.commands[0] else { assert false
+            return }
+            assert allocation == 19
+            let .Accepted(done) = restore.next.step(.Restored(allocation)) else { assert false
+            return }
+            assert done.commands.len() == 1
+            let .Done(parcel) = done.commands[0] else { assert false
+            return }
+            assert undo.next.step(.Reversed(original.id, parcel)) == flatline.state.accept_quiet(OrderSystem.Reversed)
+        }
+    }
+}

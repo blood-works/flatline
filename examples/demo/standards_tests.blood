@@ -1,0 +1,506 @@
+namespace flatline.example.demo
+
+// DLM 4000.25 Vol 2, C4.7.28.8. One already correlated cancellation line.
+@derive(Copy, Eq, Show)
+priv enum CancellationMachine { Requested, Attempting, Cancelled, Unsuccessful, Review }
+
+@derive(Copy, Eq, Show)
+priv enum CancellationNotice { B9, B8, BQ, BF, Shipment856S }
+
+priv fn CancellationMachine.step(s: CancellationMachine, e: CancellationNotice) -> flatline.state.Transition<CancellationMachine, u64> {
+    match s {
+        .Requested | .Attempting => match e {
+            .B9 if s is .Attempting => flatline.state.ignore(s, "already pending")
+            .B9 => flatline.state.accept_quiet(CancellationMachine.Attempting)
+            .B8 if s is .Attempting => flatline.state.accept_quiet(CancellationMachine.Unsuccessful)
+            .B8 => flatline.state.reject(s, "recover the missing B9 before applying B8")
+            .BQ => flatline.state.accept_quiet(CancellationMachine.Cancelled)
+            .BF => flatline.state.accept_quiet(CancellationMachine.Review)
+            .Shipment856S => flatline.state.accept_quiet(CancellationMachine.Unsuccessful)
+        }
+        .Cancelled | .Unsuccessful | .Review => flatline.state.ignore(s, "decision closed")
+    }
+}
+
+test "CancellationMachine distinguishes an attempted cancellation from a final status" {
+    let start = CancellationMachine.Requested
+    assert start.step(.B8).is_rejected()
+    let pending = start.step(.B9).state_cloned()
+    assert pending == CancellationMachine.Attempting
+    assert pending.step(.B9).is_ignored()
+    assert pending.step(.B8).state_cloned() == CancellationMachine.Unsuccessful
+    assert start.step(.Shipment856S).state_cloned() == CancellationMachine.Unsuccessful
+    assert pending.step(.Shipment856S).state_cloned() == CancellationMachine.Unsuccessful
+    assert start.step(.BF).state_cloned() == CancellationMachine.Review
+    assert pending.step(.BF).state_cloned() == CancellationMachine.Review
+    assert start.step(.BQ).state_cloned() == CancellationMachine.Cancelled
+    let cancelled = pending.step(.BQ).state_cloned()
+    assert cancelled == CancellationMachine.Cancelled
+    assert cancelled.step(.B9).is_ignored()
+}
+
+// DLM 4000.25 Vol 2, C8.1.8.5. Dates are civil day numbers in one calendar.
+@derive(Copy, Eq, Show)
+priv enum ReinstatementMachine { Awaiting, Eligible(u64, u64), Requested(u64), Expired }
+
+@derive(Copy, Eq, Show)
+priv enum ReinstatementEvent { ConfirmBS(u64, u64), Request(u64, u64) }
+
+priv fn ReinstatementMachine.step(s: ReinstatementMachine, e: ReinstatementEvent) -> flatline.state.Transition<ReinstatementMachine, u64> {
+    match s {
+        .Awaiting => match e {
+            .ConfirmBS(day, quantity) if quantity > 0 => flatline.state.accept_quiet(ReinstatementMachine.Eligible(day, quantity))
+            _ => flatline.state.reject(s, "positive BS cancellation evidence required")
+        }
+        .Eligible(cancelled_day, limit) => match e {
+            .ConfirmBS(d, n) if d == cancelled_day && n == limit => flatline.state.ignore(s, "same cancellation")
+            .ConfirmBS(_, _) => flatline.state.reject(s, "conflicting cancellation")
+            .Request(day, _) if day < cancelled_day => flatline.state.reject(s, "request predates cancellation")
+            .Request(day, _) if day - cancelled_day > 60 => flatline.state.accept_quiet(ReinstatementMachine.Expired)
+            .Request(_, amount) if amount == 0 || amount > limit => flatline.state.reject(s, "invalid quantity")
+            .Request(_, amount) => flatline.state.accept(ReinstatementMachine.Requested(amount), [amount])
+        }
+        .Requested(_) | .Expired => flatline.state.ignore(s, "request window closed")
+    }
+}
+
+test "ReinstatementMachine bounds a single request by calendar age and cancelled quantity" {
+    let start = ReinstatementMachine.Awaiting
+    assert start.step(.Request(100, 3)).is_rejected()
+    assert start.step(.ConfirmBS(100, 0)).is_rejected()
+    let open = start.step(.ConfirmBS(100, 9)).state_cloned()
+    assert open == ReinstatementMachine.Eligible(100, 9)
+    assert open.step(.ConfirmBS(100, 9)).is_ignored()
+    assert open.step(.ConfirmBS(101, 9)).is_rejected()
+    assert open.step(.Request(99, 3)).is_rejected()
+    assert open.step(.Request(115, 10)).is_rejected()
+    assert open.step(.Request(115, 0)).is_rejected()
+    assert open.step(.Request(160, 9)) == flatline.state.accept(ReinstatementMachine.Requested(9), [9])
+    assert open.step(.Request(161, 3)) == flatline.state.accept_quiet(ReinstatementMachine.Expired)
+    let partial = open.step(.Request(105, 3))
+    assert partial == flatline.state.accept(ReinstatementMachine.Requested(3), [3])
+    assert partial.state_cloned().step(.Request(106, 6)).is_ignored()
+}
+
+// NASA PDS4 1.23.0, section 6D.3.1. Tokens represent immutable whole products.
+@derive(Copy, Eq, Show)
+priv enum ArchiveMachine { Vacant, Staged(u64), Registered(u64), Conflict(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum ArchiveEvent { Stage(u64), Register(u64) }
+
+priv fn ArchiveMachine.step(s: ArchiveMachine, e: ArchiveEvent) -> flatline.state.Transition<ArchiveMachine, u64> {
+    match s {
+        .Vacant => match e {
+            .Stage(token) => flatline.state.accept_quiet(ArchiveMachine.Staged(token))
+            .Register(_) => flatline.state.reject(s, "missing staged content")
+        }
+        .Staged(token) => match e {
+            .Stage(other) if other == token => flatline.state.ignore(s, "same submission")
+            .Stage(_) => flatline.state.reject(s, "staging conflict")
+            .Register(other) if other == token => flatline.state.accept(ArchiveMachine.Registered(token), [token])
+            .Register(_) => flatline.state.reject(s, "checked content differs")
+        }
+        .Registered(token) => match e {
+            .Stage(other) | .Register(other) => {
+                if other == token { return flatline.state.ignore(s, "identical product") }
+                flatline.state.accept_quiet(ArchiveMachine.Conflict(token))
+            }
+        }
+        .Conflict(_) => flatline.state.ignore(s, "quarantined identifier")
+    }
+}
+
+test "ArchiveMachine prevents a changed label from reusing an archived product version" {
+    let empty = ArchiveMachine.Vacant
+    assert empty.step(.Register(1)).is_rejected()
+    let staged = empty.step(.Stage(1)).state_cloned()
+    assert staged == ArchiveMachine.Staged(1)
+    assert staged.step(.Stage(1)).is_ignored()
+    assert staged.step(.Stage(2)).is_rejected()
+    assert staged.step(.Register(2)).is_rejected()
+    let added = staged.step(.Register(1))
+    assert added == flatline.state.accept(ArchiveMachine.Registered(1), [1])
+    let published = added.state_cloned()
+    assert published.step(.Stage(1)).is_ignored()
+    assert published.step(.Register(1)).is_ignored()
+    assert published.step(.Stage(2)) == flatline.state.accept_quiet(ArchiveMachine.Conflict(1))
+    assert published.step(.Register(2)).state_cloned() == ArchiveMachine.Conflict(1)
+}
+
+// NASA PDS4 1.23.0, section 6D.3.1. Fold one frozen collection inventory diff.
+@derive(Copy, Eq, Show)
+priv enum InventoryMachine { Unchanged, RevisionDue, Retained, Incremented }
+
+@derive(Copy, Eq, Show)
+priv enum InventoryEvent { Added, Removed, ChangedLID, ChangedLIDVID, Seal(bool) }
+
+priv fn InventoryMachine.step(s: InventoryMachine, e: InventoryEvent) -> flatline.state.Transition<InventoryMachine, u64> {
+    match s {
+        .Unchanged | .RevisionDue => match e {
+            .Added | .Removed | .ChangedLIDVID => flatline.state.accept_quiet(InventoryMachine.RevisionDue)
+            .ChangedLID => flatline.state.ignore(s, "unversioned reference unchanged")
+            .Seal(false) => flatline.state.reject(s, "incomplete diff")
+            .Seal(true) if s is .RevisionDue => flatline.state.accept(InventoryMachine.Incremented, [1])
+            .Seal(true) => flatline.state.accept_quiet(InventoryMachine.Retained)
+        }
+        .Retained | .Incremented => flatline.state.ignore(s, "sealed diff")
+    }
+}
+
+test "InventoryMachine increments the collection once for changed pinned members" {
+    let base = InventoryMachine.Unchanged
+    assert base.step(.Seal(false)).is_rejected()
+    assert base.step(.ChangedLID).is_ignored()
+    assert base.step(.Seal(true)) == flatline.state.accept_quiet(InventoryMachine.Retained)
+    assert base.step(.Added).state_cloned() == InventoryMachine.RevisionDue
+    assert base.step(.Removed).state_cloned() == InventoryMachine.RevisionDue
+    let due = base.step(.ChangedLIDVID).state_cloned()
+    assert due == InventoryMachine.RevisionDue
+    assert due.step(.ChangedLID).is_ignored()
+    assert due.step(.Removed).state_cloned() == due
+    assert due.step(.Added).state_cloned() == due
+    assert due.step(.ChangedLIDVID).state_cloned() == due
+    assert due.step(.Seal(false)).is_rejected()
+    let revised = due.step(.Seal(true))
+    assert revised == flatline.state.accept(InventoryMachine.Incremented, [1])
+    assert revised.state_cloned().step(.Seal(true)).is_ignored()
+}
+
+// DLM 4000.25 Vol 2 C6.2.6.3.4. One whole shipment in the USAF GFP reconciliation.
+@derive(Copy, Eq, Show)
+priv enum TransitMachine { Empty, ReceiptOnly, Outstanding(u64), Matched, Excluded }
+
+@derive(Copy, Eq, Show)
+priv enum TransitInput { Confirmed(u64), OutOfScope, Receipt }
+
+priv fn TransitMachine.step(s: TransitMachine, e: TransitInput) -> flatline.state.Transition<TransitMachine, u64> {
+    match s {
+        .Empty | .ReceiptOnly => match e {
+            .Confirmed(0) => flatline.state.reject(s, "zero quantity")
+            .Confirmed(_) if s is .ReceiptOnly => flatline.state.accept_quiet(TransitMachine.Matched)
+            .Confirmed(n) => flatline.state.accept_quiet(TransitMachine.Outstanding(n))
+            .OutOfScope => flatline.state.accept_quiet(TransitMachine.Excluded)
+            .Receipt if s is .ReceiptOnly => flatline.state.ignore(s, "duplicate receipt")
+            .Receipt => flatline.state.accept_quiet(TransitMachine.ReceiptOnly)
+        }
+        .Outstanding(n) => match e {
+            .Receipt => flatline.state.accept_quiet(TransitMachine.Matched)
+            .Confirmed(q) if q == n => flatline.state.ignore(s, "already counted")
+            _ => flatline.state.reject(s, "conflicting shipment record")
+        }
+        .Matched | .Excluded => flatline.state.ignore(s, "closed contribution")
+    }
+}
+
+test "TransitMachine counts an eligible unreceipted shipment once in either arrival order" {
+    let start = TransitMachine.Empty
+    assert start.step(.Confirmed(0)).is_rejected()
+    assert start.step(.OutOfScope).state_cloned() == TransitMachine.Excluded
+    let open = start.step(.Confirmed(7)).state_cloned()
+    assert open == TransitMachine.Outstanding(7)
+    assert open.step(.Confirmed(7)).is_ignored()
+    assert open.step(.Confirmed(6)).is_rejected()
+    assert open.step(.Receipt).state_cloned() == TransitMachine.Matched
+    let first = start.step(.Receipt).state_cloned()
+    assert first == TransitMachine.ReceiptOnly
+    assert first.step(.Receipt).is_ignored()
+    assert first.step(.Confirmed(7)).state_cloned() == TransitMachine.Matched
+    assert first.step(.OutOfScope).state_cloned() == TransitMachine.Excluded
+}
+
+// DLM 4000.25 Vol 2 C17.3.16. Type 6 or 7 discrepancy, after cancellation.
+@derive(Copy, Eq, Show)
+priv enum DiscrepancyMachine { Awaiting143, Escalated, Acknowledged, Filed }
+
+@derive(Copy, Eq, Show)
+priv enum DiscrepancyInput { Reply(u64), Elapsed(u64), File }
+
+priv fn DiscrepancyMachine.step(s: DiscrepancyMachine, e: DiscrepancyInput) -> flatline.state.Transition<DiscrepancyMachine, u64> {
+    if s is .Filed { return flatline.state.ignore(s, "acknowledgement case filed") }
+    match e {
+        .File if s is .Acknowledged => flatline.state.accept_quiet(DiscrepancyMachine.Filed)
+        .File => flatline.state.reject(s, "missing 143")
+        .Reply(143) if s is .Acknowledged => flatline.state.ignore(s, "already acknowledged")
+        .Reply(143) => flatline.state.accept_quiet(DiscrepancyMachine.Acknowledged)
+        .Reply(101) | .Reply(118) => flatline.state.accept_quiet(s)
+        .Reply(_) => flatline.state.reject(s, "907 cancelled record")
+        .Elapsed(days) if days >= 45 && s is .Awaiting143 => flatline.state.accept(DiscrepancyMachine.Escalated, [45])
+        .Elapsed(_) => flatline.state.ignore(s, "no escalation due")
+    }
+}
+
+test "DiscrepancyMachine separates permitted adjustments from cancellation acknowledgement" {
+    let pending = DiscrepancyMachine.Awaiting143
+    assert pending.step(.Reply(101)) == flatline.state.accept_quiet(pending)
+    assert pending.step(.Reply(118)) == flatline.state.accept_quiet(pending)
+    assert pending.step(.Reply(200)).is_rejected()
+    assert pending.step(.Elapsed(44)).is_ignored()
+    assert pending.step(.Elapsed(45)) == flatline.state.accept(DiscrepancyMachine.Escalated, [45])
+    let late = DiscrepancyMachine.Escalated
+    assert late.step(.Elapsed(46)).is_ignored()
+    assert late.step(.Reply(101)).state_cloned() == late
+    assert late.step(.Reply(200)).is_rejected()
+    assert late.step(.Reply(143)).state_cloned() == DiscrepancyMachine.Acknowledged
+    let ack = pending.step(.Reply(143)).state_cloned()
+    assert ack == DiscrepancyMachine.Acknowledged
+    assert ack.step(.Elapsed(45)).is_ignored()
+    assert ack.step(.Reply(143)).is_ignored()
+    assert pending.step(.File).is_rejected()
+    assert ack.step(.File).state_cloned() == DiscrepancyMachine.Filed
+    assert ack.step(.Reply(118)) == flatline.state.accept_quiet(ack)
+}
+
+// NASA PDS4 section 2A.4. Track the enduring status of one product in one collection.
+@derive(Copy, Eq, Show)
+priv enum MembershipMachine { Unseen, Listed(bool), Omitted(bool), Sealed(bool, bool) }
+
+@derive(Copy, Eq, Show)
+priv enum MembershipInput { FirstRegistration, PreviouslyRegistered, Omit, Relist(bool), Seal }
+
+priv fn MembershipMachine.step(s: MembershipMachine, e: MembershipInput) -> flatline.state.Transition<MembershipMachine, bool> {
+    match s {
+        .Unseen => match e {
+            .FirstRegistration => flatline.state.accept_quiet(MembershipMachine.Listed(true))
+            .PreviouslyRegistered => flatline.state.accept_quiet(MembershipMachine.Listed(false))
+            _ => flatline.state.reject(s, "missing original association")
+        }
+        .Listed(primary) => match e {
+            .Seal => flatline.state.accept_quiet(MembershipMachine.Sealed(primary, true))
+            .Omit => flatline.state.accept_quiet(MembershipMachine.Omitted(primary))
+            .Relist(p) if p == primary => flatline.state.ignore(s, "same association")
+            _ => flatline.state.reject(s, "cannot replace the original status")
+        }
+        .Sealed(_, _) => flatline.state.ignore(s, "closed comparison")
+        .Omitted(primary) => match e {
+            .Seal => flatline.state.accept_quiet(MembershipMachine.Sealed(primary, false))
+            .Omit => flatline.state.ignore(s, "already absent")
+            .Relist(p) if p == primary => flatline.state.accept_quiet(MembershipMachine.Listed(primary))
+            _ => flatline.state.reject(s, "restore the original status")
+        }
+    }
+}
+
+test "MembershipMachine preserves primary or secondary status through omission" {
+    let empty = MembershipMachine.Unseen
+    assert empty.step(.Relist(true)).is_rejected()
+    let first = empty.step(.FirstRegistration).state_cloned()
+    assert first == MembershipMachine.Listed(true)
+    assert first.step(.Relist(false)).is_rejected()
+    assert first.step(.Relist(true)).is_ignored()
+    let gap = first.step(.Omit).state_cloned()
+    assert gap == MembershipMachine.Omitted(true)
+    assert gap.step(.Omit).is_ignored()
+    assert gap.step(.Relist(false)).is_rejected()
+    assert gap.step(.Relist(true)).state_cloned() == first
+    let second = empty.step(.PreviouslyRegistered).state_cloned()
+    assert second == MembershipMachine.Listed(false)
+    let absent = second.step(.Omit).state_cloned()
+    assert absent.step(.Seal).state_cloned() == MembershipMachine.Sealed(false, false)
+    assert first.step(.Seal).state_cloned() == MembershipMachine.Sealed(true, true)
+    assert absent.step(.Relist(true)).is_rejected()
+    assert absent.step(.Relist(false)).state_cloned() == second
+}
+
+// CCSDS 727.0-B-5 section 4.6.4.2. Sender observation after EOF (no error).
+@derive(Copy, Eq, Show)
+priv enum DeliveryMachine { Sent(u64), EofConfirmed(u64), Completed, Retired }
+
+@derive(Copy, Eq, Show)
+priv enum DeliveryInput { AckEOF, Missing(u64, u64), FinishedComplete, Retire }
+
+@derive(Copy, Eq, Show)
+priv enum DeliveryAction { Resend(u64, u64), Complete, AckFinished }
+
+priv fn DeliveryMachine.step(s: DeliveryMachine, e: DeliveryInput) -> flatline.state.Transition<DeliveryMachine, DeliveryAction> {
+    match s {
+        .Sent(size) | .EofConfirmed(size) => match e {
+            .Retire => flatline.state.reject(s, "no completion evidence")
+            .AckEOF if s is .EofConfirmed(_) => flatline.state.ignore(s, "duplicate EOF acknowledgement")
+            .AckEOF => flatline.state.accept_quiet(DeliveryMachine.EofConfirmed(size))
+            .Missing(start, end) if start < end && end <= size => flatline.state.accept(s, [DeliveryAction.Resend(start, end)])
+            .Missing(_, _) => flatline.state.reject(s, "invalid data extent")
+            .FinishedComplete => flatline.state.accept(DeliveryMachine.Completed, [DeliveryAction.Complete, DeliveryAction.AckFinished])
+        }
+        .Retired => flatline.state.ignore(s, "retired projection")
+        .Completed => match e {
+            .Retire => flatline.state.accept_quiet(DeliveryMachine.Retired)
+            .FinishedComplete => flatline.state.accept(s, [DeliveryAction.AckFinished])
+            _ => flatline.state.ignore(s, "closed transfer")
+        }
+    }
+}
+
+test "DeliveryMachine distinguishes EOF acknowledgement from complete CFDP delivery" {
+    let sent = DeliveryMachine.Sent(50)
+    assert sent.step(.Missing(48, 51)).is_rejected()
+    assert sent.step(.Missing(0, 8)) == flatline.state.accept(sent, [DeliveryAction.Resend(0, 8)])
+    let ack = sent.step(.AckEOF).state_cloned()
+    assert ack == DeliveryMachine.EofConfirmed(50)
+    assert ack.step(.AckEOF).is_ignored()
+    assert ack.step(.Missing(10, 10)).is_rejected()
+    assert ack.step(.Missing(35, 50)) == flatline.state.accept(ack, [DeliveryAction.Resend(35, 50)])
+    let done = ack.step(.FinishedComplete)
+    assert done == flatline.state.accept(DeliveryMachine.Completed, [DeliveryAction.Complete, DeliveryAction.AckFinished])
+    assert sent.step(.FinishedComplete) == done
+    assert ack.step(.Retire).is_rejected()
+    assert done.state_cloned().step(.Retire).state_cloned() == DeliveryMachine.Retired
+    assert done.state_cloned().step(.FinishedComplete) == flatline.state.accept(DeliveryMachine.Completed, [DeliveryAction.AckFinished])
+}
+
+// IATA BSP Manual 7, section 6.2. A local fence on one airline / agent pair.
+@derive(Copy, Eq, Show)
+priv enum TicketAuthorityMachine { Checking(u64), Authorised(u64), Admitted }
+
+@derive(Copy, Eq, Show)
+priv enum AuthorityEvent { Appointment, Authority(u64, bool), Issue(u64) }
+
+priv fn TicketAuthorityMachine.step(s: TicketAuthorityMachine, e: AuthorityEvent) -> flatline.state.Transition<TicketAuthorityMachine, u64> {
+    match s {
+        .Checking(version) | .Authorised(version) => match e {
+            .Appointment => flatline.state.ignore(s, "appointment alone does not grant ticketing authority")
+            .Authority(v, _) if v <= version => flatline.state.reject(s, "stale authority evidence")
+            .Authority(v, true) => flatline.state.accept_quiet(TicketAuthorityMachine.Authorised(v))
+            .Authority(v, false) => flatline.state.accept_quiet(TicketAuthorityMachine.Checking(v))
+            .Issue(v) if v == version && s is .Authorised(_) => flatline.state.accept(TicketAuthorityMachine.Admitted, [v])
+            .Issue(_) => flatline.state.reject(s, "current ticketing authority required")
+        }
+        .Admitted => flatline.state.ignore(s, "decision recorded")
+    }
+}
+
+test "TicketAuthorityMachine rejects appointment alone and obsolete grants" {
+    let start = TicketAuthorityMachine.Checking(0)
+    assert start.step(.Appointment).is_ignored()
+    assert start.step(.Issue(0)).is_rejected()
+    let valid = start.step(.Authority(1, true)).state_cloned()
+    assert valid == TicketAuthorityMachine.Authorised(1)
+    let renewed = valid.step(.Authority(2, true)).state_cloned()
+    assert renewed.step(.Issue(1)).is_rejected()
+    assert renewed.step(.Issue(2)) == flatline.state.accept(TicketAuthorityMachine.Admitted, [2])
+    let withdrawn = renewed.step(.Authority(3, false)).state_cloned()
+    assert withdrawn == TicketAuthorityMachine.Checking(3)
+    assert withdrawn.step(.Authority(1, true)).is_rejected()
+    assert withdrawn.step(.Issue(2)).is_rejected()
+}
+
+// IATA BSP Manual section 7. Agent identity and original card use opaque fixture IDs.
+@derive(Copy, Eq, Show)
+priv enum TicketRefundMachine { Issued(u64, u64), Pending(u64), Approved(u64), Declined }
+
+@derive(Copy, Eq, Show)
+priv enum TicketRefundEvent { Apply(u64, u64, u64), Approve, AmendAndApprove(u64), Decline }
+
+priv fn TicketRefundMachine.step(s: TicketRefundMachine, e: TicketRefundEvent) -> flatline.state.Transition<TicketRefundMachine, u64> {
+    match s {
+        .Issued(agent, card) => match e {
+            .Apply(a, c, n) if a == agent && c == card && n > 0 => flatline.state.accept(TicketRefundMachine.Pending(n), [n])
+            _ => flatline.state.reject(s, "original agent, card and positive amount required")
+        }
+        .Pending(amount) => match e {
+            .Apply(_, _, _) => flatline.state.reject(s, "one application at a time")
+            .Approve => flatline.state.accept_quiet(TicketRefundMachine.Approved(amount))
+            .AmendAndApprove(0) => flatline.state.reject(s, "invalid amendment")
+            .AmendAndApprove(n) => flatline.state.accept_quiet(TicketRefundMachine.Approved(n))
+            .Decline => flatline.state.accept_quiet(TicketRefundMachine.Declined)
+        }
+        .Approved(_) | .Declined => flatline.state.ignore(s, "decision closed")
+    }
+}
+
+test "TicketRefundMachine preserves the original payment route and airline amendment" {
+    let start = TicketRefundMachine.Issued(10, 21)
+    assert start.step(.Apply(11, 21, 100)).is_rejected()
+    assert start.step(.Apply(10, 22, 100)).is_rejected()
+    let sent = start.step(.Apply(10, 21, 100))
+    assert sent == flatline.state.accept(TicketRefundMachine.Pending(100), [100])
+    let pending = sent.state_cloned()
+    assert pending.step(.Apply(10, 21, 100)).is_rejected()
+    assert pending.step(.AmendAndApprove(0)).is_rejected()
+    assert pending.step(.Approve).state_cloned() == TicketRefundMachine.Approved(100)
+    assert pending.step(.AmendAndApprove(70)) == flatline.state.accept_quiet(TicketRefundMachine.Approved(70))
+    assert pending.step(.Decline).state_cloned() == TicketRefundMachine.Declined
+}
+
+// IATA BSP Manual section 9.7. Track reported void and release independently.
+@derive(Copy, Eq, Show)
+priv enum EasyPayMachine { Blocked(u64, u64), Voided(u64), Released }
+
+@derive(Copy, Eq, Show)
+priv enum EasyPayEvent { VoidReceipt(u64), ReleaseReceipt(u64) }
+
+priv fn EasyPayMachine.step(s: EasyPayMachine, e: EasyPayEvent) -> flatline.state.Transition<EasyPayMachine, u64> {
+    match s {
+        .Blocked(day, amount) => match e {
+            .VoidReceipt(d) if d == day => flatline.state.accept_quiet(EasyPayMachine.Voided(amount))
+            _ => flatline.state.reject(s, "same-day void evidence required first")
+        }
+        .Voided(amount) => match e {
+            .ReleaseReceipt(n) if n == amount && n > 0 => flatline.state.accept_quiet(EasyPayMachine.Released)
+            _ => flatline.state.reject(s, "matching release required")
+        }
+        .Released => flatline.state.ignore(s, "release already observed")
+    }
+}
+
+test "EasyPayMachine waits for release evidence even after a same-day void" {
+    let held = EasyPayMachine.Blocked(30, 240)
+    assert held.step(.VoidReceipt(31)).is_rejected()
+    assert held.step(.ReleaseReceipt(240)).is_rejected()
+    let confirmed = held.step(.VoidReceipt(30)).state_cloned()
+    assert confirmed == EasyPayMachine.Voided(240)
+    assert confirmed.step(.ReleaseReceipt(200)).is_rejected()
+    let released = confirmed.step(.ReleaseReceipt(240)).state_cloned()
+    assert released == EasyPayMachine.Released
+    assert released.step(.ReleaseReceipt(240)).is_ignored()
+}
+
+// Guangzhou e-AWB SOP 2.1, p. 13. One export message sequence.
+@derive(Copy, Eq, Show)
+priv enum WaybillMachine { Submitted(u64), Correcting(u64), Acknowledged(u64), OnHand(u64), Accepted }
+
+@derive(Copy, Eq, Show)
+priv enum WaybillEvent { FNA(u64), FWB(u64), FMA(u64), FOH, RCS(u64) }
+
+priv fn WaybillMachine.step(s: WaybillMachine, e: WaybillEvent) -> flatline.state.Transition<WaybillMachine, u64> {
+    match s {
+        .Submitted(v) => match e {
+            .FNA(n) if n == v => flatline.state.accept_quiet(WaybillMachine.Correcting(v))
+            .FMA(n) if n == v => flatline.state.accept_quiet(WaybillMachine.Acknowledged(v))
+            _ => flatline.state.reject(s, "expected a current data response")
+        }
+        .Correcting(v) => match e {
+            .FWB(n) if n > v => flatline.state.accept_quiet(WaybillMachine.Submitted(n))
+            _ => flatline.state.reject(s, "new waybill revision required")
+        }
+        .Acknowledged(v) => match e {
+            .FOH => flatline.state.accept_quiet(WaybillMachine.OnHand(v))
+            _ => flatline.state.reject(s, "freight receipt not yet recorded")
+        }
+        .OnHand(v) => match e {
+            .FWB(n) if n > v => flatline.state.accept_quiet(WaybillMachine.OnHand(n))
+            .RCS(n) if n == v => flatline.state.accept_quiet(WaybillMachine.Accepted)
+            _ => flatline.state.reject(s, "acceptance must match the current revision")
+        }
+        .Accepted => flatline.state.ignore(s, "already accepted")
+    }
+}
+
+test "WaybillMachine distinguishes data receipt, freight on hand and carrier acceptance" {
+    let start = WaybillMachine.Submitted(1)
+    let repair = start.step(.FNA(1)).state_cloned()
+    assert repair == WaybillMachine.Correcting(1)
+    assert repair.step(.FWB(1)).is_rejected()
+    let updated = repair.step(.FWB(2)).state_cloned()
+    assert updated == WaybillMachine.Submitted(2)
+    assert updated.step(.FMA(1)).is_rejected()
+    let data = updated.step(.FMA(2)).state_cloned()
+    assert data == WaybillMachine.Acknowledged(2)
+    assert data.step(.RCS(2)).is_rejected()
+    let freight = data.step(.FOH).state_cloned()
+    assert freight == WaybillMachine.OnHand(2)
+    let final = freight.step(.FWB(3)).state_cloned()
+    assert final == WaybillMachine.OnHand(3)
+    assert final.step(.RCS(2)).is_rejected()
+    assert final.step(.RCS(3)).state_cloned() == WaybillMachine.Accepted
+}

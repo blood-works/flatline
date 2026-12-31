@@ -1,0 +1,314 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum PickupRoute { Located(u64), Transit(u64), Shelved(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum RouteScan { Routed(u64), AwaitingPickup(u64, u64) }
+
+// The scan receipt has already been correlated to one request and item.
+// The route states pin the requested pickup point. Shelved stores expiry.
+priv fn PickupRoute.step(s: PickupRoute, e: RouteScan)
+    -> flatline.state.Transition<PickupRoute, u64> {
+    let point = match s {
+        .Located(p) | .Transit(p) => p
+        .Shelved(_) => return flatline.state.ignore(s, "already shelved")
+    }
+    if point == 0 { return flatline.state.reject(s, "missing pickup point") }
+    match e {
+        .Routed(destination) if destination == point => flatline.state.accept_quiet(PickupRoute.Transit(point))
+        .AwaitingPickup(at, expires) if at == point && expires > 0 =>
+            flatline.state.accept(PickupRoute.Shelved(expires), [expires])
+        _ => flatline.state.reject(s, "wrong destination or missing expiry")
+    }
+}
+
+test "PickupRoute requires check-in at the requested service point" {
+    let start = PickupRoute.Located(7)
+    assert start.step(.Routed(9)).is_rejected()
+    let transit = start.step(.Routed(7)).state_cloned()
+    assert transit.step(.AwaitingPickup(3, 50)).is_rejected()
+    assert transit.step(.AwaitingPickup(7, 0)).is_rejected()
+    let shelf = transit.step(.AwaitingPickup(7, 50))
+    assert shelf == flatline.state.accept(PickupRoute.Shelved(50), [50])
+    assert start.step(.AwaitingPickup(7, 50)) == shelf
+    assert shelf.state_cloned().step(.AwaitingPickup(7, 51)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum PickupClosure { Awaiting(u64), Filled, Clearance }
+
+@derive(Copy, Eq, Show)
+priv enum RequestUpdate { GeneralExpiry, Loan(bool), Cancelled, PickupExpired }
+
+priv fn PickupClosure.step(s: PickupClosure, now: u64, e: RequestUpdate)
+    -> flatline.state.Transition<PickupClosure, bool> {
+    let .Awaiting(until) = s else { return flatline.state.ignore(s, "request closed") }
+    match e {
+        .GeneralExpiry => flatline.state.ignore(s, "hold shelf expiry governs")
+        .Loan(true) => flatline.state.accept(PickupClosure.Filled, [true])
+        .Cancelled => flatline.state.accept(PickupClosure.Clearance, [false])
+        .PickupExpired if now > until => flatline.state.accept(PickupClosure.Clearance, [false])
+        _ => flatline.state.reject(s, "unmatched loan or early expiry")
+    }
+}
+
+test "PickupClosure separates request expiry from authoritative hold shelf closure" {
+    let hold = PickupClosure.Awaiting(50)
+    assert hold.step(40, .GeneralExpiry).is_ignored()
+    assert hold.step(49, .Loan(false)).is_rejected()
+    assert hold.step(50, .PickupExpired).is_rejected()
+    let expired = hold.step(51, .PickupExpired)
+    assert expired == flatline.state.accept(PickupClosure.Clearance, [false])
+    assert hold.step(48, .Cancelled) == expired
+    let filled = hold.step(49, .Loan(true))
+    assert filled == flatline.state.accept(PickupClosure.Filled, [true])
+    assert filled.state_cloned().step(51, .PickupExpired).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ShelfCheck { Checking, Eligible(u64), Protected, Review }
+
+@derive(Copy, Eq, Show)
+priv enum QueueTop { Empty, Waiting, AwaitingPickup, Unknown }
+
+// Version covers the item, original closed request and current queue head.
+priv fn ShelfCheck.step(s: ShelfCheck, version: u64, on_shelf: bool, eligible_closure: bool, top: QueueTop)
+    -> flatline.state.Transition<ShelfCheck, u64> {
+    if s != .Checking { return flatline.state.ignore(s, "decision sealed") }
+    if version == 0 || !on_shelf || !eligible_closure || top == .Unknown {
+        return flatline.state.accept_quiet(ShelfCheck.Review)
+    }
+    if top == .AwaitingPickup { return flatline.state.accept_quiet(ShelfCheck.Protected) }
+    flatline.state.accept(ShelfCheck.Eligible(version), [version])
+}
+
+test "ShelfCheck excludes a new awaiting pickup request on the same item" {
+    let scan = ShelfCheck.Checking
+    assert scan.step(5, true, false, .Empty).state_cloned() == ShelfCheck.Review
+    assert scan.step(5, false, true, .Waiting).state_cloned() == ShelfCheck.Review
+    assert scan.step(5, true, true, .Unknown).state_cloned() == ShelfCheck.Review
+    assert scan.step(5, true, true, .AwaitingPickup).state_cloned() == ShelfCheck.Protected
+    let action = scan.step(5, true, true, .Waiting)
+    assert action == flatline.state.accept(ShelfCheck.Eligible(5), [5])
+    assert action == scan.step(5, true, true, .Empty)
+}
+
+@derive(Copy, Eq, Show)
+priv enum RescanResult { Awaiting(u64), Available, Routed, Reserved }
+
+@derive(Copy, Eq, Show)
+priv enum ItemRecord { Available(bool, bool), InTransit(u64), NewHold(u64, bool) }
+
+// Available carries effective location match and absence of further requests.
+// NewHold carries the successor request ID and confirmation of a new binding.
+priv fn RescanResult.step(s: RescanResult, item: u64, e: ItemRecord)
+    -> flatline.state.Transition<RescanResult, u64> {
+    let .Awaiting(id) = s else { return flatline.state.ignore(s, "receipt recorded") }
+    if item == 0 || id != item { return flatline.state.reject(s, "unrelated scan") }
+    match e {
+        .Available(true, true) => flatline.state.accept(RescanResult.Available, [item])
+        .InTransit(point) if point > 0 => flatline.state.accept(RescanResult.Routed, [item])
+        .NewHold(request, true) if request > 0 => flatline.state.accept(RescanResult.Reserved, [item])
+        _ => flatline.state.reject(s, "unsupported disposition")
+    }
+}
+
+test "RescanResult does not infer availability merely from a cancelled hold" {
+    let waiting = RescanResult.Awaiting(16)
+    assert waiting.step(17, .Available(true, true)).is_rejected()
+    assert waiting.step(16, .Available(false, true)).is_rejected()
+    assert waiting.step(16, .Available(true, false)).is_rejected()
+    assert waiting.step(16, .InTransit(0)).is_rejected()
+    assert waiting.step(16, .NewHold(19, false)).is_rejected()
+    assert waiting.step(16, .NewHold(19, true)) == flatline.state.accept(RescanResult.Reserved, [16])
+    assert waiting.step(16, .InTransit(7)).state_cloned() == RescanResult.Routed
+    let done = waiting.step(16, .Available(true, true))
+    assert done == flatline.state.accept(RescanResult.Available, [16])
+    assert done.state_cloned().step(16, .InTransit(7)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum HoldJourney { Routing(u64), Waiting(u64, u64), Filled, Release, Review }
+
+@derive(Copy, Eq, Show)
+priv enum HoldEvidence { Shelved(u64), Closed(bool), Exception }
+
+@derive(Copy, Eq, Show)
+priv enum HoldAction { Observe(u64), Collected(u64), Clear(u64), Refer }
+
+priv fn HoldJourney.step(s: HoldJourney, item: u64, e: HoldEvidence)
+    -> flatline.state.Transition<HoldJourney, HoldAction> {
+    let expected = match s {
+        .Routing(id) | .Waiting(id, _) => id
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if expected != item || item == 0 { return flatline.state.reject(s, "different copy") }
+    if e == .Exception { return flatline.state.accept(HoldJourney.Review, [HoldAction.Refer]) }
+    match s {
+        .Routing(_) => match e {
+            .Shelved(at) if at > 0 => flatline.state.accept(HoldJourney.Waiting(item, at), [HoldAction.Observe(at)])
+            _ => flatline.state.reject(s, "no pickup receipt")
+        }
+        .Waiting(_, _) => match e {
+            .Closed(true) => flatline.state.accept(HoldJourney.Filled, [HoldAction.Collected(item)])
+            .Closed(false) => flatline.state.accept(HoldJourney.Release, [HoldAction.Clear(item)])
+            _ => flatline.state.reject(s, "await closed request")
+        }
+        _ => flatline.state.reject(s, "wrong phase")
+    }
+}
+
+test "HoldJourney only requests clearance for a closed uncollected hold" {
+    let start = HoldJourney.Routing(16)
+    assert start.step(16, .Closed(false)).is_rejected()
+    assert start.step(18, .Shelved(20)).is_rejected()
+    let hold = start.step(16, .Shelved(50)).state_cloned()
+    assert hold.step(16, .Closed(true)) == flatline.state.accept(HoldJourney.Filled, [HoldAction.Collected(16)])
+    assert hold.step(16, .Closed(false)) == flatline.state.accept(HoldJourney.Release, [HoldAction.Clear(16)])
+    assert hold.step(16, .Exception).state_cloned() == HoldJourney.Review
+}
+
+@derive(Copy, Eq, Show)
+priv enum ShelfRelease { Checking(u64), Ready(u64, u64), Scanning(u64), Finished, Protected, Review }
+
+@derive(Copy, Eq, Show)
+priv enum ShelfEvidence { Eligible(u64), Protected, Scan(u64), Receipt, Exception }
+
+@derive(Copy, Eq, Show)
+priv enum ShelfAction { CheckIn(u64), Cleared(u64), Preserve(u64), Refer }
+
+priv fn ShelfRelease.step(s: ShelfRelease, item: u64, e: ShelfEvidence)
+    -> flatline.state.Transition<ShelfRelease, ShelfAction> {
+    let expected = match s {
+        .Checking(id) | .Ready(id, _) | .Scanning(id) => id
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if expected != item || item == 0 { return flatline.state.reject(s, "different copy") }
+    if e == .Exception { return flatline.state.accept(ShelfRelease.Review, [ShelfAction.Refer]) }
+    match e {
+        .Eligible(v) if s is .Checking(_) && v > 0 => flatline.state.accept_quiet(ShelfRelease.Ready(item, v))
+        .Protected if s is .Checking(_) => flatline.state.accept(ShelfRelease.Protected, [ShelfAction.Preserve(item)])
+        .Scan(v) if s == ShelfRelease.Ready(item, v) => flatline.state.accept(ShelfRelease.Scanning(item), [ShelfAction.CheckIn(item)])
+        .Scan(_) if s is .Ready(_, _) => flatline.state.accept(ShelfRelease.Review, [ShelfAction.Refer])
+        .Receipt if s is .Scanning(_) => flatline.state.accept(ShelfRelease.Finished, [ShelfAction.Cleared(item)])
+        _ => flatline.state.reject(s, "missing queue check or scan")
+    }
+}
+
+test "ShelfRelease rechecks the queue version before a single authorised scan" {
+    let start = ShelfRelease.Checking(16)
+    assert start.step(16, .Scan(5)).is_rejected()
+    assert start.step(16, .Protected) == flatline.state.accept(ShelfRelease.Protected, [ShelfAction.Preserve(16)])
+    let permit = start.step(16, .Eligible(5)).state_cloned()
+    assert permit.step(16, .Scan(6)).state_cloned() == ShelfRelease.Review
+    assert permit.step(17, .Scan(5)).is_rejected()
+    let scanning = permit.step(16, .Scan(5)).state_cloned()
+    assert scanning.step(16, .Scan(5)).is_rejected()
+    assert scanning.step(16, .Exception).state_cloned() == ShelfRelease.Review
+    assert scanning.step(16, .Receipt).state_cloned() == ShelfRelease.Finished
+}
+
+@derive(Copy, Eq, Show)
+priv enum CirculationDesk { Holding(u64), Clearing(u64), Collected, Released, Preserved, Review }
+
+@derive(Copy, Eq, Show)
+priv enum CirculationSignal { Collected, Clear, Cleared, Preserve, Refer }
+
+@derive(Copy, Eq, Show)
+priv enum CirculationAction { ReviewShelf(u64), File(u64), Investigate }
+
+priv fn CirculationDesk.step(s: CirculationDesk, item: u64, e: CirculationSignal)
+    -> flatline.state.Transition<CirculationDesk, CirculationAction> {
+    let expected = match s {
+        .Holding(id) | .Clearing(id) => id
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if item == 0 || expected != item { return flatline.state.reject(s, "wrong item") }
+    if e == .Refer { return flatline.state.accept(CirculationDesk.Review, [CirculationAction.Investigate]) }
+    match e {
+        .Collected if s is .Holding(_) => flatline.state.accept(CirculationDesk.Collected, [CirculationAction.File(item)])
+        .Clear if s is .Holding(_) => flatline.state.accept(CirculationDesk.Clearing(item), [CirculationAction.ReviewShelf(item)])
+        .Cleared if s is .Clearing(_) => flatline.state.accept(CirculationDesk.Released, [CirculationAction.File(item)])
+        .Preserve if s is .Clearing(_) => flatline.state.accept(CirculationDesk.Preserved, [CirculationAction.File(item)])
+        _ => flatline.state.reject(s, "inconsistent circulation result")
+    }
+}
+
+test "CirculationDesk distinguishes checkout, clearance and successor protection" {
+    let start = CirculationDesk.Holding(16)
+    assert start.step(16, .Cleared).is_rejected()
+    assert start.step(16, .Collected).state_cloned() == CirculationDesk.Collected
+    let clearing = start.step(16, .Clear).state_cloned()
+    assert clearing.step(16, .Collected).is_rejected()
+    assert clearing.step(17, .Preserve).is_rejected()
+    assert clearing.step(16, .Preserve).state_cloned() == CirculationDesk.Preserved
+    assert clearing.step(16, .Refer).state_cloned() == CirculationDesk.Review
+}
+
+test "CirculationDesk integration redirects an expired hold and protects a later pickup" {
+    let transit = PickupRoute.Located(7).step(.Routed(7)).state_cloned()
+    let .Accepted(shelf) = transit.step(.AwaitingPickup(7, 50)) else {
+        assert false
+        return
+    }
+    let .Accepted(job) = HoldJourney.Routing(16).step(16, .Shelved(shelf.commands[0])) else {
+        assert false
+        return
+    }
+    let .Observe(at) = job.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(expiry) = PickupClosure.Awaiting(at).step(51, .PickupExpired) else {
+        assert false
+        return
+    }
+    let .Accepted(outcome) = job.next.step(16, .Closed(expiry.commands[0])) else {
+        assert false
+        return
+    }
+    let .Clear(id) = outcome.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(work) = CirculationDesk.Holding(16).step(id, .Clear) else {
+        assert false
+        return
+    }
+    let .ReviewShelf(item) = work.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(permit) = ShelfCheck.Checking.step(5, true, true, .Waiting) else {
+        assert false
+        return
+    }
+    let ready = ShelfRelease.Checking(item).step(item, .Eligible(permit.commands[0])).state_cloned()
+    assert ready.step(item, .Scan(6)).state_cloned() == ShelfRelease.Review
+    let .Accepted(scan) = ready.step(item, .Scan(5)) else {
+        assert false
+        return
+    }
+    let .CheckIn(copy) = scan.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(record) = RescanResult.Awaiting(copy).step(copy, .NewHold(21, true)) else {
+        assert false
+        return
+    }
+    assert record.next == RescanResult.Reserved
+    let .Accepted(result) = scan.next.step(record.commands[0], .Receipt) else {
+        assert false
+        return
+    }
+    let .Cleared(done) = result.commands[0] else {
+        assert false
+        return
+    }
+    let closed = work.next.step(done, .Cleared)
+    assert closed == flatline.state.accept(CirculationDesk.Released, [CirculationAction.File(16)])
+    assert closed.state_cloned().step(done, .Cleared).is_ignored()
+    assert ShelfCheck.Checking.step(6, true, true, .AwaitingPickup).state_cloned() == ShelfCheck.Protected
+}

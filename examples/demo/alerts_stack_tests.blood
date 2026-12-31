@@ -1,0 +1,332 @@
+namespace flatline.example.demo
+
+// Offline fixtures only. No transport, public audience or operational alert route.
+@derive(Copy, Eq, Show)
+priv enum DrillStatus { Reading, Counted, Designated(u64), Held }
+
+@derive(Copy, Eq, Show)
+priv enum DrillInput { Test, Exercise(u64), Unsupported }
+
+@derive(Copy, Eq, Show)
+priv enum DrillWork { CountTest, CheckRoster(u64), Quarantine }
+
+priv fn DrillStatus.step(s: DrillStatus, exercise: u64, e: DrillInput) -> flatline.state.Transition<DrillStatus, DrillWork> {
+    if s != DrillStatus.Reading { return flatline.state.ignore(s, "classification recorded") }
+    if e == DrillInput.Test { return flatline.state.accept(DrillStatus.Counted, [DrillWork.CountTest]) }
+    if exercise != 0 && e == DrillInput.Exercise(exercise) {
+        return flatline.state.accept(DrillStatus.Designated(exercise), [DrillWork.CheckRoster(exercise)])
+    }
+    flatline.state.accept(DrillStatus.Held, [DrillWork.Quarantine])
+}
+
+test "DrillStatus counts tests and admits only the configured exercise" {
+    let start = DrillStatus.Reading
+    let technical = start.step(6, .Test)
+    assert technical == flatline.state.accept(DrillStatus.Counted, [DrillWork.CountTest])
+    assert technical.state_cloned().step(6, .Exercise(6)).is_ignored()
+    assert start.step(6, .Exercise(7)).state_cloned() == DrillStatus.Held
+    assert start.step(6, .Unsupported) == flatline.state.accept(DrillStatus.Held, [DrillWork.Quarantine])
+    assert start.step(6, .Exercise(6)) == flatline.state.accept(DrillStatus.Designated(6), [DrillWork.CheckRoster(6)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DrillScope { Inspecting, Permitted, Excluded, Invalid }
+
+@derive(Copy, Eq, Show)
+priv enum ScopeFixture { Private(u64, bool), Restricted(bool, bool), Unsupported }
+
+@derive(Copy, Eq, Show)
+priv enum ScopeDecision { AllowView, BlockView, Quarantine }
+
+priv fn DrillScope.step(s: DrillScope, enrolled: bool, e: ScopeFixture) -> flatline.state.Transition<DrillScope, ScopeDecision> {
+    if s != DrillScope.Inspecting { return flatline.state.ignore(s, "scope recorded") }
+    let matched = match e {
+        .Private(count, included) => {
+            if count == 0 { return flatline.state.accept(DrillScope.Invalid, [ScopeDecision.Quarantine]) }
+            included
+        }
+        .Restricted(has_rule, satisfied) => {
+            if !has_rule { return flatline.state.accept(DrillScope.Invalid, [ScopeDecision.Quarantine]) }
+            satisfied
+        }
+        .Unsupported => return flatline.state.accept(DrillScope.Invalid, [ScopeDecision.Quarantine])
+    }
+    if !enrolled || !matched { return flatline.state.accept(DrillScope.Excluded, [ScopeDecision.BlockView]) }
+    flatline.state.accept(DrillScope.Permitted, [ScopeDecision.AllowView])
+}
+
+test "DrillScope requires both exercise enrolment and matching scope" {
+    let open = DrillScope.Inspecting
+    assert open.step(true, .Private(0, true)).state_cloned() == DrillScope.Invalid
+    assert open.step(true, .Restricted(false, true)).state_cloned() == DrillScope.Invalid
+    assert open.step(true, .Unsupported).state_cloned() == DrillScope.Invalid
+    assert open.step(false, .Private(2, true)) == flatline.state.accept(DrillScope.Excluded, [ScopeDecision.BlockView])
+    assert open.step(true, .Private(2, false)).state_cloned() == DrillScope.Excluded
+    assert open.step(true, .Restricted(true, false)).state_cloned() == DrillScope.Excluded
+    assert open.step(true, .Private(2, true)) == flatline.state.accept(DrillScope.Permitted, [ScopeDecision.AllowView])
+    assert open.step(true, .Restricted(true, true)).state_cloned() == DrillScope.Permitted
+}
+
+@derive(Copy, Eq, Show)
+priv enum DrillLineage { Initial, Current(u64), Cancelled }
+
+@derive(Copy, Eq, Show)
+priv enum DrillChange { Alert(u64), Update(u64, u64), Cancel(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum LineageWork { Select(u64), Replace(u64, u64), Remove(u64) }
+
+// Handles represent exact sender, identifier and sent triples. The adapter
+// rejects reused identities with different bodies and historical replays.
+priv fn DrillLineage.step(s: DrillLineage, e: DrillChange) -> flatline.state.Transition<DrillLineage, LineageWork> {
+    match s {
+        .Initial => {
+            let .Alert(id) = e else { return flatline.state.reject(s, "missing initial fixture") }
+            if id == 0 { return flatline.state.reject(s, "missing identity") }
+            flatline.state.accept(DrillLineage.Current(id), [LineageWork.Select(id)])
+        }
+        .Current(active) => match e {
+            .Alert(id) => {
+                if id == active { return flatline.state.ignore(s, "duplicate fixture") }
+                flatline.state.reject(s, "other exercise thread")
+            }
+            .Update(prior, next) => {
+                if prior != active || next == 0 || next == active { return flatline.state.reject(s, "wrong predecessor or identity") }
+                flatline.state.accept(DrillLineage.Current(next), [LineageWork.Replace(active, next)])
+            }
+            .Cancel(prior) => {
+                if prior != active { return flatline.state.reject(s, "obsolete cancellation") }
+                flatline.state.accept(DrillLineage.Cancelled, [LineageWork.Remove(active)])
+            }
+        }
+        .Cancelled => flatline.state.ignore(s, "exercise thread ended")
+    }
+}
+
+test "DrillLineage rejects a cancellation naming an older exercise fixture" {
+    let initial = DrillLineage.Initial
+    assert initial.step(.Cancel(14)).is_rejected()
+    let first = initial.step(.Alert(14)).state_cloned()
+    assert first.step(.Alert(14)).is_ignored()
+    assert first.step(.Update(14, 14)).is_rejected()
+    assert first.step(.Update(13, 15)).is_rejected()
+    let changed = first.step(.Update(14, 15))
+    assert changed == flatline.state.accept(DrillLineage.Current(15), [LineageWork.Replace(14, 15)])
+    let current = changed.state_cloned()
+    assert current.step(.Cancel(14)).is_rejected()
+    assert current.step(.Cancel(15)) == flatline.state.accept(DrillLineage.Cancelled, [LineageWork.Remove(15)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DrillWindow { Unread(u64), Waiting(u64, u64), Active(u64), Expired }
+
+@derive(Copy, Eq, Show)
+priv enum WindowFixture { Bounds(Option<u64>, u64), Tick }
+
+@derive(Copy, Eq, Show)
+priv enum WindowWork { CheckAt(u64), EnableUntil(u64), Hide }
+
+priv fn DrillWindow.step(s: DrillWindow, now: u64, e: WindowFixture) -> flatline.state.Transition<DrillWindow, WindowWork> {
+    match s {
+        .Unread(sent) => {
+            let .Bounds(effective, end) = e else { return flatline.state.reject(s, "no bounds") }
+            let start = effective ?? sent
+            if start >= end { return flatline.state.reject(s, "unusable interval") }
+            if now >= end { return flatline.state.accept(DrillWindow.Expired, [WindowWork.Hide]) }
+            if now < start { return flatline.state.accept(DrillWindow.Waiting(start, end), [WindowWork.CheckAt(start)]) }
+            flatline.state.accept(DrillWindow.Active(end), [WindowWork.EnableUntil(end)])
+        }
+        .Waiting(start, end) => {
+            if e != WindowFixture.Tick { return flatline.state.reject(s, "use a new message for revised bounds") }
+            if now < start { return flatline.state.ignore(s, "not due") }
+            if now >= end { return flatline.state.accept(DrillWindow.Expired, [WindowWork.Hide]) }
+            flatline.state.accept(DrillWindow.Active(end), [WindowWork.EnableUntil(end)])
+        }
+        .Active(end) => {
+            if e != WindowFixture.Tick { return flatline.state.reject(s, "cannot extend current message") }
+            if now < end { return flatline.state.ignore(s, "still effective") }
+            flatline.state.accept(DrillWindow.Expired, [WindowWork.Hide])
+        }
+        .Expired => flatline.state.ignore(s, "window closed")
+    }
+}
+
+test "DrillWindow uses sent as the fallback and suppresses delayed wakeups beyond expiry" {
+    let start = DrillWindow.Unread(10)
+    assert start.step(10, .Bounds(.None, 10)).is_rejected()
+    assert start.step(10, .Bounds(.None, 20)) == flatline.state.accept(DrillWindow.Active(20), [WindowWork.EnableUntil(20)])
+    assert start.step(20, .Bounds(.None, 20)).state_cloned() == DrillWindow.Expired
+    let future = start.step(10, .Bounds(.Some(15), 20))
+    assert future == flatline.state.accept(DrillWindow.Waiting(15, 20), [WindowWork.CheckAt(15)])
+    let waiting = future.state_cloned()
+    assert waiting.step(14, .Tick).is_ignored()
+    assert waiting.step(21, .Tick).state_cloned() == DrillWindow.Expired
+    let active = waiting.step(15, .Tick).state_cloned()
+    assert active.step(19, .Tick).is_ignored()
+    assert active.step(20, .Tick) == flatline.state.accept(DrillWindow.Expired, [WindowWork.Hide])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DrillAdmission { Screening(u64), Roster(u64), Admitted(u64), Counted, Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum AdmissionFixture { Test, Exercise, Allowed, Denied }
+
+@derive(Copy, Eq, Show)
+priv enum AdmissionWork { CheckScope(u64), Admit(u64), Count, Suppress }
+
+priv fn DrillAdmission.step(s: DrillAdmission, id: u64, e: AdmissionFixture) -> flatline.state.Transition<DrillAdmission, AdmissionWork> {
+    match s {
+        .Screening(active) => {
+            if id != active || id == 0 { return flatline.state.reject(s, "wrong exercise fixture") }
+            match e {
+                .Test => flatline.state.accept(DrillAdmission.Counted, [AdmissionWork.Count])
+                .Exercise => flatline.state.accept(DrillAdmission.Roster(id), [AdmissionWork.CheckScope(id)])
+                .Denied => flatline.state.accept(DrillAdmission.Blocked, [AdmissionWork.Suppress])
+                .Allowed => flatline.state.reject(s, "status unknown")
+            }
+        }
+        .Roster(active) => {
+            if id != active { return flatline.state.reject(s, "scope for another fixture") }
+            match e {
+                .Allowed => flatline.state.accept(DrillAdmission.Admitted(id), [AdmissionWork.Admit(id)])
+                .Denied => flatline.state.accept(DrillAdmission.Blocked, [AdmissionWork.Suppress])
+                _ => flatline.state.reject(s, "await scope decision")
+            }
+        }
+        _ => flatline.state.ignore(s, "screening ended")
+    }
+}
+
+test "DrillAdmission never lets a technical test enter the participant view" {
+    let start = DrillAdmission.Screening(14)
+    assert start.step(14, .Allowed).is_rejected()
+    assert start.step(14, .Denied).state_cloned() == DrillAdmission.Blocked
+    let test_result = start.step(14, .Test)
+    assert test_result == flatline.state.accept(DrillAdmission.Counted, [AdmissionWork.Count])
+    assert test_result.state_cloned().step(14, .Allowed).is_ignored()
+    let roster = start.step(14, .Exercise).state_cloned()
+    assert roster.step(15, .Allowed).is_rejected()
+    assert roster.step(14, .Denied).state_cloned() == DrillAdmission.Blocked
+    assert roster.step(14, .Allowed) == flatline.state.accept(DrillAdmission.Admitted(14), [AdmissionWork.Admit(14)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DrillPreview { Pending(u64), Visible(u64), Hidden }
+
+@derive(Copy, Eq, Show)
+priv enum PreviewFact { Effective, Expired, Cancelled, Replaced }
+
+@derive(Copy, Eq, Show)
+priv enum PreviewAction { ShowFixture(u64), HideFixture(u64) }
+
+priv fn DrillPreview.step(s: DrillPreview, id: u64, e: PreviewFact) -> flatline.state.Transition<DrillPreview, PreviewAction> {
+    let active = match s {
+        .Pending(handle) => handle
+        .Visible(handle) => handle
+        .Hidden => return flatline.state.ignore(s, "preview ended")
+    }
+    if active != id { return flatline.state.reject(s, "obsolete fixture") }
+    if e == PreviewFact.Effective {
+        if s == DrillPreview.Visible(id) { return flatline.state.ignore(s, "already visible") }
+        return flatline.state.accept(DrillPreview.Visible(id), [PreviewAction.ShowFixture(id)])
+    }
+    flatline.state.accept(DrillPreview.Hidden, [PreviewAction.HideFixture(id)])
+}
+
+test "DrillPreview fences delayed timers and hides superseded exercises" {
+    let pending = DrillPreview.Pending(14)
+    assert pending.step(13, .Effective).is_rejected()
+    assert pending.step(14, .Cancelled).state_cloned() == DrillPreview.Hidden
+    assert pending.step(14, .Expired).state_cloned() == DrillPreview.Hidden
+    let visible = pending.step(14, .Effective)
+    assert visible == flatline.state.accept(DrillPreview.Visible(14), [PreviewAction.ShowFixture(14)])
+    let shown = visible.state_cloned()
+    assert shown.step(14, .Effective).is_ignored()
+    assert shown.step(14, .Expired).state_cloned() == DrillPreview.Hidden
+    assert shown.step(14, .Cancelled).state_cloned() == DrillPreview.Hidden
+    let removed = shown.step(14, .Replaced)
+    assert removed == flatline.state.accept(DrillPreview.Hidden, [PreviewAction.HideFixture(14)])
+    assert removed.state_cloned().step(14, .Effective).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ExerciseConsole { Intake(u64), Scheduled(u64), Displaying(u64), Closed }
+
+@derive(Copy, Eq, Show)
+priv enum ConsoleFact { Counted, Denied, Admit, Show, Hide, Revoked }
+
+@derive(Copy, Eq, Show)
+priv enum ConsoleWork { CountOnly, Suppress, Watch(u64), RenderLocal(u64), RemoveLocal(u64) }
+
+priv fn ExerciseConsole.step(s: ExerciseConsole, id: u64, e: ConsoleFact) -> flatline.state.Transition<ExerciseConsole, ConsoleWork> {
+    match s {
+        .Intake(active) => {
+            if active != id || id == 0 { return flatline.state.reject(s, "unknown fixture") }
+            match e {
+                .Counted => flatline.state.accept(ExerciseConsole.Closed, [ConsoleWork.CountOnly])
+                .Denied => flatline.state.accept(ExerciseConsole.Closed, [ConsoleWork.Suppress])
+                .Admit => flatline.state.accept(ExerciseConsole.Scheduled(id), [ConsoleWork.Watch(id)])
+                _ => flatline.state.reject(s, "admission missing")
+            }
+        }
+        .Scheduled(active) => {
+            if active != id { return flatline.state.reject(s, "wrong fixture") }
+            match e {
+                .Show => flatline.state.accept(ExerciseConsole.Displaying(id), [ConsoleWork.RenderLocal(id)])
+                .Hide | .Revoked => flatline.state.accept(ExerciseConsole.Closed, [ConsoleWork.RemoveLocal(id)])
+                _ => flatline.state.reject(s, "already screened")
+            }
+        }
+        .Displaying(active) => {
+            if id != active { return flatline.state.reject(s, "other exercise") }
+            if e == ConsoleFact.Show { return flatline.state.ignore(s, "already shown") }
+            if e != ConsoleFact.Hide && e != ConsoleFact.Revoked { return flatline.state.reject(s, "invalid view transition") }
+            flatline.state.accept(ExerciseConsole.Closed, [ConsoleWork.RemoveLocal(id)])
+        }
+        .Closed => flatline.state.ignore(s, "closed exercise fixture")
+    }
+}
+
+test "ExerciseConsole limits exercise content to one local preview and honours revocation" {
+    let start = ExerciseConsole.Intake(14)
+    assert start.step(14, .Show).is_rejected()
+    assert start.step(14, .Counted) == flatline.state.accept(ExerciseConsole.Closed, [ConsoleWork.CountOnly])
+    assert start.step(14, .Denied) == flatline.state.accept(ExerciseConsole.Closed, [ConsoleWork.Suppress])
+    let pending = start.step(14, .Admit).state_cloned()
+    assert pending.step(15, .Show).is_rejected()
+    assert pending.step(14, .Hide).state_cloned() == ExerciseConsole.Closed
+    let shown = pending.step(14, .Show)
+    assert shown == flatline.state.accept(ExerciseConsole.Displaying(14), [ConsoleWork.RenderLocal(14)])
+    let visible = shown.state_cloned()
+    assert visible.step(14, .Show).is_ignored()
+    assert visible.step(14, .Revoked) == flatline.state.accept(ExerciseConsole.Closed, [ConsoleWork.RemoveLocal(14)])
+    assert visible.step(14, .Hide).state_cloned() == ExerciseConsole.Closed
+}
+
+test "ExerciseConsole integration admits a designated exercise and clears its superseded preview" {
+    let roster = DrillAdmission.Screening(14).step(14, .Exercise).state_cloned()
+    let .Admitted(id) = roster.step(14, .Allowed).state_cloned() else {
+        assert false
+        return
+    }
+    let watch = ExerciseConsole.Intake(14).step(id, .Admit).state_cloned()
+    let .Scheduled(active) = watch else {
+        assert false
+        return
+    }
+    let preview = DrillPreview.Pending(active).step(id, .Effective).state_cloned()
+    let .Visible(handle) = preview else {
+        assert false
+        return
+    }
+    let shown = watch.step(handle, .Show).state_cloned()
+    let .Accepted(result) = preview.step(handle, .Replaced) else {
+        assert false
+        return
+    }
+    assert result.commands == [PreviewAction.HideFixture(handle)]
+    let hidden = shown.step(handle, .Hide)
+    assert hidden == flatline.state.accept(ExerciseConsole.Closed, [ConsoleWork.RemoveLocal(14)])
+    assert hidden.state_cloned().step(id, .Show).is_ignored()
+}

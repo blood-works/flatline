@@ -1,0 +1,101 @@
+namespace flatline.workflow
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum Publication { Draft, Waiting, Published }
+
+@derive(Copy, Eq, Show)
+priv enum PublicationEvent { Approve, Receipt }
+
+@derive(Copy, Eq, Show)
+priv enum Tool { Publish }
+
+@derive(Copy)
+priv struct Publisher {}
+
+impl flatline.state.Machine<Publication, PublicationEvent, Tool> for Publisher {
+    fn initial(_m: Publisher) -> Publication {
+        Publication.Draft
+    }
+
+    fn step(_m: Publisher, s: Publication, e: PublicationEvent)
+        -> flatline.state.Transition<Publication, Tool> {
+        match e {
+            .Approve if s == Publication.Draft =>
+                flatline.state.accept(Publication.Waiting, [Tool.Publish])
+            .Receipt if s == Publication.Waiting =>
+                flatline.state.accept_quiet(Publication.Published)
+            .Approve => flatline.state.ignore(s, "already approved")
+            .Receipt => flatline.state.reject(s, "no outstanding request")
+        }
+    }
+
+    fn events(_m: Publisher, s: Publication, mut out: Vec<PublicationEvent>) {
+        match s {
+            .Draft => out.push(PublicationEvent.Approve)
+            .Waiting => out.push(PublicationEvent.Receipt)
+            .Published => {}
+        }
+    }
+
+    fn event_name(_m: Publisher, e: PublicationEvent) -> str {
+        std.text.show(e)
+    }
+}
+
+test "one tool call for two approvals" {
+    let trace = flatline.state.run_events(
+        Publisher {}, Publication.Draft,
+        [PublicationEvent.Approve, PublicationEvent.Approve],
+    )
+    assert trace.final_state == Publication.Waiting
+    assert trace.commands == [Tool.Publish]
+}
+
+priv fn publish_event(event: PublicationEvent)
+    -> AppliedTransition<Publication, Tool>
+    needs { Store, std.sys.Clock } fails { WorkflowError } {
+    apply_event(
+        Publisher {}, "report-42", 1, event, ApplyEventOptions {},
+        { _version, raw => raw.clone() },
+        { _cmd => CommandSpec {
+            queue: "reports"
+            activity_name: "publish"
+            payload_json: r#"{"report":42,"version":1}"#
+        } },
+    )?
+}
+
+test "lost tool reply requires a verified receipt" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        let _ = init_workflow(Publisher {}, "report-42", 1)?
+        let approved = publish_event(PublicationEvent.Approve)?
+        assert approved.scheduled_keys.len() == 1
+        let key = approved.scheduled_keys[0].clone()
+        let ticket = begin_activity(key, "worker-a", 5_000_000_000)?
+        let parked = mark_unknown_outcome(move ticket, "reply lost")?
+        assert parked.status == ActivityStatus.UnknownOutcome
+        let duplicate = publish_event(PublicationEvent.Approve)?
+        assert duplicate.scheduled_keys.is_empty()
+        let next = claim_next_activity("reports", "worker-b", 5_000_000_000)?
+        match move next {
+            .None => {}
+            .Some(unexpected) => {
+                let _ = mark_unknown_outcome(move unexpected, "unexpected claim")?
+                assert false
+            }
+        }
+
+        // Fixture: the publisher confirmed this exact key and version.
+        let confirmed = reconcile_intent(key, ReconciliationOutcome.ConfirmedSucceeded {
+            output_json: r#"{"receipt":"receipt-42-v1"}"#
+        })?
+        assert confirmed.attempt == 1
+        assert confirmed.status == ActivityStatus.Succeeded
+        let result = publish_event(PublicationEvent.Receipt)?
+        assert result.scheduled_keys.is_empty()
+        let (_, state) = load_state<Publication>("report-42", 1, { _v, raw => raw.clone() })?
+        assert state == Publication.Published
+    }
+}

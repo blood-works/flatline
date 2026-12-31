@@ -1,0 +1,79 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum ReturnsInspection {
+    Quarantined(ReturnManifest)
+    Examining(ReturnManifest)
+    Passed(ReturnManifest, ReturnReport)
+    Failed(ReturnManifest, ReturnReport)
+}
+
+@derive(Copy, Eq, Show)
+priv struct ReturnManifest { parcel: u64, lines: u64, units: u64 }
+
+@derive(Copy, Eq, Show)
+priv struct ReturnReport { observed: ReturnManifest, fit: bool }
+
+@derive(Copy, Eq, Show)
+priv enum ReturnObservation { Scan(u64, bool), Report(ReturnReport) }
+
+@derive(Copy, Eq, Show)
+priv enum ReturnVerdict { Inspected(u64, bool) }
+
+// A case starts on the coordinator's Inspect request after reimbursement.
+// lines denotes a verified canonical set of SKU, item serial and quantity
+// tuples. Scan confirms the parcel serial and current quarantine custody.
+priv fn ReturnsInspection.step(s: ReturnsInspection, e: ReturnObservation)
+    -> flatline.state.Transition<ReturnsInspection, ReturnVerdict> {
+    match s {
+        .Quarantined(order) => match e {
+            .Scan(parcel, true) if parcel == order.parcel && parcel > 0 && order.lines > 0 && order.units > 0 =>
+                flatline.state.accept_quiet(ReturnsInspection.Examining(order))
+            _ => flatline.state.reject(s, "require matching quarantined parcel and order")
+        }
+        .Examining(order) => match e {
+            .Scan(parcel, true) if parcel == order.parcel => flatline.state.ignore(s, "already scanned")
+            .Report(report) if report.observed.parcel == order.parcel && report.observed.lines > 0 => {
+                if report.observed == order && report.fit {
+                    return flatline.state.accept(ReturnsInspection.Passed(order, report), [ReturnVerdict.Inspected(order.parcel, true)])
+                }
+                flatline.state.accept(ReturnsInspection.Failed(order, report), [ReturnVerdict.Inspected(order.parcel, false)])
+            }
+            _ => flatline.state.reject(s, "wrong parcel or incomplete report")
+        }
+        .Passed(_, saved) | .Failed(_, saved) => {
+            if e == ReturnObservation.Report(saved) { return flatline.state.ignore(s, "recorded verdict") }
+            flatline.state.reject(s, "sealed inspection")
+        }
+    }
+}
+
+test "ReturnsInspection reports the exact quarantined parcel once and never restores inventory" {
+    let order = ReturnManifest { parcel: 41, lines: 6, units: 3 }
+    let start = ReturnsInspection.Quarantined(order)
+    let good = ReturnReport { observed: order, fit: true }
+    let damaged = ReturnReport { observed: order, fit: false }
+    let other = ReturnReport { observed: ReturnManifest { parcel: 42, lines: 6, units: 3 }, fit: true }
+    let swapped = ReturnReport { observed: ReturnManifest { parcel: 41, lines: 7, units: 3 }, fit: true }
+    let short = ReturnReport { observed: ReturnManifest { parcel: 41, lines: 6, units: 2 }, fit: true }
+    let incomplete = ReturnReport { observed: ReturnManifest { parcel: 41, lines: 0, units: 3 }, fit: true }
+    assert start.step(.Report(good)).is_rejected()
+    assert start.step(.Scan(41, false)).is_rejected()
+    assert start.step(.Scan(42, true)).is_rejected()
+    let scan = start.step(.Scan(41, true))
+    assert scan == flatline.state.accept_quiet(ReturnsInspection.Examining(order))
+    let checking = scan.state_cloned()
+    assert checking.step(.Scan(41, true)).is_ignored()
+    assert checking.step(.Report(other)).is_rejected()
+    assert checking.step(.Report(incomplete)).is_rejected()
+    let passed = checking.step(.Report(good))
+    assert passed == flatline.state.accept(ReturnsInspection.Passed(order, good), [ReturnVerdict.Inspected(41, true)])
+    assert passed.state_cloned().step(.Report(good)).is_ignored()
+    assert passed.state_cloned().step(.Report(damaged)).is_rejected()
+    for report in [damaged, swapped, short] {
+        let failed = checking.step(.Report(report))
+        assert failed == flatline.state.accept(ReturnsInspection.Failed(order, report), [ReturnVerdict.Inspected(41, false)])
+        assert failed.state_cloned().step(.Report(report)).is_ignored()
+        assert failed.state_cloned().step(.Report(good)).is_rejected()
+    }
+}

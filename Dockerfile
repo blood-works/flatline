@@ -49,6 +49,16 @@ RUN npm run check \
 
 FROM node:22-bookworm-slim AS runtime
 
+# The editor builds only whitelisted, capability-free transition tables.
+# Use the exact compiler verified in the WASM stage, under the non-root user.
+COPY --from=wasm-builder /opt/blood /opt/blood
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends clang-16 lld-16 \
+    && rm -rf /var/lib/apt/lists/*
+ENV PATH="/opt/blood:${PATH}"
+ENV BLOOD_CC="/usr/bin/clang-16"
+ENV BLOOD_WASM_LD="/usr/bin/wasm-ld-16"
+
 ENV NODE_ENV=production
 ENV PORT=3000
 
@@ -59,6 +69,12 @@ COPY --from=web-builder --chown=node:node /app/node_modules ./node_modules
 COPY --from=web-builder --chown=node:node /app/.vessel ./.vessel
 COPY --from=web-builder --chown=node:node /app/public ./public
 COPY --from=web-builder --chown=node:node /app/vessel.config.json ./vessel.config.json
+
+# Full-source view. The route selects only catalogue references by ID.
+COPY examples/demo/*_tests.blood /examples/demo/
+COPY patterns/waiter.blood patterns/page.blood patterns/operation.blood patterns/saga_tests.blood /patterns/
+COPY workflow/workflow_tests.blood /workflow/
+COPY sim-core/session.blood sim-core/flows.blood /sim-core/
 
 USER node
 EXPOSE 3000

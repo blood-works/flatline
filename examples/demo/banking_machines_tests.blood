@@ -1,0 +1,273 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum BankConsent { Awaiting(u64), Authorised(u64), Rejected, Consumed }
+
+@derive(Copy, Eq, Show)
+priv enum BankConsentStatus { Awaiting, Authorised, Rejected, Consumed }
+
+priv fn BankConsent.step(s: BankConsent, consent: u64, status: BankConsentStatus)
+    -> flatline.state.Transition<BankConsent, u64> {
+    let expected = match s {
+        .Awaiting(id) | .Authorised(id) => id
+        _ => return flatline.state.ignore(s, "consent closed")
+    }
+    if consent == 0 || consent != expected { return flatline.state.reject(s, "foreign consent") }
+    match status {
+        .Awaiting => flatline.state.ignore(s, "no new authority")
+        .Authorised if s is .Authorised(_) => flatline.state.ignore(s, "already observed")
+        .Authorised => flatline.state.accept(BankConsent.Authorised(consent), [consent])
+        .Rejected => flatline.state.accept_quiet(BankConsent.Rejected)
+        .Consumed => flatline.state.accept_quiet(BankConsent.Consumed)
+    }
+}
+
+test "BankConsent separates authorisation from consumption of an existing payment order" {
+    let waiting = BankConsent.Awaiting(8)
+    assert waiting.step(9, .Authorised).is_rejected()
+    assert waiting.step(8, .Awaiting).is_ignored()
+    assert waiting.step(8, .Consumed).state_cloned() == BankConsent.Consumed
+    assert waiting.step(8, .Rejected).state_cloned() == BankConsent.Rejected
+    let approved = waiting.step(8, .Authorised)
+    assert approved == flatline.state.accept(BankConsent.Authorised(8), [8])
+    let active = approved.state_cloned()
+    assert active.step(8, .Authorised).is_ignored()
+    assert active.step(8, .Awaiting).is_ignored()
+    let used = active.step(8, .Consumed).state_cloned()
+    assert used == BankConsent.Consumed
+    assert used.step(8, .Authorised).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FundsProbe { Ready, Checking(u64), Available(u64), Short, Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum FundsEvent { Begin(u64, bool), Result(u64, u64, bool), InvalidStatus }
+
+// Local freshness allowance of 30 seconds on a trusted normalised clock.
+priv fn FundsProbe.step(s: FundsProbe, now: u64, e: FundsEvent)
+    -> flatline.state.Transition<FundsProbe, u64> {
+    match s {
+        .Ready => match e {
+            .Begin(id, true) if id > 0 => flatline.state.accept(FundsProbe.Checking(id), [id])
+            _ => flatline.state.reject(s, "authorised consent required")
+        }
+        .Checking(id) => match e {
+            .InvalidStatus => flatline.state.accept_quiet(FundsProbe.Blocked)
+            .Result(key, at, yes) if id == key && at <= now && now - at <= 30 =>
+                flatline.state.accept_quiet(if yes { FundsProbe.Available(at) } else { FundsProbe.Short })
+            _ => flatline.state.reject(s, "missing fresh confirmation for this consent")
+        }
+        _ => flatline.state.ignore(s, "check closed")
+    }
+}
+
+test "FundsProbe requires a fresh result for the authorised consent" {
+    let start = FundsProbe.Ready
+    assert start.step(90, .Begin(12, false)).is_rejected()
+    let request = start.step(90, .Begin(12, true))
+    assert request == flatline.state.accept(FundsProbe.Checking(12), [12])
+    let pending = request.state_cloned()
+    assert pending.step(120, .Result(13, 90, true)).is_rejected()
+    assert pending.step(120, .Result(12, 121, true)).is_rejected()
+    assert pending.step(121, .Result(12, 90, true)).is_rejected()
+    assert pending.step(120, .Result(12, 90, true)).state_cloned() == FundsProbe.Available(90)
+    assert pending.step(120, .Result(12, 90, false)).state_cloned() == FundsProbe.Short
+    assert pending.step(120, .InvalidStatus).state_cloned() == FundsProbe.Blocked
+}
+
+@derive(Copy, Eq, Show)
+priv enum BankSignatures { Awaiting(u64), Approved, Refused, Review }
+
+@derive(Copy, Eq, Show)
+priv enum SignatureReport { Further, Authorised, Rejected, Unresolved }
+
+priv fn BankSignatures.step(s: BankSignatures, order: u64, e: SignatureReport)
+    -> flatline.state.Transition<BankSignatures, bool> {
+    let .Awaiting(id) = s else { return flatline.state.ignore(s, "case closed") }
+    if id != order || order == 0 { return flatline.state.reject(s, "wrong payment") }
+    match e {
+        .Further => flatline.state.ignore(s, "more signers required")
+        .Authorised => flatline.state.accept(BankSignatures.Approved, [true])
+        .Rejected => flatline.state.accept(BankSignatures.Refused, [false])
+        .Unresolved => flatline.state.accept_quiet(BankSignatures.Review)
+    }
+}
+
+test "BankSignatures requires the payment specific bank verdict from all signers" {
+    let open = BankSignatures.Awaiting(81)
+    assert open.step(81, .Further).is_ignored()
+    assert open.step(82, .Authorised).is_rejected()
+    assert open.step(81, .Authorised) == flatline.state.accept(BankSignatures.Approved, [true])
+    let declined = open.step(81, .Rejected)
+    assert declined == flatline.state.accept(BankSignatures.Refused, [false])
+    assert declined.state_cloned().step(81, .Authorised).is_ignored()
+    assert open.step(81, .Unresolved).state_cloned() == BankSignatures.Review
+}
+
+@derive(Copy, Eq, Show)
+priv enum CreditPosting { Tracking(u64), Debited(u64), Credited, Declined, Review }
+
+@derive(Copy, Eq, Show)
+priv enum PostingCode { Pending, InProcess, WithoutPosting, Debtor, Creditor, Rejected, Deadline }
+
+priv fn CreditPosting.step(s: CreditPosting, order: u64, e: PostingCode)
+    -> flatline.state.Transition<CreditPosting, u64> {
+    let expected = match s {
+        .Tracking(id) | .Debited(id) => id
+        _ => return flatline.state.ignore(s, "tracking closed")
+    }
+    if order == 0 || expected != order { return flatline.state.reject(s, "wrong payment") }
+    match e {
+        .Pending | .InProcess | .WithoutPosting => flatline.state.ignore(s, "no creditor proof")
+        .Debtor if s is .Debited(_) => flatline.state.ignore(s, "already debited")
+        .Debtor => flatline.state.accept_quiet(CreditPosting.Debited(order))
+        .Creditor => flatline.state.accept(CreditPosting.Credited, [order])
+        .Rejected if s is .Tracking(_) => flatline.state.accept_quiet(CreditPosting.Declined)
+        .Rejected | .Deadline => flatline.state.accept_quiet(CreditPosting.Review)
+    }
+}
+
+test "CreditPosting distinguishes debtor settlement from creditor posting" {
+    let start = CreditPosting.Tracking(52)
+    assert start.step(52, .Pending).is_ignored()
+    assert start.step(52, .InProcess).is_ignored()
+    assert start.step(52, .WithoutPosting).is_ignored()
+    assert start.step(52, .Rejected).state_cloned() == CreditPosting.Declined
+    let debit = start.step(52, .Debtor).state_cloned()
+    assert debit == CreditPosting.Debited(52)
+    assert debit.step(52, .Pending).is_ignored()
+    assert debit.step(52, .Rejected).state_cloned() == CreditPosting.Review
+    assert debit.step(52, .Deadline).state_cloned() == CreditPosting.Review
+    assert debit.step(51, .Creditor).is_rejected()
+    let done = debit.step(52, .Creditor)
+    assert done == flatline.state.accept(CreditPosting.Credited, [52])
+    assert start.step(52, .Creditor) == done
+    assert done.state_cloned().step(52, .Creditor).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReadConsent { Pending, Active(u64), Closed, Deleting, Deleted }
+
+@derive(Copy, Eq, Show)
+priv enum ReadDecision { Authorised(u64), Rejected, Withdraw, Tick, DeletionConfirmed }
+
+priv fn ReadConsent.step(s: ReadConsent, now: u64, e: ReadDecision)
+    -> flatline.state.Transition<ReadConsent, bool> {
+    if e == .Withdraw && (s == .Pending || s is .Active(_)) {
+        return flatline.state.accept(ReadConsent.Deleting, [true])
+    }
+    match s {
+        .Pending => match e {
+            .Authorised(until) if now < until => flatline.state.accept_quiet(ReadConsent.Active(until))
+            .Rejected | .Authorised(_) => flatline.state.accept_quiet(ReadConsent.Closed)
+            _ => flatline.state.reject(s, "await authority")
+        }
+        .Active(until) if now >= until => flatline.state.accept_quiet(ReadConsent.Closed)
+        .Active(_) if e == .Tick => flatline.state.ignore(s, "grant still in force")
+        .Deleting if e == .DeletionConfirmed => flatline.state.accept_quiet(ReadConsent.Deleted)
+        .Closed | .Deleted | .Deleting => flatline.state.ignore(s, "no access")
+        _ => flatline.state.reject(s, "cannot extend existing grant")
+    }
+}
+
+test "ReadConsent suppresses data access before deletion acknowledgement" {
+    let start = ReadConsent.Pending
+    assert start.step(9, .Rejected).state_cloned() == ReadConsent.Closed
+    assert start.step(9, .Authorised(9)).state_cloned() == ReadConsent.Closed
+    let grant = start.step(9, .Authorised(11)).state_cloned()
+    assert grant.step(10, .Tick).is_ignored()
+    assert grant.step(10, .Authorised(20)).is_rejected()
+    assert grant.step(11, .Tick).state_cloned() == ReadConsent.Closed
+    let withdrawn = grant.step(10, .Withdraw)
+    assert withdrawn == flatline.state.accept(ReadConsent.Deleting, [true])
+    assert withdrawn.state_cloned().step(10, .Withdraw).is_ignored()
+    assert withdrawn.state_cloned().step(10, .DeletionConfirmed).state_cloned() == ReadConsent.Deleted
+}
+
+@derive(Copy, Eq, Show)
+priv enum TransactionScope { Checking, Basic, Detail, Denied }
+
+@derive(Copy, Eq, Show)
+priv struct ScopeFlags { basic: bool, detail: bool, debits: bool, credits: bool }
+
+priv fn TransactionScope.step(s: TransactionScope, grant: ScopeFlags, debit: bool)
+    -> flatline.state.Transition<TransactionScope, bool> {
+    if s != .Checking { return flatline.state.ignore(s, "scope sealed") }
+    if (debit && !grant.debits) || (!debit && !grant.credits) || (!grant.basic && !grant.detail) {
+        return flatline.state.accept_quiet(TransactionScope.Denied)
+    }
+    if grant.detail { return flatline.state.accept(TransactionScope.Detail, [true]) }
+    flatline.state.accept(TransactionScope.Basic, [false])
+}
+
+test "TransactionScope combines direction and field access with detail taking priority" {
+    let start = TransactionScope.Checking
+    let grant = ScopeFlags { basic: true, detail: false, debits: true, credits: false }
+    assert start.step(grant, true) == flatline.state.accept(TransactionScope.Basic, [false])
+    assert start.step(grant, false).state_cloned() == TransactionScope.Denied
+    grant.detail = true
+    assert start.step(grant, true) == flatline.state.accept(TransactionScope.Detail, [true])
+    grant.basic = false
+    assert start.step(grant, true).state_cloned() == TransactionScope.Detail
+    grant.detail = false
+    assert start.step(grant, true).state_cloned() == TransactionScope.Denied
+}
+
+@derive(Copy, Eq, Show)
+priv enum BookingWindow { Requested(u64, u64), Allowed(u64, u64), Empty }
+
+priv fn BookingWindow.step(s: BookingWindow, consent_from: u64, consent_to: u64, earliest: u64, latest: u64)
+    -> flatline.state.Transition<BookingWindow, bool> {
+    let .Requested(first, last) = s else { return flatline.state.ignore(s, "window sealed") }
+    if first > last || consent_from > consent_to || earliest > latest {
+        return flatline.state.reject(s, "reversed time interval")
+    }
+    let start = if consent_from > first { consent_from } else { first }
+    let end = if consent_to < last { consent_to } else { last }
+    let lower = if earliest > start { earliest } else { start }
+    let upper = if latest < end { latest } else { end }
+    if lower > upper { return flatline.state.accept_quiet(BookingWindow.Empty) }
+    flatline.state.accept_quiet(BookingWindow.Allowed(lower, upper))
+}
+
+test "BookingWindow clips both ends against history and consent without widening the request" {
+    let request = BookingWindow.Requested(10, 30)
+    assert request.step(11, 29, 12, 40).state_cloned() == BookingWindow.Allowed(12, 29)
+    assert request.step(0, 30, 0, 50).state_cloned() == BookingWindow.Allowed(10, 30)
+    assert request.step(15, 18, 18, 30).state_cloned() == BookingWindow.Allowed(18, 18)
+    assert request.step(31, 40, 0, 50).state_cloned() == BookingWindow.Empty
+    assert request.step(28, 12, 0, 50).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum PostingRevision { Unseen, Provisional(u64), Final(u64), Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum BookingStatus { Pending, BookedMutable, BookedImmutable, BookedUnspecified }
+
+priv fn PostingRevision.step(s: PostingRevision, token: u64, e: BookingStatus)
+    -> flatline.state.Transition<PostingRevision, u64> {
+    if token == 0 { return flatline.state.reject(s, "missing row token") }
+    match s {
+        .Conflict => flatline.state.ignore(s, "quarantined")
+        .Final(prior) if prior == token => flatline.state.ignore(s, "same row")
+        .Final(_) => flatline.state.accept_quiet(PostingRevision.Conflict)
+        _ => match e {
+            .Pending | .BookedMutable => flatline.state.accept_quiet(PostingRevision.Provisional(token))
+            .BookedImmutable | .BookedUnspecified => flatline.state.accept(PostingRevision.Final(token), [token])
+        }
+    }
+}
+
+test "PostingRevision freezes only immutable booked rows and isolates later contradictions" {
+    let pending = PostingRevision.Unseen.step(1, .Pending).state_cloned()
+    let mutable = pending.step(2, .BookedMutable).state_cloned()
+    assert mutable == PostingRevision.Provisional(2)
+    assert mutable.step(0, .BookedImmutable).is_rejected()
+    let finalised = mutable.step(3, .BookedImmutable)
+    assert finalised == flatline.state.accept(PostingRevision.Final(3), [3])
+    assert PostingRevision.Unseen.step(3, .BookedUnspecified) == finalised
+    assert finalised.state_cloned().step(3, .BookedImmutable).is_ignored()
+    assert finalised.state_cloned().step(4, .BookedImmutable).state_cloned() == PostingRevision.Conflict
+}

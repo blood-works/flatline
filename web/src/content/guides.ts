@@ -2,17 +2,30 @@ import type { DocPage } from "./model.ts";
 import { shell, test } from "./model.ts";
 import * as source from "./excerpts.ts";
 
+export const crashTest = test("Exercise the worker crash and reconciliation", "sim-core/sim_core_tests.blood", "inject_crash_pod consumes");
+
 export const payment: DocPage = {
-  slug: "",
+  slug: "payment-recovery",
   shortTitle: "Payment recovery",
   title: "Recover an interrupted payment",
-  summary: "Give your coding agent a rule it can test. If a worker loses the reply to a charge, other orders must keep moving while this one waits for evidence. Try it with two local orders.",
+  summary: "Two orders reach checkout. One ships. The other customer sees a charge, but the worker never gets the receipt. Run both orders locally and prove why the second one must wait while the first keeps moving.",
   diagram: {
     caption: "Payment recovery · Attempt 1",
     payment: true,
     paths: [["Charge requested", "Outcome unknown", "Capture verified"]],
   },
   sections: [
+    {
+      id: "experiment",
+      heading: "When is another attempt safe?",
+      paragraphs: [
+        "Open a walkthrough and choose Crash a worker. Flatline runs the compiled Blood simulator in your browser, then pauses the view at the crash. Step by tick or jump to Probe to see which evidence lets the workflow continue.",
+        "Start with a [lost debit reply](/replay/payments.account-transfer?scenario=Two%20crash%20points). The ledger has already moved the money. Now [interrupt an index write](/replay/documents.review-and-index?scenario=Reviewer%20correction). The worker stopped before writing. Each run ends with one effect. Only the index write needs a second attempt.",
+        "Compare [a shipment](/replay/retail.order-fulfilment?scenario=Shipping%20refused) with [one child in a batch](/replay/data.partitioned-import?scenario=Selective%20replay). The crash simulation uses its own seed and inputs. Switch to Agent brief at any tick to share the observations and the reproduction instructions.",
+      ],
+      code: crashTest,
+      callout: { tone: "warn", title: "The simulator owns every receipt.", body: "Its in-memory world can establish that an effect never happened. A missing result from a real provider may be delayed. Keep the intent parked until you can rule out a late commit." },
+    },
     {
       id: "demo",
       heading: "Run the native demo",
@@ -28,7 +41,7 @@ blood --frozen run flatline.example.demo.main -- --port 8080 --seed-demo`),
       id: "unknown",
       heading: "Inspect the interruption",
       paragraphs: [
-        "Select `order:demo-crash-1` and find `charge_payment` under Activity Intents. Match its idempotency key to `unknown_charge_key` in the decoded order state. Expect one attempt and zero retries. You can also read the same records from a second shell.",
+        "The customer’s report is a clue. Only the provider can confirm the charge. Select `order:demo-crash-1` and find `charge_payment` under Activity Intents. Match its idempotency key to `unknown_charge_key` in the decoded order state. Expect one attempt and zero retries. You can also read the same records from a second shell.",
       ],
       table: {
         caption: "After the runner processes both orders",
@@ -83,7 +96,7 @@ export const machines: DocPage = {
   slug: "state-machines",
   shortTitle: "State machines",
   title: "Model a document review",
-  summary: "Make the agent specify what each event is allowed to do. A second request to start reading a document must leave the state unchanged and issue no extra extraction command.",
+  summary: "The same document lands in a queue twice. Extraction costs money each time. The test has to count commands because two bills can leave exactly the same final state as one.",
   diagram: {
     caption: "Selected paths through DocMachine from Reading",
     paths: [
@@ -124,7 +137,7 @@ export const durable: DocPage = {
   slug: "durable-workflows",
   shortTitle: "Durable workflows",
   title: "Persist work before dispatch",
-  summary: "Follow a document from submission to a worker’s receipt. Save the decision and its intended action together, so another worker can tell what still needs doing.",
+  summary: "If a worker calls a paid service and crashes before recording the request, its replacement has no safe starting point. Follow one document from intake to receipt and close that gap before dispatch.",
   diagram: { caption: "A successful extraction", paths: [["Start event", "Commit intent", "Claim ticket", "Save receipt"]] },
   sections: [
     {

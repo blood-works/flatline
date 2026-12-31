@@ -39,7 +39,7 @@ export function ChallengeChecklist({
         type="button"
         className={styles.reopenBtn}
         onClick={onReopen}
-        aria-label="Open Recovery checks checklist"
+        aria-label="Show recovery checks"
       >
         <span>Recovery checks</span>
         <span className={allDone ? styles.counterComplete : styles.counter}><AnimatedNumber value={doneCount} />/{ITEMS.length}</span>
@@ -50,13 +50,13 @@ export function ChallengeChecklist({
   return (
     <aside
       className={`${styles.card}${allDone ? ` ${styles.cardComplete}` : ""}`}
-      aria-label="Recovery checks checklist"
+      aria-label="Recovery checks"
     >
       <div className={styles.header}>
         <h3 className={styles.title}>Recovery checks</h3>
         <div className={styles.headerRight}>
           <span className={`${styles.counter}${allDone ? ` ${styles.counterComplete}` : ""}`}>
-            {allDone ? "VERIFIED" : <><AnimatedNumber value={doneCount} />/{ITEMS.length}</>}
+            {allDone ? "Complete" : <><AnimatedNumber value={doneCount} />/{ITEMS.length}</>}
           </span>
           <button
             type="button"
@@ -78,9 +78,9 @@ export function ChallengeChecklist({
                 className={`${styles.check}${done ? ` ${styles.checkDone}` : ""}`}
                 aria-hidden="true"
               >
-                {done ? "✓" : ""}
+                {done ? "✓" : "–"}
               </span>
-              <span>{item.label}</span>
+              <span>{item.label}{done && <span className={styles.completedText}> completed</span>}</span>
             </li>
           );
         })}

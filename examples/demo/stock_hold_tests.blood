@@ -1,0 +1,85 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum CheckoutHoldMachine {
+    Open
+    Held(BasketClaim)
+    Committed(u64)
+    Unavailable
+}
+
+// Two distinct inventory rows locked in one ledger transaction. The ledger
+// supplies the clock, allocates a unique token and checks both row revisions.
+@derive(Copy, Eq, Show)
+priv struct BasketClaim { token: u64, first: u64, second: u64, deadline: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum BasketNotice {
+    Allocate(BasketClaim, u64, u64, u64)
+    Commit(u64, u64)
+    Expire(u64, u64, u64)
+    Cancel(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum BasketEffect {
+    ReserveBoth(BasketClaim)
+    ConvertBoth(u64)
+    RestoreBoth(BasketClaim)
+    Committed(u64)
+    Unavailable
+}
+
+// Apply inventory mutations with the snapshot, then relay the outbox notices.
+priv fn CheckoutHoldMachine.step(s: CheckoutHoldMachine, e: BasketNotice)
+    -> flatline.state.Transition<CheckoutHoldMachine, BasketEffect> {
+    match s {
+        .Open => match e {
+            .Allocate(c, first, second, now) if c.token > 0 && c.first > 0 && c.second > 0 && c.deadline > now => {
+                if c.first > first || c.second > second {
+                    return flatline.state.accept(CheckoutHoldMachine.Unavailable, [BasketEffect.Unavailable])
+                }
+                return flatline.state.accept(CheckoutHoldMachine.Held(c), [BasketEffect.ReserveBoth(c)])
+            }
+            _ => flatline.state.reject(s, "require a fresh token, two positive quantities and a future deadline")
+        }
+        .Held(c) => match e {
+            .Allocate(same, _, _, _) if same == c => flatline.state.ignore(s, "already reserved")
+            .Commit(token, now) if token == c.token && now < c.deadline =>
+                flatline.state.accept(CheckoutHoldMachine.Committed(token), [BasketEffect.ConvertBoth(token), BasketEffect.Committed(token)])
+            .Expire(token, due, now) if token == c.token && due == c.deadline && now >= due =>
+                flatline.state.accept(CheckoutHoldMachine.Unavailable, [BasketEffect.RestoreBoth(c), BasketEffect.Unavailable])
+            .Cancel(token) if token == c.token =>
+                flatline.state.accept(CheckoutHoldMachine.Unavailable, [BasketEffect.RestoreBoth(c), BasketEffect.Unavailable])
+            _ => flatline.state.reject(s, "stale, changed or mistimed stock request")
+        }
+        .Committed(_) | .Unavailable => flatline.state.ignore(s, "basket decision final")
+    }
+}
+
+test "CheckoutHoldMachine converts both lines before expiry or restores both once" {
+    let c = BasketClaim { token: 18, first: 2, second: 4, deadline: 30 }
+    let open = CheckoutHoldMachine.Open
+    assert open.step(.Allocate(c, 2, 4, 30)).is_rejected()
+    let short = flatline.state.accept<CheckoutHoldMachine, BasketEffect>(CheckoutHoldMachine.Unavailable, [BasketEffect.Unavailable])
+    assert open.step(.Allocate(c, 1, 4, 20)) == short
+    assert open.step(.Allocate(c, 2, 3, 20)) == short
+    let reserved = open.step(.Allocate(c, 2, 4, 20))
+    assert reserved == flatline.state.accept(CheckoutHoldMachine.Held(c), [BasketEffect.ReserveBoth(c)])
+    let held = reserved.state_cloned()
+    assert held.step(.Allocate(c, 0, 0, 21)).is_ignored()
+    assert held.step(.Commit(19, 29)).is_rejected()
+    assert held.step(.Commit(18, 30)).is_rejected()
+    assert held.step(.Expire(18, 30, 29)).is_rejected()
+    assert held.step(.Expire(18, 29, 30)).is_rejected()
+    assert held.step(.Cancel(17)).is_rejected()
+    let expired = held.step(.Expire(18, 30, 30))
+    assert expired == flatline.state.accept(CheckoutHoldMachine.Unavailable, [BasketEffect.RestoreBoth(c), BasketEffect.Unavailable])
+    assert expired == held.step(.Cancel(18))
+    assert expired.state_cloned().step(.Commit(18, 29)).is_ignored()
+    assert expired.state_cloned().step(.Cancel(18)).is_ignored()
+    let committed = held.step(.Commit(18, 29))
+    assert committed == flatline.state.accept(CheckoutHoldMachine.Committed(18), [BasketEffect.ConvertBoth(18), BasketEffect.Committed(18)])
+    assert committed.state_cloned().step(.Expire(18, 30, 30)).is_ignored()
+    assert committed.state_cloned().step(.Cancel(18)).is_ignored()
+}

@@ -68,6 +68,13 @@ interface LabelSlot {
 
 const DEFAULT_CAM_POS = new THREE.Vector3(-0.5, 35.5, 57.5);
 const DEFAULT_CAM_TARGET = new THREE.Vector3(0, 0.8, -1.2);
+// On a phone, run the four lanes down the long axis of the viewport.
+const PHONE_CAM_POS = new THREE.Vector3(22, 64, -1.2);
+const PHONE_INPUTS = ["Pay", "Order", "Docs", "Batch"];
+const PHONE_OUTPUTS = ["Funds", "Stock", "Index", "Jobs"];
+const PHONE_RELAYS = ["R1", "R2", "R3", "R4"];
+const PHONE_HUB = ["Hub", "Cut", "Up", "Check"];
+const PHONE_WIDTH = 540;
 const TELEMETRY_INTERVAL_SEC = 0.25;
 const LINK_RECOVER_FLASH_SEC = 1.5;
 const HUB_POWER_CUT_HOLD_SEC = 2.0;
@@ -248,7 +255,7 @@ export class SimViewport {
     this.viewportHeight = isValidViewportSize(initRect.width, initRect.height) ? initRect.height : 0;
 
     this.camera = new THREE.PerspectiveCamera(42, initW / initH, 0.5, 220);
-    this.camera.position.copy(DEFAULT_CAM_POS);
+    this.camera.position.copy(initW < PHONE_WIDTH ? PHONE_CAM_POS : DEFAULT_CAM_POS);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -532,7 +539,7 @@ export class SimViewport {
 
   resetCamera(): void {
     if (this.disposed) return;
-    this.camera.position.copy(DEFAULT_CAM_POS);
+    this.camera.position.copy(this.viewportWidth < PHONE_WIDTH ? PHONE_CAM_POS : DEFAULT_CAM_POS);
     this.controls.target.copy(DEFAULT_CAM_TARGET);
     this.controls.update();
   }
@@ -645,11 +652,16 @@ export class SimViewport {
 
   private applyResize(width: number, height: number): void {
     if (this.disposed || !isValidViewportSize(width, height)) return;
+    const portrait = width < PHONE_WIDTH;
+    const rotate = portrait !== (this.viewportWidth < PHONE_WIDTH);
     this.viewportWidth = width;
     this.viewportHeight = height;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.camera.aspect = width / height;
+    // Fit the outer lanes without resetting an operator's orbit on each resize.
+    this.camera.zoom = portrait ? Math.min(0.71, this.camera.aspect) : Math.min(1, this.camera.aspect / 1.72);
     this.camera.updateProjectionMatrix();
+    if (rotate) this.resetCamera();
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(width, height, false);
     if (this.composer) {
@@ -1244,11 +1256,14 @@ export class SimViewport {
     const halfW = this.viewportWidth * 0.5;
     const halfH = this.viewportHeight * 0.5;
     let slotIdx = 0;
+    const portrait = this.viewportWidth < PHONE_WIDTH;
+    const compact = this.viewportHeight * this.camera.zoom < 680;
 
     // Four input services
     for (let i = 0; i < EMITTERS.length; i++) {
       const em = EMITTERS[i];
-      this.placeLabel(slotIdx++, em.position.x, em.position.y + 3.0, em.position.z, em.shortLabel, "neutral", halfW, halfH);
+      this.placeLabel(slotIdx++, em.position.x, em.position.y + 3.0, em.position.z,
+        compact ? PHONE_INPUTS[i] : em.shortLabel, "neutral", halfW, halfH);
     }
 
     // Central Comms Hub / WAL Data Centre
@@ -1259,20 +1274,21 @@ export class SimViewport {
       this.vaultLabelState = vState;
       this.vaultLabelHeld = vMetric;
       if (vState === 1) {
-        this.vaultLabelText = totalHeld > 0 ? `POWER CUT · WAL HOLDING (${totalHeld})` : "POWER CUT · WAL HOLDING STATE";
+        this.vaultLabelText = totalHeld > 0 ? `CUT · ${totalHeld} HELD` : "POWER CUT";
         this.vaultLabelTone = "crimson";
       } else if (vState === 2) {
-        this.vaultLabelText = "WAL RESTORED · STREAM RECOVERING";
+        this.vaultLabelText = "WAL RESTORED";
         this.vaultLabelTone = "emerald";
       } else if (vState === 3) {
-        this.vaultLabelText = "CHECKING DUPLICATES";
+        this.vaultLabelText = "DUPLICATE CHECK";
         this.vaultLabelTone = "violet";
       } else {
-        this.vaultLabelText = VAULT_META.shortLabel;
+        this.vaultLabelText = "HUB · WAL";
         this.vaultLabelTone = "cyan";
       }
     }
-    this.placeLabel(slotIdx++, 0, VAULT_META.deckY + 1.45, 0, this.vaultLabelText, this.vaultLabelTone, halfW, halfH);
+    this.placeLabel(slotIdx++, 0, VAULT_META.deckY + 1.45, 0,
+      compact ? PHONE_HUB[vState] : this.vaultLabelText, this.vaultLabelTone, halfW, halfH);
 
     // 4 Relay Nodes
     for (let i = 0; i < RELAY_PODS.length; i++) {
@@ -1293,20 +1309,22 @@ export class SimViewport {
           this.podLabelText[i] = `UNKNOWN · ${held} HELD`;
           this.podLabelTone[i] = "amber";
         } else if (stateCode === 2) {
-          this.podLabelText[i] = `${pod.shortName} OFFLINE · ${held} HELD`;
+          this.podLabelText[i] = held ? `${pod.shortName} · ${held} HELD` : `${pod.shortName} OFFLINE`;
           this.podLabelTone[i] = "crimson";
         } else if (stateCode === 4) {
           this.podLabelText[i] = `${pod.shortName} RESTORED`;
           this.podLabelTone[i] = "emerald";
         } else if (stateCode === 1) {
-          this.podLabelText[i] = `${pod.name} · ${metric}%`;
+          this.podLabelText[i] = `${pod.shortName} · ${metric}%`;
           this.podLabelTone[i] = "emerald";
         } else {
           this.podLabelText[i] = pod.name;
           this.podLabelTone[i] = "neutral";
         }
       }
-      this.placeLabel(slotIdx++, pos.x, pos.y + 2.35, pos.z, this.podLabelText[i], this.podLabelTone[i], halfW, halfH);
+      const relay = portrait ? PHONE_RELAYS[i] : pod.shortName;
+      this.placeLabel(slotIdx++, pos.x, pos.y + 2.35, pos.z,
+        compact ? relay : this.podLabelText[i], this.podLabelTone[i], halfW, halfH);
     }
 
     // 4 Destination Data Centres / Endpoints
@@ -1320,10 +1338,10 @@ export class SimViewport {
         this.consumerLabelState[i] = stateCode;
         this.consumerLabelHeld[i] = held;
         if (down) {
-          this.consumerLabelText[i] = `ENDPOINT DOWN · ${held} HELD AT RELAY`;
+          this.consumerLabelText[i] = held ? `OFFLINE · ${held} HELD` : "OFFLINE";
           this.consumerLabelTone[i] = "crimson";
         } else if (rec) {
-          this.consumerLabelText[i] = `${c.shortLabel} RESTORED`;
+          this.consumerLabelText[i] = `${PHONE_OUTPUTS[i]} RESTORED`;
           this.consumerLabelTone[i] = "emerald";
         } else {
           this.consumerLabelText[i] = this.consumerBaseName[i];
@@ -1335,7 +1353,7 @@ export class SimViewport {
         c.position.x,
         c.position.y + 4.35,
         c.position.z,
-        this.consumerLabelText[i],
+        compact ? PHONE_OUTPUTS[i] : this.consumerLabelText[i],
         this.consumerLabelTone[i],
         halfW,
         halfH,

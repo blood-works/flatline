@@ -1,0 +1,314 @@
+namespace flatline.example.demo
+
+// Two-room modification profile. Handles represent the typed values from
+// one protected OTA envelope. They are not guest or payment data.
+@derive(Copy, Eq, Show)
+priv enum StayIndex { Empty, First(u64), Pair(u64, u64), Sealed, Invalid }
+
+@derive(Copy, Eq, Show)
+priv enum StayInput { Room(u64), End }
+
+@derive(Copy, Eq, Show)
+priv enum StayAction { BindRooms(u64, u64), CheckEnvelope }
+
+priv fn StayIndex.step(s: StayIndex, e: StayInput) -> flatline.state.Transition<StayIndex, StayAction> {
+    match s {
+        .Empty => {
+            if e is .Room(id) {
+                if id != 0 { return flatline.state.accept_quiet(StayIndex.First(id)) }
+            }
+            flatline.state.accept(StayIndex.Invalid, [StayAction.CheckEnvelope])
+        }
+        .First(first) => {
+            if e is .Room(id) {
+                if id != 0 && id != first { return flatline.state.accept_quiet(StayIndex.Pair(first, id)) }
+            }
+            flatline.state.accept(StayIndex.Invalid, [StayAction.CheckEnvelope])
+        }
+        .Pair(first, second) => {
+            if e != StayInput.End { return flatline.state.accept(StayIndex.Invalid, [StayAction.CheckEnvelope]) }
+            flatline.state.accept(StayIndex.Sealed, [StayAction.BindRooms(first, second)])
+        }
+        _ => flatline.state.ignore(s, "index closed")
+    }
+}
+
+test "StayIndex binds two distinct booked rooms only after the entire room list" {
+    let start = StayIndex.Empty
+    assert start.step(.Room(0)).state_cloned() == StayIndex.Invalid
+    let first = start.step(.Room(11)).state_cloned()
+    assert first.step(.End).state_cloned() == StayIndex.Invalid
+    assert first.step(.Room(11)) == flatline.state.accept(StayIndex.Invalid, [StayAction.CheckEnvelope])
+    let pair = first.step(.Room(12)).state_cloned()
+    assert pair.step(.Room(13)).state_cloned() == StayIndex.Invalid
+    assert pair.step(.End) == flatline.state.accept(StayIndex.Sealed, [StayAction.BindRooms(11, 12)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum StayGuest { Looking(u64), Found(u64, u64), Resolved, Review }
+
+@derive(Copy, Eq, Show)
+priv enum GuestFact { Guest(u64, u64), End }
+
+@derive(Copy, Eq, Show)
+priv enum GuestWork { Link(u64), Investigate }
+
+priv fn StayGuest.step(s: StayGuest, e: GuestFact) -> flatline.state.Transition<StayGuest, GuestWork> {
+    match s {
+        .Looking(reference) => {
+            let .Guest(rph, handle) = e else { return flatline.state.accept(StayGuest.Review, [GuestWork.Investigate]) }
+            if rph != reference { return flatline.state.accept_quiet(s) }
+            if handle == 0 { return flatline.state.reject(s, "missing guest evidence") }
+            flatline.state.accept_quiet(StayGuest.Found(reference, handle))
+        }
+        .Found(reference, handle) => {
+            if e is .Guest(rph, _) {
+                if rph == reference { return flatline.state.accept(StayGuest.Review, [GuestWork.Investigate]) }
+                return flatline.state.accept_quiet(s)
+            }
+            flatline.state.accept(StayGuest.Resolved, [GuestWork.Link(handle)])
+        }
+        _ => flatline.state.ignore(s, "link closed")
+    }
+}
+
+test "StayGuest uses the room reference rather than the guest list position" {
+    let start = StayGuest.Looking(7)
+    assert start.step(.Guest(9, 70)).state_cloned() == start
+    assert start.step(.End).state_cloned() == StayGuest.Review
+    let matched = start.step(.Guest(7, 71)).state_cloned()
+    assert matched.step(.Guest(7, 72)) == flatline.state.accept(StayGuest.Review, [GuestWork.Investigate])
+    assert matched.step(.Guest(8, 73)).state_cloned() == matched
+    assert matched.step(.End) == flatline.state.accept(StayGuest.Resolved, [GuestWork.Link(71)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum HotelReplyKey { Expected(u64, Option<u64>), Bound }
+
+@derive(Copy, Eq, Show)
+priv enum HotelKeyAction { Echo(u64, Option<u64>) }
+
+priv fn HotelReplyKey.step(s: HotelReplyKey, booking: u64, token: Option<u64>) -> flatline.state.Transition<HotelReplyKey, HotelKeyAction> {
+    let .Expected(id, issued) = s else { return flatline.state.ignore(s, "reply key selected") }
+    if booking == 0 || booking != id { return flatline.state.reject(s, "missing or unrelated type 14") }
+    if token != issued || token == Option.Some(0) { return flatline.state.reject(s, "type 18 differs from retrieval") }
+    flatline.state.accept(HotelReplyKey.Bound, [HotelKeyAction.Echo(id, token)])
+}
+
+test "HotelReplyKey requires the exact message token whenever supplied" {
+    let changed = HotelReplyKey.Expected(31, .Some(91))
+    assert changed.step(0, .Some(91)).is_rejected()
+    assert changed.step(31, .None).is_rejected()
+    assert changed.step(31, .Some(90)).is_rejected()
+    assert changed.step(31, .Some(91)) == flatline.state.accept(HotelReplyKey.Bound, [HotelKeyAction.Echo(31, .Some(91))])
+    let single = HotelReplyKey.Expected(31, .None)
+    assert single.step(31, .Some(91)).is_rejected()
+    assert single.step(31, .None) == flatline.state.accept(HotelReplyKey.Bound, [HotelKeyAction.Echo(31, .None)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum HotelReceipt { Sent(u64, bool), Resolving(u64, bool), Confirmed, Attention }
+
+@derive(Copy, Eq, Show)
+priv enum HotelNotice { Success, Errors, Lost, VerifiedSuccess, VerifiedFailure }
+
+@derive(Copy, Eq, Show)
+priv enum HotelReceiptAction { Archive, Inspect, Investigate }
+
+priv fn HotelReceipt.step(s: HotelReceipt, attempt: u64, e: HotelNotice) -> flatline.state.Transition<HotelReceipt, HotelReceiptAction> {
+    match s {
+        .Sent(active, positive) => {
+            if active != attempt { return flatline.state.reject(s, "wrong acknowledgement attempt") }
+            if e == HotelNotice.Lost { return flatline.state.accept(HotelReceipt.Resolving(active, positive), [HotelReceiptAction.Inspect]) }
+            if e == HotelNotice.Success && positive { return flatline.state.accept(HotelReceipt.Confirmed, [HotelReceiptAction.Archive]) }
+            if e == HotelNotice.Errors || e == HotelNotice.Success { return flatline.state.accept(HotelReceipt.Attention, [HotelReceiptAction.Investigate]) }
+            flatline.state.reject(s, "no reconciliation open")
+        }
+        .Resolving(active, positive) => {
+            if active != attempt { return flatline.state.reject(s, "wrong evidence") }
+            if e == HotelNotice.VerifiedSuccess && positive { return flatline.state.accept(HotelReceipt.Confirmed, [HotelReceiptAction.Archive]) }
+            if e == HotelNotice.VerifiedFailure || e == HotelNotice.VerifiedSuccess { return flatline.state.accept(HotelReceipt.Attention, [HotelReceiptAction.Investigate]) }
+            flatline.state.reject(s, "require explicit evidence")
+        }
+        _ => flatline.state.ignore(s, "receipt closed")
+    }
+}
+
+test "HotelReceipt distinguishes an accepted error report from a positive acknowledgement" {
+    let sent = HotelReceipt.Sent(3, true)
+    assert sent.step(2, .Success).is_rejected()
+    assert sent.step(3, .Success) == flatline.state.accept(HotelReceipt.Confirmed, [HotelReceiptAction.Archive])
+    assert sent.step(3, .Errors).state_cloned() == HotelReceipt.Attention
+    assert HotelReceipt.Sent(3, false).step(3, .Success).state_cloned() == HotelReceipt.Attention
+    let lost = sent.step(3, .Lost)
+    assert lost == flatline.state.accept(HotelReceipt.Resolving(3, true), [HotelReceiptAction.Inspect])
+    let held = lost.state_cloned()
+    assert held.step(3, .Success).is_rejected()
+    assert held.step(3, .VerifiedFailure).state_cloned() == HotelReceipt.Attention
+    assert held.step(3, .VerifiedSuccess) == flatline.state.accept(HotelReceipt.Confirmed, [HotelReceiptAction.Archive])
+}
+
+@derive(Copy, Eq, Show)
+priv enum StayProjection { Indexing, Waiting(u64, u64, bool, bool), Ready, Held }
+
+@derive(Copy, Eq, Show)
+priv enum ProjectionNotice { Pair(u64, u64), Linked(u64), Invalid }
+
+@derive(Copy, Eq, Show)
+priv enum StayProjectionAction { Resolve(u64, u64), SaveBoth(u64, u64), Investigate }
+
+priv fn StayProjection.step(s: StayProjection, e: ProjectionNotice) -> flatline.state.Transition<StayProjection, StayProjectionAction> {
+    match s {
+        .Indexing => {
+            if e == ProjectionNotice.Invalid { return flatline.state.accept(StayProjection.Held, [StayProjectionAction.Investigate]) }
+            let .Pair(a, b) = e else { return flatline.state.reject(s, "unsealed room list") }
+            if a == b || a == 0 || b == 0 { return flatline.state.reject(s, "invalid index") }
+            flatline.state.accept(StayProjection.Waiting(a, b, false, false), [StayProjectionAction.Resolve(a, b)])
+        }
+        .Waiting(a, b, left, right) => {
+            if e == ProjectionNotice.Invalid { return flatline.state.accept(StayProjection.Held, [StayProjectionAction.Investigate]) }
+            let .Linked(id) = e else { return flatline.state.reject(s, "already indexed") }
+            if id != a && id != b { return flatline.state.reject(s, "another room") }
+            if (id == a && left) || (id == b && right) { return flatline.state.ignore(s, "link replay") }
+            if left || right { return flatline.state.accept(StayProjection.Ready, [StayProjectionAction.SaveBoth(a, b)]) }
+            flatline.state.accept_quiet(StayProjection.Waiting(a, b, id == a, id == b))
+        }
+        _ => flatline.state.ignore(s, "projection closed")
+    }
+}
+
+test "StayProjection waits for distinct rooms and accepts reversed guest resolution" {
+    let start = StayProjection.Indexing
+    assert start.step(.Pair(11, 11)).is_rejected()
+    assert start.step(.Invalid).state_cloned() == StayProjection.Held
+    let waiting = start.step(.Pair(11, 12)).state_cloned()
+    assert waiting.step(.Linked(13)).is_rejected()
+    let right = waiting.step(.Linked(12)).state_cloned()
+    assert right.step(.Linked(12)).is_ignored()
+    assert right.step(.Invalid).state_cloned() == StayProjection.Held
+    let complete = right.step(.Linked(11))
+    assert complete == flatline.state.accept(StayProjection.Ready, [StayProjectionAction.SaveBoth(11, 12)])
+    assert waiting.step(.Linked(11)).state_cloned().step(.Linked(12)) == complete
+}
+
+@derive(Copy, Eq, Show)
+priv enum HotelAcknowledgement { Matching(u64), Pending(u64), Archived, Review }
+
+@derive(Copy, Eq, Show)
+priv enum HotelSignal { Exact(u64), Mismatch, Confirmed, Attention }
+
+@derive(Copy, Eq, Show)
+priv enum HotelAckWork { Acknowledge(u64, u64), Complete(u64), Investigate }
+
+priv fn HotelAcknowledgement.step(s: HotelAcknowledgement, revision: u64, e: HotelSignal) -> flatline.state.Transition<HotelAcknowledgement, HotelAckWork> {
+    match s {
+        .Matching(active) => {
+            if revision != active { return flatline.state.reject(s, "obsolete envelope") }
+            if e == HotelSignal.Mismatch { return flatline.state.accept(HotelAcknowledgement.Review, [HotelAckWork.Investigate]) }
+            let .Exact(key) = e else { return flatline.state.reject(s, "no reply identity") }
+            if key == 0 { return flatline.state.reject(s, "missing reply key") }
+            flatline.state.accept(HotelAcknowledgement.Pending(active), [HotelAckWork.Acknowledge(active, key)])
+        }
+        .Pending(active) => {
+            if revision != active { return flatline.state.reject(s, "reply for another change") }
+            match e {
+                .Confirmed => flatline.state.accept(HotelAcknowledgement.Archived, [HotelAckWork.Complete(active)])
+                .Attention => flatline.state.accept(HotelAcknowledgement.Review, [HotelAckWork.Investigate])
+                _ => flatline.state.reject(s, "already dispatched")
+            }
+        }
+        _ => flatline.state.ignore(s, "acknowledgement closed")
+    }
+}
+
+test "HotelAcknowledgement refuses to switch reply keys after creating the intent" {
+    let start = HotelAcknowledgement.Matching(47)
+    assert start.step(46, .Exact(2)).is_rejected()
+    assert start.step(47, .Mismatch).state_cloned() == HotelAcknowledgement.Review
+    let sent = start.step(47, .Exact(2))
+    assert sent == flatline.state.accept(HotelAcknowledgement.Pending(47), [HotelAckWork.Acknowledge(47, 2)])
+    let wait = sent.state_cloned()
+    assert wait.step(47, .Exact(3)).is_rejected()
+    assert wait.step(46, .Confirmed).is_rejected()
+    assert wait.step(47, .Attention).state_cloned() == HotelAcknowledgement.Review
+    assert wait.step(47, .Confirmed) == flatline.state.accept(HotelAcknowledgement.Archived, [HotelAckWork.Complete(47)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum HotelChannel { Parsing(u64), Saving(u64), Acknowledging(u64), Done, Review }
+
+@derive(Copy, Eq, Show)
+priv enum ChannelRecord { Prepared, Committed(u64), Confirmed, Problem }
+
+@derive(Copy, Eq, Show)
+priv enum ChannelAction { Save(u64), Reply(u64, u64), Archive(u64), Inspect }
+
+priv fn HotelChannel.step(s: HotelChannel, revision: u64, e: ChannelRecord) -> flatline.state.Transition<HotelChannel, ChannelAction> {
+    let active = match s {
+        .Parsing(id) => id
+        .Saving(id) => id
+        .Acknowledging(id) => id
+        _ => return flatline.state.ignore(s, "message closed")
+    }
+    if revision != active { return flatline.state.reject(s, "different reservation version") }
+    if e == ChannelRecord.Problem { return flatline.state.accept(HotelChannel.Review, [ChannelAction.Inspect]) }
+    match s {
+        .Parsing(_) => {
+            if e != ChannelRecord.Prepared { return flatline.state.reject(s, "missing room pair") }
+            flatline.state.accept(HotelChannel.Saving(active), [ChannelAction.Save(active)])
+        }
+        .Saving(_) => {
+            let .Committed(receipt) = e else { return flatline.state.reject(s, "no commit evidence") }
+            if receipt == 0 { return flatline.state.reject(s, "empty receipt") }
+            flatline.state.accept(HotelChannel.Acknowledging(active), [ChannelAction.Reply(active, receipt)])
+        }
+        .Acknowledging(_) => {
+            if e != ChannelRecord.Confirmed { return flatline.state.reject(s, "reply pending") }
+            flatline.state.accept(HotelChannel.Done, [ChannelAction.Archive(active)])
+        }
+        _ => flatline.state.ignore(s, "message closed")
+    }
+}
+
+test "HotelChannel requires durable stay evidence before enabling a reply" {
+    let start = HotelChannel.Parsing(47)
+    assert start.step(47, .Problem).state_cloned() == HotelChannel.Review
+    assert start.step(47, .Committed(9)).is_rejected()
+    let saving = start.step(47, .Prepared).state_cloned()
+    assert saving.step(47, .Problem).state_cloned() == HotelChannel.Review
+    assert saving.step(47, .Confirmed).is_rejected()
+    assert saving.step(46, .Committed(9)).is_rejected()
+    assert saving.step(47, .Committed(0)).is_rejected()
+    let reply = saving.step(47, .Committed(9))
+    assert reply == flatline.state.accept(HotelChannel.Acknowledging(47), [ChannelAction.Reply(47, 9)])
+    let wait = reply.state_cloned()
+    assert wait.step(47, .Problem).state_cloned() == HotelChannel.Review
+    let done = wait.step(47, .Confirmed)
+    assert done == flatline.state.accept(HotelChannel.Done, [ChannelAction.Archive(47)])
+    assert done.state_cloned().step(47, .Confirmed).is_ignored()
+}
+
+test "HotelChannel integration commits both rooms before acknowledging that modification" {
+    let open = StayProjection.Indexing.step(.Pair(11, 12)).state_cloned()
+    let first = open.step(.Linked(12)).state_cloned()
+    assert first.step(.Linked(12)).is_ignored()
+    let .Accepted(pair) = first.step(.Linked(11)) else {
+        assert false
+        return
+    }
+    assert pair.commands == [StayProjectionAction.SaveBoth(11, 12)]
+    let saving = HotelChannel.Parsing(47).step(47, .Prepared).state_cloned()
+    assert saving.step(47, .Confirmed).is_rejected()
+    let reply = saving.step(47, .Committed(9)).state_cloned()
+    let .Acknowledging(id) = reply else {
+        assert false
+        return
+    }
+    let pending = HotelAcknowledgement.Matching(id).step(id, .Exact(2)).state_cloned()
+    let .Accepted(result) = pending.step(id, .Confirmed) else {
+        assert false
+        return
+    }
+    assert result.commands == [HotelAckWork.Complete(id)]
+    assert reply.step(id, .Confirmed) == flatline.state.accept(HotelChannel.Done, [ChannelAction.Archive(47)])
+}

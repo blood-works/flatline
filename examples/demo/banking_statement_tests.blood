@@ -1,0 +1,174 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum StatementAccess { Awaiting(u64), Scoping(u64, u64), Permitted, Denied }
+
+@derive(Copy, Eq, Show)
+priv enum AccessNotice { Active(u64), DebitDetail, Block }
+
+@derive(Copy, Eq, Show)
+priv enum AccessAction { CheckScope(u64), Permit(u64, u64), Deny }
+
+priv fn StatementAccess.step(s: StatementAccess, grant: u64, now: u64, e: AccessNotice)
+    -> flatline.state.Transition<StatementAccess, AccessAction> {
+    let expected = match s {
+        .Awaiting(id) | .Scoping(id, _) => id
+        _ => return flatline.state.ignore(s, "access decision closed")
+    }
+    if grant == 0 || grant != expected { return flatline.state.reject(s, "foreign grant") }
+    if e == .Block { return flatline.state.accept(StatementAccess.Denied, [AccessAction.Deny]) }
+    match s {
+        .Awaiting(id) => match e {
+            .Active(until) if now < until => flatline.state.accept(StatementAccess.Scoping(id, until), [AccessAction.CheckScope(id)])
+            _ => flatline.state.reject(s, "missing live consent")
+        }
+        .Scoping(_, until) if now >= until => flatline.state.accept(StatementAccess.Denied, [AccessAction.Deny])
+        .Scoping(id, until) if e == .DebitDetail =>
+            flatline.state.accept(StatementAccess.Permitted, [AccessAction.Permit(id, until)])
+        _ => flatline.state.reject(s, "wrong phase")
+    }
+}
+
+test "StatementAccess keeps transaction direction separate from the consent expiry" {
+    let start = StatementAccess.Awaiting(2)
+    assert start.step(2, 20, .DebitDetail).is_rejected()
+    assert start.step(2, 20, .Active(20)).is_rejected()
+    let live = start.step(2, 20, .Active(40)).state_cloned()
+    assert live.step(3, 21, .DebitDetail).is_rejected()
+    assert live.step(2, 40, .DebitDetail).state_cloned() == StatementAccess.Denied
+    assert live.step(2, 21, .Block).state_cloned() == StatementAccess.Denied
+    assert live.step(2, 39, .DebitDetail) == flatline.state.accept(StatementAccess.Permitted, [AccessAction.Permit(2, 40)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum StatementEntry { Selecting, Watching(u64, u64), Staged, Held }
+
+@derive(Copy, Eq, Show)
+priv enum EntryNotice { Window(u64, u64), Mutable, Final(u64, u64, u64), Gap }
+
+@derive(Copy, Eq, Show)
+priv enum EntryAction { Read(u64, u64), Candidate(u64, u64), Review }
+
+// Final carries booking time, a verified reference token and amount in
+// minor units. The adapter has already checked account, direction and currency.
+priv fn StatementEntry.step(s: StatementEntry, e: EntryNotice)
+    -> flatline.state.Transition<StatementEntry, EntryAction> {
+    if s == .Staged || s == .Held { return flatline.state.ignore(s, "entry closed") }
+    if e == .Gap { return flatline.state.accept(StatementEntry.Held, [EntryAction.Review]) }
+    match s {
+        .Selecting => match e {
+            .Window(lo, hi) if lo <= hi => flatline.state.accept(StatementEntry.Watching(lo, hi), [EntryAction.Read(lo, hi)])
+            _ => flatline.state.reject(s, "need a valid interval")
+        }
+        .Watching(lo, hi) => match e {
+            .Mutable => flatline.state.ignore(s, "provisional")
+            .Final(at, reference, amount) if at >= lo && at <= hi && reference > 0 && amount > 0 =>
+                flatline.state.accept(StatementEntry.Staged, [EntryAction.Candidate(reference, amount)])
+            _ => flatline.state.reject(s, "invalid or out of window")
+        }
+        _ => flatline.state.reject(s, "wrong phase")
+    }
+}
+
+test "StatementEntry rechecks the final booking time after provisional changes" {
+    let start = StatementEntry.Selecting
+    assert start.step(.Window(50, 40)).is_rejected()
+    assert start.step(.Gap).state_cloned() == StatementEntry.Held
+    let watch = start.step(.Window(30, 50)).state_cloned()
+    assert watch.step(.Mutable).is_ignored()
+    assert watch.step(.Final(51, 9, 120)).is_rejected()
+    assert watch.step(.Final(29, 9, 120)).is_rejected()
+    assert watch.step(.Final(50, 9, 0)).is_rejected()
+    assert watch.step(.Gap).state_cloned() == StatementEntry.Held
+    assert watch.step(.Final(50, 9, 120)) == flatline.state.accept(StatementEntry.Staged, [EntryAction.Candidate(9, 120)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum StatementDesk { Requesting(u64), Reading(u64, u64), Linked, Suppressed, Review }
+
+@derive(Copy, Eq, Show)
+priv enum StatementSignal { Permit(u64), Candidate(u64, u64), Gap, Deny }
+
+@derive(Copy, Eq, Show)
+priv enum StatementAction { Examine(u64), LinkDebit(u64), Purge, Investigate }
+
+@derive(Copy, Eq, Show)
+priv struct DebitTarget { reference: u64, amount: u64 }
+
+// The expected payment is immutable within this run. The current grant
+// fence and the unique association are checked in the same transaction.
+priv fn StatementDesk.step(s: StatementDesk, target: DebitTarget, grant: u64, now: u64, live: bool, e: StatementSignal)
+    -> flatline.state.Transition<StatementDesk, StatementAction> {
+    let expected = match s {
+        .Requesting(id) | .Reading(id, _) => id
+        _ => return flatline.state.ignore(s, "closed report")
+    }
+    if expected != grant || grant == 0 { return flatline.state.reject(s, "wrong grant") }
+    if !live || e == .Deny { return flatline.state.accept(StatementDesk.Suppressed, [StatementAction.Purge]) }
+    match s {
+        .Requesting(_) => match e {
+            .Permit(until) if now < until => flatline.state.accept(StatementDesk.Reading(grant, until), [StatementAction.Examine(grant)])
+            .Permit(_) => flatline.state.accept(StatementDesk.Suppressed, [StatementAction.Purge])
+            _ => flatline.state.reject(s, "no reading authority")
+        }
+        .Reading(_, until) if now >= until => flatline.state.accept(StatementDesk.Suppressed, [StatementAction.Purge])
+        .Reading(_, _) => match e {
+            .Candidate(id, amount) if id > 0 && amount > 0 && id == target.reference && amount == target.amount =>
+                flatline.state.accept(StatementDesk.Linked, [StatementAction.LinkDebit(id)])
+            .Candidate(_, _) | .Gap => flatline.state.accept(StatementDesk.Review, [StatementAction.Investigate])
+            _ => flatline.state.reject(s, "reading in progress")
+        }
+        _ => flatline.state.reject(s, "wrong phase")
+    }
+}
+
+test "StatementDesk never infers an exact association from the amount alone" {
+    let target = DebitTarget { reference: 6, amount: 120 }
+    let start = StatementDesk.Requesting(4)
+    assert start.step(target, 4, 10, true, .Candidate(6, 120)).is_rejected()
+    assert start.step(target, 4, 10, true, .Permit(10)).state_cloned() == StatementDesk.Suppressed
+    let read = start.step(target, 4, 10, true, .Permit(20)).state_cloned()
+    assert read.step(target, 5, 11, true, .Candidate(6, 120)).is_rejected()
+    assert read.step(target, 4, 11, true, .Candidate(5, 120)).state_cloned() == StatementDesk.Review
+    assert read.step(target, 4, 11, true, .Candidate(6, 121)).state_cloned() == StatementDesk.Review
+    assert read.step(target, 4, 20, true, .Candidate(6, 120)).state_cloned() == StatementDesk.Suppressed
+    assert read.step(target, 4, 11, true, .Gap).state_cloned() == StatementDesk.Review
+}
+
+test "StatementDesk integration blocks withdrawal racing an immutable booking" {
+    let target = DebitTarget { reference: 6, amount: 120 }
+    let active = StatementAccess.Awaiting(4).step(4, 9, .Active(20)).state_cloned()
+    let .Accepted(permission) = active.step(4, 10, .DebitDetail) else {
+        assert false
+        return
+    }
+    let .Permit(grant, until) = permission.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(job) = StatementDesk.Requesting(4).step(target, grant, 11, true, .Permit(until)) else {
+        assert false
+        return
+    }
+    let .Examine(current) = job.commands[0] else {
+        assert false
+        return
+    }
+    let watch = StatementEntry.Selecting.step(.Window(1, 12)).state_cloned()
+    assert watch.step(.Mutable).is_ignored()
+    let .Accepted(report) = watch.step(.Final(11, 6, 120)) else {
+        assert false
+        return
+    }
+    let .Candidate(id, amount) = report.commands[0] else {
+        assert false
+        return
+    }
+    let row = StatementSignal.Candidate(id, amount)
+    let blocked = job.next.step(target, current, 14, false, row)
+    assert blocked == flatline.state.accept(StatementDesk.Suppressed, [StatementAction.Purge])
+    assert blocked.state_cloned().step(target, current, 14, true, row).is_ignored()
+    let linked = job.next.step(target, current, 14, true, row)
+    assert linked == flatline.state.accept(StatementDesk.Linked, [StatementAction.LinkDebit(6)])
+    assert linked.state_cloned().step(target, current, 15, true, row).is_ignored()
+}

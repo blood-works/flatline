@@ -1,3 +1,6 @@
+import { portal, markdownPath } from "./portal.ts";
+import { linksFor } from "../catalogue/brief.ts";
+import { course, history, definition, intro, originLead, project, projectBundle, units } from "./academy.ts";
 import { guides } from "./docs.ts";
 import { repo, version, type Diagram, type DocPage } from "./model.ts";
 
@@ -6,11 +9,13 @@ function diagram({ caption, paths }: Diagram) {
 }
 
 function render(page: DocPage) {
-  const parts = [`# ${page.title}`, version, page.summary];
+  const path = page.slug ? "/docs/" + page.slug : "/docs";
+  const parts = ["# " + page.title, version + " · [HTML](" + path + ")", page.summary];
+  if (!page.slug) parts.push("[Set up Blood](/docs/quickstart) · [Find a pattern](/statecharts/catalogue) · [Agent workflow](/docs/agents) · [State Academy](/academy)");
   if (page.diagram) parts.push(...diagram(page.diagram));
   for (const section of page.sections) {
     const { heading, paragraphs, bullets, table, code, examples, callout } = section;
-    parts.push(`## ${heading}`, ...paragraphs);
+    parts.push("## " + heading, "[Section](" + path + "#" + section.id + ")", ...paragraphs);
     if (bullets) parts.push(bullets.map((item) => "- " + item).join("\n"));
     if (section.diagram) parts.push(...diagram(section.diagram));
     if (table) {
@@ -21,17 +26,57 @@ function render(page: DocPage) {
     }
     for (const example of [...(code ? [code] : []), ...(examples ?? [])]) {
       const source = example.source ? ` ([${example.source}](${repo}/blob/main/${example.source}))` : "";
-      parts.push(example.label + source, ["```" + example.language, example.code, "```"].join("\n"));
+      parts.push(example.label + source + (example.source && !example.declaration ? " · Source excerpt" : ""), ["```" + example.language, example.code, "```"].join("\n"));
     }
     if (callout) parts.push(`> **${callout.title}** ${callout.body}`);
+    for (const item of linksFor(page.slug, section.id)) {
+      parts.push(`**[${item.question}](${item.html})** · ${item.level} · ${item.evidence} · ${item.scenario}`,
+        `Catalogue ID \`${item.id}\` · [Edit chart in Blood](${item.lab}) · [Step through the chart](${item.replay}) · [Agent brief](${item.brief}) · [Markdown](${item.markdown}) · [JSON](${item.json}) · [Mermaid](${item.mermaid})`);
+    }
   }
   return parts.join("\n\n") + "\n";
 }
 
 const pages = new Map(guides.map((page) => [page.slug ? "/docs/" + page.slug : "/docs", render(page)]));
 
+const academy = new Map<string, string>();
+academy.set("/academy", [
+  "# State Academy", intro, definition,
+  "The station gate starts locked. A valid ticket unlocks it. Walking through locks it again.",
+  "[Try the gate](/academy) · [Who invented state machines?](/markdown/academy/history)",
+  ...units.flatMap((u, i) => ["## " + u.title, u.goal, ...course.filter(l => l.unit === i)
+    .map(l => `${l.number}. [${l.title}](/markdown${l.href}) · ${l.subject}`)]),
+  "Exercises use synthetic data. [Developer handbook](/markdown/docs)", "",
+].join("\n\n"));
+academy.set("/academy/history", [
+  "# Who invented state machines?", originLead,
+  ...history.flatMap(h => ["## " + h.date + " · " + h.title, h.text,
+    `[${h.source}](${h.url})` + (h.more ? ` · [${h.further}](${h.more})` : "")]),
+  "[State Academy](/markdown/academy)", "",
+].join("\n\n"));
+for (const l of course) {
+  const { step, link } = l;
+  academy.set(l.href, [
+    "# " + l.title, `[State Academy](/markdown/academy) · [Lesson ${l.number}](${l.href}) · ${l.subject}`,
+    l.story, l.question, `- ${l.right}\n- ${l.wrong}`,
+    "## " + l.right, l.reason, l.mistake,
+    `${step.from} → ${step.event} → ${step.to}. ${step.action} [Decision](${l.checkpoint})`,
+    "## Try it yourself", l.tryIt, ...(l.slug === "capstone" ? ["[Order system bundle](" + projectBundle + ") · [Agent task](/docs#assignment)", ...project] : []),
+    `[Walkthrough](${link.replay}) · [Blood editor](${l.edit}) · [Agent brief](${link.brief}) · [Guide](${l.guide})`,
+    ...(l.reflection ?? []),
+    ...(l.reading ? [`[${l.reading[0]}](${l.reading[1]})`] : []),
+    `[${l.id}](${link.html}) · ${l.scenario} · [Local setup](/docs/quickstart#prerequisites)`,
+    ["```sh", l.command, "```"].join("\n"), l.scope, "",
+  ].join("\n\n"));
+}
+
 export function markdownFor(path: string) {
-  return pages.get(path);
+  if (academy.has(path)) return academy.get(path);
+  const info = portal.find((p) => markdownPath(p.path) === "/markdown" + path);
+  if (!info) return pages.get(path);
+  return ["# " + info.title, version + " · [HTML](" + info.path + ")", info.body,
+    ...(info.links ?? []).map(([id, title, text]) => "- [" + title + "](" + info.path + "#" + id + ") " + text),
+    "[Developer index](/llms.txt)", ""].join("\n\n");
 }
 
 export function fullHandbook() {

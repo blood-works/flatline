@@ -94,7 +94,7 @@ export function ControlDeck({
             aria-pressed={!isWasm}
           >
             <span className={styles.liveDot} aria-hidden="true" />
-            <span>Live Cluster</span>
+            <span>Live cluster</span>
           </button>
           <button
             type="button"
@@ -102,8 +102,7 @@ export function ControlDeck({
             onClick={() => onModeChange("wasm")}
             aria-pressed={isWasm}
           >
-            <span aria-hidden="true">⚡</span>
-            <span>Private WASM Sandbox</span>
+            <span>WASM sandbox</span>
           </button>
         </div>
       </div>
@@ -111,7 +110,6 @@ export function ControlDeck({
       {/* WASM Scenario + Speed + Seed */}
       {isWasm && (
         <>
-          <span className={styles.divider} aria-hidden="true" />
           <div className={styles.group}>
             <div className={styles.pillStrip} role="group" aria-label="Simulation scenario">
               {SCENARIO_ORDER.map((sc) => (
@@ -146,12 +144,12 @@ export function ControlDeck({
                 aria-pressed={hud.paused}
                 title={hud.paused ? "Resume simulation" : "Pause simulation"}
               >
-                {hud.paused ? "▶ Play" : "⏸ Pause"}
+                {hud.paused ? "Play" : "Pause"}
               </button>
             </div>
 
             <form onSubmit={handleSeedSubmit} className={styles.seedLabel}>
-              <span>SEED</span>
+              <span>Seed</span>
               <input
                 type="number"
                 min={0}
@@ -175,56 +173,50 @@ export function ControlDeck({
       )}
 
       {/* Fault injection */}
-      <span className={styles.divider} aria-hidden="true" />
-      <div className={styles.group}>
+      <div className={styles.actions}>
         <button
           type="button"
-          className={`${styles.actionBtn} ${styles.actionDanger}`}
+          className={styles.actionBtn}
           onClick={onStrikeRelay}
           disabled={busyAction !== null}
           title="Stop one relay. Messages queue until the relay recovers."
         >
-          <span aria-hidden="true">■</span>
           <span>Stop relay</span>
         </button>
         <button
           type="button"
-          className={`${styles.actionBtn} ${styles.actionDanger}`}
+          className={styles.actionBtn}
           onClick={onAttackEndpoint}
           disabled={busyAction !== null}
           title="Pause an endpoint to hold deliveries at its relay."
         >
-          <span aria-hidden="true">Ⅱ</span>
           <span>Pause endpoint</span>
         </button>
         <button
           type="button"
-          className={`${styles.actionBtn} ${styles.actionWarn}`}
+          className={styles.actionBtn}
           onClick={onEmpCut}
           disabled={busyAction !== null}
           title="Interrupt power to the hub and watch delivery resume after recovery."
         >
-          <span aria-hidden="true">⚡</span>
           <span>Cut power</span>
         </button>
         <button
           type="button"
-          className={`${styles.actionBtn}${intermittentPower ? ` ${styles.actionWarnActive}` : ` ${styles.actionToggle}`}`}
+          className={styles.actionBtn}
           onClick={onToggleIntermittentPower}
           aria-pressed={intermittentPower}
           title="Toggle periodic brownouts every ~8s to test WAL freeze & recovery"
         >
-          <span aria-hidden="true">∿</span>
-          <span>Intermittent Power</span>
+          <span>Intermittent power</span>
         </button>
         <button
           type="button"
-          className={`${styles.actionBtn} ${styles.actionWarn}`}
+          className={styles.actionBtn}
           onClick={onJamComms}
           disabled={busyAction !== null}
           title="Deliver a duplicate webhook to test deduplication."
         >
-          <span aria-hidden="true">⧉</span>
           <span>Duplicate webhook</span>
         </button>
         <button
@@ -233,7 +225,7 @@ export function ControlDeck({
           onClick={onSpawnMission}
           disabled={busyAction !== null}
         >
-          <span>+ Send Message</span>
+          <span>Send message</span>
         </button>
       </div>
 
@@ -241,10 +233,10 @@ export function ControlDeck({
       <div className={styles.group}>
         <button
           type="button"
-          className={`${styles.actionBtn} ${styles.actionInspect}`}
+          className={styles.actionBtn}
           onClick={onOpenInspector}
         >
-          <span>Inspect Stack</span>
+          <span>Inspect stack</span>
         </button>
         <button
           type="button"
@@ -253,21 +245,21 @@ export function ControlDeck({
           title="Reset camera (R)"
           aria-label="Reset camera position"
         >
-          R
+          Reset view
         </button>
         <button
           type="button"
           className={styles.segBtn}
           onClick={onToggleQuality}
-          title="Toggle selective bloom quality"
+          title="Toggle rendering quality" aria-label={"Rendering quality, " + quality}
         >
           {quality === "ultra" ? "Ultra" : "Balanced"}
         </button>
         <span className={styles.telemetryReadout} title="WebGL2 renderer telemetry">
-          <span className={styles.telemetryFps}><AnimatedNumber value={fps > 0 ? fps : undefined} /> FPS</span>
+          <span className={styles.fps}><AnimatedNumber value={fps > 0 ? fps : undefined} /> FPS</span>
           <span><AnimatedNumber value={drawCalls} /> dc</span>
           {isWasm && lastStepMs !== null && (
-            <span className={styles.telemetryLat}><AnimatedReading value={lastStepMs.toFixed(1)} instant={hud.paused} /> ms</span>
+            <span><AnimatedReading value={lastStepMs.toFixed(1)} instant={hud.paused} /> ms</span>
           )}
         </span>
       </div>

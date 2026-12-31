@@ -1,0 +1,327 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum OceanRequest { Received(u64), Pending(u64), Updated(u64), Confirmed(u64), Rejected, Cancelled }
+
+@derive(Copy, Eq, Show)
+priv enum OceanReply { Ask, Update(u64), Confirm, Reject, Cancel }
+
+@derive(Copy, Eq, Show)
+priv enum OceanAction { Revise(u64), Bind(u64), Close }
+
+priv fn OceanRequest.step(s: OceanRequest, revision: u64, e: OceanReply) -> flatline.state.Transition<OceanRequest, OceanAction> {
+    let current = match s {
+        .Received(id) => id
+        .Pending(id) => id
+        .Updated(id) => id
+        _ => return flatline.state.ignore(s, "request closed")
+    }
+    if revision != current { return flatline.state.reject(s, "superseded request") }
+    match e {
+        .Ask => flatline.state.accept(OceanRequest.Pending(current), [OceanAction.Revise(current)])
+        .Update(next) => {
+            if next <= current { return flatline.state.reject(s, "revision reused") }
+            flatline.state.accept_quiet(OceanRequest.Updated(next))
+        }
+        .Confirm => {
+            if s == OceanRequest.Pending(current) { return flatline.state.reject(s, "await update") }
+            flatline.state.accept(OceanRequest.Confirmed(current), [OceanAction.Bind(current)])
+        }
+        .Reject => flatline.state.accept(OceanRequest.Rejected, [OceanAction.Close])
+        .Cancel => flatline.state.accept(OceanRequest.Cancelled, [OceanAction.Close])
+    }
+}
+
+test "OceanRequest prevents confirmation of a pending or superseded submission" {
+    let start = OceanRequest.Received(2)
+    let pending = start.step(2, .Ask)
+    assert pending == flatline.state.accept(OceanRequest.Pending(2), [OceanAction.Revise(2)])
+    let wait = pending.state_cloned()
+    assert wait.step(2, .Confirm).is_rejected()
+    assert wait.step(2, .Update(2)).is_rejected()
+    assert wait.step(2, .Cancel).state_cloned() == OceanRequest.Cancelled
+    let updated = wait.step(2, .Update(3)).state_cloned()
+    assert updated.step(2, .Confirm).is_rejected()
+    assert updated.step(3, .Confirm) == flatline.state.accept(OceanRequest.Confirmed(3), [OceanAction.Bind(3)])
+    assert start.step(2, .Reject).state_cloned() == OceanRequest.Rejected
+}
+
+@derive(Copy, Eq, Show)
+priv enum OceanAmendment { Open(u64), Reviewing(u64, u64), Final(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum AmendmentFact { Received(u64), Approved(u64), Declined(u64), Cancelled(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum AmendmentWork { Stage(u64), Replace(u64, u64), Preserve(u64) }
+
+priv fn OceanAmendment.step(s: OceanAmendment, e: AmendmentFact) -> flatline.state.Transition<OceanAmendment, AmendmentWork> {
+    match s {
+        .Open(base) => {
+            let .Received(copy) = e else { return flatline.state.reject(s, "no amendment") }
+            if copy <= base { return flatline.state.reject(s, "fresh revision required") }
+            flatline.state.accept(OceanAmendment.Reviewing(base, copy), [AmendmentWork.Stage(copy)])
+        }
+        .Reviewing(base, copy) => {
+            if e == AmendmentFact.Approved(copy) { return flatline.state.accept(OceanAmendment.Final(copy), [AmendmentWork.Replace(base, copy)]) }
+            if e == AmendmentFact.Declined(copy) || e == AmendmentFact.Cancelled(copy) {
+                return flatline.state.accept(OceanAmendment.Final(base), [AmendmentWork.Preserve(base)])
+            }
+            return flatline.state.reject(s, "decision must name pending amendment")
+        }
+        .Final(_) => flatline.state.ignore(s, "amendment decided")
+    }
+}
+
+test "OceanAmendment keeps the confirmed booking until the exact replacement is approved" {
+    let open = OceanAmendment.Open(3)
+    assert open.step(.Approved(4)).is_rejected()
+    assert open.step(.Received(3)).is_rejected()
+    let staged = open.step(.Received(4))
+    assert staged == flatline.state.accept(OceanAmendment.Reviewing(3, 4), [AmendmentWork.Stage(4)])
+    let review = staged.state_cloned()
+    assert review.step(.Received(5)).is_rejected()
+    assert review.step(.Approved(5)).is_rejected()
+    assert review.step(.Approved(4)) == flatline.state.accept(OceanAmendment.Final(4), [AmendmentWork.Replace(3, 4)])
+    assert review.step(.Declined(4)) == flatline.state.accept(OceanAmendment.Final(3), [AmendmentWork.Preserve(3)])
+    assert review.step(.Cancelled(4)).state_cloned() == OceanAmendment.Final(3)
+}
+
+@derive(Copy, Eq, Show)
+priv enum OceanCancellation { Live(bool), Waiting(u64, bool), Cancelled, Preserved(bool) }
+
+@derive(Copy, Eq, Show)
+priv enum CancellationFact { Received, Confirmed, Declined }
+
+@derive(Copy, Eq, Show)
+priv enum CancellationWork { CloseBooking, CancelAmendment, MaintainBooking }
+
+priv fn OceanCancellation.step(s: OceanCancellation, request: u64, e: CancellationFact) -> flatline.state.Transition<OceanCancellation, CancellationWork> {
+    match s {
+        .Live(amended) => {
+            if request == 0 || e != CancellationFact.Received { return flatline.state.reject(s, "missing cancellation receipt") }
+            flatline.state.accept_quiet(OceanCancellation.Waiting(request, amended))
+        }
+        .Waiting(active, amended) => {
+            if request != active { return flatline.state.reject(s, "wrong cancellation") }
+            match e {
+                .Received => flatline.state.ignore(s, "already waiting")
+                .Confirmed => {
+                    if amended { return flatline.state.accept(OceanCancellation.Cancelled, [CancellationWork.CloseBooking, CancellationWork.CancelAmendment]) }
+                    flatline.state.accept(OceanCancellation.Cancelled, [CancellationWork.CloseBooking])
+                }
+                .Declined => flatline.state.accept(OceanCancellation.Preserved(amended), [CancellationWork.MaintainBooking])
+            }
+        }
+        _ => flatline.state.ignore(s, "decision recorded")
+    }
+}
+
+test "OceanCancellation applies the carrier decision to related records together" {
+    let live = OceanCancellation.Live(true)
+    assert live.step(5, .Confirmed).is_rejected()
+    let receipt = live.step(5, .Received)
+    assert receipt == flatline.state.accept_quiet(OceanCancellation.Waiting(5, true))
+    let wait = receipt.state_cloned()
+    assert wait.step(5, .Received).is_ignored()
+    assert wait.step(6, .Declined).is_rejected()
+    assert wait.step(5, .Declined) == flatline.state.accept(OceanCancellation.Preserved(true), [CancellationWork.MaintainBooking])
+    assert wait.step(5, .Confirmed) == flatline.state.accept(OceanCancellation.Cancelled, [CancellationWork.CloseBooking, CancellationWork.CancelAmendment])
+    let plain = OceanCancellation.Live(false).step(5, .Received).state_cloned()
+    assert plain.step(5, .Confirmed) == flatline.state.accept(OceanCancellation.Cancelled, [CancellationWork.CloseBooking])
+}
+
+@derive(Copy, Eq, Show)
+priv enum OceanCompletion { Confirmed(u64), Eligible(u64), Completed }
+
+@derive(Copy, Eq, Show)
+priv enum CompletionFact { IssuedBill, SurrenderForDelivery, IssuedWaybill(bool), CarrierComplete }
+
+@derive(Copy, Eq, Show)
+priv enum CompletionWork { CloseRecord(u64) }
+
+priv fn OceanCompletion.step(s: OceanCompletion, document: u64, e: CompletionFact) -> flatline.state.Transition<OceanCompletion, CompletionWork> {
+    match s {
+        .Confirmed(active) => {
+            if active != document { return flatline.state.reject(s, "wrong transport document") }
+            if e != CompletionFact.SurrenderForDelivery && e != CompletionFact.IssuedWaybill(true) {
+                return flatline.state.reject(s, "delivery documentation incomplete")
+            }
+            flatline.state.accept_quiet(OceanCompletion.Eligible(active))
+        }
+        .Eligible(active) => {
+            if active != document || e != CompletionFact.CarrierComplete { return flatline.state.reject(s, "carrier confirmation required") }
+            flatline.state.accept(OceanCompletion.Completed, [CompletionWork.CloseRecord(active)])
+        }
+        .Completed => flatline.state.ignore(s, "completion recorded")
+    }
+}
+
+test "OceanCompletion distinguishes an issued bill from a presented sea waybill" {
+    let start = OceanCompletion.Confirmed(33)
+    assert start.step(33, .CarrierComplete).is_rejected()
+    assert start.step(33, .IssuedBill).is_rejected()
+    assert start.step(33, .IssuedWaybill(false)).is_rejected()
+    assert start.step(34, .SurrenderForDelivery).is_rejected()
+    let eligible = start.step(33, .SurrenderForDelivery)
+    assert eligible == flatline.state.accept_quiet(OceanCompletion.Eligible(33))
+    assert start.step(33, .IssuedWaybill(true)) == eligible
+    let done = eligible.state_cloned().step(33, .CarrierComplete)
+    assert done == flatline.state.accept(OceanCompletion.Completed, [CompletionWork.CloseRecord(33)])
+    assert done.state_cloned().step(33, .CarrierComplete).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum OceanTerms { Intake, Bound(u64), Proposed(u64, u64), Selected(u64), Closed }
+
+@derive(Copy, Eq, Show)
+priv enum TermNotice { Confirmed(u64), Stopped, Freeze, Propose(u64), Replace(u64), Preserve(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum TermWork { TrackRevision(u64), EndRequest }
+
+priv fn OceanTerms.step(s: OceanTerms, e: TermNotice) -> flatline.state.Transition<OceanTerms, TermWork> {
+    match s {
+        .Intake => match e {
+            .Confirmed(id) => {
+                if id == 0 { return flatline.state.reject(s, "empty revision") }
+                flatline.state.accept_quiet(OceanTerms.Bound(id))
+            }
+            .Stopped => flatline.state.accept(OceanTerms.Closed, [TermWork.EndRequest])
+            _ => flatline.state.reject(s, "unconfirmed request")
+        }
+        .Bound(id) => match e {
+            .Freeze => flatline.state.accept(OceanTerms.Selected(id), [TermWork.TrackRevision(id)])
+            .Propose(copy) => {
+                if copy <= id { return flatline.state.reject(s, "not a new revision") }
+                flatline.state.accept_quiet(OceanTerms.Proposed(id, copy))
+            }
+            _ => flatline.state.reject(s, "no amendment")
+        }
+        .Proposed(id, copy) => {
+            if e == TermNotice.Replace(copy) { return flatline.state.accept(OceanTerms.Selected(copy), [TermWork.TrackRevision(copy)]) }
+            if e == TermNotice.Preserve(copy) { return flatline.state.accept(OceanTerms.Selected(id), [TermWork.TrackRevision(id)]) }
+            flatline.state.reject(s, "pending revision unresolved")
+        }
+        _ => flatline.state.ignore(s, "terms selected")
+    }
+}
+
+test "OceanTerms binds only one effective revision" {
+    let start = OceanTerms.Intake
+    assert start.step(.Stopped).state_cloned() == OceanTerms.Closed
+    let base = start.step(.Confirmed(3)).state_cloned()
+    assert base.step(.Freeze).state_cloned() == OceanTerms.Selected(3)
+    let proposed = base.step(.Propose(4)).state_cloned()
+    assert proposed.step(.Freeze).is_rejected()
+    assert proposed.step(.Replace(5)).is_rejected()
+    assert proposed.step(.Preserve(4)) == flatline.state.accept(OceanTerms.Selected(3), [TermWork.TrackRevision(3)])
+    assert proposed.step(.Replace(4)) == flatline.state.accept(OceanTerms.Selected(4), [TermWork.TrackRevision(4)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum OceanClose { Active(u64), Disputed(u64), Cancelled, Completed }
+
+@derive(Copy, Eq, Show)
+priv enum CloseNotice { Requested, Declined, Cancelled, DocumentComplete }
+
+@derive(Copy, Eq, Show)
+priv enum CloseWork { RecordCancellation(u64), RecordCompletion(u64) }
+
+priv fn OceanClose.step(s: OceanClose, revision: u64, e: CloseNotice) -> flatline.state.Transition<OceanClose, CloseWork> {
+    match s {
+        .Active(current) => {
+            if current != revision { return flatline.state.reject(s, "old revision") }
+            match e {
+                .Requested => flatline.state.accept_quiet(OceanClose.Disputed(current))
+                .DocumentComplete => flatline.state.accept(OceanClose.Completed, [CloseWork.RecordCompletion(current)])
+                _ => flatline.state.reject(s, "no cancellation pending")
+            }
+        }
+        .Disputed(current) => {
+            if current != revision { return flatline.state.reject(s, "wrong cancellation revision") }
+            match e {
+                .Declined => flatline.state.accept_quiet(OceanClose.Active(current))
+                .Cancelled => flatline.state.accept(OceanClose.Cancelled, [CloseWork.RecordCancellation(current)])
+                _ => flatline.state.reject(s, "cancellation unresolved")
+            }
+        }
+        _ => flatline.state.ignore(s, "closure recorded")
+    }
+}
+
+test "OceanClose pauses document closure during an unresolved cancellation" {
+    let open = OceanClose.Active(4)
+    assert open.step(3, .DocumentComplete).is_rejected()
+    let pending = open.step(4, .Requested).state_cloned()
+    assert pending.step(4, .DocumentComplete).is_rejected()
+    let resumed = pending.step(4, .Declined).state_cloned()
+    assert resumed.step(4, .DocumentComplete) == flatline.state.accept(OceanClose.Completed, [CloseWork.RecordCompletion(4)])
+    let cancelled = pending.step(4, .Cancelled)
+    assert cancelled == flatline.state.accept(OceanClose.Cancelled, [CloseWork.RecordCancellation(4)])
+    assert cancelled.state_cloned().step(4, .DocumentComplete).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum OceanRegister { Opening, Tracking(u64), Archived, Review }
+
+@derive(Copy, Eq, Show)
+priv enum OceanReport { Selected(u64), Stopped, Completed(u64), Cancelled(u64), RevisionChanged }
+
+@derive(Copy, Eq, Show)
+priv enum OceanArchive { Watch(u64), FileCompletion(u64), FileCancellation(u64), FileRequest, Reload }
+
+priv fn OceanRegister.step(s: OceanRegister, e: OceanReport) -> flatline.state.Transition<OceanRegister, OceanArchive> {
+    match s {
+        .Opening => match e {
+            .Selected(id) => {
+                if id == 0 { return flatline.state.reject(s, "missing booking") }
+                flatline.state.accept(OceanRegister.Tracking(id), [OceanArchive.Watch(id)])
+            }
+            .Stopped => flatline.state.accept(OceanRegister.Archived, [OceanArchive.FileRequest])
+            _ => flatline.state.reject(s, "no active booking")
+        }
+        .Tracking(active) => {
+            if e == OceanReport.Completed(active) { return flatline.state.accept(OceanRegister.Archived, [OceanArchive.FileCompletion(active)]) }
+            if e == OceanReport.Cancelled(active) { return flatline.state.accept(OceanRegister.Archived, [OceanArchive.FileCancellation(active)]) }
+            if e == OceanReport.RevisionChanged { return flatline.state.accept(OceanRegister.Review, [OceanArchive.Reload]) }
+            flatline.state.reject(s, "obsolete outcome")
+        }
+        _ => flatline.state.ignore(s, "watch closed")
+    }
+}
+
+test "OceanRegister archives the current booking once or requests a fresh projection" {
+    let start = OceanRegister.Opening
+    assert start.step(.Completed(4)).is_rejected()
+    assert start.step(.Stopped) == flatline.state.accept(OceanRegister.Archived, [OceanArchive.FileRequest])
+    let watch = start.step(.Selected(4)).state_cloned()
+    assert watch.step(.Completed(3)).is_rejected()
+    assert watch.step(.Cancelled(4)) == flatline.state.accept(OceanRegister.Archived, [OceanArchive.FileCancellation(4)])
+    assert watch.step(.RevisionChanged) == flatline.state.accept(OceanRegister.Review, [OceanArchive.Reload])
+    let filed = watch.step(.Completed(4))
+    assert filed == flatline.state.accept(OceanRegister.Archived, [OceanArchive.FileCompletion(4)])
+    assert filed.state_cloned().step(.Cancelled(4)).is_ignored()
+}
+
+test "OceanRegister integration follows replacement terms through a declined cancellation" {
+    let proposal = OceanTerms.Intake.step(.Confirmed(3)).state_cloned().step(.Propose(4)).state_cloned()
+    let .Selected(id) = proposal.step(.Replace(4)).state_cloned() else {
+        assert false
+        return
+    }
+    let watch = OceanRegister.Opening.step(.Selected(id)).state_cloned()
+    let .Tracking(active) = watch else {
+        assert false
+        return
+    }
+    let pending = OceanClose.Active(active).step(id, .Requested).state_cloned()
+    assert pending.step(id, .DocumentComplete).is_rejected()
+    let live = pending.step(id, .Declined).state_cloned()
+    let .Accepted(result) = live.step(id, .DocumentComplete) else {
+        assert false
+        return
+    }
+    assert result.commands == [CloseWork.RecordCompletion(id)]
+    assert watch.step(.Completed(id)) == flatline.state.accept(OceanRegister.Archived, [OceanArchive.FileCompletion(4)])
+}

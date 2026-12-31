@@ -1,0 +1,260 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum RosterTransfer {
+    Proposed
+    Reviewing(RosterPlan)
+    Applying(RosterPlan)
+    Transferred
+    Held
+}
+
+@derive(Copy, Eq, Show)
+priv struct RosterPlan { revision: u64, departing: u64, successor: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum RosterSignal {
+    Submit(RosterPlan)
+    Approve(u64)
+    Reject(u64)
+    Committed(u64, u64, u64)
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+priv enum RosterAction { Review(RosterPlan), Patch(RosterPlan), Ready(u64, u64), Escalate }
+
+priv fn RosterTransfer.step(s: RosterTransfer, e: RosterSignal) -> flatline.state.Transition<RosterTransfer, RosterAction> {
+    match s {
+        .Proposed => match e {
+            .Submit(p) if p.revision > 0 && p.departing > 0 && p.successor > 0 && p.successor != p.departing =>
+                flatline.state.accept(RosterTransfer.Reviewing(p), [RosterAction.Review(p)])
+            _ => flatline.state.reject(s, "distinct members required")
+        }
+        .Reviewing(p) => match e {
+            .Approve(r) if r == p.revision => flatline.state.accept(RosterTransfer.Applying(p), [RosterAction.Patch(p)])
+            .Reject(r) if r == p.revision => flatline.state.accept(RosterTransfer.Held, [RosterAction.Escalate])
+            _ => flatline.state.reject(s, "require decision for frozen roster plan")
+        }
+        .Applying(p) => match e {
+            .Committed(r, added, removed) if r == p.revision && added == p.successor && removed == p.departing =>
+                flatline.state.accept(RosterTransfer.Transferred, [RosterAction.Ready(r, removed)])
+            .Failed => flatline.state.accept(RosterTransfer.Held, [RosterAction.Escalate])
+            _ => flatline.state.reject(s, "need both member changes")
+        }
+        .Held | .Transferred => flatline.state.ignore(s, "roster closed")
+    }
+}
+
+test "RosterTransfer accepts only the approved replacement and a matched removal" {
+    let p = RosterPlan { revision: 7, departing: 4, successor: 9 }
+    assert RosterTransfer.Proposed.step(.Submit(RosterPlan { revision: 7, departing: 4, successor: 4 })).is_rejected()
+    let review = RosterTransfer.Proposed.step(.Submit(p))
+    assert review == flatline.state.accept(RosterTransfer.Reviewing(p), [RosterAction.Review(p)])
+    let queue = review.state_cloned()
+    assert queue.step(.Approve(6)).is_rejected()
+    let patch = queue.step(.Approve(7))
+    assert patch == flatline.state.accept(RosterTransfer.Applying(p), [RosterAction.Patch(p)])
+    let pending = patch.state_cloned()
+    assert pending.step(.Committed(7, 9, 0)).is_rejected()
+    assert pending.step(.Committed(7, 8, 4)).is_rejected()
+    assert pending.step(.Failed) == queue.step(.Reject(7))
+    assert pending.step(.Failed) == flatline.state.accept(RosterTransfer.Held, [RosterAction.Escalate])
+    let done = pending.step(.Committed(7, 9, 4))
+    assert done == flatline.state.accept(RosterTransfer.Transferred, [RosterAction.Ready(7, 4)])
+    assert done.state_cloned().step(.Committed(7, 9, 4)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum DirectoryRetirement {
+    Open
+    Sending(u64)
+    Waiting(u64, u64)
+    Uncertain(u64)
+    Reading(u64)
+    Searching(u64)
+    Removed
+    Held
+}
+
+@derive(Copy, Eq, Show)
+priv enum RetirementSignal {
+    Start(u64)
+    NotSent(u64)
+    Wake(u64)
+    Lost
+    Deleted(u64)
+    Verified(u64)
+    Missing(u64)
+    Omitted(u64)
+    Blocked
+}
+
+@derive(Copy, Eq, Show)
+priv enum RetirementAction { Delete(u64), Get(u64), Query(u64), Done(u64), Escalate }
+
+// Wake is an eligible claim from the bounded scheduler, never a raw timer.
+priv fn DirectoryRetirement.step(s: DirectoryRetirement, e: RetirementSignal)
+    -> flatline.state.Transition<DirectoryRetirement, RetirementAction> {
+    match s {
+        .Open => match e {
+            .Start(id) if id > 0 => flatline.state.accept(DirectoryRetirement.Sending(id), [RetirementAction.Delete(id)])
+            _ => flatline.state.reject(s, "missing immutable user")
+        }
+        .Sending(id) => match e {
+            .NotSent(g) if g > 0 => flatline.state.accept_quiet(DirectoryRetirement.Waiting(id, g))
+            .Lost => flatline.state.accept_quiet(DirectoryRetirement.Uncertain(id))
+            .Deleted(user) if id == user => flatline.state.accept(DirectoryRetirement.Reading(id), [RetirementAction.Get(id)])
+            .Blocked => flatline.state.accept(DirectoryRetirement.Held, [RetirementAction.Escalate])
+            _ => flatline.state.reject(s, "require delete result")
+        }
+        .Waiting(id, g) => match e {
+            .Wake(gen) if gen == g => flatline.state.accept(DirectoryRetirement.Sending(id), [RetirementAction.Delete(id)])
+            .Blocked => flatline.state.accept(DirectoryRetirement.Held, [RetirementAction.Escalate])
+            _ => flatline.state.reject(s, "wrong wake")
+        }
+        .Uncertain(id) => match e {
+            .Verified(user) if user == id => flatline.state.accept(DirectoryRetirement.Reading(id), [RetirementAction.Get(id)])
+            _ => flatline.state.reject(s, "reconcile the original deletion")
+        }
+        .Reading(id) => match e {
+            .Missing(user) if user == id => flatline.state.accept(DirectoryRetirement.Searching(id), [RetirementAction.Query(id)])
+            .Blocked => flatline.state.accept(DirectoryRetirement.Held, [RetirementAction.Escalate])
+            _ => flatline.state.reject(s, "require direct absence")
+        }
+        .Searching(id) => match e {
+            .Omitted(user) if user == id => flatline.state.accept(DirectoryRetirement.Removed, [RetirementAction.Done(id)])
+            .Blocked => flatline.state.accept(DirectoryRetirement.Held, [RetirementAction.Escalate])
+            _ => flatline.state.reject(s, "require query exclusion")
+        }
+        .Removed | .Held => flatline.state.ignore(s, "retirement closed")
+    }
+}
+
+test "DirectoryRetirement separates confirmed non-send from uncertain deletion" {
+    let start = DirectoryRetirement.Open.step(.Start(4))
+    assert start == flatline.state.accept(DirectoryRetirement.Sending(4), [RetirementAction.Delete(4)])
+    let sending = start.state_cloned()
+    let wait = sending.step(.NotSent(8)).state_cloned()
+    assert wait.step(.Wake(7)).is_rejected()
+    assert wait.step(.Wake(8)) == start
+    let held = flatline.state.accept<DirectoryRetirement, RetirementAction>(DirectoryRetirement.Held, [RetirementAction.Escalate])
+    assert wait.step(.Blocked) == held
+    assert sending.step(.Blocked) == held
+    let lost = sending.step(.Lost).state_cloned()
+    assert lost.step(.Missing(4)).is_rejected()
+    assert lost.step(.NotSent(9)).is_rejected()
+    assert lost.step(.Deleted(4)).is_rejected()
+    let checked = lost.step(.Verified(4))
+    assert checked == sending.step(.Deleted(4))
+    assert checked == flatline.state.accept(DirectoryRetirement.Reading(4), [RetirementAction.Get(4)])
+    let read = checked.state_cloned()
+    assert read.step(.Blocked) == held
+    assert read.step(.Omitted(4)).is_rejected()
+    let search = read.step(.Missing(4))
+    assert search == flatline.state.accept(DirectoryRetirement.Searching(4), [RetirementAction.Query(4)])
+    assert search.state_cloned().step(.Blocked) == held
+    assert search.state_cloned().step(.Omitted(5)).is_rejected()
+    assert search.state_cloned().step(.Omitted(4)) == flatline.state.accept(DirectoryRetirement.Removed, [RetirementAction.Done(4)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DirectoryExit {
+    Open
+    Transferring(u64, u64)
+    Retiring(u64, u64)
+    Archived
+    Held
+}
+
+@derive(Copy, Eq, Show)
+priv enum ExitNotice { Suspended(u64, u64), Ready(u64, u64), Done(u64, u64), Incident(u64, u64) }
+
+@derive(Copy, Eq, Show)
+priv enum ExitAction { Transfer(u64, u64), Retire(u64, u64), Archive(u64, u64), Escalate(u64, u64) }
+
+priv fn DirectoryExit.step(s: DirectoryExit, e: ExitNotice) -> flatline.state.Transition<DirectoryExit, ExitAction> {
+    match s {
+        .Open => match e {
+            .Suspended(r, id) if r > 0 && id > 0 =>
+                flatline.state.accept(DirectoryExit.Transferring(r, id), [ExitAction.Transfer(r, id)])
+            _ => flatline.state.reject(s, "require prior suspension receipt")
+        }
+        .Transferring(r, id) => match e {
+            .Ready(v, user) if r == v && id == user =>
+                flatline.state.accept(DirectoryExit.Retiring(r, id), [ExitAction.Retire(r, id)])
+            .Incident(v, user) if r == v && id == user =>
+                flatline.state.accept(DirectoryExit.Held, [ExitAction.Escalate(r, id)])
+            _ => flatline.state.reject(s, "require roster outcome")
+        }
+        .Retiring(r, id) => match e {
+            .Done(v, user) if r == v && id == user =>
+                flatline.state.accept(DirectoryExit.Archived, [ExitAction.Archive(r, id)])
+            .Incident(v, user) if r == v && id == user =>
+                flatline.state.accept(DirectoryExit.Held, [ExitAction.Escalate(r, id)])
+            _ => flatline.state.reject(s, "require verified removal")
+        }
+        .Archived | .Held => flatline.state.ignore(s, "exit closed")
+    }
+}
+
+test "DirectoryExit fences each child receipt by subject and revision" {
+    assert DirectoryExit.Open.step(.Ready(7, 4)).is_rejected()
+    let start = DirectoryExit.Open.step(.Suspended(7, 4))
+    assert start == flatline.state.accept(DirectoryExit.Transferring(7, 4), [ExitAction.Transfer(7, 4)])
+    let pending = start.state_cloned()
+    assert pending.step(.Ready(6, 4)).is_rejected()
+    assert pending.step(.Done(7, 4)).is_rejected()
+    let next = pending.step(.Ready(7, 4))
+    assert next == flatline.state.accept(DirectoryExit.Retiring(7, 4), [ExitAction.Retire(7, 4)])
+    let retiring = next.state_cloned()
+    assert retiring.step(.Done(7, 9)).is_rejected()
+    assert retiring.step(.Incident(7, 4)) == pending.step(.Incident(7, 4))
+    assert retiring.step(.Incident(7, 4)) == flatline.state.accept(DirectoryExit.Held, [ExitAction.Escalate(7, 4)])
+    assert retiring.step(.Done(7, 4)) == flatline.state.accept(DirectoryExit.Archived, [ExitAction.Archive(7, 4)])
+}
+
+test "DirectoryExit integration carries the departing subject across a lost response" {
+    let .Accepted(parent) = DirectoryExit.Open.step(.Suspended(7, 4)) else {
+        assert false
+        return
+    }
+    let .Transfer(r, id) = parent.commands[0] else {
+        assert false
+        return
+    }
+    let p = RosterPlan { revision: r, departing: id, successor: 9 }
+    let review = RosterTransfer.Proposed.step(.Submit(p)).state_cloned()
+    let patch = review.step(.Approve(r)).state_cloned()
+    assert patch.step(.Committed(r, 9, 0)).is_rejected()
+    let .Accepted(roster) = patch.step(.Committed(r, 9, id)) else {
+        assert false
+        return
+    }
+    let .Ready(v, subject) = roster.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(next) = parent.next.step(.Ready(v, subject)) else {
+        assert false
+        return
+    }
+    let .Retire(version, user) = next.commands[0] else {
+        assert false
+        return
+    }
+    let sending = DirectoryRetirement.Open.step(.Start(user)).state_cloned()
+    let lost = sending.step(.Lost).state_cloned()
+    assert lost.step(.Wake(1)).is_rejected()
+    let check = lost.step(.Verified(user)).state_cloned()
+    let search = check.step(.Missing(user)).state_cloned()
+    let .Accepted(finalised) = search.step(.Omitted(user)) else {
+        assert false
+        return
+    }
+    let .Done(removed) = finalised.commands[0] else {
+        assert false
+        return
+    }
+    assert next.next.step(.Done(version, removed)) == flatline.state.accept(DirectoryExit.Archived, [ExitAction.Archive(7, 4)])
+}

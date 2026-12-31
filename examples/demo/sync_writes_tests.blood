@@ -1,0 +1,279 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum LeafMergeMachine { Fork(u64, u64), Saving(u64, u64), Retiring(u64, u64), Checking(u64), Merged, Review }
+
+@derive(Copy, Eq, Show)
+priv enum LeafEvent { Approve(u64, u64), Saved(u64), Deleted(u64), Live(u64, u64), Conflict }
+
+// Two live leaves only. Synthetic tokens represent exact revision IDs.
+// Commands bind a write to one leaf, never to whichever is currently visible.
+@derive(Copy, Eq, Show)
+priv enum LeafWrite { Merge(u64), Tombstone(u64) }
+
+priv fn LeafMergeMachine.step(s: LeafMergeMachine, e: LeafEvent) -> flatline.state.Transition<LeafMergeMachine, LeafWrite> {
+    match s {
+        .Fork(a, b) => match e {
+            .Approve(x, y) if x == a && y == b && a != b =>
+                flatline.state.accept(LeafMergeMachine.Saving(a, b), [LeafWrite.Merge(a)])
+            _ => flatline.state.reject(s, "approval must bind both leaves")
+        }
+        .Saving(a, b) => match e {
+            .Saved(rev) if rev != a && rev != b =>
+                flatline.state.accept(LeafMergeMachine.Retiring(rev, b), [LeafWrite.Tombstone(b)])
+            .Conflict => flatline.state.accept_quiet(LeafMergeMachine.Review)
+            _ => flatline.state.reject(s, "require merged successor")
+        }
+        .Retiring(rev, b) => match e {
+            .Deleted(leaf) if leaf == b => flatline.state.accept_quiet(LeafMergeMachine.Checking(rev))
+            .Conflict => flatline.state.accept_quiet(LeafMergeMachine.Review)
+            _ => flatline.state.reject(s, "wrong retired branch")
+        }
+        .Checking(rev) => match e {
+            .Live(token, count) if token == rev && count == 1 => flatline.state.accept_quiet(LeafMergeMachine.Merged)
+            .Live(_, _) => flatline.state.accept_quiet(LeafMergeMachine.Review)
+            _ => flatline.state.reject(s, "refresh all live leaves")
+        }
+        .Merged | .Review => flatline.state.ignore(s, "closed comparison")
+    }
+}
+
+test "LeafMergeMachine preserves both branches until the approved merge is durable" {
+    let fork = LeafMergeMachine.Fork(2, 3)
+    assert fork.step(.Approve(2, 4)).is_rejected()
+    let write = fork.step(.Approve(2, 3))
+    assert write == flatline.state.accept(LeafMergeMachine.Saving(2, 3), [LeafWrite.Merge(2)])
+    let pending = write.state_cloned()
+    assert pending.step(.Deleted(3)).is_rejected()
+    assert pending.step(.Conflict).state_cloned() == LeafMergeMachine.Review
+    let result = pending.step(.Saved(5))
+    assert result == flatline.state.accept(LeafMergeMachine.Retiring(5, 3), [LeafWrite.Tombstone(3)])
+    let retiring = result.state_cloned()
+    assert retiring.step(.Deleted(5)).is_rejected()
+    assert retiring.step(.Conflict).state_cloned() == LeafMergeMachine.Review
+    let check = retiring.step(.Deleted(3)).state_cloned()
+    assert check.step(.Live(5, 2)).state_cloned() == LeafMergeMachine.Review
+    assert check.step(.Live(6, 1)).state_cloned() == LeafMergeMachine.Review
+    assert check.step(.Live(5, 1)).state_cloned() == LeafMergeMachine.Merged
+}
+
+@derive(Copy, Eq, Show)
+priv enum FieldOwnerMachine { Applying(u64), Contested(u64), Sharing(u64), Shared, Owned, Deferred }
+
+@derive(Copy, Eq, Show)
+priv enum FieldEvent { Conflict, Applied(u64), MatchLive(u64), Yield }
+
+// One field in a dedicated manager's apply configuration. Never force ownership.
+priv fn FieldOwnerMachine.step(s: FieldOwnerMachine, e: FieldEvent) -> flatline.state.Transition<FieldOwnerMachine, u64> {
+    match s {
+        .Applying(wanted) => match e {
+            .Conflict => flatline.state.accept_quiet(FieldOwnerMachine.Contested(wanted))
+            .Applied(value) if value == wanted => flatline.state.accept_quiet(FieldOwnerMachine.Owned)
+            _ => flatline.state.reject(s, "require confirmed value and ownership")
+        }
+        .Contested(_) => match e {
+            .MatchLive(value) => flatline.state.accept(FieldOwnerMachine.Sharing(value), [value])
+            .Yield => flatline.state.accept_quiet(FieldOwnerMachine.Deferred)
+            _ => flatline.state.reject(s, "resolve the competing manager first")
+        }
+        .Sharing(expected) => match e {
+            .Applied(value) if value == expected => flatline.state.accept_quiet(FieldOwnerMachine.Shared)
+            .Conflict => flatline.state.accept_quiet(FieldOwnerMachine.Deferred)
+            _ => flatline.state.reject(s, "shared value not confirmed")
+        }
+        .Owned | .Shared | .Deferred => flatline.state.ignore(s, "decision recorded")
+    }
+}
+
+test "FieldOwnerMachine requires fresh evidence before sharing a managed field" {
+    let apply = FieldOwnerMachine.Applying(8)
+    assert apply.step(.Applied(7)).is_rejected()
+    assert apply.step(.Applied(8)).state_cloned() == FieldOwnerMachine.Owned
+    let conflict = apply.step(.Conflict).state_cloned()
+    assert conflict.step(.Applied(8)).is_rejected()
+    assert conflict.step(.Yield) == flatline.state.accept_quiet(FieldOwnerMachine.Deferred)
+    let accept = conflict.step(.MatchLive(6))
+    assert accept == flatline.state.accept(FieldOwnerMachine.Sharing(6), [6])
+    let share = accept.state_cloned()
+    assert share.step(.Applied(8)).is_rejected()
+    assert share.step(.Applied(6)).state_cloned() == FieldOwnerMachine.Shared
+    assert share.step(.Conflict).state_cloned() == FieldOwnerMachine.Deferred
+}
+
+@derive(Copy, Eq, Show)
+priv enum EchoMachine { Observed(u64, u64), Queued(u64), Suppressed, Delivered, Review }
+
+@derive(Copy, Eq, Show)
+priv enum EchoEvent { Local, Context(u64, u64), MissingProof, Receipt(u64), Changed }
+
+// A validated source marker and an application receipt fingerprint are compared
+// independently. A replicated value can be edited locally after first arrival.
+priv fn EchoMachine.step(s: EchoMachine, e: EchoEvent) -> flatline.state.Transition<EchoMachine, u64> {
+    match s {
+        .Observed(peer, value) => match e {
+            .Local => flatline.state.accept(EchoMachine.Queued(value), [value])
+            .Context(source, written) if source == peer && written == value =>
+                flatline.state.accept_quiet(EchoMachine.Suppressed)
+            .Context(_, _) | .MissingProof => flatline.state.accept_quiet(EchoMachine.Review)
+            _ => flatline.state.reject(s, "classify origin first")
+        }
+        .Queued(value) => match e {
+            .Receipt(applied) if applied == value => flatline.state.accept_quiet(EchoMachine.Delivered)
+            .Changed => flatline.state.accept_quiet(EchoMachine.Review)
+            _ => flatline.state.reject(s, "missing correlated receipt")
+        }
+        .Suppressed | .Delivered | .Review => flatline.state.ignore(s, "observation consumed")
+    }
+}
+
+test "EchoMachine suppresses only confirmed echoes from the paired SQL Server replica" {
+    let sample = EchoMachine.Observed(17, 42)
+    assert sample.step(.Context(17, 42)) == flatline.state.accept_quiet(EchoMachine.Suppressed)
+    assert sample.step(.Context(18, 42)).state_cloned() == EchoMachine.Review
+    assert sample.step(.Context(17, 41)).state_cloned() == EchoMachine.Review
+    assert sample.step(.MissingProof).state_cloned() == EchoMachine.Review
+    let emit = sample.step(.Local)
+    assert emit == flatline.state.accept(EchoMachine.Queued(42), [42])
+    let pending = emit.state_cloned()
+    assert pending.step(.Receipt(41)).is_rejected()
+    assert pending.step(.Changed).state_cloned() == EchoMachine.Review
+    assert pending.step(.Receipt(42)).state_cloned() == EchoMachine.Delivered
+}
+
+@derive(Copy, Eq, Show)
+priv enum CalendarMergeMachine { Read(u64), Staged(u64, u64), Saved(u64), Stale }
+
+@derive(Copy, Eq, Show)
+priv enum CalendarEvent { Put(u64, u64), Commit(u64, u64, u64) }
+
+// Server-side slice. Numbers represent opaque schedule tags and immutable
+// snapshots. The final token carries the latest other-attendee properties.
+@derive(Copy, Eq, Show)
+priv struct ScheduleWrite { owner_update: u64, other_attendees: u64, new_tag: u64 }
+
+priv fn CalendarMergeMachine.step(s: CalendarMergeMachine, e: CalendarEvent)
+    -> flatline.state.Transition<CalendarMergeMachine, ScheduleWrite> {
+    match s {
+        .Read(expected) => match e {
+            .Put(tag, body) if tag == expected => flatline.state.accept_quiet(CalendarMergeMachine.Staged(tag, body))
+            .Put(_, _) => flatline.state.accept_quiet(CalendarMergeMachine.Stale)
+            _ => flatline.state.reject(s, "no conditional update")
+        }
+        .Staged(tag, body) => match e {
+            .Commit(current, _, _) if current != tag => flatline.state.accept_quiet(CalendarMergeMachine.Stale)
+            .Commit(_, others, fresh) if fresh != tag =>
+                flatline.state.accept(CalendarMergeMachine.Saved(fresh), [
+                    ScheduleWrite { owner_update: body, other_attendees: others, new_tag: fresh }
+                ])
+            _ => flatline.state.reject(s, "must rotate the schedule tag")
+        }
+        .Saved(_) | .Stale => flatline.state.ignore(s, "PUT finished")
+    }
+}
+
+test "CalendarMergeMachine preserves concurrent attendee responses on a matching CalDAV tag" {
+    let read = CalendarMergeMachine.Read(3)
+    assert read.step(.Put(2, 100)) == flatline.state.accept_quiet(CalendarMergeMachine.Stale)
+    let staged = read.step(.Put(3, 100)).state_cloned()
+    assert staged.step(.Commit(4, 91, 5)) == flatline.state.accept_quiet(CalendarMergeMachine.Stale)
+    assert staged.step(.Commit(3, 91, 3)).is_rejected()
+    let result = staged.step(.Commit(3, 91, 5))
+    assert result == flatline.state.accept(CalendarMergeMachine.Saved(5), [
+        ScheduleWrite { owner_update: 100, other_attendees: 91, new_tag: 5 }
+    ])
+    assert result.state_cloned().step(.Commit(3, 91, 5)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum WatchedMachine { Queued, Checking, Rebase, Applied, Repair }
+
+@derive(Copy, Eq, Show)
+priv enum WatchResult { Aborted, Replies(bool, bool), Lost, Unclear, Verified(bool, bool) }
+
+// Both command results are required. An EXEC error element does not roll back
+// its sibling. Only explicitly reconciled evidence can resolve an unknown EXEC.
+priv fn WatchedMachine.step(s: WatchedMachine, e: WatchResult) -> flatline.state.Transition<WatchedMachine, u64> {
+    match s {
+        .Queued => match e {
+            .Aborted => flatline.state.accept_quiet(WatchedMachine.Rebase)
+            .Replies(true, true) => flatline.state.accept_quiet(WatchedMachine.Applied)
+            .Replies(_, _) => flatline.state.accept_quiet(WatchedMachine.Repair)
+            .Lost => flatline.state.accept_quiet(WatchedMachine.Checking)
+            _ => flatline.state.reject(s, "missing EXEC response")
+        }
+        .Checking => match e {
+            .Verified(true, true) => flatline.state.accept_quiet(WatchedMachine.Applied)
+            .Verified(_, _) => flatline.state.accept_quiet(WatchedMachine.Repair)
+            .Unclear => flatline.state.ignore(s, "do not rerun EXEC")
+            _ => flatline.state.reject(s, "explicit reconciliation required")
+        }
+        .Rebase | .Applied | .Repair => flatline.state.ignore(s, "transaction classified")
+    }
+}
+
+test "WatchedMachine separates Redis watch aborts from partial effects and lost replies" {
+    let q = WatchedMachine.Queued
+    assert q.step(.Aborted).state_cloned() == WatchedMachine.Rebase
+    assert q.step(.Replies(true, true)).state_cloned() == WatchedMachine.Applied
+    assert q.step(.Replies(true, false)).state_cloned() == WatchedMachine.Repair
+    assert q.step(.Replies(false, true)).state_cloned() == WatchedMachine.Repair
+    let unknown = q.step(.Lost).state_cloned()
+    assert unknown.step(.Aborted).is_rejected()
+    assert unknown.step(.Unclear).is_ignored()
+    assert unknown.step(.Verified(true, true)).state_cloned() == WatchedMachine.Applied
+    assert unknown.step(.Verified(false, true)) == flatline.state.accept_quiet(WatchedMachine.Repair)
+}
+
+@derive(Copy, Eq, Show)
+priv enum UploadCursorMachine { Ready(u64, u64), Sending(u64, u64), Checking(u64, u64), Finished(u64), Review }
+
+@derive(Copy, Eq, Show)
+priv enum UploadCursorEvent { Put(u64, u64), Accepted(u64), Range416, Lost, VerifiedPrefix(u64), Inconclusive, Item(u64, u64) }
+
+// Sequential, automatic completion profile. End is exclusive. VerifiedPrefix
+// requires stronger evidence than a partial list of missing ranges.
+priv fn UploadCursorMachine.step(s: UploadCursorMachine, e: UploadCursorEvent)
+    -> flatline.state.Transition<UploadCursorMachine, u64> {
+    match s {
+        .Ready(offset, total) => match e {
+            .Put(start, end) if start == offset && start < end && end <= total =>
+                flatline.state.accept(UploadCursorMachine.Sending(end, total), [start])
+            _ => flatline.state.reject(s, "invalid upload extent")
+        }
+        .Sending(end, total) => match e {
+            .Accepted(next) if next == end && next < total => flatline.state.accept_quiet(UploadCursorMachine.Ready(next, total))
+            .Range416 | .Lost => flatline.state.accept_quiet(UploadCursorMachine.Checking(end, total))
+            .Item(id, size) if id != 0 && size == total && end == total => flatline.state.accept_quiet(UploadCursorMachine.Finished(id))
+            _ => flatline.state.reject(s, "receipt does not confirm this range")
+        }
+        .Checking(end, total) => match e {
+            .VerifiedPrefix(next) if next == end && next < total => flatline.state.accept_quiet(UploadCursorMachine.Ready(next, total))
+            .Item(id, size) if id != 0 && size == total && end == total => flatline.state.accept_quiet(UploadCursorMachine.Finished(id))
+            .Inconclusive => flatline.state.accept_quiet(UploadCursorMachine.Review)
+            _ => flatline.state.reject(s, "do not guess the uploaded prefix")
+        }
+        .Finished(_) | .Review => flatline.state.ignore(s, "session closed or parked")
+    }
+}
+
+test "UploadCursorMachine advances only on contiguous Graph fragment evidence or final receipt" {
+    let initial = UploadCursorMachine.Ready(0, 500000)
+    assert initial.step(.Put(1, 327680)).is_rejected()
+    let start = initial.step(.Put(0, 327680))
+    assert start == flatline.state.accept(UploadCursorMachine.Sending(327680, 500000), [0])
+    let first = start.state_cloned()
+    assert first.step(.Item(5, 500000)).is_rejected()
+    let resumed = first.step(.Range416).state_cloned()
+    assert resumed.step(.Put(0, 327680)).is_rejected()
+    assert resumed.step(.VerifiedPrefix(400000)).is_rejected()
+    assert resumed.step(.Inconclusive).state_cloned() == UploadCursorMachine.Review
+    let next = resumed.step(.VerifiedPrefix(327680)).state_cloned()
+    assert first.step(.Accepted(327680)).state_cloned() == next
+    let last = next.step(.Put(327680, 500000)).state_cloned()
+    assert last.step(.Accepted(500000)).is_rejected()
+    assert last.step(.Item(0, 500000)).is_rejected()
+    let check = last.step(.Lost).state_cloned()
+    assert check.step(.Item(5, 499999)).is_rejected()
+    assert check.step(.Item(5, 500000)) == last.step(.Item(5, 500000))
+    assert last.step(.Item(5, 500000)).state_cloned() == UploadCursorMachine.Finished(5)
+}

@@ -1,0 +1,320 @@
+namespace flatline.example.demo
+
+// Synthetic local decisions only. No network, address strings or mail submission.
+@derive(Copy, Eq, Show)
+priv enum VacationActions { Scanning(bool, bool), Invalid, Selected, NoneSelected }
+
+@derive(Copy, Eq, Show)
+priv enum VacationInstruction { Vacation, Refusal, Compatible, End }
+
+@derive(Copy, Eq, Show)
+priv enum VacationActionWork { CheckRecipients, ScriptError }
+
+priv fn VacationActions.step(s: VacationActions, e: VacationInstruction) -> flatline.state.Transition<VacationActions, VacationActionWork> {
+    let .Scanning(seen, refusal) = s else { return flatline.state.ignore(s, "action scan complete") }
+    match e {
+        .Vacation => {
+            if seen || refusal { return flatline.state.accept(VacationActions.Invalid, [VacationActionWork.ScriptError]) }
+            flatline.state.accept_quiet(VacationActions.Scanning(true, false))
+        }
+        .Refusal => {
+            if seen { return flatline.state.accept(VacationActions.Invalid, [VacationActionWork.ScriptError]) }
+            flatline.state.accept_quiet(VacationActions.Scanning(false, true))
+        }
+        .Compatible => flatline.state.accept_quiet(s)
+        .End => {
+            if seen { return flatline.state.accept(VacationActions.Selected, [VacationActionWork.CheckRecipients]) }
+            flatline.state.accept_quiet(VacationActions.NoneSelected)
+        }
+    }
+}
+
+test "VacationActions checks both action orders before releasing the selected rule" {
+    let start = VacationActions.Scanning(false, false)
+    assert start.step(.End).state_cloned() == VacationActions.NoneSelected
+    let selected = start.step(.Vacation).state_cloned()
+    assert selected.step(.Vacation) == flatline.state.accept(VacationActions.Invalid, [VacationActionWork.ScriptError])
+    assert selected.step(.Refusal).state_cloned() == VacationActions.Invalid
+    assert start.step(.Refusal).state_cloned().step(.Vacation).state_cloned() == VacationActions.Invalid
+    assert selected.step(.Compatible).state_cloned().step(.End) == flatline.state.accept(VacationActions.Selected, [VacationActionWork.CheckRecipients])
+}
+
+@derive(Copy, Eq, Show)
+priv enum PersonalHeader { Searching, Personal, Suppressed }
+
+@derive(Copy, Eq, Show)
+priv enum AddressFact { RecipientField(bool), OtherField, End }
+
+@derive(Copy, Eq, Show)
+priv enum PersonalWork { CheckSender, Skip }
+
+priv fn PersonalHeader.step(s: PersonalHeader, e: AddressFact) -> flatline.state.Transition<PersonalHeader, PersonalWork> {
+    if s != PersonalHeader.Searching { return flatline.state.ignore(s, "address check closed") }
+    match e {
+        .RecipientField(true) => flatline.state.accept(PersonalHeader.Personal, [PersonalWork.CheckSender])
+        .RecipientField(false) | .OtherField => flatline.state.accept_quiet(s)
+        .End => flatline.state.accept(PersonalHeader.Suppressed, [PersonalWork.Skip])
+    }
+}
+
+test "PersonalHeader requires an owned mailbox in an eligible recipient field" {
+    let start = PersonalHeader.Searching
+    let sender_only = start.step(.OtherField).state_cloned()
+    assert sender_only.step(.End) == flatline.state.accept(PersonalHeader.Suppressed, [PersonalWork.Skip])
+    let unrelated = start.step(.RecipientField(false)).state_cloned()
+    assert unrelated.step(.End).state_cloned() == PersonalHeader.Suppressed
+    let match_address = unrelated.step(.RecipientField(true))
+    assert match_address == flatline.state.accept(PersonalHeader.Personal, [PersonalWork.CheckSender])
+    assert match_address.state_cloned().step(.RecipientField(true)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ResponseFilter { Inspecting, Eligible(u64), Suppressed }
+
+@derive(Copy, Eq, Show)
+priv enum FilterResult { ScreenHistory(u64), NoReturnPath, BlockedSender, ListMail, Automated }
+
+priv fn ResponseFilter.step(s: ResponseFilter, sender: u64, blocked: bool, list_mail: bool, automatic: bool) -> flatline.state.Transition<ResponseFilter, FilterResult> {
+    if s != ResponseFilter.Inspecting { return flatline.state.ignore(s, "filter complete") }
+    if sender == 0 { return flatline.state.accept(ResponseFilter.Suppressed, [FilterResult.NoReturnPath]) }
+    if blocked { return flatline.state.accept(ResponseFilter.Suppressed, [FilterResult.BlockedSender]) }
+    if list_mail { return flatline.state.accept(ResponseFilter.Suppressed, [FilterResult.ListMail]) }
+    if automatic { return flatline.state.accept(ResponseFilter.Suppressed, [FilterResult.Automated]) }
+    flatline.state.accept(ResponseFilter.Eligible(sender), [FilterResult.ScreenHistory(sender)])
+}
+
+test "ResponseFilter uses the return path and stops list and automated loops" {
+    let open = ResponseFilter.Inspecting
+    assert open.step(0, false, false, false) == flatline.state.accept(ResponseFilter.Suppressed, [FilterResult.NoReturnPath])
+    assert open.step(8, true, true, true) == flatline.state.accept(ResponseFilter.Suppressed, [FilterResult.BlockedSender])
+    assert open.step(8, false, true, false) == flatline.state.accept(ResponseFilter.Suppressed, [FilterResult.ListMail])
+    assert open.step(8, false, false, true) == flatline.state.accept(ResponseFilter.Suppressed, [FilterResult.Automated])
+    assert open.step(8, false, false, false) == flatline.state.accept(ResponseFilter.Eligible(8), [FilterResult.ScreenHistory(8)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum VacationInterval { Reading, Effective(u64), Invalid }
+
+@derive(Copy, Eq, Show)
+priv enum IntervalWork { UseSeconds(u64), RejectRule }
+
+// Local policy caps the interval at 60 days and allows an explicit zero
+// for vacation-seconds. The default is seven days. Days must be positive.
+priv fn VacationInterval.step(s: VacationInterval, days: Option<u64>, seconds: Option<u64>) -> flatline.state.Transition<VacationInterval, IntervalWork> {
+    if s != VacationInterval.Reading { return flatline.state.ignore(s, "interval selected") }
+    if seconds is .Some(value) {
+        if days != Option.None || value >= 2147483648 { return flatline.state.accept(VacationInterval.Invalid, [IntervalWork.RejectRule]) }
+        let delay = std.num.min(value, 5184000)
+        return flatline.state.accept(VacationInterval.Effective(delay), [IntervalWork.UseSeconds(delay)])
+    }
+    let count = days ?? 7
+    if count == 0 { return flatline.state.accept(VacationInterval.Invalid, [IntervalWork.RejectRule]) }
+    let delay = std.num.min(count, 60) * 86400
+    flatline.state.accept(VacationInterval.Effective(delay), [IntervalWork.UseSeconds(delay)])
+}
+
+test "VacationInterval distinguishes explicit zero seconds from missing or conflicting parameters" {
+    let open = VacationInterval.Reading
+    assert open.step(.None, .None).state_cloned() == VacationInterval.Effective(604800)
+    assert open.step(.Some(2), .None).state_cloned() == VacationInterval.Effective(172800)
+    assert open.step(.Some(61), .None).state_cloned() == VacationInterval.Effective(5184000)
+    assert open.step(.Some(0), .None).state_cloned() == VacationInterval.Invalid
+    assert open.step(.Some(1), .Some(60)) == flatline.state.accept(VacationInterval.Invalid, [IntervalWork.RejectRule])
+    assert open.step(.None, .Some(0)) == flatline.state.accept(VacationInterval.Effective(0), [IntervalWork.UseSeconds(0)])
+    assert open.step(.None, .Some(2147483647)).state_cloned() == VacationInterval.Effective(5184000)
+    assert open.step(.None, .Some(2147483648)).state_cloned() == VacationInterval.Invalid
+}
+
+@derive(Copy, Eq, Show)
+priv enum VacationHistory { Looking(u64, u64, u64), Due, Recent }
+
+@derive(Copy, Eq, Show)
+priv enum HistoryWork { Candidate(u64, u64), SuppressDuplicate }
+
+priv fn VacationHistory.step(s: VacationHistory, sender: u64, response: u64, now: u64, last: Option<u64>) -> flatline.state.Transition<VacationHistory, HistoryWork> {
+    let .Looking(address, rule, interval) = s else { return flatline.state.ignore(s, "history evaluated") }
+    if address != sender || response != rule || sender == 0 || rule == 0 {
+        return flatline.state.reject(s, "wrong sender or response handle")
+    }
+    if last is .Some(time) {
+        if time > now { return flatline.state.reject(s, "future history") }
+        if now - time < interval { return flatline.state.accept(VacationHistory.Recent, [HistoryWork.SuppressDuplicate]) }
+    }
+    flatline.state.accept(VacationHistory.Due, [HistoryWork.Candidate(sender, response)])
+}
+
+test "VacationHistory checks the sender and response identity before elapsed time" {
+    let check = VacationHistory.Looking(8, 4, 60)
+    assert check.step(9, 4, 100, .None).is_rejected()
+    assert check.step(8, 5, 100, .None).is_rejected()
+    assert check.step(8, 4, 100, .Some(101)).is_rejected()
+    assert check.step(8, 4, 100, .Some(41)) == flatline.state.accept(VacationHistory.Recent, [HistoryWork.SuppressDuplicate])
+    assert check.step(8, 4, 100, .Some(40)) == flatline.state.accept(VacationHistory.Due, [HistoryWork.Candidate(8, 4)])
+    assert check.step(8, 4, 100, .None).state_cloned() == VacationHistory.Due
+    assert VacationHistory.Looking(8, 4, 0).step(8, 4, 100, .Some(100)).state_cloned() == VacationHistory.Due
+}
+
+@derive(Copy, Eq, Show)
+priv enum AbsenceScreen { Rules, Address, Sender, Eligible(u64), Suppressed, Invalid }
+
+@derive(Copy, Eq, Show)
+priv enum ScreenFact { Selected, NoAction, Error, Personal, Excluded, Allowed(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum ScreenWork { InspectHeaders, InspectEnvelope, Evaluate(u64), Hold }
+
+priv fn AbsenceScreen.step(s: AbsenceScreen, e: ScreenFact) -> flatline.state.Transition<AbsenceScreen, ScreenWork> {
+    match s {
+        .Rules => match e {
+            .Selected => flatline.state.accept(AbsenceScreen.Address, [ScreenWork.InspectHeaders])
+            .NoAction => flatline.state.accept_quiet(AbsenceScreen.Suppressed)
+            .Error => flatline.state.accept(AbsenceScreen.Invalid, [ScreenWork.Hold])
+            _ => flatline.state.reject(s, "no vacation action selected")
+        }
+        .Address => match e {
+            .Personal => flatline.state.accept(AbsenceScreen.Sender, [ScreenWork.InspectEnvelope])
+            .Excluded => flatline.state.accept_quiet(AbsenceScreen.Suppressed)
+            _ => flatline.state.reject(s, "require personal recipient evidence")
+        }
+        .Sender => {
+            if e == ScreenFact.Excluded { return flatline.state.accept_quiet(AbsenceScreen.Suppressed) }
+            let .Allowed(sender) = e else { return flatline.state.reject(s, "sender screening required") }
+            if sender == 0 { return flatline.state.reject(s, "null sender") }
+            flatline.state.accept(AbsenceScreen.Eligible(sender), [ScreenWork.Evaluate(sender)])
+        }
+        _ => flatline.state.ignore(s, "screen closed")
+    }
+}
+
+test "AbsenceScreen requires all three decisions and keeps script errors separate" {
+    let start = AbsenceScreen.Rules
+    assert start.step(.NoAction).state_cloned() == AbsenceScreen.Suppressed
+    assert start.step(.Error) == flatline.state.accept(AbsenceScreen.Invalid, [ScreenWork.Hold])
+    let address = start.step(.Selected).state_cloned()
+    assert address.step(.Allowed(8)).is_rejected()
+    assert address.step(.Excluded).state_cloned() == AbsenceScreen.Suppressed
+    let sender = address.step(.Personal).state_cloned()
+    assert sender.step(.Allowed(0)).is_rejected()
+    assert sender.step(.Excluded).state_cloned() == AbsenceScreen.Suppressed
+    assert sender.step(.Allowed(8)) == flatline.state.accept(AbsenceScreen.Eligible(8), [ScreenWork.Evaluate(8)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum AbsenceWindow { Configuring(u64, u64), CheckingHistory(u64, u64, u64), Candidate, Suppressed, Held }
+
+@derive(Copy, Eq, Show)
+priv enum WindowDecision { Interval(u64), Invalid, Due(u64), Recent(u64), Uncertain }
+
+@derive(Copy, Eq, Show)
+priv enum AbsenceWork { ReadHistory(u64, u64, u64), Propose(u64, u64), Inspect }
+
+priv fn AbsenceWindow.step(s: AbsenceWindow, sender: u64, e: WindowDecision) -> flatline.state.Transition<AbsenceWindow, AbsenceWork> {
+    match s {
+        .Configuring(address, rule) => {
+            if address != sender || sender == 0 || rule == 0 { return flatline.state.reject(s, "wrong binding") }
+            if e == WindowDecision.Invalid { return flatline.state.accept(AbsenceWindow.Held, [AbsenceWork.Inspect]) }
+            let .Interval(delay) = e else { return flatline.state.reject(s, "missing interval") }
+            flatline.state.accept(AbsenceWindow.CheckingHistory(sender, rule, delay), [AbsenceWork.ReadHistory(sender, rule, delay)])
+        }
+        .CheckingHistory(address, rule, _) => {
+            if sender != address { return flatline.state.reject(s, "different address") }
+            if e == WindowDecision.Uncertain { return flatline.state.accept(AbsenceWindow.Held, [AbsenceWork.Inspect]) }
+            if e == WindowDecision.Recent(rule) { return flatline.state.accept_quiet(AbsenceWindow.Suppressed) }
+            if e != WindowDecision.Due(rule) { return flatline.state.reject(s, "wrong response identity") }
+            flatline.state.accept(AbsenceWindow.Candidate, [AbsenceWork.Propose(sender, rule)])
+        }
+        _ => flatline.state.ignore(s, "window closed")
+    }
+}
+
+test "AbsenceWindow blocks unavailable history and unrelated response handles" {
+    let start = AbsenceWindow.Configuring(8, 4)
+    assert start.step(8, .Due(4)).is_rejected()
+    assert start.step(8, .Invalid).state_cloned() == AbsenceWindow.Held
+    let history = start.step(8, .Interval(60))
+    assert history == flatline.state.accept(AbsenceWindow.CheckingHistory(8, 4, 60), [AbsenceWork.ReadHistory(8, 4, 60)])
+    let check = history.state_cloned()
+    assert check.step(9, .Due(4)).is_rejected()
+    assert check.step(8, .Due(5)).is_rejected()
+    assert check.step(8, .Recent(4)).state_cloned() == AbsenceWindow.Suppressed
+    assert check.step(8, .Uncertain) == flatline.state.accept(AbsenceWindow.Held, [AbsenceWork.Inspect])
+    assert check.step(8, .Due(4)) == flatline.state.accept(AbsenceWindow.Candidate, [AbsenceWork.Propose(8, 4)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum AbsencePlanner { Screening(u64), Evaluating(u64, u64), Comparing(u64, u64), Planned, Skipped, Review }
+
+@derive(Copy, Eq, Show)
+priv enum PlanFact { Eligible(u64), Suppress, Hold, Candidate(u64, u64), Saved(u64, u64), Changed }
+
+@derive(Copy, Eq, Show)
+priv enum AbsencePlanWork { CheckWindow(u64, u64), CompareHistory(u64, u64), Inspect }
+
+priv fn AbsencePlanner.step(s: AbsencePlanner, e: PlanFact) -> flatline.state.Transition<AbsencePlanner, AbsencePlanWork> {
+    match s {
+        .Screening(rule) => match e {
+            .Eligible(sender) => {
+                if sender == 0 || rule == 0 { return flatline.state.reject(s, "missing eligibility key") }
+                flatline.state.accept(AbsencePlanner.Evaluating(sender, rule), [AbsencePlanWork.CheckWindow(sender, rule)])
+            }
+            .Suppress => flatline.state.accept_quiet(AbsencePlanner.Skipped)
+            .Hold => flatline.state.accept(AbsencePlanner.Review, [AbsencePlanWork.Inspect])
+            _ => flatline.state.reject(s, "screen first")
+        }
+        .Evaluating(sender, rule) => {
+            if e == PlanFact.Suppress { return flatline.state.accept_quiet(AbsencePlanner.Skipped) }
+            if e == PlanFact.Hold { return flatline.state.accept(AbsencePlanner.Review, [AbsencePlanWork.Inspect]) }
+            if e != PlanFact.Candidate(sender, rule) { return flatline.state.reject(s, "unrelated candidate") }
+            flatline.state.accept(AbsencePlanner.Comparing(sender, rule), [AbsencePlanWork.CompareHistory(sender, rule)])
+        }
+        .Comparing(sender, rule) => {
+            if e == PlanFact.Changed { return flatline.state.accept(AbsencePlanner.Evaluating(sender, rule), [AbsencePlanWork.CheckWindow(sender, rule)]) }
+            if e != PlanFact.Saved(sender, rule) { return flatline.state.reject(s, "wrong plan receipt") }
+            flatline.state.accept_quiet(AbsencePlanner.Planned)
+        }
+        _ => flatline.state.ignore(s, "planning closed")
+    }
+}
+
+test "AbsencePlanner rechecks concurrent history and never marks a plan as a sent reply" {
+    let start = AbsencePlanner.Screening(4)
+    assert start.step(.Suppress).state_cloned() == AbsencePlanner.Skipped
+    assert start.step(.Hold).state_cloned() == AbsencePlanner.Review
+    let eligible = start.step(.Eligible(8)).state_cloned()
+    assert eligible.step(.Candidate(8, 5)).is_rejected()
+    assert eligible.step(.Hold).state_cloned() == AbsencePlanner.Review
+    let comparing = eligible.step(.Candidate(8, 4))
+    assert comparing == flatline.state.accept(AbsencePlanner.Comparing(8, 4), [AbsencePlanWork.CompareHistory(8, 4)])
+    let pending = comparing.state_cloned()
+    assert pending.step(.Saved(7, 4)).is_rejected()
+    let changed = pending.step(.Changed)
+    assert changed == flatline.state.accept(eligible, [AbsencePlanWork.CheckWindow(8, 4)])
+    assert changed.state_cloned().step(.Suppress).state_cloned() == AbsencePlanner.Skipped
+    let saved = pending.step(.Saved(8, 4))
+    assert saved == flatline.state.accept_quiet(AbsencePlanner.Planned)
+    assert saved.state_cloned().step(.Saved(8, 4)).is_ignored()
+}
+
+test "AbsencePlanner integration rechecks a competing response before retaining a candidate" {
+    let screened = AbsenceScreen.Rules.step(.Selected).state_cloned().step(.Personal).state_cloned()
+    let .Eligible(sender) = screened.step(.Allowed(8)).state_cloned() else {
+        assert false
+        return
+    }
+    let system = AbsencePlanner.Screening(4).step(.Eligible(sender)).state_cloned()
+    let .Evaluating(address, rule) = system else {
+        assert false
+        return
+    }
+    let window = AbsenceWindow.Configuring(address, rule).step(sender, .Interval(60)).state_cloned()
+    let .Accepted(plan) = window.step(address, .Due(rule)) else {
+        assert false
+        return
+    }
+    assert plan.commands == [AbsenceWork.Propose(8, 4)]
+    let pending = system.step(.Candidate(address, rule)).state_cloned()
+    assert pending.step(.Saved(address, rule)) == flatline.state.accept_quiet(AbsencePlanner.Planned)
+    let changed = pending.step(.Changed).state_cloned()
+    assert window.step(address, .Recent(rule)).state_cloned() == AbsenceWindow.Suppressed
+    assert changed.step(.Suppress) == flatline.state.accept_quiet(AbsencePlanner.Skipped)
+}

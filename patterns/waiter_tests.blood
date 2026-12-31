@@ -1,0 +1,139 @@
+namespace flatline.patterns
+
+priv fn wait_example(a: WaitAcceptor) -> WaitInput {
+    if a.kind == "errorType" { return WaitInput.Error(a.expected.clone()) }
+    if a.kind == "success" { return WaitInput.Output([]) }
+    let value = if a.comparator == "booleanEquals" {
+        WaitValue.Flag(a.expected == "true")
+    } else if a.comparator == "stringEquals" {
+        WaitValue.Text(a.expected.clone())
+    } else {
+        WaitValue.Strings([a.expected.clone()])
+    }
+    WaitInput.Output([WaitField { path: a.path.clone(), value: move value }])
+}
+
+priv fn exercise_waiter(rule: WaitRule) needs { std.test.Asserts } {
+    let initial = WaitState { binding: rule.clone(), key: "run", deadline: std.u64.MAX }
+    let e = WaitEvent { key: "run", now: 1, attempt: 0, input: .Wake, delay: rule.minDelay }
+    let poll = rule.step(initial, e)
+    let running = poll.state_cloned()
+    assert running.phase == .Polling
+    assert poll == flatline.state.accept(running.clone(), [WaitCommand.Poll(1)])
+    assert rule.step(running, e).is_rejected()
+    e.attempt = 1
+    assert rule.step(running, e).is_rejected()
+    e.input = .Error("unknown#SyntheticUnmatched")
+    assert rule.step(running, e).state_cloned().phase == .Failed
+    e.input = .Output([])
+    let revised = rule.clone()
+    revised.publication = "other revision"
+    assert revised.step(running, e).is_rejected()
+    e.key = "other"
+    assert rule.step(running, e).is_rejected()
+    e.key = "run"
+    for a in rule.acceptors {
+        e.input = wait_example(a)
+        assert wait_matches(a, e.input)
+        if a.kind == "output" {
+            assert !wait_matches(a, .Output([]))
+            assert !wait_matches(a, .Output([WaitField { path: a.path.clone(), value: .Missing }]))
+            assert !wait_matches(a, .Output([WaitField { path: a.path.clone(), value: .Strings([]) }]))
+            assert !wait_matches(a, .Error("provider failure"))
+        }
+        if a.kind == "errorType" { assert !wait_matches(a, .Output([])) }
+        let expected = a.state.clone()
+        for prior in rule.acceptors {
+            if wait_matches(prior, e.input) {
+                expected = prior.state.clone()
+                break
+            }
+        }
+        let result = rule.step(running, e)
+        let after = result.state_cloned()
+        if expected == "retry" {
+            assert after.phase == .Waiting && after.due == 1 + rule.minDelay
+            assert result == flatline.state.accept(after.clone(), [WaitCommand.Arm(1, after.due)])
+        } else {
+            assert after.phase == (if expected == "success" { WaitPhase.Succeeded } else { WaitPhase.Failed })
+            assert result == flatline.state.accept_quiet(after.clone())
+            assert rule.step(after, e).is_ignored()
+        }
+    }
+    e.now = initial.deadline
+    assert rule.step(running, e).state_cloned().phase == .TimedOut
+}
+
+test "WaitRule exercises every published waiter binding and ordered acceptor" {
+    let checked: u64 = 0
+    for blob in waiter_examples() {
+        let packed = std.enc.base64_decode_vec(blob, .Standard)?
+        let bytes = std.compress.zstd.decompress(packed, 4 * 1024 * 1024)?
+        let rules = std.json.Cursor.new(bytes).decode<Vec<WaitRule>>()?
+        for rule in rules {
+            exercise_waiter(rule)
+            checked += 1
+        }
+    }
+    assert checked > 0 && checked == WAITER_EXAMPLE_COUNT
+}
+
+test "WaitRule enforces ordered overlap, typed paths, attempt fences and exclusive deadline" {
+    let first = WaitAcceptor { state: "failure", kind: "output", path: "items", comparator: "allStringEquals", expected: "lost" }
+    let second = first.clone()
+    second.comparator = "anyStringEquals"
+    second.state = "success"
+    let error = WaitAcceptor { state: "retry", kind: "errorType", path: "", comparator: "", expected: "service#Pending" }
+    let rule = WaitRule {
+        id: "example", name: "Example", service: "local", operation: "Describe", publication: "one",
+        minDelay: 2, maxDelay: 7, acceptors: [move first, move second, move error],
+    }
+    let s = WaitState { binding: rule.clone(), key: "run", phase: .Polling, attempt: 1, deadline: 100 }
+    let field = WaitField { path: "items", value: .Strings(["lost", "lost"]) }
+    let e = WaitEvent { key: "run", attempt: 1, now: 10, input: .Output([field.clone()]), delay: 2 }
+    assert rule.step(s, e).state_cloned().phase == .Failed
+    e.input = .Output([field.clone(), field.clone()])
+    assert rule.step(s, e).is_rejected()
+    field.value = .Strings(["lost", "ok"])
+    e.input = .Output([field.clone()])
+    assert rule.step(s, e).state_cloned().phase == .Succeeded
+    field.value = .Text("lost")
+    e.input = .Output([field.clone()])
+    assert rule.step(s, e).state_cloned().phase == .Waiting
+    e.input = .Output([])
+    e.delay = 1
+    assert rule.step(s, e).is_rejected()
+    e.delay = 3
+    assert rule.step(s, e).is_rejected()
+    e.delay = 2
+    e.input = .Error("Pending")
+    let waiting = rule.step(s, e).state_cloned()
+    assert waiting.due == 12
+    e.input = .Wake
+    assert rule.step(waiting, e).is_ignored()
+    e.now = 12
+    e.attempt = 0
+    assert rule.step(waiting, e).is_rejected()
+    e.attempt = 1
+    let active = rule.step(waiting, e).state_cloned()
+    assert active.attempt == 2 && active.phase == .Polling
+    e.input = .Output([])
+    assert rule.step(active, e).is_rejected()
+    e.attempt = 2
+    e.delay = 4
+    e.now = 94
+    let final_wait = rule.step(active, e).state_cloned()
+    assert final_wait.due == 100
+    e.input = .Wake
+    e.now = 100
+    assert rule.step(final_wait, e).state_cloned().phase == .TimedOut
+    e.input = .Deadline
+    assert rule.step(active, e).state_cloned().phase == .TimedOut
+    assert wait_ceiling(rule, std.u64.MAX) == 7
+    let exhausted = waiting.clone()
+    exhausted.attempt = std.u64.MAX
+    e.attempt = std.u64.MAX
+    e.input = .Wake
+    e.now = 20
+    assert rule.step(exhausted, e).is_rejected()
+}

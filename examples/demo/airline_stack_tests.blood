@@ -1,0 +1,280 @@
+namespace flatline.example.demo
+
+// Read-side audit of a held flight order. Local numbers are handles for
+// immutable provider records or normalised timestamps, not customer data.
+@derive(Copy, Eq, Show)
+priv enum FlightOffer { Reviewing(u64), Eligible, Instant, Expired }
+
+@derive(Copy, Eq, Show)
+priv enum OfferRoute { CheckHold, RequireInstant, Refresh }
+
+priv fn FlightOffer.step(s: FlightOffer, selected_at: u64, instant: bool) -> flatline.state.Transition<FlightOffer, OfferRoute> {
+    let .Reviewing(expires) = s else { return flatline.state.ignore(s, "offer classified") }
+    if selected_at >= expires { return flatline.state.accept(FlightOffer.Expired, [OfferRoute.Refresh]) }
+    if instant { return flatline.state.accept(FlightOffer.Instant, [OfferRoute.RequireInstant]) }
+    flatline.state.accept(FlightOffer.Eligible, [OfferRoute.CheckHold])
+}
+
+test "FlightOffer distinguishes expiry and instant-only terms before matching a hold" {
+    let offer = FlightOffer.Reviewing(30)
+    assert offer.step(30, false) == flatline.state.accept(FlightOffer.Expired, [OfferRoute.Refresh])
+    assert offer.step(31, true).state_cloned() == FlightOffer.Expired
+    assert offer.step(29, true) == flatline.state.accept(FlightOffer.Instant, [OfferRoute.RequireInstant])
+    let ok = offer.step(29, false)
+    assert ok == flatline.state.accept(FlightOffer.Eligible, [OfferRoute.CheckHold])
+    assert ok.state_cloned().step(29, false).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum HeldFare { Refreshing(u64, u64), Consent(u64, u64), Agreed(u64), Closed }
+
+@derive(Copy, Eq, Show)
+priv enum FareNotice { Current(u64), Accept(u64), Decline, NotAwaiting }
+
+@derive(Copy, Eq, Show)
+priv enum FareWork { RequestConsent(u64), BindQuote(u64), InspectOrder }
+
+priv fn HeldFare.step(s: HeldFare, now: u64, e: FareNotice) -> flatline.state.Transition<HeldFare, FareWork> {
+    let deadline = match s {
+        .Refreshing(limit, _) => limit
+        .Consent(limit, _) => limit
+        _ => return flatline.state.ignore(s, "price review ended")
+    }
+    if now >= deadline { return flatline.state.accept(HeldFare.Closed, [FareWork.InspectOrder]) }
+    match e {
+        .Current(price) => {
+            if price == 0 { return flatline.state.reject(s, "missing price evidence") }
+            if s == HeldFare.Refreshing(deadline, price) {
+                return flatline.state.accept(HeldFare.Agreed(price), [FareWork.BindQuote(price)])
+            }
+            if s == HeldFare.Consent(deadline, price) { return flatline.state.ignore(s, "same quote") }
+            flatline.state.accept(HeldFare.Consent(deadline, price), [FareWork.RequestConsent(price)])
+        }
+        .Accept(price) => {
+            if s != HeldFare.Consent(deadline, price) { return flatline.state.reject(s, "consent for wrong quote") }
+            flatline.state.accept(HeldFare.Agreed(price), [FareWork.BindQuote(price)])
+        }
+        .Decline => {
+            if s is .Consent(_, _) { return flatline.state.accept(HeldFare.Closed, [FareWork.InspectOrder]) }
+            flatline.state.reject(s, "no proposed fare")
+        }
+        .NotAwaiting => flatline.state.accept(HeldFare.Closed, [FareWork.InspectOrder])
+    }
+}
+
+test "HeldFare compares immutable fare handles and rejects obsolete consent" {
+    let open = HeldFare.Refreshing(80, 5)
+    assert open.step(60, .Accept(5)).is_rejected()
+    assert open.step(60, .Current(5)) == flatline.state.accept(HeldFare.Agreed(5), [FareWork.BindQuote(5)])
+    assert open.step(80, .Current(5)).state_cloned() == HeldFare.Closed
+    assert open.step(60, .NotAwaiting).state_cloned() == HeldFare.Closed
+    let first = open.step(60, .Current(6))
+    assert first == flatline.state.accept(HeldFare.Consent(80, 6), [FareWork.RequestConsent(6)])
+    let changed = first.state_cloned().step(65, .Current(7)).state_cloned()
+    assert changed.step(66, .Accept(6)).is_rejected()
+    assert changed.step(66, .Current(7)).is_ignored()
+    assert changed.step(66, .Decline).state_cloned() == HeldFare.Closed
+    assert changed.step(80, .Accept(7)) == flatline.state.accept(HeldFare.Closed, [FareWork.InspectOrder])
+    assert changed.step(79, .Accept(7)) == flatline.state.accept(HeldFare.Agreed(7), [FareWork.BindQuote(7)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum AirPayment { Watching(u64), SuccessReport, Failed, Cancelled }
+
+@derive(Copy, Eq, Show)
+priv enum AirPayFact { Pending, Succeeded, Failed, Cancelled }
+
+@derive(Copy, Eq, Show)
+priv enum AirPayWork { ReadOrder, ReviewFailure, ReviewCancellation }
+
+priv fn AirPayment.step(s: AirPayment, payment: u64, e: AirPayFact) -> flatline.state.Transition<AirPayment, AirPayWork> {
+    let .Watching(expected) = s else { return flatline.state.ignore(s, "payment report closed") }
+    if payment != expected { return flatline.state.reject(s, "different payment") }
+    match e {
+        .Pending => flatline.state.accept_quiet(s)
+        .Succeeded => flatline.state.accept(AirPayment.SuccessReport, [AirPayWork.ReadOrder])
+        .Failed => flatline.state.accept(AirPayment.Failed, [AirPayWork.ReviewFailure])
+        .Cancelled => flatline.state.accept(AirPayment.Cancelled, [AirPayWork.ReviewCancellation])
+    }
+}
+
+test "AirPayment keeps pending status separate from a provider success report" {
+    let open = AirPayment.Watching(81)
+    assert open.step(80, .Succeeded).is_rejected()
+    assert open.step(81, .Pending) == flatline.state.accept_quiet(open)
+    let result = open.step(81, .Succeeded)
+    assert result == flatline.state.accept(AirPayment.SuccessReport, [AirPayWork.ReadOrder])
+    assert result.state_cloned().step(81, .Succeeded).is_ignored()
+    assert open.step(81, .Failed) == flatline.state.accept(AirPayment.Failed, [AirPayWork.ReviewFailure])
+    assert open.step(81, .Cancelled) == flatline.state.accept(AirPayment.Cancelled, [AirPayWork.ReviewCancellation])
+}
+
+@derive(Copy, Eq, Show)
+priv enum TicketEvidence { Awaiting(u64), Verified(u64), Inconsistent }
+
+@derive(Copy, Eq, Show)
+priv enum TicketWork { Archive(u64), Investigate }
+
+priv fn TicketEvidence.step(s: TicketEvidence, order: u64, awaiting: bool, ticket: Option<u64>) -> flatline.state.Transition<TicketEvidence, TicketWork> {
+    let .Awaiting(expected) = s else { return flatline.state.ignore(s, "evidence closed") }
+    if order != expected { return flatline.state.reject(s, "wrong order") }
+    let .Some(id) = ticket else { return flatline.state.accept_quiet(s) }
+    if id == 0 { return flatline.state.reject(s, "invalid document") }
+    if awaiting { return flatline.state.accept(TicketEvidence.Inconsistent, [TicketWork.Investigate]) }
+    flatline.state.accept(TicketEvidence.Verified(id), [TicketWork.Archive(id)])
+}
+
+test "TicketEvidence never interprets a lapsed hold as an issued ticket" {
+    let open = TicketEvidence.Awaiting(12)
+    assert open.step(13, false, .Some(52)).is_rejected()
+    assert open.step(12, false, .None) == flatline.state.accept_quiet(open)
+    assert open.step(12, true, .None).state_cloned() == open
+    assert open.step(12, true, .Some(52)) == flatline.state.accept(TicketEvidence.Inconsistent, [TicketWork.Investigate])
+    assert open.step(12, false, .Some(52)) == flatline.state.accept(TicketEvidence.Verified(52), [TicketWork.Archive(52)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum AirHoldReview { Offer(u64), Held(u64), Matched(u64, u64), Exception }
+
+@derive(Copy, Eq, Show)
+priv enum AirHoldFact { Bound(u64), Unavailable, Agreed(u64), Closed }
+
+@derive(Copy, Eq, Show)
+priv enum AirHoldWork { RefreshFare(u64), MatchPayment(u64, u64), Refer }
+
+priv fn AirHoldReview.step(s: AirHoldReview, handle: u64, e: AirHoldFact) -> flatline.state.Transition<AirHoldReview, AirHoldWork> {
+    match s {
+        .Offer(offer) => {
+            if offer != handle { return flatline.state.reject(s, "wrong offer") }
+            if e == AirHoldFact.Unavailable { return flatline.state.accept(AirHoldReview.Exception, [AirHoldWork.Refer]) }
+            let .Bound(order) = e else { return flatline.state.reject(s, "no hold record") }
+            if order == 0 { return flatline.state.reject(s, "missing order") }
+            flatline.state.accept(AirHoldReview.Held(order), [AirHoldWork.RefreshFare(order)])
+        }
+        .Held(order) => {
+            if order != handle { return flatline.state.reject(s, "wrong hold") }
+            if e == AirHoldFact.Closed { return flatline.state.accept(AirHoldReview.Exception, [AirHoldWork.Refer]) }
+            let .Agreed(fare) = e else { return flatline.state.reject(s, "no agreed fare") }
+            if fare == 0 { return flatline.state.reject(s, "missing fare") }
+            flatline.state.accept(AirHoldReview.Matched(order, fare), [AirHoldWork.MatchPayment(order, fare)])
+        }
+        _ => flatline.state.ignore(s, "hold reviewed")
+    }
+}
+
+test "AirHoldReview changes correlation from offer to order before accepting price evidence" {
+    let start = AirHoldReview.Offer(30)
+    assert start.step(31, .Bound(12)).is_rejected()
+    assert start.step(30, .Unavailable).state_cloned() == AirHoldReview.Exception
+    let held = start.step(30, .Bound(12))
+    assert held == flatline.state.accept(AirHoldReview.Held(12), [AirHoldWork.RefreshFare(12)])
+    let review = held.state_cloned()
+    assert review.step(30, .Agreed(7)).is_rejected()
+    assert review.step(12, .Closed).state_cloned() == AirHoldReview.Exception
+    assert review.step(12, .Agreed(7)) == flatline.state.accept(AirHoldReview.Matched(12, 7), [AirHoldWork.MatchPayment(12, 7)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum TicketAudit { Payment(u64, u64), Documents(u64), Filed(u64), Review }
+
+@derive(Copy, Eq, Show)
+priv enum TicketFact { Success(u64), Failure, Issued(u64), Inconclusive }
+
+@derive(Copy, Eq, Show)
+priv enum TicketAction { Retrieve(u64), Evidence(u64, u64), Investigate }
+
+priv fn TicketAudit.step(s: TicketAudit, order: u64, e: TicketFact) -> flatline.state.Transition<TicketAudit, TicketAction> {
+    match s {
+        .Payment(expected, fare) => {
+            if expected != order { return flatline.state.reject(s, "unrelated order") }
+            if e == TicketFact.Failure { return flatline.state.accept(TicketAudit.Review, [TicketAction.Investigate]) }
+            if e != TicketFact.Success(fare) { return flatline.state.reject(s, "require matched payment") }
+            flatline.state.accept(TicketAudit.Documents(order), [TicketAction.Retrieve(order)])
+        }
+        .Documents(expected) => {
+            if expected != order { return flatline.state.reject(s, "unrelated document") }
+            if e == TicketFact.Inconclusive { return flatline.state.accept(TicketAudit.Review, [TicketAction.Investigate]) }
+            let .Issued(ticket) = e else { return flatline.state.reject(s, "missing ticket") }
+            if ticket == 0 { return flatline.state.reject(s, "invalid ticket") }
+            flatline.state.accept(TicketAudit.Filed(ticket), [TicketAction.Evidence(order, ticket)])
+        }
+        _ => flatline.state.ignore(s, "ticket audit closed")
+    }
+}
+
+test "TicketAudit requires matching fare evidence before reading ticket documents" {
+    let open = TicketAudit.Payment(12, 7)
+    assert open.step(12, .Issued(52)).is_rejected()
+    assert open.step(12, .Success(6)).is_rejected()
+    assert open.step(12, .Failure).state_cloned() == TicketAudit.Review
+    let docs = open.step(12, .Success(7))
+    assert docs == flatline.state.accept(TicketAudit.Documents(12), [TicketAction.Retrieve(12)])
+    let read = docs.state_cloned()
+    assert read.step(13, .Issued(52)).is_rejected()
+    assert read.step(12, .Inconclusive) == flatline.state.accept(TicketAudit.Review, [TicketAction.Investigate])
+    assert read.step(12, .Issued(52)) == flatline.state.accept(TicketAudit.Filed(52), [TicketAction.Evidence(12, 52)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum FlightRegister { Reviewing, Verifying(u64, u64), Documented, Exception }
+
+@derive(Copy, Eq, Show)
+priv enum FlightNotice { Matched(u64, u64), Unavailable, Evidence(u64, u64, u64), Disputed(u64), Revised(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum FlightWork { Audit(u64, u64), Record(u64, u64), Inspect, Refresh }
+
+priv fn FlightRegister.step(s: FlightRegister, e: FlightNotice) -> flatline.state.Transition<FlightRegister, FlightWork> {
+    match s {
+        .Reviewing => {
+            if e == FlightNotice.Unavailable { return flatline.state.accept(FlightRegister.Exception, [FlightWork.Inspect]) }
+            let .Matched(order, fare) = e else { return flatline.state.reject(s, "no quote binding") }
+            if order == 0 || fare == 0 { return flatline.state.reject(s, "incomplete hold") }
+            flatline.state.accept(FlightRegister.Verifying(order, fare), [FlightWork.Audit(order, fare)])
+        }
+        .Verifying(order, fare) => {
+            if e == FlightNotice.Disputed(order) { return flatline.state.accept(FlightRegister.Exception, [FlightWork.Inspect]) }
+            if e == FlightNotice.Revised(order) { return flatline.state.accept(FlightRegister.Exception, [FlightWork.Refresh]) }
+            let .Evidence(id, quote, ticket) = e else { return flatline.state.reject(s, "missing evidence") }
+            if id != order || quote != fare || ticket == 0 { return flatline.state.reject(s, "stale evidence") }
+            flatline.state.accept(FlightRegister.Documented, [FlightWork.Record(order, ticket)])
+        }
+        _ => flatline.state.ignore(s, "review closed")
+    }
+}
+
+test "FlightRegister isolates amended fares and archives ticket evidence once" {
+    let open = FlightRegister.Reviewing
+    assert open.step(.Evidence(12, 7, 52)).is_rejected()
+    assert open.step(.Unavailable).state_cloned() == FlightRegister.Exception
+    let audit = open.step(.Matched(12, 7))
+    assert audit == flatline.state.accept(FlightRegister.Verifying(12, 7), [FlightWork.Audit(12, 7)])
+    let pending = audit.state_cloned()
+    assert pending.step(.Evidence(12, 6, 52)).is_rejected()
+    assert pending.step(.Revised(12)) == flatline.state.accept(FlightRegister.Exception, [FlightWork.Refresh])
+    assert pending.step(.Disputed(12)).state_cloned() == FlightRegister.Exception
+    let recorded = pending.step(.Evidence(12, 7, 52))
+    assert recorded == flatline.state.accept(FlightRegister.Documented, [FlightWork.Record(12, 52)])
+    assert recorded.state_cloned().step(.Evidence(12, 7, 52)).is_ignored()
+}
+
+test "FlightRegister integration rejects an older fare before accepting the bound ticket" {
+    let held = AirHoldReview.Offer(30).step(30, .Bound(12)).state_cloned()
+    let .Matched(order, fare) = held.step(12, .Agreed(7)).state_cloned() else {
+        assert false
+        return
+    }
+    let watch = FlightRegister.Reviewing.step(.Matched(order, fare)).state_cloned()
+    let .Verifying(id, quote) = watch else {
+        assert false
+        return
+    }
+    let payment = TicketAudit.Payment(id, quote)
+    assert payment.step(id, .Success(6)).is_rejected()
+    let docs = payment.step(id, .Success(quote)).state_cloned()
+    let .Filed(ticket) = docs.step(id, .Issued(52)).state_cloned() else {
+        assert false
+        return
+    }
+    assert watch.step(.Evidence(id, quote, ticket)) == flatline.state.accept(FlightRegister.Documented, [FlightWork.Record(12, 52)])
+}

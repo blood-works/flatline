@@ -1,0 +1,305 @@
+namespace flatline.example.demo
+
+// Independent slices of published business exchange specifications.
+// Inputs are validated by the adapter and scoped to one business identity.
+@derive(Copy, Eq, Show)
+priv enum InvoiceStatus { Open, Approved, Paid, Rejected }
+
+@derive(Copy, Eq, Show)
+priv enum InvoiceReply { AP, PD, RE }
+
+priv fn InvoiceStatus.step(s: InvoiceStatus, e: InvoiceReply) -> flatline.state.Transition<InvoiceStatus, u64> {
+    match s {
+        .Open => match e {
+            .AP => flatline.state.accept_quiet(InvoiceStatus.Approved)
+            .PD => flatline.state.accept_quiet(InvoiceStatus.Paid)
+            .RE => flatline.state.accept_quiet(InvoiceStatus.Rejected)
+        }
+        .Approved => match e {
+            .PD => flatline.state.accept_quiet(InvoiceStatus.Paid)
+            _ => flatline.state.reject(s, "only PD may follow AP")
+        }
+        .Paid | .Rejected => flatline.state.ignore(s, "final invoice status")
+    }
+}
+
+test "InvoiceStatus prevents reversal of approved and final statuses" {
+    let open = InvoiceStatus.Open
+    let approved = open.step(.AP).state_cloned()
+    assert approved == InvoiceStatus.Approved
+    assert approved.step(.RE).is_rejected()
+    assert approved.step(.PD) == flatline.state.accept_quiet(InvoiceStatus.Paid)
+    assert open.step(.PD) == approved.step(.PD)
+    assert open.step(.RE) == flatline.state.accept_quiet(InvoiceStatus.Rejected)
+    assert InvoiceStatus.Rejected.step(.PD).is_ignored()
+    assert InvoiceStatus.Paid.step(.RE).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum OrderReply { Waiting, Received, Accepted, Declined, Changes }
+
+@derive(Copy, Eq, Show)
+priv enum OrderCode { AB, AP, RE, CA }
+
+priv fn OrderReply.step(s: OrderReply, code: OrderCode, lines: u8) -> flatline.state.Transition<OrderReply, u64> {
+    // Two requested lines. The adapter maps distinct, validated line IDs to
+    // bits 0 and 1 and rejects duplicates and unknown IDs before this step.
+    match s {
+        .Waiting | .Received => match code {
+            .AB => flatline.state.accept_quiet(OrderReply.Received)
+            .AP => flatline.state.accept_quiet(OrderReply.Accepted)
+            .RE => flatline.state.accept_quiet(OrderReply.Declined)
+            .CA if lines == 3 => flatline.state.accept_quiet(OrderReply.Changes)
+            .CA => flatline.state.reject(s, "incomplete response line set")
+        }
+        _ => flatline.state.ignore(s, "response classified")
+    }
+}
+
+test "OrderReply distinguishes receipt from acceptance and requires full lines for changes" {
+    let first = OrderReply.Waiting
+    let received = first.step(.AB, 0).state_cloned()
+    assert received == OrderReply.Received
+    assert received.step(.AP, 0) == flatline.state.accept_quiet(OrderReply.Accepted)
+    assert received.step(.RE, 0) == flatline.state.accept_quiet(OrderReply.Declined)
+    assert received.step(.CA, 1).is_rejected()
+    assert received.step(.CA, 3) == flatline.state.accept_quiet(OrderReply.Changes)
+    assert first.step(.AP, 0) == received.step(.AP, 0)
+    assert first.step(.RE, 0) == received.step(.RE, 0)
+    assert first.step(.CA, 3) == received.step(.CA, 3)
+}
+
+@derive(Copy, Eq, Show)
+priv enum DespatchLine { Ordered(u64), Complete, Outstanding(u64), Short(u64, u64) }
+
+priv fn DespatchLine.step(s: DespatchLine, sent: u64, later: u64) -> flatline.state.Transition<DespatchLine, u64> {
+    let .Ordered(total) = s else { return flatline.state.ignore(s, "advice accounted") }
+    if sent > total || later > total - sent { return flatline.state.reject(s, "fixed quantity exceeded") }
+    let missing = total - sent - later
+    if missing > 0 { return flatline.state.accept_quiet(DespatchLine.Short(missing, later)) }
+    if later > 0 { return flatline.state.accept_quiet(DespatchLine.Outstanding(later)) }
+    flatline.state.accept_quiet(DespatchLine.Complete)
+}
+
+test "DespatchLine separates future supply from units that will never arrive" {
+    let order = DespatchLine.Ordered(10)
+    assert order.step(10, 0) == flatline.state.accept_quiet(DespatchLine.Complete)
+    assert order.step(6, 4) == flatline.state.accept_quiet(DespatchLine.Outstanding(4))
+    assert order.step(6, 3) == flatline.state.accept_quiet(DespatchLine.Short(1, 3))
+    assert order.step(6, 0) == flatline.state.accept_quiet(DespatchLine.Short(4, 0))
+    assert order.step(11, 0).is_rejected()
+    assert order.step(1, std.u64.MAX).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum MessageReceipt { Checking, Acknowledged, Validated, Rejected }
+
+@derive(Copy, Eq, Show)
+priv enum ValidationCode { AB, AP, RE }
+
+priv fn MessageReceipt.step(s: MessageReceipt, count: u64, code: ValidationCode, description: str) -> flatline.state.Transition<MessageReceipt, u64> {
+    if s != MessageReceipt.Checking { return flatline.state.ignore(s, "receipt closed") }
+    if count != 1 { return flatline.state.reject(s, "expected one document response") }
+    match code {
+        .AB => flatline.state.accept_quiet(MessageReceipt.Acknowledged)
+        .AP => flatline.state.accept_quiet(MessageReceipt.Validated)
+        .RE if description.trim().is_empty() => flatline.state.reject(s, "missing rejection description")
+        .RE => flatline.state.accept_quiet(MessageReceipt.Rejected)
+    }
+}
+
+test "MessageReceipt requires one validation response with an explained rejection" {
+    let receipt = MessageReceipt.Checking
+    assert receipt.step(0, .AP, "").is_rejected()
+    assert receipt.step(2, .AB, "").is_rejected()
+    assert receipt.step(1, .AB, "") == flatline.state.accept_quiet(MessageReceipt.Acknowledged)
+    assert receipt.step(1, .AP, "") == flatline.state.accept_quiet(MessageReceipt.Validated)
+    assert receipt.step(1, .RE, "  ").is_rejected()
+    assert receipt.step(1, .RE, "invalid identifier") == flatline.state.accept_quiet(MessageReceipt.Rejected)
+}
+
+@derive(Copy, Eq, Show)
+priv enum TraceCorrection { Original, Awaiting(u64), Corrected(u64), Voided }
+
+@derive(Copy, Eq, Show)
+priv enum TraceSignal { Void, Declare(u64), Replacement(u64) }
+
+priv fn TraceCorrection.step(s: TraceCorrection, e: TraceSignal) -> flatline.state.Transition<TraceCorrection, u64> {
+    match s {
+        .Original => match e {
+            .Void => flatline.state.accept_quiet(TraceCorrection.Voided)
+            .Declare(id) => flatline.state.accept_quiet(TraceCorrection.Awaiting(id))
+            _ => flatline.state.reject(s, "retain unmatched evidence separately")
+        }
+        .Awaiting(id) => match e {
+            .Replacement(actual) if actual == id => flatline.state.accept(TraceCorrection.Corrected(actual), [actual])
+            .Declare(expected) if expected == id => flatline.state.ignore(s, "duplicate declaration")
+            _ => flatline.state.reject(s, "unrelated or conflicting event")
+        }
+        _ => flatline.state.ignore(s, "case closed")
+    }
+}
+
+test "TraceCorrection links only the declared replacement event" {
+    let original = TraceCorrection.Original
+    assert original.step(.Void) == flatline.state.accept_quiet(TraceCorrection.Voided)
+    assert original.step(.Replacement(4)).is_rejected()
+    let waiting = original.step(.Declare(4)).state_cloned()
+    assert waiting == TraceCorrection.Awaiting(4)
+    assert waiting.step(.Declare(4)).is_ignored()
+    assert waiting.step(.Replacement(9)).is_rejected()
+    assert waiting.step(.Replacement(4)) == flatline.state.accept(TraceCorrection.Corrected(4), [4])
+}
+
+@derive(Copy, Eq, Show)
+priv enum VisitBooking { Pending, Booked, Cancelled, Arrived, NoShow }
+
+@derive(Copy, Eq, Show)
+priv enum VisitSignal { Confirm(bool), Cancel, Arrival, Missed(bool) }
+
+priv fn VisitBooking.step(s: VisitBooking, e: VisitSignal) -> flatline.state.Transition<VisitBooking, u64> {
+    match s {
+        .Pending => match e {
+            .Confirm(true) => flatline.state.accept_quiet(VisitBooking.Booked)
+            .Cancel => flatline.state.accept_quiet(VisitBooking.Cancelled)
+            _ => flatline.state.reject(s, "not confirmed")
+        }
+        .Booked => match e {
+            .Arrival => flatline.state.accept_quiet(VisitBooking.Arrived)
+            .Missed(true) => flatline.state.accept_quiet(VisitBooking.NoShow)
+            .Cancel => flatline.state.accept_quiet(VisitBooking.Cancelled)
+            _ => flatline.state.reject(s, "attendance unresolved")
+        }
+        _ => flatline.state.ignore(s, "scheduling phase ended")
+    }
+}
+
+test "VisitBooking protects a confirmed arrival from a late absence timer" {
+    let start = VisitBooking.Pending
+    assert start.step(.Confirm(false)).is_rejected()
+    assert start.step(.Cancel) == flatline.state.accept_quiet(VisitBooking.Cancelled)
+    let booked = start.step(.Confirm(true)).state_cloned()
+    assert booked == VisitBooking.Booked
+    assert booked.step(.Cancel) == start.step(.Cancel)
+    assert booked.step(.Missed(false)).is_rejected()
+    assert booked.step(.Missed(true)) == flatline.state.accept_quiet(VisitBooking.NoShow)
+    let arrived = booked.step(.Arrival).state_cloned()
+    assert arrived == VisitBooking.Arrived
+    assert arrived.step(.Missed(true)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum DirectoryBatch { Submitted, Complete, Partial(bool, bool), Failed, Review }
+
+priv fn DirectoryBatch.step(s: DirectoryBatch, count: u64, first: u16, second: u16) -> flatline.state.Transition<DirectoryBatch, u64> {
+    if s != DirectoryBatch.Submitted { return flatline.state.ignore(s, "already classified") }
+    if count != 2 || first < 200 || second < 200 || first > 599 || second > 599 {
+        return flatline.state.accept_quiet(DirectoryBatch.Review)
+    }
+    let a = first < 300
+    let b = second < 300
+    if a && b { return flatline.state.accept_quiet(DirectoryBatch.Complete) }
+    if a || b { return flatline.state.accept_quiet(DirectoryBatch.Partial(a, b)) }
+    flatline.state.accept_quiet(DirectoryBatch.Failed)
+}
+
+test "DirectoryBatch keeps independent entry statuses in request order" {
+    let run = DirectoryBatch.Submitted
+    assert run.step(2, 200, 204) == flatline.state.accept_quiet(DirectoryBatch.Complete)
+    assert run.step(2, 200, 404) == flatline.state.accept_quiet(DirectoryBatch.Partial(true, false))
+    assert run.step(2, 409, 200) == flatline.state.accept_quiet(DirectoryBatch.Partial(false, true))
+    assert run.step(2, 409, 404) == flatline.state.accept_quiet(DirectoryBatch.Failed)
+    assert run.step(1, 200, 200) == flatline.state.accept_quiet(DirectoryBatch.Review)
+    assert run.step(2, 200, 0) == flatline.state.accept_quiet(DirectoryBatch.Review)
+}
+
+@derive(Copy, Eq, Show)
+priv enum TransitSnapshot { Live(u64), Staging(u64), Published(u64), Retained }
+
+@derive(Copy, Eq, Show)
+priv enum FeedSignal { Full(u64), Differential, Valid, Invalid }
+
+priv fn TransitSnapshot.step(s: TransitSnapshot, e: FeedSignal) -> flatline.state.Transition<TransitSnapshot, u64> {
+    match s {
+        .Live(last) => match e {
+            .Full(stamp) if stamp > last => flatline.state.accept_quiet(TransitSnapshot.Staging(stamp))
+            .Full(_) | .Differential => flatline.state.accept_quiet(TransitSnapshot.Retained)
+            _ => flatline.state.reject(s, "nothing staged")
+        }
+        .Staging(stamp) => match e {
+            .Valid => flatline.state.accept(TransitSnapshot.Published(stamp), [stamp])
+            .Invalid => flatline.state.accept_quiet(TransitSnapshot.Retained)
+            _ => flatline.state.reject(s, "validate this snapshot first")
+        }
+        _ => flatline.state.ignore(s, "cycle ended")
+    }
+}
+
+test "TransitSnapshot only swaps a validated newer full dataset" {
+    let current = TransitSnapshot.Live(10)
+    assert current.step(.Full(9)) == flatline.state.accept_quiet(TransitSnapshot.Retained)
+    assert current.step(.Full(10)) == current.step(.Full(9))
+    assert current.step(.Differential) == current.step(.Full(9))
+    let next = current.step(.Full(11)).state_cloned()
+    assert next == TransitSnapshot.Staging(11)
+    assert next.step(.Invalid) == current.step(.Full(9))
+    assert next.step(.Valid) == flatline.state.accept(TransitSnapshot.Published(11), [11])
+}
+
+@derive(Copy, Eq, Show)
+priv enum HarvestPage { First, More(u64), Complete, Restart }
+
+@derive(Copy, Eq, Show)
+priv enum HarvestSignal { Token(u64), Empty, Omitted, BadToken }
+
+priv fn HarvestPage.step(s: HarvestPage, e: HarvestSignal) -> flatline.state.Transition<HarvestPage, u64> {
+    match s {
+        .First => match e {
+            .Token(t) => flatline.state.accept(HarvestPage.More(t), [t])
+            .Omitted => flatline.state.accept_quiet(HarvestPage.Complete)
+            _ => flatline.state.reject(s, "unexpected initial response")
+        }
+        .More(_) => match e {
+            .Token(t) => flatline.state.accept(HarvestPage.More(t), [t])
+            .Empty => flatline.state.accept_quiet(HarvestPage.Complete)
+            .BadToken => flatline.state.accept_quiet(HarvestPage.Restart)
+            .Omitted => flatline.state.reject(s, "missing final token element")
+        }
+        _ => flatline.state.ignore(s, "window closed")
+    }
+}
+
+test "HarvestPage distinguishes the final empty element from a missing continuation" {
+    let first = HarvestPage.First
+    assert first.step(.Omitted) == flatline.state.accept_quiet(HarvestPage.Complete)
+    assert first.step(.Token(8)) == flatline.state.accept(HarvestPage.More(8), [8])
+    let page = HarvestPage.More(8)
+    assert page.step(.Omitted).is_rejected()
+    assert page.step(.BadToken) == flatline.state.accept_quiet(HarvestPage.Restart)
+    assert page.step(.Token(9)) == flatline.state.accept(HarvestPage.More(9), [9])
+    assert page.step(.Empty) == flatline.state.accept_quiet(HarvestPage.Complete)
+}
+
+@derive(Copy, Eq, Show)
+priv enum PrintRelease { Inspect, Pending, Held, Processing, Refused }
+
+@derive(Copy, Eq, Show)
+priv enum QueueStatus { PendingHeld(bool), Processing, Completed }
+
+priv fn PrintRelease.step(s: PrintRelease, status: QueueStatus) -> flatline.state.Transition<PrintRelease, u64> {
+    if s != PrintRelease.Inspect { return flatline.state.ignore(s, "release evaluated") }
+    match status {
+        .PendingHeld(true) => flatline.state.accept_quiet(PrintRelease.Held)
+        .PendingHeld(false) => flatline.state.accept_quiet(PrintRelease.Pending)
+        .Processing => flatline.state.accept_quiet(PrintRelease.Processing)
+        .Completed => flatline.state.accept_quiet(PrintRelease.Refused)
+    }
+}
+
+test "PrintRelease preserves unrelated hold reasons and never restarts completed jobs" {
+    let request = PrintRelease.Inspect
+    assert request.step(.PendingHeld(true)) == flatline.state.accept_quiet(PrintRelease.Held)
+    assert request.step(.PendingHeld(false)) == flatline.state.accept_quiet(PrintRelease.Pending)
+    assert request.step(.Processing) == flatline.state.accept_quiet(PrintRelease.Processing)
+    assert request.step(.Completed) == flatline.state.accept_quiet(PrintRelease.Refused)
+}

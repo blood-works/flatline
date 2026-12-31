@@ -1,7 +1,8 @@
 "use client";
 
+import { inspectorExamples } from "../../content/consoleExamples.ts";
 import { AnimatedNumber, FittedCount } from "../reliability/AnimatedNumber";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { HudSnapshot, SimAction, StatechartEntry } from "../../engine/contracts.ts";
 import { Badge } from "../../ui/Badge.tsx";
 import { parsePrometheusText } from "./useSimHud.ts";
@@ -148,24 +149,21 @@ export function StackInspector({
       .catch(() => {});
   };
 
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const trigger = document.activeElement;
+    closeButton.current?.focus({ preventScroll: true });
+    closeButton.current?.closest("aside")?.scrollIntoView({ block: "nearest" });
+    return () => {
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
+    };
+  }, [open]);
+
   if (!open) return null;
 
   const wfIdForSnippets = detail?.workflow_id ?? missions[0]?.workflow_id ?? "order-live-001";
-  const encodedId = encodeURIComponent(wfIdForSnippets);
-  const curlSnippet = `# Inspect the workflow on the local Vessel server
-curl -sS "http://127.0.0.1:3000/api/live/admin/v1/workflows/${encodedId}"
-
-# Check the provider record before deciding how to reconcile each intent
-curl -sS "http://127.0.0.1:3000/api/live/admin/v1/intents/unknown-outcomes?workflow_id=${encodedId}"`;
-
-  const tsSnippet = `const res = await fetch(
-  "/api/live/admin/v1/intents/unknown-outcomes?workflow_id=${encodedId}"
-);
-if (!res.ok) throw new Error("Intent lookup failed: " + res.status);
-
-// Verify each outcome against the provider before explicit reconciliation.
-const pending: Array<{ idempotency_key: string }> = await res.json();
-console.table(pending.map(intent => intent.idempotency_key));`;
+  const { curlSnippet, tsSnippet } = inspectorExamples(wfIdForSnippets);
 
   const activePhase = detail?.status_tag ?? "";
 
@@ -173,16 +171,14 @@ console.table(pending.map(intent => intent.idempotency_key));`;
     <aside className={styles.drawer} role="dialog" aria-modal="false" aria-label="Flatline Stack Inspector">
       <div className={styles.header}>
         <div className={styles.titleBlock}>
-          <div className={styles.eyebrow}>
-            Stack Inspector · {hud.mode === "live" ? "Live Cluster" : "WASM Sandbox"}
-          </div>
           <h2 className={styles.title}>
-            {detail ? detail.workflow_id : "Inspect Blood Workflow Stack"}
+            {detail ? detail.workflow_id : "Workflow inspector"}
           </h2>
         </div>
         <button
           type="button"
           className={styles.closeBtn}
+          ref={closeButton}
           onClick={onClose}
           aria-label="Close Stack Inspector"
         >
@@ -217,7 +213,7 @@ console.table(pending.map(intent => intent.idempotency_key));`;
           <>
             <section className={styles.section}>
               <div className={styles.sectionHead}>
-                <h3 className={styles.sectionTitle}>Active Workflows ({missions.length})</h3>
+                <h3 className={styles.sectionTitle}>Active workflows ({missions.length})</h3>
               </div>
               {missions.length === 0 ? (
                 <p className={styles.emptyNote}>
@@ -249,7 +245,7 @@ console.table(pending.map(intent => intent.idempotency_key));`;
               <>
                 <section className={styles.section}>
                   <div className={styles.sectionHead}>
-                    <h3 className={styles.sectionTitle}>Envelope Metadata</h3>
+                    <h3 className={styles.sectionTitle}>Envelope metadata</h3>
                     <Badge
                       tone={
                         detail.intents.some((i) => i.status === "UnknownOutcome")
@@ -284,7 +280,7 @@ console.table(pending.map(intent => intent.idempotency_key));`;
 
                 <section className={styles.section}>
                   <h3 className={styles.sectionTitle}>
-                    Activity Intents &amp; DispatchTickets ({detail.intents.length})
+                    Activity intents and dispatch tickets ({detail.intents.length})
                   </h3>
                   {detail.intents.length === 0 ? (
                     <p className={styles.emptyNote}>No activity intents recorded for this envelope.</p>
@@ -408,7 +404,7 @@ console.table(pending.map(intent => intent.idempotency_key));`;
 
                 <section className={styles.section}>
                   <div className={styles.sectionHead}>
-                    <h3 className={styles.sectionTitle}>Raw JSON Snapshot Envelope</h3>
+                    <h3 className={styles.sectionTitle}>Snapshot JSON</h3>
                     <button
                       type="button"
                       className={styles.miniBtn}
@@ -421,7 +417,7 @@ console.table(pending.map(intent => intent.idempotency_key));`;
                 </section>
 
                 <section className={styles.section}>
-                  <h3 className={styles.sectionTitle}>Audit Trail ({detail.audits.length})</h3>
+                  <h3 className={styles.sectionTitle}>Audit trail ({detail.audits.length})</h3>
                   <ul className={styles.auditList}>
                     {detail.audits.slice(-12).reverse().map((entry) => (
                       <li key={`${entry.seq}-${entry.revision}`} className={styles.auditItem}>
@@ -641,7 +637,7 @@ console.table(pending.map(intent => intent.idempotency_key));`;
                         <tr key={`${s.name}-${idx}`}>
                           <td>
                             <div style={{ color: "#dbeafe" }}>{s.name}</div>
-                            {s.labels && <div style={{ color: "#64748b" }}>{s.labels}</div>}
+                            {s.labels && <div style={{ color: "var(--text-secondary)" }}>{s.labels}</div>}
                           </td>
                           <td className={styles.seriesValue}>{s.value}</td>
                         </tr>
@@ -658,7 +654,7 @@ console.table(pending.map(intent => intent.idempotency_key));`;
           <>
             <section className={styles.section}>
               <div className={styles.sectionHead}>
-                <h3 className={styles.sectionTitle}>cURL Operator Snippet</h3>
+                <h3 className={styles.sectionTitle}>Inspect with curl</h3>
                 <button
                   type="button"
                   className={styles.miniBtn}
@@ -671,7 +667,7 @@ console.table(pending.map(intent => intent.idempotency_key));`;
             </section>
             <section className={styles.section}>
               <div className={styles.sectionHead}>
-                <h3 className={styles.sectionTitle}>TypeScript Integration</h3>
+                <h3 className={styles.sectionTitle}>TypeScript integration</h3>
                 <button
                   type="button"
                   className={styles.miniBtn}

@@ -2,12 +2,15 @@ import type { ErrorPageProps } from "vessel-react";
 
 export default function NotFound({ data }: ErrorPageProps) {
   return (
-    <section className="site-error">
+    <section className="size site-error">
       <title>Page not found · Flatline</title>
-      <code>HTTP {data.status}</code>
       <h1>Page not found</h1>
-      <p>Check the address or find the guide in the <a href="/docs">documentation</a>.</p>
-      <a href="/">Return to the homepage</a>
+      <p>Check the address or search the guides and statechart catalogue.</p>
+      <div className="links">
+        <a className="action" href="/search">Search Flatline <span className="forward" aria-hidden="true" /></a>
+        <a className="line" href="/">Home</a>
+      </div>
+      <code>HTTP {data.status}</code>
     </section>
   );
 }

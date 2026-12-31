@@ -123,7 +123,7 @@ function Network({ feed }: { feed: Feed }) {
             {f.durable && "approximately "}{digits(f.payment.queued)} and {digits(f.shipping.queued)} queued.{" "}
           </>
         )}
-        Counts update every second. Moving marks show relative traffic.
+        {feed.live && "Counts update every second. Moving marks show relative traffic."}
       </figcaption>
     </figure>
   );
@@ -131,6 +131,7 @@ function Network({ feed }: { feed: Feed }) {
 
 function Topology({ feed }: { feed: Feed }) {
   const { frame: f, rate, live, accounted, unbalanced, fault } = feed;
+  const unavailable = !f && feed.status === "offline";
   const warning = f && (feed.alert || !accounted || unbalanced || f.overdue > 0 || f.audit_failures > 0);
   return (
     <section aria-labelledby="run-heading" className="size">
@@ -149,28 +150,41 @@ function Topology({ feed }: { feed: Feed }) {
             )}
           </div>
         </div>
-        <dl className="rateFigures">
-          <Figure value={live ? rate((s) => s.received) : undefined} label="Orders in /s" />
-          <Figure value={live ? rate((s) => s.transitions) : undefined} label={f?.durable ? "ERP steps /s" : "ERP transitions /s"} />
-          <Figure value={live ? rate((s) => s.completed) : undefined} label="Completed /s" />
-          <div className={f && f.open >= orderCapacity ? "exception" : undefined}>
-            <dt>Open orders</dt>
-            <dd className="runCapacity">
-              <AnimatedNumber value={f?.open} instant={!live} />
-              <small> / {digits(orderCapacity)}</small>
-            </dd>
-          </div>
-        </dl>
+        {unavailable ? (
+          <p>The diagram shows the order routes. Traffic and totals will return when the feed reconnects.</p>
+        ) : (
+          <dl className="rateFigures">
+            <Figure value={live ? rate((s) => s.received) : undefined} label="Orders in /s" />
+            <Figure value={live ? rate((s) => s.transitions) : undefined} label={f?.durable ? "ERP steps /s" : "ERP transitions /s"} />
+            <Figure value={live ? rate((s) => s.completed) : undefined} label="Completed /s" />
+            <div className={f && f.open >= orderCapacity ? "exception" : undefined}>
+              <dt>Open orders</dt>
+              <dd className="runCapacity">
+                <AnimatedNumber value={f?.open} instant={!live} />
+                <small> / {digits(orderCapacity)}</small>
+              </dd>
+            </div>
+          </dl>
+        )}
       </div>
       <Network feed={feed} />
-      <div className="runStory">
-        <StoryCaption feed={feed} alert={!!(warning || fault)} />
-        <dl>
-          <Figure value={feed.waiting} label={f?.durable ? "Processing (est.)" : "In processing"} />
-          <Figure value={feed.queued} label={f?.durable ? "Queued (est.)" : "Queued"} />
-          <Figure value={f?.missing} alert={!!f?.missing} label={f?.durable ? "Shortfall" : "Missing"} />
-        </dl>
-      </div>
+      {unavailable ? (
+        <div className="runAlternatives" id="throughput">
+          <a className="wideLink" href="/statecharts#shop">
+            Follow an order <Icon name="arrow-right" />
+          </a>
+          <a className="line" href="/performance#storage">View recorded recovery tests</a>
+        </div>
+      ) : (
+        <div className="runStory">
+          <StoryCaption feed={feed} alert={!!(warning || fault)} />
+          <dl>
+            <Figure value={feed.waiting} label={f?.durable ? "Processing (est.)" : "In processing"} />
+            <Figure value={feed.queued} label={f?.durable ? "Queued (est.)" : "Queued"} />
+            <Figure value={f?.missing} alert={!!f?.missing} label={f?.durable ? "Shortfall" : "Missing"} />
+          </dl>
+        </div>
+      )}
     </section>
   );
 }
@@ -286,9 +300,7 @@ function Stock({ feed }: { feed: Feed }) {
             : "Each warehouse tracks available stock, reservations and shipments for six products."}
         </p>
       </div>
-      <table
-        aria-label="Inventory by warehouse and combined stock"
-      >
+      <table data-durable={f?.durable} aria-label="Inventory by warehouse and combined stock">
         <thead>
           <tr>
             <th scope="col">Warehouse</th>
@@ -414,16 +426,17 @@ function Decisions({ feed }: { feed: Feed }) {
 export function Run() {
   const feed = useFeed();
   const { frame: f } = feed;
+  const showReadings = !!f || feed.status !== "offline";
   return (
     <DeploymentProvider>
       <div className="reliability" data-feed={feed.status}>
         <Topology feed={feed} />
-        <History feed={feed} />
+        {showReadings && <History feed={feed} />}
         <AuditHistory durable={!!f?.durable} />
-        <Stock feed={feed} key={f?.started_ms} />
-        <Decisions feed={feed} />
+        {showReadings && <Stock feed={feed} key={f?.started_ms} />}
+        {showReadings && <Decisions feed={feed} />}
         <DeploymentNumbers live={feed.live} durable={!!f?.durable} />
-        <Method feed={feed} />
+        {showReadings && <Method feed={feed} />}
       </div>
     </DeploymentProvider>
   );
@@ -435,19 +448,12 @@ function Method({ feed }: { feed: Feed }) {
   return (
     <section className="size split method">
       <div>
-        <h2>How this runs</h2>
-        <ol className="pipeline" aria-label="Service architecture">
-          <li>
-            Flatline in Blood<span>{distributed ? "Durable workflows" : "Order state machines"}</span>
-          </li>
-          <li>
-            {distributed ? "11 services" : "ERP simulation"}
-            <span>{distributed ? "Private HTTP batches" : "One sample per second"}</span>
-          </li>
-          <li>
-            VesselJS website<span>Read-only metrics</span>
-          </li>
-        </ol>
+        <h2>How the simulation runs</h2>
+        <p>
+          {distributed
+            ? "Eleven Blood services exchange order batches over private HTTP. This VesselJS page only reads their measurements."
+            : "This VesselJS page reads one sample per second from the ERP simulation."}
+        </p>
         <div className="facts">
           <a href="/performance" className="line">
             View benchmarks
@@ -488,32 +494,31 @@ function Method({ feed }: { feed: Feed }) {
         {distributed ? (
           <>
             <p>
-              Three sales channels send simulated orders to the ERP. Each batch covers a range of
-              order numbers for one product and warehouse. The ERP admits up to 50,000 open orders.
-              New batches wait at the source until there’s room.
+              Each batch covers one product and one warehouse. At 50,000 open orders, the ERP stops
+              accepting batches. The web store, marketplace and trade desk keep them until there’s room.
             </p>
             <p>
-              All 11 services run Blood. Each saves its Flatline workflow, receipts and outgoing work
-              together on its own SQLite volume. After a restart it reloads that record and checks
-              pending deliveries. Every 20 seconds the simulator pauses one service for 3.5 seconds.
-              The test rotates between Manchester reservations, bank authorisations and carrier
-              bookings. A feed interruption means the website has lost fresh readings.
+              Each Blood service saves its workflow, receipts and outgoing work together on its own
+              SQLite volume. After a restart it reloads that record and checks pending deliveries.
             </p>
             <p>
-              Each order contributes one ERP step at intake, one on dispatch confirmation and
-              one on final shipment. Moving marks group orders travelling together. The split between stages is an estimate from service readings, which can lag
-              during outages.
+              Every 20 seconds the simulator pauses a service for 3.5 seconds. It rotates between
+              Manchester reservations, bank authorisations and carrier bookings.
             </p>
             <p>
-              The VesselJS website publishes read-only samples without a login. Elapsed time
-              includes interruptions since the ERP ledger began. It does not measure availability.
+              The ERP counts one step at intake, one at dispatch confirmation and one at shipment.
+              Each moving mark represents a group of orders. Stage counts are estimates because
+              service readings can lag during outages.
+            </p>
+            <p className="small">
+              Elapsed time includes interruptions since the ERP ledger began. It does not measure
+              availability. A gap in the feed means the website has no fresh readings.
             </p>
           </>
         ) : (
           <p>
             The simulator follows purchases through stock reservation, payment and dispatch.
-            Moving marks represent groups of requests. The website reads the latest samples
-            without controlling the run.
+            Each moving mark represents a group of requests.
           </p>
         )}
       </div>

@@ -1,0 +1,332 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum BackoffMachine {
+    Attempt(u64, u64)
+    Waiting(u64, u64, u64)
+    Succeeded
+    Failed
+    Investigating
+    Exhausted
+}
+
+@derive(Copy, Eq, Show)
+priv enum BackoffEvent {
+    Applied(u64)
+    Permanent(u64)
+    Uncertain(u64)
+    NotSent { attempt: u64, now: u64, minimum_delay: u64, entropy: u64 }
+    Wake { generation: u64, now: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum BackoffEffect { Arm(u64, u64), RequestClaim(u64) }
+
+// The caller supplies a confirmed pre-dispatch failure, never a timeout after a
+// possible write. Use one retry owner. Do not also enable a retrying HTTP client.
+priv fn BackoffMachine.step(
+    s: BackoffMachine, e: BackoffEvent, policy: flatline.workflow.RetryPolicy, deadline: u64,
+) -> flatline.state.Transition<BackoffMachine, BackoffEffect> {
+    match s {
+        .Attempt(fence, count) => match e {
+            .Applied(n) if n == fence => flatline.state.accept_quiet(BackoffMachine.Succeeded)
+            .Permanent(n) if n == fence => flatline.state.accept_quiet(BackoffMachine.Failed)
+            .Uncertain(n) if n == fence => flatline.state.accept_quiet(BackoffMachine.Investigating)
+            .NotSent { attempt, now, minimum_delay, entropy } if attempt == fence => {
+                if now >= deadline || fence == std.u64.MAX {
+                    return flatline.state.accept_quiet(BackoffMachine.Exhausted)
+                }
+                match policy.next_delay(count, now, entropy, .None) {
+                    .Exhausted { .. } => flatline.state.accept_quiet(BackoffMachine.Exhausted)
+                    .RetryAt { next_at_ns, next_retry_attempt, .. } => {
+                        let due = std.num.max(next_at_ns, std.u64.saturating_add(now, minimum_delay))
+                        if due >= deadline { return flatline.state.accept_quiet(BackoffMachine.Exhausted) }
+                        flatline.state.accept(BackoffMachine.Waiting(fence, next_retry_attempt, due),
+                            [BackoffEffect.Arm(fence, due)])
+                    }
+                }
+            }
+            _ => flatline.state.reject(s, "wrong attempt")
+        }
+        .Waiting(fence, count, due) => match e {
+            .Wake { generation, now } if generation == fence && now >= due => {
+                if now >= deadline || fence == std.u64.MAX {
+                    return flatline.state.accept_quiet(BackoffMachine.Exhausted)
+                }
+                flatline.state.accept(BackoffMachine.Attempt(fence + 1, count), [BackoffEffect.RequestClaim(fence + 1)])
+            }
+            _ => flatline.state.ignore(s, "old or early wake")
+        }
+        _ => flatline.state.ignore(s, "closed or awaiting explicit investigation")
+    }
+}
+
+test "BackoffMachine honours the lower bound, attempt fence and absolute deadline" {
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(100), schedule.ms(150), 2, .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let stop = schedule.ms(1000)
+    let initial = BackoffMachine.Attempt(9, 0)
+    let retry = BackoffEvent.NotSent { attempt: 9, now: 0, minimum_delay: schedule.ms(250), entropy: 7 }
+    let wait = initial.step(retry, policy, stop)
+    let state = BackoffMachine.Waiting(9, 1, schedule.ms(250))
+    assert wait == flatline.state.accept(state, [BackoffEffect.Arm(9, schedule.ms(250))])
+    assert state.step(.Wake { generation: 8, now: stop }, policy, stop).is_ignored()
+    assert state.step(.Wake { generation: 9, now: 1 }, policy, stop).is_ignored()
+    let wake = BackoffEvent.Wake { generation: 9, now: schedule.ms(250) }
+    let next = BackoffMachine.Attempt(10, 1)
+    assert state.step(wake, policy, stop) == flatline.state.accept(next, [BackoffEffect.RequestClaim(10)])
+    assert next.step(wake, policy, stop).is_rejected()
+    assert next.step(.Applied(9), policy, stop).is_rejected()
+    assert next.step(.Applied(10), policy, stop) == flatline.state.accept_quiet(BackoffMachine.Succeeded)
+    let second = next.step(.NotSent {
+        attempt: 10, now: schedule.ms(250), minimum_delay: 0, entropy: 8,
+    }, policy, stop).state_cloned()
+    assert second == BackoffMachine.Waiting(10, 2, schedule.ms(400))
+    let final_try = second.step(.Wake { generation: 10, now: schedule.ms(400) }, policy, stop).state_cloned()
+    assert final_try.step(.NotSent { attempt: 11, now: schedule.ms(401), minimum_delay: 0, entropy: 9 },
+        policy, stop) == flatline.state.accept_quiet(BackoffMachine.Exhausted)
+    assert state.step(.Wake { generation: 9, now: stop }, policy, stop) == flatline.state.accept_quiet(BackoffMachine.Exhausted)
+    assert initial.step(retry, policy, schedule.ms(250)) == flatline.state.accept_quiet(BackoffMachine.Exhausted)
+    assert initial.step(.Permanent(9), policy, stop) == flatline.state.accept_quiet(BackoffMachine.Failed)
+    let parked = initial.step(.Uncertain(9), policy, stop)
+    assert parked == flatline.state.accept_quiet(BackoffMachine.Investigating)
+    assert parked.state_cloned().step(wake, policy, stop).is_ignored()
+}
+
+// One closed delta round for a single drawing. Request numbers fence reads,
+// including a second read of the same URL. Cursor and revision are local handles.
+@derive(Copy, Eq, Show)
+priv enum DrawingIntake { Reading(u64), Waiting(u64), Staged(u64, u64), Rebuild, Paused, Empty(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum DrawingRead { Next(u64), Delay, Due(u64), Exhausted, Reset, Candidate(u64, u64), NoChange(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum DrawingReadAction { Follow(u64), Schedule(u64), RepeatRead(u64), Offer(u64, u64), Restart, Alert, Save(u64) }
+
+priv fn DrawingIntake.step(s: DrawingIntake, ticket: u64, e: DrawingRead) -> flatline.state.Transition<DrawingIntake, DrawingReadAction> {
+    match s {
+        .Reading(active) => {
+            if ticket != active { return flatline.state.ignore(s, "obsolete read") }
+            match e {
+                .Next(new_ticket) => {
+                    if new_ticket <= active { return flatline.state.reject(s, "reused request") }
+                    flatline.state.accept(DrawingIntake.Reading(new_ticket), [DrawingReadAction.Follow(new_ticket)])
+                }
+                .Delay => flatline.state.accept(DrawingIntake.Waiting(active), [DrawingReadAction.Schedule(active)])
+                .Due(_) => flatline.state.ignore(s, "no timer pending")
+                .Exhausted => flatline.state.accept(DrawingIntake.Paused, [DrawingReadAction.Alert])
+                .Reset => flatline.state.accept(DrawingIntake.Rebuild, [DrawingReadAction.Restart])
+                .Candidate(cursor, rev) => flatline.state.accept(DrawingIntake.Staged(cursor, rev), [DrawingReadAction.Offer(cursor, rev)])
+                .NoChange(cursor) => flatline.state.accept(DrawingIntake.Empty(cursor), [DrawingReadAction.Save(cursor)])
+            }
+        }
+        .Waiting(active) => {
+            if ticket != active { return flatline.state.ignore(s, "obsolete timer") }
+            if e == DrawingRead.Exhausted { return flatline.state.accept(DrawingIntake.Paused, [DrawingReadAction.Alert]) }
+            let .Due(new_ticket) = e else { return flatline.state.ignore(s, "read fenced") }
+            if new_ticket <= active { return flatline.state.reject(s, "stale retry") }
+            flatline.state.accept(DrawingIntake.Reading(new_ticket), [DrawingReadAction.RepeatRead(new_ticket)])
+        }
+        _ => flatline.state.ignore(s, "round closed")
+    }
+}
+
+test "DrawingIntake fences late pages and does not checkpoint an incomplete generation" {
+    let first = DrawingIntake.Reading(1)
+    assert first.step(1, .Next(1)).is_rejected()
+    let page = first.step(1, .Next(2))
+    assert page == flatline.state.accept(DrawingIntake.Reading(2), [DrawingReadAction.Follow(2)])
+    let waiting = page.state_cloned().step(2, .Delay)
+    assert waiting == flatline.state.accept(DrawingIntake.Waiting(2), [DrawingReadAction.Schedule(2)])
+    let held = waiting.state_cloned()
+    assert held.step(2, .Candidate(20, 6)).is_ignored()
+    assert held.step(2, .Due(2)).is_rejected()
+    assert held.step(2, .Exhausted) == flatline.state.accept(DrawingIntake.Paused, [DrawingReadAction.Alert])
+    let retry = held.step(2, .Due(3))
+    assert retry == flatline.state.accept(DrawingIntake.Reading(3), [DrawingReadAction.RepeatRead(3)])
+    let active = retry.state_cloned()
+    assert active.step(2, .Reset).is_ignored()
+    assert active.step(3, .Reset) == flatline.state.accept(DrawingIntake.Rebuild, [DrawingReadAction.Restart])
+    assert active.step(3, .Exhausted) == flatline.state.accept(DrawingIntake.Paused, [DrawingReadAction.Alert])
+    assert active.step(3, .NoChange(8)) == flatline.state.accept(DrawingIntake.Empty(8), [DrawingReadAction.Save(8)])
+    assert active.step(3, .Candidate(9, 7)) == flatline.state.accept(DrawingIntake.Staged(9, 7), [DrawingReadAction.Offer(9, 7)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DrawingTransfer { Review(u64), Sending(u64), Inspecting(u64), Verified(u64, u64), Refused, Held }
+
+@derive(Copy, Eq, Show)
+priv enum DrawingDecision { Approve, Deny, Lost, Receipt(u64), Reconciled(u64), Unclear }
+
+@derive(Copy, Eq, Show)
+priv enum DrawingTransferAction { Upload(u64), Decline(u64), Inspect(u64), Deliver(u64, u64), Escalate(u64) }
+
+priv fn DrawingTransfer.step(s: DrawingTransfer, rev: u64, e: DrawingDecision) -> flatline.state.Transition<DrawingTransfer, DrawingTransferAction> {
+    match s {
+        .Review(expected) => {
+            if rev != expected { return flatline.state.reject(s, "wrong review assignment") }
+            match e {
+                .Approve => flatline.state.accept(DrawingTransfer.Sending(rev), [DrawingTransferAction.Upload(rev)])
+                .Deny => flatline.state.accept(DrawingTransfer.Refused, [DrawingTransferAction.Decline(rev)])
+                _ => flatline.state.reject(s, "no upload intent")
+            }
+        }
+        .Sending(expected) => {
+            if rev != expected { return flatline.state.reject(s, "wrong upload") }
+            match e {
+                .Receipt(item) => flatline.state.accept(DrawingTransfer.Verified(rev, item), [DrawingTransferAction.Deliver(rev, item)])
+                .Lost => flatline.state.accept(DrawingTransfer.Inspecting(rev), [DrawingTransferAction.Inspect(rev)])
+                .Approve => flatline.state.ignore(s, "already approved")
+                _ => flatline.state.reject(s, "require upload result")
+            }
+        }
+        .Inspecting(expected) => {
+            if rev != expected { return flatline.state.reject(s, "wrong reconciliation") }
+            match e {
+                .Reconciled(item) => flatline.state.accept(DrawingTransfer.Verified(rev, item), [DrawingTransferAction.Deliver(rev, item)])
+                .Unclear => flatline.state.accept(DrawingTransfer.Held, [DrawingTransferAction.Escalate(rev)])
+                _ => flatline.state.reject(s, "require explicit reconciliation")
+            }
+        }
+        _ => flatline.state.ignore(s, "transfer closed")
+    }
+}
+
+test "DrawingTransfer permits one private upload and requires reconciliation after uncertainty" {
+    let review = DrawingTransfer.Review(7)
+    assert review.step(6, .Approve).is_rejected()
+    assert review.step(7, .Receipt(5)).is_rejected()
+    assert review.step(7, .Deny) == flatline.state.accept(DrawingTransfer.Refused, [DrawingTransferAction.Decline(7)])
+    let grant = review.step(7, .Approve)
+    assert grant == flatline.state.accept(DrawingTransfer.Sending(7), [DrawingTransferAction.Upload(7)])
+    let sent = grant.state_cloned()
+    assert sent.step(7, .Approve).is_ignored()
+    assert sent.step(8, .Receipt(5)).is_rejected()
+    assert sent.step(7, .Receipt(5)) == flatline.state.accept(DrawingTransfer.Verified(7, 5), [DrawingTransferAction.Deliver(7, 5)])
+    let lost = sent.step(7, .Lost)
+    assert lost == flatline.state.accept(DrawingTransfer.Inspecting(7), [DrawingTransferAction.Inspect(7)])
+    let pending = lost.state_cloned()
+    assert pending.step(7, .Receipt(5)).is_rejected()
+    assert pending.step(7, .Approve).is_rejected()
+    assert pending.step(6, .Reconciled(5)).is_rejected()
+    assert pending.step(7, .Unclear) == flatline.state.accept(DrawingTransfer.Held, [DrawingTransferAction.Escalate(7)])
+    assert pending.step(7, .Reconciled(5)) == flatline.state.accept(DrawingTransfer.Verified(7, 5), [DrawingTransferAction.Deliver(7, 5)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DrawingRelease { Awaiting, Pending(u64), Listed(u64, u64), Closed, Quarantined }
+
+@derive(Copy, Eq, Show)
+priv enum DrawingSignal { Offer(u64), Deliver(u64), Decline, Escalate, Invalidate }
+
+@derive(Copy, Eq, Show)
+priv enum DrawingEffect { Assign(u64, u64), Announce(u64, u64), Fence(u64), Audit(u64) }
+
+// One register transaction per signal. Current is the authoritative local
+// edition with an active release mandate, or None if the mandate is withdrawn.
+priv fn DrawingRelease.step(s: DrawingRelease, rev: u64, current: Option<u64>, e: DrawingSignal) -> flatline.state.Transition<DrawingRelease, DrawingEffect> {
+    match s {
+        .Awaiting => {
+            let .Offer(cursor) = e else { return flatline.state.reject(s, "missing candidate") }
+            if current != Option.Some(rev) { return flatline.state.accept(DrawingRelease.Closed, [DrawingEffect.Fence(rev)]) }
+            flatline.state.accept(DrawingRelease.Pending(rev), [DrawingEffect.Assign(cursor, rev)])
+        }
+        .Pending(expected) => {
+            if rev != expected { return flatline.state.reject(s, "unrelated edition") }
+            if current != Option.Some(rev) { return flatline.state.accept(DrawingRelease.Closed, [DrawingEffect.Fence(rev)]) }
+            match e {
+                .Deliver(item) => flatline.state.accept(DrawingRelease.Listed(rev, item), [DrawingEffect.Announce(rev, item)])
+                .Decline => flatline.state.accept_quiet(DrawingRelease.Closed)
+                .Escalate => flatline.state.accept(DrawingRelease.Quarantined, [DrawingEffect.Audit(rev)])
+                .Offer(_) => flatline.state.ignore(s, "already assigned")
+                .Invalidate => flatline.state.reject(s, "mandate still active")
+            }
+        }
+        _ => flatline.state.ignore(s, "release closed")
+    }
+}
+
+test "DrawingRelease rechecks the register before listing and isolates a failed edition" {
+    let start = DrawingRelease.Awaiting
+    assert start.step(7, .Some(7), .Deliver(5)).is_rejected()
+    assert start.step(7, .Some(8), .Offer(3)) == flatline.state.accept(DrawingRelease.Closed, [DrawingEffect.Fence(7)])
+    let offer = start.step(7, .Some(7), .Offer(3))
+    assert offer == flatline.state.accept(DrawingRelease.Pending(7), [DrawingEffect.Assign(3, 7)])
+    let pending = offer.state_cloned()
+    assert pending.step(7, .Some(7), .Offer(3)).is_ignored()
+    assert pending.step(8, .Some(8), .Deliver(5)).is_rejected()
+    assert pending.step(7, .Some(7), .Invalidate).is_rejected()
+    assert pending.step(7, .Some(7), .Escalate) == flatline.state.accept(DrawingRelease.Quarantined, [DrawingEffect.Audit(7)])
+    assert pending.step(7, .Some(7), .Decline) == flatline.state.accept_quiet(DrawingRelease.Closed)
+    assert pending.step(7, .None, .Invalidate) == flatline.state.accept(DrawingRelease.Closed, [DrawingEffect.Fence(7)])
+    assert pending.step(7, .Some(8), .Deliver(5)) == flatline.state.accept(DrawingRelease.Closed, [DrawingEffect.Fence(7)])
+    let listed = pending.step(7, .Some(7), .Deliver(5))
+    assert listed == flatline.state.accept(DrawingRelease.Listed(7, 5), [DrawingEffect.Announce(7, 5)])
+    assert listed.state_cloned().step(7, .Some(7), .Deliver(5)).is_ignored()
+}
+
+test "DrawingRelease integration recovers a lost receipt and blocks a superseded edition" {
+    // A read failed before dispatch. Only the timer machine owns the retry.
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(100), schedule.ms(150), 2, .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let deadline = schedule.ms(1000)
+    let scan = DrawingIntake.Reading(4).step(4, .Next(5)).state_cloned()
+    let wait = BackoffMachine.Attempt(5, 0).step(.NotSent {
+        attempt: 5, now: 0, minimum_delay: schedule.ms(200), entropy: 7,
+    }, policy, deadline).state_cloned()
+    let .Waiting(fence, _, due) = wait else {
+        assert false
+        return
+    }
+    let pending_read = scan.step(fence, .Delay).state_cloned()
+    assert wait.step(.Wake { generation: fence, now: 1 }, policy, deadline).is_ignored()
+    assert pending_read.step(fence, .Candidate(11, 6)).is_ignored()
+    let .Accepted(wake) = wait.step(.Wake { generation: fence, now: due }, policy, deadline) else {
+        assert false
+        return
+    }
+    let .Attempt(ticket, _) = wake.next else {
+        assert false
+        return
+    }
+    assert wake.commands == [BackoffEffect.RequestClaim(ticket)]
+    let resumed = pending_read.step(fence, .Due(ticket))
+    assert resumed == flatline.state.accept(DrawingIntake.Reading(ticket), [DrawingReadAction.RepeatRead(ticket)])
+    assert resumed.state_cloned().step(fence, .Candidate(11, 6)).is_ignored()
+    assert wake.next.step(.Applied(ticket), policy, deadline) == flatline.state.accept_quiet(BackoffMachine.Succeeded)
+    let .Accepted(batch) = resumed.state_cloned().step(ticket, .Candidate(12, 7)) else {
+        assert false
+        return
+    }
+    let .Staged(cursor, rev) = batch.next else {
+        assert false
+        return
+    }
+    assert batch.commands == [DrawingReadAction.Offer(cursor, rev)]
+    let .Accepted(job) = DrawingRelease.Awaiting.step(rev, .Some(7), .Offer(cursor)) else {
+        assert false
+        return
+    }
+    let .Pending(assigned) = job.next else {
+        assert false
+        return
+    }
+    assert job.commands == [DrawingEffect.Assign(cursor, assigned)]
+    let sending = DrawingTransfer.Review(assigned).step(assigned, .Approve).state_cloned()
+    let inspecting = sending.step(assigned, .Lost).state_cloned()
+    assert inspecting.step(assigned, .Approve).is_rejected()
+    let .Accepted(result) = inspecting.step(assigned, .Reconciled(41)) else {
+        assert false
+        return
+    }
+    let .Verified(edition, item) = result.next else {
+        assert false
+        return
+    }
+    assert result.commands == [DrawingTransferAction.Deliver(edition, item)]
+    assert job.next.step(edition, .Some(8), .Deliver(item)) == flatline.state.accept(DrawingRelease.Closed, [DrawingEffect.Fence(7)])
+    assert job.next.step(edition, .Some(7), .Deliver(item)) == flatline.state.accept(DrawingRelease.Listed(7, 41), [DrawingEffect.Announce(7, 41)])
+}

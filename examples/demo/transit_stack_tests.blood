@@ -1,0 +1,299 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum TransitEnvelope { Reading, Routed(u64), Invalid }
+
+@derive(Copy, Eq, Show)
+priv enum EnvelopeSignal { Entity(u64, u64, bool), RepeatedId }
+
+@derive(Copy, Eq, Show)
+priv enum EnvelopeWork { Decode(u64), Quarantine }
+
+priv fn TransitEnvelope.step(s: TransitEnvelope, e: EnvelopeSignal) -> flatline.state.Transition<TransitEnvelope, EnvelopeWork> {
+    if s != TransitEnvelope.Reading { return flatline.state.ignore(s, "entity classified") }
+    let .Entity(handle, payloads, deletion_field) = e else {
+        return flatline.state.accept(TransitEnvelope.Invalid, [EnvelopeWork.Quarantine])
+    }
+    if handle == 0 || payloads != 1 || deletion_field {
+        return flatline.state.accept(TransitEnvelope.Invalid, [EnvelopeWork.Quarantine])
+    }
+    flatline.state.accept(TransitEnvelope.Routed(handle), [EnvelopeWork.Decode(handle)])
+}
+
+test "TransitEnvelope routes exactly one payload in the full dataset profile" {
+    let start = TransitEnvelope.Reading
+    assert start.step(.Entity(0, 1, false)).state_cloned() == TransitEnvelope.Invalid
+    assert start.step(.Entity(12, 0, false)).state_cloned() == TransitEnvelope.Invalid
+    assert start.step(.Entity(12, 2, false)).state_cloned() == TransitEnvelope.Invalid
+    assert start.step(.Entity(12, 1, true)).state_cloned() == TransitEnvelope.Invalid
+    assert start.step(.RepeatedId) == flatline.state.accept(TransitEnvelope.Invalid, [EnvelopeWork.Quarantine])
+    let valid = start.step(.Entity(12, 1, false))
+    assert valid == flatline.state.accept(TransitEnvelope.Routed(12), [EnvelopeWork.Decode(12)])
+    assert valid.state_cloned().step(.RepeatedId).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TripDisposition { Searching, Found(u64), Cancelled, Missing, Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum TripRecord { Scheduled(u64, u64), Cancel, Duplicate, End }
+
+@derive(Copy, Eq, Show)
+priv enum TripWork { ReadStops(u64), Suppress, ClearPrediction, RejectFeed }
+
+priv fn TripDisposition.step(s: TripDisposition, e: TripRecord) -> flatline.state.Transition<TripDisposition, TripWork> {
+    if s != TripDisposition.Searching { return flatline.state.ignore(s, "trip classified") }
+    match e {
+        .Scheduled(handle, count) => {
+            if handle == 0 || count == 0 { return flatline.state.accept(TripDisposition.Conflict, [TripWork.RejectFeed]) }
+            flatline.state.accept(TripDisposition.Found(handle), [TripWork.ReadStops(handle)])
+        }
+        .Cancel => flatline.state.accept(TripDisposition.Cancelled, [TripWork.Suppress])
+        .Duplicate => flatline.state.accept(TripDisposition.Conflict, [TripWork.RejectFeed])
+        .End => flatline.state.accept(TripDisposition.Missing, [TripWork.ClearPrediction])
+    }
+}
+
+test "TripDisposition never infers an on-time train from a missing trip update" {
+    let start = TripDisposition.Searching
+    assert start.step(.Scheduled(70, 0)).state_cloned() == TripDisposition.Conflict
+    assert start.step(.Duplicate) == flatline.state.accept(TripDisposition.Conflict, [TripWork.RejectFeed])
+    assert start.step(.Scheduled(70, 2)) == flatline.state.accept(TripDisposition.Found(70), [TripWork.ReadStops(70)])
+    assert start.step(.Cancel) == flatline.state.accept(TripDisposition.Cancelled, [TripWork.Suppress])
+    assert start.step(.End) == flatline.state.accept(TripDisposition.Missing, [TripWork.ClearPrediction])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DepartureClock { Resolving(i64), Resolved(i64) }
+
+@derive(Copy, Eq, Show)
+priv enum DepartureWork { UseTime(i64, i64) }
+
+// Local profile accepts nonnegative scheduled and predicted POSIX seconds
+// through 2100-01-01. This keeps subtraction and signed delay addition bounded.
+priv fn DepartureClock.step(s: DepartureClock, time: Option<i64>, delay: Option<i64>) -> flatline.state.Transition<DepartureClock, DepartureWork> {
+    let .Resolving(base) = s else { return flatline.state.ignore(s, "time resolved") }
+    if base < 0 || base > 4102444800 { return flatline.state.reject(s, "invalid timetable time") }
+    let actual = match time {
+        .Some(value) => value
+        .None => {
+            let .Some(delta) = delay else { return flatline.state.reject(s, "missing prediction") }
+            if delta < -2147483648 || delta > 2147483647 { return flatline.state.reject(s, "invalid delay") }
+            base + delta
+        }
+    }
+    if actual < 0 || actual > 4102444800 { return flatline.state.reject(s, "prediction outside local horizon") }
+    flatline.state.accept(DepartureClock.Resolved(actual), [DepartureWork.UseTime(actual, actual - base)])
+}
+
+test "DepartureClock prefers absolute time and preserves signed or zero delays" {
+    let clock = DepartureClock.Resolving(1000)
+    assert clock.step(.None, .None).is_rejected()
+    assert clock.step(.None, .Some(-1001)).is_rejected()
+    assert clock.step(.None, .Some(2147483648)).is_rejected()
+    assert clock.step(.Some(1005), .Some(90)) == flatline.state.accept(DepartureClock.Resolved(1005), [DepartureWork.UseTime(1005, 5)])
+    assert clock.step(.None, .Some(-20)) == flatline.state.accept(DepartureClock.Resolved(980), [DepartureWork.UseTime(980, -20)])
+    assert clock.step(.None, .Some(0)).state_cloned() == DepartureClock.Resolved(1000)
+}
+
+@derive(Copy, Eq, Show)
+priv enum StopPropagation { Reading(Option<u64>, Option<i64>), Closed }
+
+@derive(Copy, Eq, Show)
+priv enum StopMarker { Prediction(i64), Skip, NoData, Omitted, End }
+
+@derive(Copy, Eq, Show)
+priv enum StopEffect { ApplyDelay(u64, i64), SkipOnly(u64), Unknown(u64) }
+
+priv fn StopPropagation.step(s: StopPropagation, sequence: u64, e: StopMarker) -> flatline.state.Transition<StopPropagation, StopEffect> {
+    let .Reading(previous, carry) = s else { return flatline.state.ignore(s, "traversal closed") }
+    if e != StopMarker.End {
+        if previous is .Some(last) {
+            if sequence <= last { return flatline.state.reject(s, "sequence not increasing") }
+        }
+    }
+    let next = StopPropagation.Reading(.Some(sequence), carry)
+    match e {
+        .Prediction(delta) => flatline.state.accept(StopPropagation.Reading(.Some(sequence), .Some(delta)), [StopEffect.ApplyDelay(sequence, delta)])
+        .Skip => flatline.state.accept(next, [StopEffect.SkipOnly(sequence)])
+        .NoData => flatline.state.accept(StopPropagation.Reading(.Some(sequence), .None), [StopEffect.Unknown(sequence)])
+        .Omitted => {
+            if carry is .Some(delay) { return flatline.state.accept(next, [StopEffect.ApplyDelay(sequence, delay)]) }
+            flatline.state.accept(next, [StopEffect.Unknown(sequence)])
+        }
+        .End => flatline.state.accept_quiet(StopPropagation.Closed)
+    }
+}
+
+test "StopPropagation skips one call without losing upstream delay and clears carry at no data" {
+    let initial = StopPropagation.Reading(.None, .None)
+    let known = initial.step(0, .Prediction(-12)).state_cloned()
+    assert known.step(0, .Prediction(0)).is_rejected()
+    let skip = known.step(4, .Skip)
+    assert skip == flatline.state.accept(StopPropagation.Reading(.Some(4), .Some(-12)), [StopEffect.SkipOnly(4)])
+    let later = skip.state_cloned().step(8, .Omitted)
+    assert later == flatline.state.accept(StopPropagation.Reading(.Some(8), .Some(-12)), [StopEffect.ApplyDelay(8, -12)])
+    let cleared = later.state_cloned().step(9, .NoData).state_cloned()
+    assert cleared.step(10, .Omitted) == flatline.state.accept(StopPropagation.Reading(.Some(10), .None), [StopEffect.Unknown(10)])
+    assert cleared.step(10, .Prediction(0)).state_cloned() == StopPropagation.Reading(.Some(10), .Some(0))
+    assert cleared.step(0, .End).state_cloned() == StopPropagation.Closed
+}
+
+@derive(Copy, Eq, Show)
+priv enum TripManifest { Reading(u64), Indexed(u64), Timed(u64), Cancelled, Unknown, Held }
+
+@derive(Copy, Eq, Show)
+priv enum ManifestNotice { Sealed, Invalid, Update(u64), Cancel, Missing, Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum ManifestWork { ResolveTrip(u64), Project(u64), HideStops, ClearForecasts, Retain }
+
+priv fn TripManifest.step(s: TripManifest, generation: u64, e: ManifestNotice) -> flatline.state.Transition<TripManifest, ManifestWork> {
+    match s {
+        .Reading(active) => {
+            if generation != active { return flatline.state.reject(s, "wrong feed") }
+            match e {
+                .Sealed => flatline.state.accept(TripManifest.Indexed(active), [ManifestWork.ResolveTrip(active)])
+                .Invalid => flatline.state.accept(TripManifest.Held, [ManifestWork.Retain])
+                _ => flatline.state.reject(s, "unsealed manifest")
+            }
+        }
+        .Indexed(active) => {
+            if generation != active { return flatline.state.reject(s, "wrong trip index") }
+            match e {
+                .Update(handle) => {
+                    if handle == 0 { return flatline.state.reject(s, "missing trip reference") }
+                    flatline.state.accept(TripManifest.Timed(handle), [ManifestWork.Project(handle)])
+                }
+                .Cancel => flatline.state.accept(TripManifest.Cancelled, [ManifestWork.HideStops])
+                .Missing => flatline.state.accept(TripManifest.Unknown, [ManifestWork.ClearForecasts])
+                .Conflict => flatline.state.accept(TripManifest.Held, [ManifestWork.Retain])
+                _ => flatline.state.reject(s, "manifest sealed")
+            }
+        }
+        _ => flatline.state.ignore(s, "trip resolved")
+    }
+}
+
+test "TripManifest waits for the full index before applying absence or cancellation" {
+    let start = TripManifest.Reading(8)
+    assert start.step(8, .Missing).is_rejected()
+    assert start.step(8, .Invalid).state_cloned() == TripManifest.Held
+    let indexed = start.step(8, .Sealed).state_cloned()
+    assert indexed.step(7, .Cancel).is_rejected()
+    assert indexed.step(8, .Cancel) == flatline.state.accept(TripManifest.Cancelled, [ManifestWork.HideStops])
+    assert indexed.step(8, .Missing) == flatline.state.accept(TripManifest.Unknown, [ManifestWork.ClearForecasts])
+    assert indexed.step(8, .Conflict) == flatline.state.accept(TripManifest.Held, [ManifestWork.Retain])
+    assert indexed.step(8, .Update(70)) == flatline.state.accept(TripManifest.Timed(70), [ManifestWork.Project(70)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DepartureRows { Building(u64, u64), Sealed(u64), Invalid }
+
+@derive(Copy, Eq, Show)
+priv enum RowNotice { Saved(u64), End, Malformed }
+
+@derive(Copy, Eq, Show)
+priv enum RowWork { AttachRows(u64), Discard }
+
+priv fn DepartureRows.step(s: DepartureRows, trip: u64, e: RowNotice) -> flatline.state.Transition<DepartureRows, RowWork> {
+    let .Building(expected, remaining) = s else { return flatline.state.ignore(s, "rows closed") }
+    if expected != trip { return flatline.state.reject(s, "other trip update") }
+    match e {
+        .Saved(count_before) => {
+            if remaining == 0 || count_before != remaining { return flatline.state.reject(s, "duplicate or out of order receipt") }
+            flatline.state.accept_quiet(DepartureRows.Building(trip, remaining - 1))
+        }
+        .End => {
+            if remaining != 0 { return flatline.state.reject(s, "missing stop rows") }
+            flatline.state.accept(DepartureRows.Sealed(trip), [RowWork.AttachRows(trip)])
+        }
+        .Malformed => flatline.state.accept(DepartureRows.Invalid, [RowWork.Discard])
+    }
+}
+
+test "DepartureRows requires a durable result for every scheduled call" {
+    let initial = DepartureRows.Building(70, 2)
+    assert initial.step(71, .Saved(2)).is_rejected()
+    assert initial.step(70, .Saved(1)).is_rejected()
+    let last = initial.step(70, .Saved(2)).state_cloned()
+    assert last.step(70, .Saved(2)).is_rejected()
+    assert last.step(70, .End).is_rejected()
+    assert last.step(70, .Malformed) == flatline.state.accept(DepartureRows.Invalid, [RowWork.Discard])
+    let full = last.step(70, .Saved(1)).state_cloned()
+    assert full.step(70, .Saved(0)).is_rejected()
+    assert full.step(70, .End) == flatline.state.accept(DepartureRows.Sealed(70), [RowWork.AttachRows(70)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DepartureBoard { Collecting(u64), Rendering(u64, u64), Prepared, Retained }
+
+@derive(Copy, Eq, Show)
+priv enum BoardNotice { Timed(u64), Cancel, Missing, Ready(u64), Failed }
+
+@derive(Copy, Eq, Show)
+priv enum BoardWork { Build(u64, u64), ProposeRows(u64, u64), ProposeCancelled(u64), ProposeUnknown(u64), KeepLive }
+
+priv fn DepartureBoard.step(s: DepartureBoard, generation: u64, e: BoardNotice) -> flatline.state.Transition<DepartureBoard, BoardWork> {
+    match s {
+        .Collecting(active) => {
+            if active != generation { return flatline.state.reject(s, "stale feed") }
+            match e {
+                .Timed(trip) => {
+                    if trip == 0 { return flatline.state.reject(s, "empty reference") }
+                    flatline.state.accept(DepartureBoard.Rendering(active, trip), [BoardWork.Build(active, trip)])
+                }
+                .Cancel => flatline.state.accept(DepartureBoard.Prepared, [BoardWork.ProposeCancelled(active)])
+                .Missing => flatline.state.accept(DepartureBoard.Prepared, [BoardWork.ProposeUnknown(active)])
+                .Failed => flatline.state.accept(DepartureBoard.Retained, [BoardWork.KeepLive])
+                .Ready(_) => flatline.state.reject(s, "no trip selected")
+            }
+        }
+        .Rendering(active, trip) => {
+            if active != generation { return flatline.state.reject(s, "wrong schedule generation") }
+            if e == BoardNotice.Failed { return flatline.state.accept(DepartureBoard.Retained, [BoardWork.KeepLive]) }
+            if e != BoardNotice.Ready(trip) { return flatline.state.reject(s, "wrong trip rows") }
+            flatline.state.accept(DepartureBoard.Prepared, [BoardWork.ProposeRows(active, trip)])
+        }
+        _ => flatline.state.ignore(s, "proposal closed")
+    }
+}
+
+test "DepartureBoard separates suppression, unknown times and failed ingestion" {
+    let open = DepartureBoard.Collecting(8)
+    assert open.step(7, .Missing).is_rejected()
+    assert open.step(8, .Ready(70)).is_rejected()
+    assert open.step(8, .Cancel) == flatline.state.accept(DepartureBoard.Prepared, [BoardWork.ProposeCancelled(8)])
+    assert open.step(8, .Missing) == flatline.state.accept(DepartureBoard.Prepared, [BoardWork.ProposeUnknown(8)])
+    assert open.step(8, .Failed) == flatline.state.accept(DepartureBoard.Retained, [BoardWork.KeepLive])
+    let build = open.step(8, .Timed(70))
+    assert build == flatline.state.accept(DepartureBoard.Rendering(8, 70), [BoardWork.Build(8, 70)])
+    let pending = build.state_cloned()
+    assert pending.step(8, .Ready(71)).is_rejected()
+    assert pending.step(7, .Ready(70)).is_rejected()
+    assert pending.step(8, .Failed).state_cloned() == DepartureBoard.Retained
+    let proposal = pending.step(8, .Ready(70))
+    assert proposal == flatline.state.accept(DepartureBoard.Prepared, [BoardWork.ProposeRows(8, 70)])
+    assert proposal.state_cloned().step(8, .Ready(70)).is_ignored()
+}
+
+test "DepartureBoard integration requires both staged stop receipts before proposing" {
+    let indexed = TripManifest.Reading(8).step(8, .Sealed).state_cloned()
+    let .Timed(trip) = indexed.step(8, .Update(70)).state_cloned() else {
+        assert false
+        return
+    }
+    let building = DepartureBoard.Collecting(8).step(8, .Timed(trip)).state_cloned()
+    let .Rendering(generation, selected) = building else {
+        assert false
+        return
+    }
+    let first = DepartureRows.Building(selected, 2).step(trip, .Saved(2)).state_cloned()
+    assert first.step(trip, .End).is_rejected()
+    let full = first.step(trip, .Saved(1)).state_cloned()
+    let .Sealed(handle) = full.step(trip, .End).state_cloned() else {
+        assert false
+        return
+    }
+    assert building.step(generation, .Ready(handle)) == flatline.state.accept(DepartureBoard.Prepared, [BoardWork.ProposeRows(8, 70)])
+}

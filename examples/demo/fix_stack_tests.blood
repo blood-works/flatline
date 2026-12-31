@@ -1,0 +1,335 @@
+namespace flatline.example.demo
+
+// Read-only observation of one FIX cancel interval for a partially filled
+// order. A case key binds the chain, cut, report sequence and immutable terms.
+// The caller authenticates, sequences and deduplicates ExecIDs before delivery.
+// Corrections, busts, fee/price calculation and trading are outside this case.
+@derive(Copy, Eq, Show)
+priv enum FixTrade {
+    Before(u64, u64, u64)
+    Partial
+    Exhausted
+    Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv struct FixAmounts {
+    key: u64
+    order: u64
+    cumulative: u64
+    leaves: u64
+}
+
+priv fn FixTrade.step(s: FixTrade, key: u64, last: u64, cumulative: u64, leaves: u64)
+    -> flatline.state.Transition<FixTrade, FixAmounts> {
+    let .Before(id, total, prior) = s else { return flatline.state.ignore(s, "fill checked") }
+    if key == 0 || key != id || prior == 0 || prior >= total { return flatline.state.reject(s, "other interval") }
+    // Check before subtraction so a hostile counter cannot wrap.
+    if last == 0 || cumulative > total || cumulative <= prior ||
+        cumulative - prior != last || leaves != total - cumulative {
+        return flatline.state.accept_quiet(FixTrade.Conflict)
+    }
+    let row = FixAmounts { key, order: total, cumulative, leaves }
+    let next = if leaves == 0 { FixTrade.Exhausted } else { FixTrade.Partial }
+    flatline.state.accept(next, [row])
+}
+
+test "FixTrade verifies the incremental fill and remaining quantity without wrapping" {
+    let s = FixTrade.Before(7, 100, 40)
+    assert s.step(8, 10, 50, 50).is_rejected()
+    let partial = s.step(7, 10, 50, 50)
+    assert partial == flatline.state.accept(FixTrade.Partial, [FixAmounts { key: 7, order: 100, cumulative: 50, leaves: 50 }])
+    assert partial.state_cloned().step(7, 10, 50, 50).is_ignored()
+    assert s.step(7, 60, 100, 0).state_cloned() == .Exhausted
+    assert s.step(7, 10, 50, 49).state_cloned() == .Conflict
+    assert s.step(7, 9, 50, 50).state_cloned() == .Conflict
+    assert s.step(7, 1, 39, 61).state_cloned() == .Conflict
+    assert s.step(7, std.u64.MAX, std.u64.MAX, 0).state_cloned() == .Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv enum FixRemainder { Check(u64, u64), Cancelled, StillOpen, Consumed, Discrepancy }
+
+@derive(Copy, Eq, Show)
+priv enum FixOutcome { Cancelled, PartialReject, TooLate }
+
+@derive(Copy, Eq, Show)
+priv struct FixClose {
+    key: u64
+    outcome: FixOutcome
+    total: u64
+    executed: u64
+    working: u64
+    cancelled: u64
+}
+
+priv fn FixRemainder.step(s: FixRemainder, key: u64, outcome: FixOutcome, executed: u64, working: u64)
+    -> flatline.state.Transition<FixRemainder, FixClose> {
+    let .Check(id, total) = s else { return flatline.state.ignore(s, "closing observation recorded") }
+    if key == 0 || id != key || total == 0 { return flatline.state.reject(s, "missing order terms") }
+    if executed == 0 || executed > total { return flatline.state.accept_quiet(FixRemainder.Discrepancy) }
+    let unfilled = total - executed
+    let next = match outcome {
+        .Cancelled if working == 0 && unfilled > 0 => FixRemainder.Cancelled
+        .PartialReject if working == unfilled && working > 0 => FixRemainder.StillOpen
+        .TooLate if working == 0 && unfilled == 0 => FixRemainder.Consumed
+        _ => return flatline.state.accept_quiet(FixRemainder.Discrepancy)
+    }
+    let cancelled = if outcome == .Cancelled { unfilled } else { 0u64 }
+    flatline.state.accept(next, [FixClose { key, outcome, total, executed, working, cancelled }])
+}
+
+test "FixRemainder distinguishes cancelled residuals from full fills and still working orders" {
+    let s = FixRemainder.Check(7, 100)
+    assert s.step(7, .Cancelled, 60, 0) == flatline.state.accept(FixRemainder.Cancelled,
+        [FixClose { key: 7, outcome: .Cancelled, total: 100, executed: 60, working: 0, cancelled: 40 }])
+    assert s.step(7, .PartialReject, 60, 40).state_cloned() == .StillOpen
+    assert s.step(7, .TooLate, 100, 0).state_cloned() == .Consumed
+    assert s.step(7, .TooLate, 90, 0).state_cloned() == .Discrepancy
+    assert s.step(7, .Cancelled, 60, 40).state_cloned() == .Discrepancy
+    assert s.step(7, .Cancelled, 100, 0).state_cloned() == .Discrepancy
+    assert s.step(7, .PartialReject, 60, 0).state_cloned() == .Discrepancy
+    assert s.step(8, .TooLate, 100, 0).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FixChain { Requested(u64, u64, u64), Pending(u64, u64, u64), Crossed(u64, u64, u64), Linked }
+
+@derive(Copy, Eq, Show)
+priv enum FixIds { Pending(u64, u64), Trade(u64), Final(u64, u64) }
+
+priv fn FixChain.step(s: FixChain, e: FixIds) -> flatline.state.Transition<FixChain, u64> {
+    match s {
+        .Requested(k, x, y) if k > 0 && x > 0 && y > 0 && x != y && e == FixIds.Pending(y, x) =>
+            flatline.state.accept_quiet(FixChain.Pending(k, x, y))
+        .Pending(k, x, y) if e == FixIds.Trade(x) => flatline.state.accept_quiet(FixChain.Crossed(k, x, y))
+        .Crossed(k, x, y) if e == FixIds.Final(y, x) => flatline.state.accept(FixChain.Linked, [k])
+        .Linked => flatline.state.ignore(s, "chain closed")
+        _ => flatline.state.reject(s, "wrong identifiers or report order")
+    }
+}
+
+test "FixChain checks original execution identity and the cancel request pair" {
+    let s = FixChain.Requested(8, 41, 42)
+    assert s.step(.Pending(41, 42)).is_rejected()
+    assert FixChain.Requested(8, 41, 41).step(.Pending(41, 41)).is_rejected()
+    let p = s.step(.Pending(42, 41)).state_cloned()
+    assert p.step(.Trade(42)).is_rejected()
+    assert p.step(.Final(42, 41)).is_rejected()
+    let crossed = p.step(.Trade(41)).state_cloned()
+    assert crossed.step(.Final(43, 41)).is_rejected()
+    let final = crossed.step(.Final(42, 41))
+    assert final == flatline.state.accept(FixChain.Linked, [8u64])
+    assert final.state_cloned().step(.Final(42, 41)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FixPrecedence { Open(u64), Pending(u64), PartFilled(u64), FullyFilled(u64), Resolved }
+
+@derive(Copy, Eq, Show)
+priv enum FixObservation { Pending, Trade(bool, bool), Decision(FixOutcome) }
+
+priv fn FixPrecedence.step(s: FixPrecedence, e: FixObservation)
+    -> flatline.state.Transition<FixPrecedence, (u64, FixOutcome)> {
+    match s {
+        .Open(k) if k > 0 && e == .Pending => flatline.state.accept_quiet(FixPrecedence.Pending(k))
+        .Pending(k) if e == FixObservation.Trade(true, false) => flatline.state.accept_quiet(FixPrecedence.PartFilled(k))
+        .Pending(k) if e == FixObservation.Trade(true, true) => flatline.state.accept_quiet(FixPrecedence.FullyFilled(k))
+        .PartFilled(k) if e == FixObservation.Decision(.Cancelled) =>
+            flatline.state.accept(FixPrecedence.Resolved, [(k, FixOutcome.Cancelled)])
+        .PartFilled(k) if e == FixObservation.Decision(.PartialReject) =>
+            flatline.state.accept(FixPrecedence.Resolved, [(k, FixOutcome.PartialReject)])
+        .FullyFilled(k) if e == FixObservation.Decision(.TooLate) =>
+            flatline.state.accept(FixPrecedence.Resolved, [(k, FixOutcome.TooLate)])
+        .Resolved => flatline.state.ignore(s, "outcome recorded")
+        _ => flatline.state.reject(s, "pending precedence or disposition mismatch")
+    }
+}
+
+test "FixPrecedence requires an explicit response even when the order fills during cancellation" {
+    let s = FixPrecedence.Open(7).step(.Pending).state_cloned()
+    assert s.step(.Trade(false, true)).is_rejected()
+    let partial = s.step(.Trade(true, false)).state_cloned()
+    assert partial.step(.Decision(.TooLate)).is_rejected()
+    assert partial.step(.Decision(.Cancelled)).is_accepted()
+    assert partial.step(.Decision(.PartialReject)).is_accepted()
+    let full = s.step(.Trade(true, true))
+    assert full == flatline.state.accept_quiet(FixPrecedence.FullyFilled(7))
+    assert full.state_cloned().step(.Decision(.Cancelled)).is_rejected()
+    assert full.state_cloned().step(.Decision(.TooLate)) == flatline.state.accept(FixPrecedence.Resolved, [(7u64, FixOutcome.TooLate)])
+}
+
+
+@derive(Copy, Eq, Show)
+priv enum FixQuantityFile { AwaitFill(u64), AwaitClose(FixAmounts), Balanced, Held }
+
+@derive(Copy, Eq, Show)
+priv enum FixQuantityEvent { Fill(FixAmounts), Close(FixClose), Invalid(u64) }
+
+priv fn FixQuantityFile.step(s: FixQuantityFile, e: FixQuantityEvent)
+    -> flatline.state.Transition<FixQuantityFile, FixClose> {
+    match s {
+        .AwaitFill(k) => match e {
+            .Fill(amounts) if k > 0 && k == amounts.key =>
+                flatline.state.accept_quiet(FixQuantityFile.AwaitClose(amounts))
+            .Invalid(id) if id == k && k > 0 => flatline.state.accept_quiet(FixQuantityFile.Held)
+            _ => flatline.state.reject(s, "need the attributed trade first")
+        }
+        .AwaitClose(a) => match e {
+            .Fill(v) if v == a => flatline.state.ignore(s, "same fill")
+            .Invalid(k) if k == a.key => flatline.state.accept_quiet(FixQuantityFile.Held)
+            .Close(c) if c.key == a.key => {
+                if c.total != a.order || c.executed != a.cumulative || c.working > a.leaves ||
+                    a.leaves - c.working != c.cancelled {
+                    return flatline.state.accept_quiet(FixQuantityFile.Held)
+                }
+                flatline.state.accept(FixQuantityFile.Balanced, [c])
+            }
+            _ => flatline.state.reject(s, "mismatched closing record")
+        }
+        _ => flatline.state.ignore(s, "quantity check complete")
+    }
+}
+
+test "FixQuantityFile rejects stale reports and detects a shifted cumulative amount" {
+    let s = FixQuantityFile.AwaitFill(9)
+    assert s.step(.Invalid(9)).state_cloned() == .Held
+    let fill = FixAmounts { key: 9, order: 100, cumulative: 50, leaves: 50 }
+    let c = FixClose { key: 9, outcome: .Cancelled, total: 100, executed: 50, working: 0, cancelled: 50 }
+    assert s.step(.Close(c)).is_rejected()
+    let observed = s.step(.Fill(fill)).state_cloned()
+    assert observed.step(.Invalid(9)).state_cloned() == .Held
+    assert observed.step(.Fill(fill)).is_ignored()
+    assert observed.step(.Close(c)) == flatline.state.accept(FixQuantityFile.Balanced, [c])
+    c.executed = 60
+    c.cancelled = 40
+    assert observed.step(.Close(c)).state_cloned() == .Held
+    c.key = 10
+    assert observed.step(.Close(c)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FixDisposition { Waiting(u64), Identity(u64), Status(u64, FixOutcome), Complete, Held }
+
+@derive(Copy, Eq, Show)
+priv enum FixPart { Linked(u64), Status(u64, FixOutcome), Unresolved(u64) }
+
+priv fn FixDisposition.step(s: FixDisposition, e: FixPart)
+    -> flatline.state.Transition<FixDisposition, (u64, FixOutcome)> {
+    let key = match s {
+        .Waiting(k) | .Identity(k) | .Status(k, _) => k
+        _ => return flatline.state.ignore(s, "review closed")
+    }
+    let id = match e { .Linked(k) | .Status(k, _) | .Unresolved(k) => k }
+    if id == 0 || id != key { return flatline.state.reject(s, "different cancel case") }
+    match e {
+        .Unresolved(_) => flatline.state.accept_quiet(FixDisposition.Held)
+        .Linked(_) => match s {
+            .Status(_, value) => flatline.state.accept(FixDisposition.Complete, [(key, value)])
+            .Waiting(_) => flatline.state.accept_quiet(FixDisposition.Identity(key))
+            _ => flatline.state.ignore(s, "identity already present")
+        }
+        .Status(_, value) => match s {
+            .Identity(_) => flatline.state.accept(FixDisposition.Complete, [(key, value)])
+            .Waiting(_) => flatline.state.accept_quiet(FixDisposition.Status(key, value))
+            .Status(_, prior) if prior == value => flatline.state.ignore(s, "same status")
+            _ => flatline.state.reject(s, "conflicting final response")
+        }
+    }
+}
+
+test "FixDisposition gates a final response on independent identity evidence in either order" {
+    let s = FixDisposition.Waiting(6)
+    let result = FixPart.Status(6, .TooLate)
+    let first = s.step(.Linked(6)).state_cloned()
+    let second = s.step(result).state_cloned()
+    assert first.step(.Linked(6)).is_ignored()
+    assert second.step(result).is_ignored()
+    assert second.step(.Status(6, .Cancelled)).is_rejected()
+    assert second.step(.Linked(5)).is_rejected()
+    assert first.step(result) == second.step(.Linked(6))
+    assert first.step(result) == flatline.state.accept(FixDisposition.Complete, [(6u64, FixOutcome.TooLate)])
+    for state in [s, first, second] {
+        assert state.step(.Unresolved(6)).state_cloned() == .Held
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum FixRegister { Pending(u64), Verify(u64, FixOutcome), Filed, Review }
+
+@derive(Copy, Eq, Show)
+priv enum FixRecord { Outcome(u64, FixOutcome), Quantities(FixClose), Exception(u64) }
+
+priv fn FixRegister.step(s: FixRegister, e: FixRecord) -> flatline.state.Transition<FixRegister, FixClose> {
+    match s {
+        .Pending(k) => match e {
+            .Outcome(id, result) if id == k && k > 0 => flatline.state.accept_quiet(FixRegister.Verify(k, result))
+            .Exception(id) if id == k && k > 0 => flatline.state.accept_quiet(FixRegister.Review)
+            _ => flatline.state.reject(s, "unlinked decision")
+        }
+        .Verify(k, result) => match e {
+            .Quantities(c) if c.key == k && c.outcome == result => flatline.state.accept(FixRegister.Filed, [c])
+            .Quantities(c) if c.key == k => flatline.state.accept_quiet(FixRegister.Review)
+            .Exception(id) if id == k => flatline.state.accept_quiet(FixRegister.Review)
+            .Outcome(id, r) if id == k && r == result => flatline.state.ignore(s, "same decision")
+            _ => flatline.state.reject(s, "wrong audit evidence")
+        }
+        _ => flatline.state.ignore(s, "filed or referred")
+    }
+}
+
+test "FixRegister withholds filing on contradictions and records one immutable observation" {
+    let s = FixRegister.Pending(7)
+    let c = FixClose { key: 7, outcome: .Cancelled, total: 100, executed: 60, working: 0, cancelled: 40 }
+    assert s.step(.Exception(7)).state_cloned() == .Review
+    assert s.step(.Quantities(c)).is_rejected()
+    let verified = s.step(.Outcome(7, .TooLate)).state_cloned()
+    assert verified.step(.Outcome(7, .TooLate)).is_ignored()
+    assert verified.step(.Exception(7)).state_cloned() == .Review
+    assert verified.step(.Quantities(c)).state_cloned() == .Review
+    c.key = 9
+    assert verified.step(.Quantities(c)).is_rejected()
+}
+
+test "FixRegister integration reconstructs all three cancel races from the trade and final receipts" {
+    for outcome in [FixOutcome.Cancelled, .PartialReject, .TooLate] {
+        let full = outcome == .TooLate
+        let filled = if full { 100u64 } else { 60u64 }
+        let working = if outcome == .PartialReject { 40u64 } else { 0u64 }
+        let .Accepted(trade) = FixTrade.Before(7, 100, 50).step(7, filled - 50, filled, 100 - filled) else {
+            assert false
+            return
+        }
+        let .Accepted(close) = FixRemainder.Check(7, 100).step(7, outcome, filled, working) else {
+            assert false
+            return
+        }
+        let amounts = FixQuantityFile.AwaitFill(7).step(.Fill(trade.commands[0])).state_cloned()
+        let .Accepted(balance) = amounts.step(.Close(close.commands[0])) else {
+            assert false
+            return
+        }
+        let chain = FixChain.Requested(7, 1, 2).step(.Pending(2, 1)).state_cloned().step(.Trade(1)).state_cloned()
+        let .Accepted(link) = chain.step(.Final(2, 1)) else {
+            assert false
+            return
+        }
+        let state = FixPrecedence.Open(7).step(.Pending).state_cloned().step(.Trade(true, full)).state_cloned()
+        let .Accepted(status) = state.step(.Decision(outcome)) else {
+            assert false
+            return
+        }
+        let (key, value) = status.commands[0]
+        let paired = FixDisposition.Waiting(7).step(.Status(key, value)).state_cloned()
+        let .Accepted(proof) = paired.step(.Linked(link.commands[0])) else {
+            assert false
+            return
+        }
+        let (id, decision) = proof.commands[0]
+        let register = FixRegister.Pending(7).step(.Outcome(id, decision)).state_cloned()
+        let event = FixRecord.Quantities(balance.commands[0])
+        let saved = register.step(event)
+        assert saved == flatline.state.accept(FixRegister.Filed, [close.commands[0]])
+        assert saved.state_cloned().step(event).is_ignored()
+    }
+}

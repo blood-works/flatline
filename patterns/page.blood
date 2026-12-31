@@ -1,0 +1,158 @@
+namespace flatline.patterns
+
+/// Stable SDK member names from a versioned service model. The adapter
+/// validates input values and projects an authenticated response into fields.
+@derive(Eq, Show, std.Json)
+pub struct PageRule {
+    pub id: str
+    pub publication: str
+    pub required: Vec<str>
+    pub inputToken: str
+    pub outputToken: str
+    pub items: str
+    pub mandatory: bool
+    pub pageSize: str
+    pub partial: Vec<str>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PagePhase {
+    Initial
+    Fetching
+    Staging
+    Complete
+    Held
+    Rebuild
+}
+
+/// Fresh run key per immutable account, filter, API revision and generation.
+/// Token handles are private run-local IDs. Zero denotes no continuation.
+/// The adapter interns identical opaque tokens to the same positive handle.
+@derive(Eq, Show, std.Json)
+pub struct PageRun {
+    pub binding: PageRule
+    pub key: str
+    pub budget: u64
+    pub phase: PagePhase = .Initial
+    pub page: u64 = 0
+    pub cursor: u64 = 0
+    pub seen: Vec<u64> = []
+    pub pending: u64 = 0
+    pub receipt: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PageInput {
+    Begin { fields: Vec<str>, size_field: str }
+    // Require an authenticated projection including the list, cursor and all
+    // partial indicators. Normalise an explicit end token to ("", 0).
+    Reply { projection_verified: bool, collection: str, continuation: str, token: u64, receipt: u64, partial: Vec<str> }
+    Saved(u64)
+    Expired
+    Conflict
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PageEvent {
+    pub key: str
+    pub page: u64
+    pub cursor: u64
+    pub input: PageInput
+}
+
+/// Fetch and Stage carry the page number. Persist the staged bytes and
+/// expected cursor together. Seal closes this traversal only.
+@derive(Eq, Show, std.Json)
+pub enum PageCommand {
+    Fetch(u64, str, u64)
+    Stage(u64, u64)
+    Seal(u64)
+}
+
+/// Pure traversal. Fencing for the actual dispatch belongs to the workflow
+/// store. Require a verified durable receipt before passing Saved to step.
+pub fn PageRule.step(rule: PageRule, s: PageRun, e: PageEvent)
+    -> flatline.state.Transition<PageRun, PageCommand> {
+    if s.binding != rule || rule.id.is_empty() || rule.publication.is_empty() ||
+        s.key.trim().is_empty() || e.key != s.key || e.page != s.page || e.cursor != s.cursor {
+        return flatline.state.reject(s.clone(), "wrong page, run or publication")
+    }
+    if s.phase == .Fetching || s.phase == .Staging {
+        if s.page == 0 || s.page > s.budget || s.seen.len() != s.page - 1 ||
+            (s.page == 1 && s.cursor != 0) ||
+            (s.page > 1 && (s.cursor == 0 || s.seen[s.page - 2] != s.cursor)) ||
+            (s.phase == .Fetching && (s.pending != 0 || s.receipt != 0)) ||
+            (s.phase == .Staging && s.receipt == 0) {
+            return flatline.state.reject(s.clone(), "invalid saved traversal")
+        }
+    }
+    let next = s.clone()
+    match s.phase {
+        .Initial => {
+            let .Begin { fields, size_field } = e.input else {
+                return flatline.state.reject(s.clone(), "start required")
+            }
+            if s.budget == 0 || s.page != 0 || s.cursor != 0 || s.pending != 0 || s.receipt != 0 || !s.seen.is_empty() ||
+                rule.items.is_empty() || rule.inputToken.is_empty() || rule.outputToken.is_empty() ||
+                fields.contains(rule.inputToken) || (!size_field.is_empty() &&
+                (size_field != rule.pageSize || !fields.contains(size_field))) {
+                return flatline.state.reject(s.clone(), "invalid initial request")
+            }
+            for field in rule.required {
+                if !fields.contains(field) { return flatline.state.reject(s.clone(), "missing request field") }
+            }
+            next.phase = .Fetching
+            next.page = 1
+            flatline.state.accept(move next, [PageCommand.Fetch(1, rule.inputToken.clone(), 0)])
+        }
+        .Fetching => {
+            if e.input == .Expired {
+                next.phase = .Rebuild
+                return flatline.state.accept_quiet(move next)
+            }
+            let .Reply { projection_verified, collection, continuation, token, receipt, partial } = e.input else {
+                return flatline.state.reject(s.clone(), "expected page evidence")
+            }
+            if !projection_verified || (!collection.is_empty() && collection != rule.items) ||
+                (collection.is_empty() && rule.mandatory) || receipt == 0 ||
+                (continuation.is_empty() != (token == 0)) ||
+                (!continuation.is_empty() && continuation != rule.outputToken) {
+                return flatline.state.reject(s.clone(), "invalid response projection")
+            }
+            for field in partial {
+                if !rule.partial.contains(field) { return flatline.state.reject(s.clone(), "unknown partial result field") }
+            }
+            if !partial.is_empty() || (token != 0 && (s.seen.contains(token) || s.page >= s.budget)) {
+                next.phase = .Held
+                return flatline.state.accept_quiet(move next)
+            }
+            next.phase = .Staging
+            next.pending = token
+            next.receipt = receipt
+            flatline.state.accept(move next, [PageCommand.Stage(s.page, receipt)])
+        }
+        .Staging => {
+            if e.input == .Conflict {
+                next.phase = .Held
+                return flatline.state.accept_quiet(move next)
+            }
+            let .Saved(id) = e.input else { return flatline.state.reject(s.clone(), "staging in progress") }
+            if id == 0 || id != s.receipt { return flatline.state.reject(s.clone(), "stale write receipt") }
+            next.receipt = 0
+            if s.pending == 0 {
+                next.phase = .Complete
+                return flatline.state.accept(move next, [PageCommand.Seal(s.page)])
+            }
+            if s.page >= s.budget || s.seen.contains(s.pending) {
+                return flatline.state.reject(s.clone(), "invalid checkpoint")
+            }
+            next.phase = .Fetching
+            next.cursor = s.pending
+            next.seen.push(s.pending)
+            next.pending = 0
+            next.page += 1
+            flatline.state.accept(move next, [PageCommand.Fetch(s.page + 1, rule.inputToken.clone(), s.pending)])
+        }
+        _ => flatline.state.ignore(s.clone(), "traversal closed")
+    }
+}

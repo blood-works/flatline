@@ -1,0 +1,207 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum PackageIntake { Receiving(u64), Binding(u64), Checking(u64), Bound(u64), Held(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum PackageNotice { Eof, Complete(bool), Registered, Lost, Reconciled, Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum PackageCommand { Bind(u64), Inspect(u64), Ready(u64), Hold(u64) }
+
+// Key identifies one immutable package manifest and intended collection.
+// Bind delegates all confirmed pre-send retries to one backoff machine.
+priv fn PackageIntake.step(s: PackageIntake, key: u64, e: PackageNotice)
+    -> flatline.state.Transition<PackageIntake, PackageCommand> {
+    let expected = match s {
+        .Receiving(k) | .Binding(k) | .Checking(k) | .Bound(k) | .Held(k) => k
+    }
+    if key == 0 || key != expected { return flatline.state.reject(s, "wrong package") }
+    if s is .Bound(_) || s is .Held(_) { return flatline.state.ignore(s, "intake closed") }
+    if e == .Blocked || (e == PackageNotice.Complete(false) && s is .Receiving(_)) {
+        return flatline.state.accept(PackageIntake.Held(key), [PackageCommand.Hold(key)])
+    }
+    match s {
+        .Receiving(_) if e == .Eof => flatline.state.ignore(s, "wait for complete delivery")
+        .Receiving(_) if e == PackageNotice.Complete(true) =>
+            flatline.state.accept(PackageIntake.Binding(key), [PackageCommand.Bind(key)])
+        .Binding(_) if e == .Lost =>
+            flatline.state.accept(PackageIntake.Checking(key), [PackageCommand.Inspect(key)])
+        .Binding(_) if e == .Registered =>
+            flatline.state.accept(PackageIntake.Bound(key), [PackageCommand.Ready(key)])
+        .Checking(_) if e == .Reconciled =>
+            flatline.state.accept(PackageIntake.Bound(key), [PackageCommand.Ready(key)])
+        _ => flatline.state.reject(s, "wrong registration phase")
+    }
+}
+
+test "PackageIntake waits for verified bytes and reconciles uncertain registration" {
+    let start = PackageIntake.Receiving(41)
+    assert start.step(41, .Eof).is_ignored()
+    assert start.step(41, .Registered).is_rejected()
+    assert start.step(42, .Complete(true)).is_rejected()
+    assert start.step(41, .Complete(false)) == flatline.state.accept(PackageIntake.Held(41), [PackageCommand.Hold(41)])
+    let request = start.step(41, .Complete(true))
+    assert request == flatline.state.accept(PackageIntake.Binding(41), [PackageCommand.Bind(41)])
+    let active = request.state_cloned()
+    assert active.step(41, .Complete(true)).is_rejected()
+    assert active.step(41, .Blocked).state_cloned() == PackageIntake.Held(41)
+    let ready = active.step(41, .Registered)
+    assert ready == flatline.state.accept(PackageIntake.Bound(41), [PackageCommand.Ready(41)])
+    assert ready.state_cloned().step(41, .Registered).is_ignored()
+    let lost = active.step(41, .Lost)
+    assert lost == flatline.state.accept(PackageIntake.Checking(41), [PackageCommand.Inspect(41)])
+    let pending = lost.state_cloned()
+    assert pending.step(41, .Registered).is_rejected()
+    assert pending.step(41, .Complete(true)).is_rejected()
+    assert pending.step(41, .Reconciled) == ready
+    assert pending.step(41, .Blocked).state_cloned() == PackageIntake.Held(41)
+}
+
+@derive(Copy, Eq, Show)
+priv enum EditionCheck { History(u64), Comparing(u64, bool), Sealed(u64, bool, bool), Blocked(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum EditionEvidence { Role(bool, bool), Unresolved, Seal(bool, bool) }
+
+@derive(Copy, Eq, Show)
+priv enum EditionCommand { Compare(u64, bool), Plan(u64, bool, bool), Hold(u64) }
+
+// Role(original primary, proposed primary) requires presence in the candidate.
+// Seal(complete comparison, revision required) comes from the inventory diff.
+priv fn EditionCheck.step(s: EditionCheck, key: u64, e: EditionEvidence)
+    -> flatline.state.Transition<EditionCheck, EditionCommand> {
+    let expected = match s {
+        .History(k) | .Comparing(k, _) | .Sealed(k, _, _) | .Blocked(k) => k
+    }
+    if key != expected || key == 0 { return flatline.state.reject(s, "wrong candidate") }
+    match s {
+        .History(_) => match e {
+            .Role(original, proposed) if original == proposed =>
+                flatline.state.accept(EditionCheck.Comparing(key, original), [EditionCommand.Compare(key, original)])
+            .Role(_, _) | .Unresolved =>
+                flatline.state.accept(EditionCheck.Blocked(key), [EditionCommand.Hold(key)])
+            _ => flatline.state.reject(s, "verify the role first")
+        }
+        .Comparing(_, primary) => match e {
+            .Seal(true, changed) =>
+                flatline.state.accept(EditionCheck.Sealed(key, primary, changed), [EditionCommand.Plan(key, primary, changed)])
+            .Seal(false, _) => flatline.state.reject(s, "incomplete inventory")
+            .Unresolved => flatline.state.accept(EditionCheck.Blocked(key), [EditionCommand.Hold(key)])
+            _ => flatline.state.reject(s, "role already pinned")
+        }
+        _ => flatline.state.ignore(s, "candidate closed")
+    }
+}
+
+test "EditionCheck retains secondary status and makes one plan after a complete diff" {
+    let start = EditionCheck.History(16)
+    assert start.step(16, .Seal(true, true)).is_rejected()
+    assert start.step(17, .Role(true, true)).is_rejected()
+    let blocked = start.step(16, .Role(false, true))
+    assert blocked == flatline.state.accept(EditionCheck.Blocked(16), [EditionCommand.Hold(16)])
+    assert start.step(16, .Unresolved) == blocked
+    let confirmed = start.step(16, .Role(false, false))
+    assert confirmed == flatline.state.accept(EditionCheck.Comparing(16, false), [EditionCommand.Compare(16, false)])
+    let scan = confirmed.state_cloned()
+    assert scan.step(16, .Unresolved) == blocked
+    assert scan.step(16, .Seal(false, true)).is_rejected()
+    assert scan.step(16, .Role(true, true)).is_rejected()
+    let plan = scan.step(16, .Seal(true, true))
+    assert plan == flatline.state.accept(EditionCheck.Sealed(16, false, true), [EditionCommand.Plan(16, false, true)])
+    assert plan.state_cloned().step(16, .Seal(true, true)).is_ignored()
+    let primary = start.step(16, .Role(true, true)).state_cloned()
+    assert primary.step(16, .Seal(true, false)) == flatline.state.accept(EditionCheck.Sealed(16, true, false), [EditionCommand.Plan(16, true, false)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ArchiveRelease { Intake(u64, u64), Review(u64, u64), Published(u64), Retained(u64), Held(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum ArchiveSignal { Ready, Hold, Plan(bool, bool) }
+
+@derive(Copy, Eq, Show)
+priv enum ArchiveEffect { Assess(u64, u64), Publish(u64, u64, bool), Record(u64, u64, bool), Investigate(u64) }
+
+// key binds package, candidate manifest and base revision. Read head and
+// apply the decision in the same serialised collection transaction.
+priv fn ArchiveRelease.step(s: ArchiveRelease, key: u64, head: u64, e: ArchiveSignal)
+    -> flatline.state.Transition<ArchiveRelease, ArchiveEffect> {
+    let (expected, base) = match s {
+        .Intake(k, b) | .Review(k, b) => (k, b)
+        _ => return flatline.state.ignore(s, "closed release")
+    }
+    if key != expected || key == 0 { return flatline.state.reject(s, "stale candidate") }
+    if e == .Hold || head != base {
+        return flatline.state.accept(ArchiveRelease.Held(key), [ArchiveEffect.Investigate(key)])
+    }
+    match s {
+        .Intake(_, _) if e == .Ready =>
+            flatline.state.accept(ArchiveRelease.Review(key, base), [ArchiveEffect.Assess(key, base)])
+        .Review(_, _) => match e {
+            .Ready => flatline.state.ignore(s, "already assessing")
+            .Plan(primary, true) =>
+                flatline.state.accept(ArchiveRelease.Published(key), [ArchiveEffect.Publish(key, base, primary)])
+            .Plan(primary, false) =>
+                flatline.state.accept(ArchiveRelease.Retained(key), [ArchiveEffect.Record(key, base, primary)])
+            _ => flatline.state.reject(s, "missing edition decision")
+        }
+        _ => flatline.state.reject(s, "missing product receipt")
+    }
+}
+
+test "ArchiveRelease fences the collection head and does not republish unchanged editions" {
+    let start = ArchiveRelease.Intake(41, 9)
+    assert start.step(41, 9, .Plan(false, true)).is_rejected()
+    assert start.step(41, 10, .Ready).state_cloned() == ArchiveRelease.Held(41)
+    assert start.step(41, 9, .Hold).state_cloned() == ArchiveRelease.Held(41)
+    let scan = start.step(41, 9, .Ready).state_cloned()
+    assert scan.step(41, 9, .Ready).is_ignored()
+    assert scan.step(41, 9, .Hold).state_cloned() == ArchiveRelease.Held(41)
+    assert scan.step(42, 9, .Plan(true, true)).is_rejected()
+    let retained = scan.step(41, 9, .Plan(true, false))
+    assert retained == flatline.state.accept(ArchiveRelease.Retained(41), [ArchiveEffect.Record(41, 9, true)])
+    assert retained.state_cloned().step(41, 9, .Plan(true, true)).is_ignored()
+}
+
+test "ArchiveRelease integration carries the original role across a lost registration reply" {
+    let pending = PackageIntake.Receiving(41).step(41, .Complete(true)).state_cloned()
+    let lost = pending.step(41, .Lost).state_cloned()
+    let .Accepted(receipt) = lost.step(41, .Reconciled) else {
+        assert false
+        return
+    }
+    let .Ready(key) = receipt.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(job) = ArchiveRelease.Intake(key, 9).step(key, 9, .Ready) else {
+        assert false
+        return
+    }
+    let .Assess(candidate, base) = job.commands[0] else {
+        assert false
+        return
+    }
+    let history = EditionCheck.History(candidate)
+    let .Accepted(blocked) = history.step(candidate, .Role(false, true)) else {
+        assert false
+        return
+    }
+    assert blocked.commands == [EditionCommand.Hold(candidate)]
+    assert job.next.step(candidate, base, .Hold).state_cloned() == ArchiveRelease.Held(candidate)
+    let comparison = history.step(candidate, .Role(false, false)).state_cloned()
+    let .Accepted(plan) = comparison.step(candidate, .Seal(true, true)) else {
+        assert false
+        return
+    }
+    let .Plan(id, primary, revise) = plan.commands[0] else {
+        assert false
+        return
+    }
+    let message = ArchiveSignal.Plan(primary, revise)
+    assert job.next.step(id, 10, message) == flatline.state.accept(ArchiveRelease.Held(41), [ArchiveEffect.Investigate(41)])
+    let published = job.next.step(id, base, message)
+    assert published == flatline.state.accept(ArchiveRelease.Published(41), [ArchiveEffect.Publish(41, 9, false)])
+    assert published.state_cloned().step(id, 10, message).is_ignored()
+}

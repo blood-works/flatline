@@ -1,0 +1,214 @@
+namespace flatline.example.demo
+
+// Each reducer processes authenticated, correlated evidence for one operation.
+// Reconcile uncertain activity intents in the adapter before delivering results.
+@derive(Copy, Eq, Show)
+priv enum StripeAttempt { Confirming(u64), Challenge(u64), Processing(u64), Paid, ReplaceMethod, Cancelled }
+
+@derive(Copy, Eq, Show)
+priv enum StripeObservation { Action, Pending, Success(u64), Declined, Cancelled }
+
+@derive(Copy, Eq, Show)
+priv enum StripeCommand { ReleaseOrder }
+
+priv fn StripeAttempt.step(s: StripeAttempt, event: StripeObservation)
+    -> flatline.state.Transition<StripeAttempt, StripeCommand> {
+    let due = match s {
+        .Confirming(amount) | .Challenge(amount) | .Processing(amount) => amount
+        .Paid | .ReplaceMethod | .Cancelled => return flatline.state.ignore(s, "attempt closed")
+    }
+    match event {
+        .Action if s is .Confirming(_) => flatline.state.accept_quiet(StripeAttempt.Challenge(due))
+        .Action => flatline.state.ignore(s, "do not regress to a challenge")
+        .Pending if s is .Processing(_) => flatline.state.ignore(s, "already processing")
+        .Pending => flatline.state.accept_quiet(StripeAttempt.Processing(due))
+        .Success(received) if received == due && due > 0 =>
+            flatline.state.accept(StripeAttempt.Paid, [StripeCommand.ReleaseOrder])
+        .Success(_) => flatline.state.reject(s, "unexpected payment amount")
+        .Declined => flatline.state.accept_quiet(StripeAttempt.ReplaceMethod)
+        .Cancelled => flatline.state.accept_quiet(StripeAttempt.Cancelled)
+    }
+}
+
+test "StripeAttempt waits for a matching final payment" {
+    let first = StripeAttempt.Confirming(300)
+    let challenge = first.step(.Action)
+    assert challenge == flatline.state.accept_quiet(StripeAttempt.Challenge(300))
+    let pending = challenge.state_cloned().step(.Pending)
+    assert pending == flatline.state.accept_quiet(StripeAttempt.Processing(300))
+    let held = pending.state_cloned()
+    assert held.step(.Action).is_ignored()
+    assert held.step(.Success(299)).is_rejected()
+    let paid = held.step(.Success(300))
+    assert paid == flatline.state.accept(StripeAttempt.Paid, [StripeCommand.ReleaseOrder])
+    assert paid.state_cloned().step(.Success(300)).is_ignored()
+    assert first.step(.Success(300)) == paid
+    assert first.step(.Cancelled).state_cloned().step(.Success(300)).is_ignored()
+    assert held.step(.Declined) == flatline.state.accept_quiet(StripeAttempt.ReplaceMethod)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ShopifyCancellation { Accepted, Awaiting(u64), Granted, Denied, Closed }
+
+@derive(Copy, Eq, Show)
+priv enum ShopifyObservation { Requested(u64), Granted(u64), Denied(u64), Closed }
+
+@derive(Copy, Eq, Show)
+priv enum ShopifyCommand { RecordConsent, Escalate }
+
+priv fn ShopifyCancellation.step(s: ShopifyCancellation, event: ShopifyObservation)
+    -> flatline.state.Transition<ShopifyCancellation, ShopifyCommand> {
+    match s {
+        .Accepted => match event {
+            .Requested(round) if round > 0 => flatline.state.accept_quiet(ShopifyCancellation.Awaiting(round))
+            .Closed => flatline.state.accept(ShopifyCancellation.Closed, [ShopifyCommand.Escalate])
+            _ => flatline.state.reject(s, "missing cancellation request")
+        }
+        .Awaiting(round) => match event {
+            .Requested(id) if id == round => flatline.state.ignore(s, "already awaiting decision")
+            .Granted(id) if id == round => flatline.state.accept(ShopifyCancellation.Granted, [ShopifyCommand.RecordConsent])
+            .Denied(id) if id == round => flatline.state.accept(ShopifyCancellation.Denied, [ShopifyCommand.Escalate])
+            .Closed => flatline.state.accept(ShopifyCancellation.Closed, [ShopifyCommand.Escalate])
+            _ => flatline.state.reject(s, "wrong cancellation round")
+        }
+        .Granted | .Denied | .Closed => flatline.state.ignore(s, "request resolved")
+    }
+}
+
+test "ShopifyCancellation distinguishes a request from service consent" {
+    let start = ShopifyCancellation.Accepted
+    assert start.step(.Granted(7)).is_rejected()
+    assert start.step(.Requested(0)).is_rejected()
+    let pending = start.step(.Requested(7))
+    assert pending == flatline.state.accept_quiet(ShopifyCancellation.Awaiting(7))
+    let awaiting = pending.state_cloned()
+    assert awaiting.step(.Requested(7)).is_ignored()
+    assert awaiting.step(.Denied(6)).is_rejected()
+    let granted = awaiting.step(.Granted(7))
+    assert granted == flatline.state.accept(ShopifyCancellation.Granted, [ShopifyCommand.RecordConsent])
+    assert granted.state_cloned().step(.Granted(7)).is_ignored()
+    assert awaiting.step(.Denied(7)) == flatline.state.accept(ShopifyCancellation.Denied, [ShopifyCommand.Escalate])
+    assert awaiting.step(.Closed) == flatline.state.accept(ShopifyCancellation.Closed, [ShopifyCommand.Escalate])
+}
+
+@derive(Copy, Eq, Show)
+priv enum PayPalCapture { Offered, Submitted, Pending, Uncertain, Completed, Denied, Reversed, Review }
+
+@derive(Copy, Eq, Show)
+priv enum PayPalEvidence { Approved, Pending, ReplyLost, Completed, Denied, Reversed }
+
+@derive(Copy, Eq, Show)
+priv enum PayPalCommand { Capture, Fulfil, NotifyBuyer, Escalate }
+
+priv fn PayPalCapture.step(s: PayPalCapture, event: PayPalEvidence)
+    -> flatline.state.Transition<PayPalCapture, PayPalCommand> {
+    match s {
+        .Offered => match event {
+            .Approved => flatline.state.accept(PayPalCapture.Submitted, [PayPalCommand.Capture])
+            .Reversed => flatline.state.accept(PayPalCapture.Reversed, [PayPalCommand.NotifyBuyer])
+            _ => flatline.state.reject(s, "no local capture intent")
+        }
+        .Submitted | .Pending | .Uncertain => match event {
+            .Approved => flatline.state.ignore(s, "capture already recorded")
+            .Pending if s == PayPalCapture.Pending => flatline.state.ignore(s, "still pending")
+            .Pending => flatline.state.accept_quiet(PayPalCapture.Pending)
+            .ReplyLost if s == PayPalCapture.Submitted => flatline.state.accept_quiet(PayPalCapture.Uncertain)
+            .ReplyLost => flatline.state.ignore(s, "no new evidence")
+            .Completed => flatline.state.accept(PayPalCapture.Completed, [PayPalCommand.Fulfil])
+            .Denied => flatline.state.accept_quiet(PayPalCapture.Denied)
+            .Reversed => flatline.state.accept(PayPalCapture.Review, [PayPalCommand.Escalate])
+        }
+        .Completed | .Denied | .Reversed | .Review => flatline.state.ignore(s, "capture case closed")
+    }
+}
+
+test "PayPalCapture never treats approval or pending status as payment" {
+    let offered = PayPalCapture.Offered
+    assert offered.step(.Completed).is_rejected()
+    let issued = offered.step(.Approved)
+    assert issued == flatline.state.accept(PayPalCapture.Submitted, [PayPalCommand.Capture])
+    let submitted = issued.state_cloned()
+    assert submitted.step(.Approved).is_ignored()
+    let race = submitted.step(.Reversed)
+    assert race == flatline.state.accept(PayPalCapture.Review, [PayPalCommand.Escalate])
+    assert race.state_cloned().step(.Completed).is_ignored()
+    let pending = submitted.step(.Pending)
+    assert pending == flatline.state.accept_quiet(PayPalCapture.Pending)
+    assert pending.state_cloned().step(.Denied) == flatline.state.accept_quiet(PayPalCapture.Denied)
+    let parked = submitted.step(.ReplyLost)
+    assert parked == flatline.state.accept_quiet(PayPalCapture.Uncertain)
+    assert parked.state_cloned().step(.Approved).is_ignored()
+    let paid = parked.state_cloned().step(.Completed)
+    assert paid == flatline.state.accept(PayPalCapture.Completed, [PayPalCommand.Fulfil])
+    assert pending.state_cloned().step(.Completed) == paid
+    assert paid.state_cloned().step(.Completed).is_ignored()
+    let reversed = offered.step(.Reversed)
+    assert reversed == flatline.state.accept(PayPalCapture.Reversed, [PayPalCommand.NotifyBuyer])
+    assert reversed.state_cloned().step(.Approved).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum AdyenSplit { Open(u64), Covered, ClosureSeen(u64), Released, Unwinding, Review }
+
+@derive(Copy, Eq, Show)
+priv enum AdyenNotice { Applied(u64, u64, u64), Closed(bool) }
+
+@derive(Copy, Eq, Show)
+priv enum AdyenCommand { ReleaseOrder, CheckReversals, Escalate }
+
+priv fn AdyenSplit.step(s: AdyenSplit, event: AdyenNotice)
+    -> flatline.state.Transition<AdyenSplit, AdyenCommand> {
+    match s {
+        .Released | .Unwinding | .Review => return flatline.state.ignore(s, "closure handled")
+        .Covered | .Open(_) | .ClosureSeen(_) => {}
+    }
+    match event {
+        .Closed(false) if s is .ClosureSeen(_) => flatline.state.accept(AdyenSplit.Review, [AdyenCommand.Escalate])
+        .Closed(false) => flatline.state.accept(AdyenSplit.Unwinding, [AdyenCommand.CheckReversals])
+        .Closed(true) => match s {
+            .Open(left) => flatline.state.accept_quiet(AdyenSplit.ClosureSeen(left))
+            .Covered => flatline.state.accept(AdyenSplit.Released, [AdyenCommand.ReleaseOrder])
+            _ => flatline.state.ignore(s, "duplicate closure")
+        }
+        .Applied(prior, amount, remaining) => {
+            let left = match s {
+                .Open(value) | .ClosureSeen(value) => value
+                _ => return flatline.state.reject(s, "no balance outstanding")
+            }
+            if prior != left || amount == 0 || amount > left || left - amount != remaining {
+                return flatline.state.reject(s, "unmatched partial payment")
+            }
+            if s is .ClosureSeen(_) {
+                if remaining == 0 {
+                    return flatline.state.accept(AdyenSplit.Released, [AdyenCommand.ReleaseOrder])
+                }
+                return flatline.state.accept_quiet(AdyenSplit.ClosureSeen(remaining))
+            }
+            if remaining == 0 { return flatline.state.accept_quiet(AdyenSplit.Covered) }
+            flatline.state.accept_quiet(AdyenSplit.Open(remaining))
+        }
+    }
+}
+
+test "AdyenSplit joins the final balance and successful closure in either order" {
+    let start = AdyenSplit.Open(100)
+    assert start.step(.Applied(100, 101, 0)).is_rejected()
+    assert start.step(.Applied(100, 40, 59)).is_rejected()
+    let left = start.step(.Applied(100, 40, 60)).state_cloned()
+    assert left == AdyenSplit.Open(60)
+    assert left.step(.Applied(100, 40, 60)).is_rejected()
+    let covered = left.step(.Applied(60, 60, 0))
+    assert covered == flatline.state.accept_quiet(AdyenSplit.Covered)
+    let released = covered.state_cloned().step(.Closed(true))
+    assert released == flatline.state.accept(AdyenSplit.Released, [AdyenCommand.ReleaseOrder])
+    assert released.state_cloned().step(.Closed(true)).is_ignored()
+    let first = left.step(.Closed(true)).state_cloned()
+    assert first == AdyenSplit.ClosureSeen(60)
+    let conflict = first.step(.Closed(false))
+    assert conflict == flatline.state.accept(AdyenSplit.Review, [AdyenCommand.Escalate])
+    assert conflict.state_cloned().step(.Applied(60, 60, 0)).is_ignored()
+    assert first.step(.Applied(60, 60, 0)) == released
+    let failed = left.step(.Closed(false))
+    assert failed == flatline.state.accept(AdyenSplit.Unwinding, [AdyenCommand.CheckReversals])
+    assert failed.state_cloned().step(.Closed(false)).is_ignored()
+}

@@ -1,0 +1,323 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum PaidStart { Awaiting(u64), Active, Expired, Held }
+
+@derive(Copy, Eq, Show)
+priv enum StartStatus { Incomplete, Active, IncompleteExpired, Other }
+
+// One subscription requiring immediate automatic collection, without trial.
+priv fn PaidStart.step(s: PaidStart, id: u64, status: StartStatus)
+    -> flatline.state.Transition<PaidStart, u64> {
+    let .Awaiting(expected) = s else { return flatline.state.ignore(s, "selection closed") }
+    if id == 0 || id != expected { return flatline.state.reject(s, "different subscription") }
+    match status {
+        .Incomplete => flatline.state.ignore(s, "activation pending")
+        .Active => flatline.state.accept(PaidStart.Active, [id])
+        .IncompleteExpired => flatline.state.accept_quiet(PaidStart.Expired)
+        .Other => flatline.state.accept_quiet(PaidStart.Held)
+    }
+}
+
+test "PaidStart never activates an expired first payment or another subscription" {
+    let open = PaidStart.Awaiting(31)
+    assert open.step(31, .Incomplete).is_ignored()
+    assert open.step(30, .Active).is_rejected()
+    assert open.step(31, .Other).state_cloned() == PaidStart.Held
+    let expired = open.step(31, .IncompleteExpired).state_cloned()
+    assert expired == PaidStart.Expired
+    assert expired.step(31, .Active).is_ignored()
+    assert open.step(31, .Active) == flatline.state.accept(PaidStart.Active, [31])
+}
+
+@derive(Copy, Eq, Show)
+priv enum BillingReceipt { Watching(u64), Outstanding(u64), WrittenOff(u64), Paid, Void }
+
+@derive(Copy, Eq, Show)
+priv enum InvoiceState { Draft, Open, Uncollectible, Paid, Void }
+
+priv fn BillingReceipt.step(s: BillingReceipt, invoice: u64, e: InvoiceState)
+    -> flatline.state.Transition<BillingReceipt, u64> {
+    let expected = match s {
+        .Watching(id) | .Outstanding(id) | .WrittenOff(id) => id
+        _ => return flatline.state.ignore(s, "observation closed")
+    }
+    if invoice == 0 || invoice != expected { return flatline.state.reject(s, "different invoice") }
+    match e {
+        .Paid => flatline.state.accept(BillingReceipt.Paid, [invoice])
+        .Void => flatline.state.accept_quiet(BillingReceipt.Void)
+        .Uncollectible => flatline.state.accept_quiet(BillingReceipt.WrittenOff(invoice))
+        .Open if s is .Watching(_) => flatline.state.accept_quiet(BillingReceipt.Outstanding(invoice))
+        _ => flatline.state.ignore(s, "no forward evidence")
+    }
+}
+
+test "BillingReceipt accepts late payment after uncollectible without regressing to draft" {
+    let first = BillingReceipt.Watching(52)
+    assert first.step(52, .Draft).is_ignored()
+    let outstanding = first.step(52, .Open).state_cloned()
+    assert outstanding.step(52, .Draft).is_ignored()
+    assert outstanding.step(50, .Paid).is_rejected()
+    let bad = outstanding.step(52, .Uncollectible).state_cloned()
+    assert bad.step(52, .Open).is_ignored()
+    let paid = bad.step(52, .Paid)
+    assert paid == flatline.state.accept(BillingReceipt.Paid, [52])
+    assert paid.state_cloned().step(52, .Paid).is_ignored()
+    assert outstanding.step(52, .Void).state_cloned() == BillingReceipt.Void
+}
+
+@derive(Copy, Eq, Show)
+priv enum CancellationWindow { Current(u64), Scheduled(u64), Expired, Cancelled }
+
+@derive(Copy, Eq, Show)
+priv enum PeriodNotice { AtEnd, Resumed, Deleted, Tick }
+
+// The local access horizon never extends past this paid period.
+priv fn CancellationWindow.step(s: CancellationWindow, now: u64, e: PeriodNotice)
+    -> flatline.state.Transition<CancellationWindow, bool> {
+    let until = match s {
+        .Current(t) | .Scheduled(t) => t
+        _ => return flatline.state.ignore(s, "window closed")
+    }
+    if e == .Deleted { return flatline.state.accept(CancellationWindow.Cancelled, [false]) }
+    if now >= until { return flatline.state.accept(CancellationWindow.Expired, [false]) }
+    match e {
+        .AtEnd if s is .Current(_) => flatline.state.accept_quiet(CancellationWindow.Scheduled(until))
+        .Resumed if s is .Scheduled(_) => flatline.state.accept_quiet(CancellationWindow.Current(until))
+        _ => flatline.state.ignore(s, "no change")
+    }
+}
+
+test "CancellationWindow keeps scheduled cancellation distinct from actual deletion" {
+    let current = CancellationWindow.Current(120)
+    let scheduled = current.step(40, .AtEnd).state_cloned()
+    assert scheduled == CancellationWindow.Scheduled(120)
+    assert scheduled.step(50, .AtEnd).is_ignored()
+    assert scheduled.step(119, .Resumed).state_cloned() == current
+    assert scheduled.step(120, .Resumed) == flatline.state.accept(CancellationWindow.Expired, [false])
+    assert current.step(120, .Tick).state_cloned() == CancellationWindow.Expired
+    assert scheduled.step(80, .Deleted) == flatline.state.accept(CancellationWindow.Cancelled, [false])
+}
+
+@derive(Copy, Eq, Show)
+priv enum EntitlementList { Reading(u64, u64, bool), Present, Missing, Held }
+
+@derive(Copy, Eq, Show)
+priv struct EntitlementPage { customer: u64, cursor: u64, hit: bool, more: bool, last: u64, fresh: bool }
+
+// Start with cursor zero. The adapter checks the complete cursor history
+// and pins account, customer, mode, feature and list generation.
+priv fn EntitlementList.step(s: EntitlementList, p: EntitlementPage)
+    -> flatline.state.Transition<EntitlementList, u64> {
+    let .Reading(customer, cursor, found) = s else { return flatline.state.ignore(s, "scan closed") }
+    if customer == 0 || p.customer != customer || p.cursor != cursor { return flatline.state.reject(s, "wrong page") }
+    let matched = found || p.hit
+    if p.more {
+        if !p.fresh || p.last == 0 || p.last == cursor { return flatline.state.accept_quiet(EntitlementList.Held) }
+        return flatline.state.accept(EntitlementList.Reading(customer, p.last, matched), [p.last])
+    }
+    if matched { return flatline.state.accept_quiet(EntitlementList.Present) }
+    flatline.state.accept_quiet(EntitlementList.Missing)
+}
+
+test "EntitlementList waits for complete customer coverage and fences stale pages" {
+    let start = EntitlementList.Reading(14, 0, false)
+    let page = EntitlementPage { customer: 14, cursor: 0, hit: true, more: true, last: 2, fresh: true }
+    let next = start.step(page)
+    assert next == flatline.state.accept(EntitlementList.Reading(14, 2, true), [2])
+    let reading = next.state_cloned()
+    assert reading.step(page).is_rejected()
+    page.cursor = 2
+    assert reading.step(page).state_cloned() == EntitlementList.Held
+    page.more = false
+    page.hit = false
+    assert reading.step(page).state_cloned() == EntitlementList.Present
+    page.cursor = 0
+    assert start.step(page).state_cloned() == EntitlementList.Missing
+    page.customer = 15
+    assert start.step(page).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum PaidCycle { Both(u64, u64), NeedInvoice(u64, u64), NeedActive(u64, u64), Matched, Held }
+
+@derive(Copy, Eq, Show)
+priv enum CycleNotice { Active(u64), Paid(u64), Stop }
+
+@derive(Copy, Eq, Show)
+priv enum CycleSignal { Eligible(u64, u64), Hold }
+
+priv fn PaidCycle.step(s: PaidCycle, e: CycleNotice)
+    -> flatline.state.Transition<PaidCycle, CycleSignal> {
+    let (sub, invoice) = match s {
+        .Both(a, b) | .NeedInvoice(a, b) | .NeedActive(a, b) => (a, b)
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if e == .Stop { return flatline.state.accept(PaidCycle.Held, [CycleSignal.Hold]) }
+    if sub == 0 || invoice == 0 || (e != CycleNotice.Active(sub) && e != CycleNotice.Paid(invoice)) {
+        return flatline.state.reject(s, "different billing cycle")
+    }
+    match s {
+        .Both(_, _) if e is .Active(_) => flatline.state.accept_quiet(PaidCycle.NeedInvoice(sub, invoice))
+        .Both(_, _) => flatline.state.accept_quiet(PaidCycle.NeedActive(sub, invoice))
+        .NeedInvoice(_, _) if e is .Active(_) => flatline.state.ignore(s, "duplicate activation")
+        .NeedActive(_, _) if e is .Paid(_) => flatline.state.ignore(s, "duplicate invoice")
+        _ => flatline.state.accept(PaidCycle.Matched, [CycleSignal.Eligible(sub, invoice)])
+    }
+}
+
+test "PaidCycle requires matching activation and first invoice in either order" {
+    let open = PaidCycle.Both(31, 52)
+    let waiting = open.step(.Active(31)).state_cloned()
+    assert waiting.step(.Active(31)).is_ignored()
+    assert waiting.step(.Paid(53)).is_rejected()
+    assert waiting.step(.Stop).state_cloned() == PaidCycle.Held
+    let invoice = open.step(.Paid(52)).state_cloned()
+    assert invoice.step(.Active(32)).is_rejected()
+    assert invoice.step(.Active(31)) == waiting.step(.Paid(52))
+    assert waiting.step(.Paid(52)) == flatline.state.accept(PaidCycle.Matched, [CycleSignal.Eligible(31, 52)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum FeatureRight { Selecting(u64), Reading(u64, u64), Ready, Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum FeatureNotice { Window(u64), Present(u64), Stop }
+
+@derive(Copy, Eq, Show)
+priv enum FeatureSignal { Inspect(u64), Permit(u64, u64), Deny }
+
+priv fn FeatureRight.step(s: FeatureRight, now: u64, e: FeatureNotice)
+    -> flatline.state.Transition<FeatureRight, FeatureSignal> {
+    if s == .Ready || s == .Blocked { return flatline.state.ignore(s, "closed") }
+    if e == .Stop { return flatline.state.accept(FeatureRight.Blocked, [FeatureSignal.Deny]) }
+    match s {
+        .Selecting(customer) => match e {
+            .Window(until) if now < until && customer > 0 => flatline.state.accept(FeatureRight.Reading(customer, until), [FeatureSignal.Inspect(customer)])
+            _ => flatline.state.reject(s, "no usable window")
+        }
+        .Reading(_, until) if now >= until => flatline.state.accept(FeatureRight.Blocked, [FeatureSignal.Deny])
+        .Reading(customer, until) if e == FeatureNotice.Present(customer) => flatline.state.accept(FeatureRight.Ready, [FeatureSignal.Permit(customer, until)])
+        _ => flatline.state.reject(s, "foreign entitlement")
+    }
+}
+
+test "FeatureRight refuses a scan that finishes after the period boundary" {
+    let start = FeatureRight.Selecting(14)
+    assert start.step(120, .Window(120)).is_rejected()
+    let reading = start.step(32, .Window(120)).state_cloned()
+    assert reading.step(40, .Present(15)).is_rejected()
+    assert reading.step(120, .Present(14)).state_cloned() == FeatureRight.Blocked
+    assert reading.step(40, .Stop).state_cloned() == FeatureRight.Blocked
+    assert reading.step(119, .Present(14)) == flatline.state.accept(FeatureRight.Ready, [FeatureSignal.Permit(14, 120)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum SubscriptionDesk { Billing(AccessCycle), Rights(AccessCycle), Enabled(AccessCycle), Closed }
+
+@derive(Copy, Eq, Show)
+priv struct AccessCycle { customer: u64, subscription: u64, invoice: u64, until: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum AccessEvidence { Eligible(u64, u64), Permit(u64, u64), Tick, Stop }
+
+@derive(Copy, Eq, Show)
+priv enum SubscriptionAction { Check(u64), Enable(u64, u64), Disable(u64) }
+
+// One isolated contribution to feature access. Disable removes only this
+// contribution, never access supplied independently by another purchase.
+priv fn SubscriptionDesk.step(s: SubscriptionDesk, now: u64, current: bool, e: AccessEvidence)
+    -> flatline.state.Transition<SubscriptionDesk, SubscriptionAction> {
+    let cycle = match s {
+        .Billing(c) | .Rights(c) | .Enabled(c) => c
+        .Closed => return flatline.state.ignore(s, "period closed")
+    }
+    if cycle.customer == 0 || cycle.subscription == 0 || cycle.invoice == 0 { return flatline.state.reject(s, "missing identity") }
+    if !current || now >= cycle.until || e == .Stop {
+        if s is .Enabled(_) { return flatline.state.accept(SubscriptionDesk.Closed, [SubscriptionAction.Disable(cycle.subscription)]) }
+        return flatline.state.accept_quiet(SubscriptionDesk.Closed)
+    }
+    match s {
+        .Billing(_) if e == AccessEvidence.Eligible(cycle.subscription, cycle.invoice) =>
+            flatline.state.accept(SubscriptionDesk.Rights(cycle), [SubscriptionAction.Check(cycle.customer)])
+        .Rights(_) if e == AccessEvidence.Permit(cycle.customer, cycle.until) =>
+            flatline.state.accept(SubscriptionDesk.Enabled(cycle), [SubscriptionAction.Enable(cycle.customer, cycle.until)])
+        .Enabled(_) => flatline.state.ignore(s, "already enabled")
+        _ => flatline.state.reject(s, "foreign or premature evidence")
+    }
+}
+
+test "SubscriptionDesk isolates each billing period and disables its own contribution once" {
+    let cycle = AccessCycle { customer: 14, subscription: 31, invoice: 52, until: 120 }
+    let start = SubscriptionDesk.Billing(cycle)
+    assert start.step(10, true, .Eligible(31, 53)).is_rejected()
+    assert start.step(10, true, .Permit(14, 120)).is_rejected()
+    let rights = start.step(10, true, .Eligible(31, 52)).state_cloned()
+    assert rights.step(20, true, .Permit(14, 121)).is_rejected()
+    assert rights.step(20, false, .Permit(14, 120)).state_cloned() == SubscriptionDesk.Closed
+    let enabled = rights.step(20, true, .Permit(14, 120)).state_cloned()
+    assert enabled.step(21, true, .Permit(14, 120)).is_ignored()
+    let closed = enabled.step(120, true, .Tick)
+    assert closed == flatline.state.accept(SubscriptionDesk.Closed, [SubscriptionAction.Disable(31)])
+    assert closed == enabled.step(50, true, .Stop)
+    assert closed.state_cloned().step(121, true, .Tick).is_ignored()
+}
+
+test "SubscriptionDesk integration respects scheduled cancellation and a later immediate end" {
+    let cycle = AccessCycle { customer: 14, subscription: 31, invoice: 52, until: 120 }
+    let .Accepted(invoice) = BillingReceipt.Watching(52).step(52, .Paid) else {
+        assert false
+        return
+    }
+    let .Accepted(active) = PaidStart.Awaiting(31).step(31, .Active) else {
+        assert false
+        return
+    }
+    let partial = PaidCycle.Both(31, 52).step(.Paid(invoice.commands[0])).state_cloned()
+    let .Accepted(checks) = partial.step(.Active(active.commands[0])) else {
+        assert false
+        return
+    }
+    let .Eligible(sub, bill) = checks.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(job) = SubscriptionDesk.Billing(cycle).step(20, true, .Eligible(sub, bill)) else {
+        assert false
+        return
+    }
+    let .Check(customer) = job.commands[0] else {
+        assert false
+        return
+    }
+    let window = CancellationWindow.Current(120).step(30, .AtEnd).state_cloned()
+    let .Scheduled(until) = window else {
+        assert false
+        return
+    }
+    let .Accepted(scan) = FeatureRight.Selecting(customer).step(30, .Window(until)) else {
+        assert false
+        return
+    }
+    let .Inspect(id) = scan.commands[0] else {
+        assert false
+        return
+    }
+    let page = EntitlementPage { customer: id, cursor: 0, hit: true, more: false, last: 0, fresh: true }
+    assert EntitlementList.Reading(id, 0, false).step(page).state_cloned() == EntitlementList.Present
+    let .Accepted(result) = scan.next.step(32, .Present(id)) else {
+        assert false
+        return
+    }
+    let .Permit(person, end) = result.commands[0] else {
+        assert false
+        return
+    }
+    let grant = job.next.step(32, true, .Permit(person, end))
+    assert grant == flatline.state.accept(SubscriptionDesk.Enabled(cycle), [SubscriptionAction.Enable(14, 120)])
+    let .Accepted(stop) = window.step(50, .Deleted) else {
+        assert false
+        return
+    }
+    assert grant.state_cloned().step(50, stop.commands[0], .Tick) == flatline.state.accept(SubscriptionDesk.Closed, [SubscriptionAction.Disable(31)])
+}

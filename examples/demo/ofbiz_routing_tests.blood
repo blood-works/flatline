@@ -1,0 +1,176 @@
+namespace flatline.example.demo
+
+// Read-only projection of a single service or entity ECA eligibility decision.
+// Bind the authenticated trigger and rule edition to one positive case key.
+// The adapter supplies typed predicate results in XML order, never service calls.
+@derive(Eq, Show, std.Json)
+priv struct ObRuleMatch {
+    key: u64
+    rule_id: str
+    subject: str
+    event: str
+    operations: Vec<str>
+    condition_lines: Vec<u64>
+    active: bool
+    on_error: bool
+    on_failure: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct ObConditionResult { line: u64, truth: bool }
+
+@derive(Eq, Show, std.Json)
+priv struct ObRuleInput {
+    key: u64
+    rule_id: str
+    subject: str
+    event: str
+    operation: str
+    failed: bool = false
+    errored: bool = false
+    results: Vec<ObConditionResult> = []
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ObRuleSnapshot {
+    binding: ObRuleMatch
+    receipt: Option<ObRuleInput> = .None
+    eligible: bool = false
+}
+
+impl flatline.state.Machine<ObRuleSnapshot, ObRuleInput, str> for ObRuleMatch {
+    fn initial(m: ObRuleMatch) -> ObRuleSnapshot { ObRuleSnapshot { binding: m.clone() } }
+
+    fn step(m: ObRuleMatch, s: ObRuleSnapshot, e: ObRuleInput) -> flatline.state.Transition<ObRuleSnapshot, str> {
+        if s.binding != m || e.key == 0 || e.key != m.key || m.rule_id.is_empty() || e.rule_id != m.rule_id ||
+            e.subject != m.subject || e.event != m.event || !m.operations.contains(e.operation) {
+            return flatline.state.reject(s.clone(), "foreign trigger, edition or operation")
+        }
+        if s.receipt is .Some(previous) {
+            if previous == e { return flatline.state.ignore(s.clone(), "same receipt") }
+            return flatline.state.reject(s.clone(), "conflicting receipt")
+        }
+        let passes = m.active && (!e.failed || m.on_failure) && (!e.errored || m.on_error)
+        if passes {
+            let next: u64 = 0
+            for result in e.results {
+                if !passes || next >= m.condition_lines.len() || result.line != m.condition_lines[next] {
+                    return flatline.state.reject(s.clone(), "condition results must follow XML order and stop at false")
+                }
+                next += 1
+                passes = result.truth
+            }
+            if passes && next != m.condition_lines.len() {
+                return flatline.state.reject(s.clone(), "missing condition result")
+            }
+        } else if !e.results.is_empty() {
+            return flatline.state.reject(s.clone(), "skipped rule cannot supply predicate results")
+        }
+        let done = ObRuleSnapshot { binding: m.clone(), receipt: .Some(e.clone()), eligible: passes }
+        if !passes { return flatline.state.accept_quiet(move done) }
+        flatline.state.accept(move done, [m.rule_id.clone()])
+    }
+
+    fn event_name(_m: ObRuleMatch, e: ObRuleInput) -> str { e.event.clone() }
+    fn events(_m: ObRuleMatch, _s: ObRuleSnapshot, mut _out: Vec<ObRuleInput>) {}
+}
+
+test "ObRuleMatch checks every registered trigger and each condition prefix in release 24.09.09" {
+    let rules = ob_rule_bindings()
+    assert rules.len() == 387
+    for m in rules {
+        let start = m.initial()
+        for op in m.operations {
+            let event = ObRuleInput {
+                key: m.key, rule_id: m.rule_id.clone(), subject: m.subject.clone(), event: m.event.clone(), operation: op.clone(),
+            }
+            let foreign = event.clone()
+            foreign.key = 0
+            assert m.step(start, foreign).is_rejected()
+            foreign = event.clone()
+            foreign.subject = "other"
+            assert m.step(start, foreign).is_rejected()
+            foreign = event.clone()
+            foreign.operation = "other"
+            assert m.step(start, foreign).is_rejected()
+            foreign = event.clone()
+            foreign.event = "other"
+            assert m.step(start, foreign).is_rejected()
+            foreign = event.clone()
+            foreign.rule_id = "other"
+            assert m.step(start, foreign).is_rejected()
+            if m.active {
+                for line in m.condition_lines {
+                    assert m.step(start, event).is_rejected()
+                    let invalid = event.clone()
+                    invalid.results.push(ObConditionResult { line: 0, truth: true })
+                    assert m.step(start, invalid).is_rejected()
+                    let stop = event.clone()
+                    stop.results.push(ObConditionResult { line, truth: false })
+                    let .Accepted(skipped) = m.step(start, stop) else {
+                        assert false
+                        continue
+                    }
+                    assert !skipped.next.eligible && skipped.commands.is_empty()
+                    assert m.step(skipped.next, stop).is_ignored()
+                    stop.results.push(ObConditionResult { line, truth: true })
+                    assert m.step(start, stop).is_rejected()
+                    event.results.push(ObConditionResult { line, truth: true })
+                }
+            }
+            for failed in [false, true] {
+                for errored in [false, true] {
+                    let candidate = event.clone()
+                    candidate.failed = failed
+                    candidate.errored = errored
+                    let applies = m.active && (!failed || m.on_failure) && (!errored || m.on_error)
+                    if !applies { candidate.results = [] }
+                    let .Accepted(done) = m.step(start, candidate) else {
+                        assert false
+                        continue
+                    }
+                    assert done.next.eligible == applies
+                    if applies {
+                        assert done.commands.len() == 1 && done.commands[0] == m.rule_id
+                    } else {
+                        assert done.commands.is_empty()
+                    }
+                    assert m.step(done.next, candidate).is_ignored()
+                    candidate.failed = !failed
+                    assert m.step(done.next, candidate).is_rejected()
+                }
+            }
+        }
+    }
+}
+
+test "ObRuleMatch distinguishes explicit error eligibility from failure eligibility" {
+    let checked: u64 = 0
+    for m in ob_rule_bindings() {
+        if m.rule_id == "ofbiz-framework/applications/accounting/servicedef/secas.xml#L118" {
+            let event = ObRuleInput {
+                key: m.key, rule_id: m.rule_id.clone(), subject: "finAccountWithdraw", event: "return",
+                operation: "service", errored: true, results: [ObConditionResult { line: 119, truth: true }],
+            }
+            assert m.step(m.initial(), event).state_cloned().eligible
+            event.errored = false
+            event.failed = true
+            event.results = []
+            assert !m.step(m.initial(), event).state_cloned().eligible
+            checked += 1
+        }
+        if m.rule_id == "ofbiz-plugins/assetmaint/servicedef/secas.xml#L25" {
+            let event = ObRuleInput {
+                key: m.key, rule_id: m.rule_id.clone(), subject: "fixedAssetPermissionCheck", event: "return",
+                operation: "service", failed: true, results: [ObConditionResult { line: 26, truth: true }],
+            }
+            assert m.step(m.initial(), event).state_cloned().eligible
+            event.errored = true
+            event.failed = false
+            event.results = []
+            assert !m.step(m.initial(), event).state_cloned().eligible
+            checked += 1
+        }
+    }
+    assert checked == 2
+}

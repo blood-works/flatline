@@ -1,6 +1,12 @@
-import type { DocPage, Diagram } from "./model.ts";
-import { shell, test } from "./model.ts";
+import { highlight } from "./highlight.ts";
+import { linksFor, caseStudy } from "../catalogue/brief.ts";
+import { catalogue } from "./catalogue.ts";
+import type { DocPage } from "./model.ts";
+import { shell, test, version } from "./model.ts";
+import { start } from "./start.ts";
 import { payment, machines, durable, routing } from "./guides.ts";
+import { packages, packageIndex, tools, verification, storage, cookbook } from "./handbook.ts";
+import { portal, markdownPath } from "./portal.ts";
 import { operations } from "./operations.ts";
 import * as source from "./excerpts.ts";
 
@@ -12,7 +18,7 @@ export const DOC_PAGES: readonly DocPage[] = [
     title: "Run Flatline locally",
     shortTitle: "Quickstart",
     summary:
-      "Start with a pure test. Then send the same order twice to a disposable demo and check that the worker only sees one workflow. The browser and cluster are optional.",
+      "A customer taps the order button twice. Start with a pure test, then send both requests to a disposable service. You should see two responses and one workflow ID.",
     sections: [
       {
         id: "prerequisites",
@@ -40,7 +46,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test state/state_tests.blood -k 'prevent
         id: "deduplicate",
         heading: "Submit one order twice",
         paragraphs: [
-          "With a fresh [demo running](/docs#demo), use a second terminal and curl. The first response should have `deduplicated` set to false, the second to true. Both must identify `order:agent-42`. The status can advance between requests.",
+          "With a fresh [demo running](/docs/payment-recovery#demo), use a second terminal and curl. The first response should have `deduplicated` set to false, the second to true. Both must identify `order:agent-42`. The status can advance between requests.",
         ],
         diagram: { caption: "Two identical submissions", paths: [
           ["First request", "Create workflow", "order:agent-42"],
@@ -55,7 +61,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test state/state_tests.blood -k 'prevent
 done`),
           shell("Inspect the resulting workflow", "curl -fsS http://127.0.0.1:8080/admin/v1/workflows/order%3Aagent-42"),
         ],
-        callout: { tone: "info", title: "What did the test establish?", body: "One order ID maps to one workflow. To check what happens after an external call loses its reply, try [payment recovery](/docs#unknown). See the [wider verification commands](/docs/agents#lint-rules) before submitting changes." },
+        callout: { tone: "info", title: "What did the test establish?", body: "One order ID maps to one workflow. To check what happens after an external call loses its reply, try [payment recovery](/docs/payment-recovery#unknown). See the [wider verification commands](/docs/agents#lint-rules) before submitting changes." },
       },
       {
         id: "build-wasm",
@@ -74,7 +80,7 @@ node web/scripts/test-wasm-abi.mjs`,
         id: "live-cluster",
         heading: "Start a disposable local cluster",
         paragraphs: [
-          "Run these commands in separate terminals, starting from the repository root. The first starts a local producer, two workers and an HTTP server. The second starts the website. Open [/console](/console) on the site to follow the workers as they process orders.",
+          "Run these commands in separate terminals, starting from the repository root. The first starts a local producer, two workers and an HTTP server. The second starts the website. Open [the local console](http://127.0.0.1:3000/console) to follow the workers as they process orders.",
         ],
         code: {
           label: "Run the SQLite cluster and the Vessel site",
@@ -85,7 +91,8 @@ blood --frozen run flatline.sim.main -- serve --host 127.0.0.1 --sqlite :memory:
 # Terminal 2 connects the site to the cluster
 cd web
 npm ci
-FLATLINE_BACKEND_URL="http://127.0.0.1:8081" npm run dev -- --no-open`,
+npm run build
+FLATLINE_BACKEND_URL="http://127.0.0.1:8081" npm start -- --host 127.0.0.1 --port 3000`,
         },
         callout: {
           tone: "warn",
@@ -100,8 +107,23 @@ FLATLINE_BACKEND_URL="http://127.0.0.1:8081" npm run dev -- --no-open`,
     title: "Develop with a coding agent",
     shortTitle: "Coding agents",
     summary:
-      "Give the agent one failure to reproduce, one rule to defend and a test that could prove it wrong. Here a replacement worker must be refused a second attempt after a crash.",
+      "A worker disappears halfway through a paid extraction. Your agent suggests a retry. Before changing a line, ask it to show where a second charge could happen and which assertion blocks it.",
     sections: [
+      {
+        id: "brief",
+        heading: "Turn an incident into a testable assignment",
+        paragraphs: [
+          "Start with the last fact you trust. The worker sent the request. The provider may have acted. No receipt reached your store. Those three facts rule out a blind retry, even if the deadline is close.",
+          "Search the [statechart catalogue](/statecharts/catalogue) for the failed action. Give the agent a [system bundle](/docs#context) for the overall design and a [scenario brief](/docs/catalogue#handoff) for one incident. Pin the ID, scenario and evidence type in the task. Ask the agent to separate observations from assumptions before suggesting code.",
+          "For a worked example, follow [a parcel that appears to be missing](/docs/catalogue). For this paid extraction, stay in the local workflow tests. Both cases need evidence that belongs to the original request.",
+        ],
+        table: { caption: "What to put in a review", columns: ["Question", "What the agent should return"], rows: [
+          ["What could happen twice?", "The external effect, original key and workflow revision"],
+          ["What decision prevents it?", "Source path, symbol, event, guard and resulting commands"],
+          ["How would we catch a regression?", "A counterexample, exact command and non-zero executed count"],
+          ["Where does the test stop?", "Fixture assumptions, missing provider evidence and the person authorised to decide"],
+        ] },
+      },
       {
         id: "inspect",
         heading: "Trace a decision before changing it",
@@ -143,7 +165,7 @@ blood --frozen --json show --callers flatline.workflow.reconcile_intent`,
         callout: {
           tone: "info",
           title: "Review the decision.",
-          body: "Only this test fixture deliberately drops a ticket to simulate a crash. The first worker disappears. After its lease expires, a second worker tries to claim the same activity and receives IntentNotClaimable. The test confirms that the original action succeeded and records the result without running the action again.",
+          body: "The test fixture deliberately drops a ticket to simulate a crash. The first worker disappears. After its lease expires, a second worker tries to claim the same activity and receives IntentNotClaimable. The test confirms that the original action succeeded and records the result without running the action again.",
         },
       },
       {
@@ -181,7 +203,7 @@ Report executed case counts and any untested storage backends.` },
         id: "lint-rules",
         heading: "Check the wider impact",
         paragraphs: [
-          "After a change, ask the agent for the commands it ran, the results and any tests it skipped. The checks below exclude live PostgreSQL. The web checks assume you have built the WebAssembly module and installed the site dependencies.",
+          "After a change, ask the agent for the commands it ran, the results and any tests it skipped. The checks below exclude live PostgreSQL. The web checks assume you have built the WebAssembly module and installed the site dependencies. If examples or declarations changed, follow the [handbook maintenance guide](https://github.com/blood-works/flatline/blob/main/docs/handbook.md) to check for drift.",
         ],
         code: {
           label: "Agent verification checklist",
@@ -202,21 +224,29 @@ BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
   console.log(markdownFor("/docs/agents"))
 '`),
         paragraphs: [
-          "Use the [agent index](/llms.txt) for discovery, [this page in Markdown](/markdown/docs/agents) for a focused task or [the complete handbook](/llms-full.txt) for offline reading. From a checkout with Node 22.24+, print the same guide without starting a server.",
+          "Open the [payment example](/lab/resilience.backoff?scenario=Unknown%20outcome). Choose “What if a timer fires?” and see why the shop waits for evidence. Select “The bank’s reply gets lost” again, then “Edit & test”. Change `Investigating` to `Waiting` in the `Uncertain` rule. Run the tests and try the timer again. This version could let the shop charge the customer twice. Restore the original and verify again.",
+          "Download the [decision model](/api/lab/resilience.backoff). Edit its `source` field using the listed variants and save the function as `policy.blood`. From the checkout, run `node web/scripts/lab.mjs resilience.backoff policy.blood Uncertain Wake`. Exit 0 means every pair and named path matches, 1 reports differences and 2 means verification failed to run. Report the first difference. Run the original tests separately for commands and durable effects.",
+          "Use the [agent index](/llms.txt) for discovery, the [JSON index](/docs.json) for section links and source files, [this page in Markdown](/markdown/docs/agents) for a focused task or [the complete handbook](/llms-full.txt) for offline reading. From a checkout with Node 22.24+, print the same guide without starting a server.",
         ],
       },
     ],
   },
+  catalogue,
+  tools,
   machines,
   durable,
+  payment,
   routing,
+  storage,
+  verification,
   operations,
+  cookbook,
   {
     slug: "architecture",
     title: "How Flatline works",
     shortTitle: "Architecture",
     summary:
-      "A state machine decides what an event means. The workflow records the decision and the work it requires. Workers carry out those actions and report what happened.",
+      "An order moves from a click to a stock reservation. The machine decides what to request. The store commits that decision with the intent. A worker can now fail halfway through the call and leave the next worker enough information to stop safely.",
     sections: [
       {
         id: "safety-invariants",
@@ -297,7 +327,7 @@ npm run --silent explain -- /docs/api-reference --json`),
   {
     slug: "workflows",
     title: "Workflows in the simulator",
-    shortTitle: "Workflows",
+    shortTitle: "Simulation",
     summary:
       "Run transfers, orders, document reviews and batch jobs together. The simulator tracks money, stock and unfinished work as workers fail and recover.",
     sections: [
@@ -378,10 +408,11 @@ npm run --silent explain -- /docs/api-reference --json`),
   {
     slug: "api-reference",
     title: "Native, WASM and HTTP APIs",
-    shortTitle: "API Reference",
+    shortTitle: "API reference",
     summary:
       "Choose the interface for your task. Use Blood to change a workflow, WebAssembly to simulate failures locally or the HTTP proxy to inspect a connected simulation hub.",
     sections: [
+      packageIndex,
       {
         id: "native",
         heading: "Look up a native operation",
@@ -502,7 +533,8 @@ curl -fsS "$base/admin/v1/intents/unknown-outcomes"`),
   },
 ];
 
-export const guides = [payment, ...DOC_PAGES];
+const chapters = [start, ...DOC_PAGES];
+export const guides = [...chapters, ...packages];
 
 // Prepare inline code, links and diagram paths in the loader so the guides
 // remain plain HTML and the Markdown export can use the original prose.
@@ -516,88 +548,104 @@ function inline(text: string): Inline[] {
   });
 }
 
-function paths(diagram?: Diagram) {
-  return diagram ? { caption: diagram.caption, paths: diagram.paths.map((row) => row.join(" → ")) } : null;
-}
-
 export function loadDoc(slug: string) {
-  const index = guides.findIndex((page) => page.slug === slug);
-  if (index < 0) throw new Response(null, { status: 404 });
+  const guide = guides.find((page) => page.slug === slug);
+  const reference = slug.startsWith("api/");
+  const index = chapters.findIndex((p) => p.slug === (reference ? "api-reference" : slug));
+  if (!guide || index < 0) throw new Response(null, { status: 404 });
 
-  const navItems = guides.map(({ slug, shortTitle }, position) => ({
+  const navItems = chapters.map(({ slug, shortTitle }, position) => ({
     href: slug ? `/docs/${slug}` : "/docs", shortTitle, active: position === index,
   }));
-  const guide = guides[index];
+
   const page = {
+    start: !slug,
+    version,
+    markdown: markdownPath(slug ? "/docs/" + slug : "/docs"),
+    reference,
     title: guide.title,
+    packageParts: reference ? guide.title.split(/(?<=\.)/) : null,
     summary: guide.summary,
-    diagram: paths(guide.diagram),
+    diagram: guide.diagram ?? null,
     sections: guide.sections.map(({ id, heading, paragraphs, bullets, code, examples, diagram, table, callout }) => ({
       id, heading, table: table ?? null,
+      cases: linksFor(slug, id).map(item => ({
+        ...item,
+        steps: caseStudy(item.id, item.scenario).steps.map((step, n) => ({
+          ...step, key: id + "-" + item.id + "-" + n, href: item.replay + "&step=" + (n + 1),
+        })),
+      })),
+      headingParts: reference ? heading.split(/(?<=[._])/) : [heading],
       paragraphs: paragraphs.map(inline),
       bullets: bullets?.map(inline) ?? null,
-      diagram: paths(diagram),
-      snippets: [...(code ? [code] : []), ...(examples ?? [])],
+      diagram: diagram ?? null,
+      snippets: [...(code ? [code] : []), ...(examples ?? [])].map(({code, ...item}) => ({
+        ...item, tokens: highlight(code, item.language),
+      })),
       callout: callout ? { tone: callout.tone, title: inline(callout.title), body: inline(callout.body) } : null,
     })),
   };
   return { page, navItems, prev: navItems[index - 1] ?? null, next: navItems[index + 1] ?? null };
 }
 
-export function buildLlmsTxt(): string {
-  const lines: string[] = [
-    "# Flatline",
+export function buildLlmsTxt() {
+  const api = chapters.find((p) => p.slug === "api-reference")!;
+  const table = (id: string) => api.sections.find((s) => s.id === id)!.table!;
+  return [
+    "# Flatline 0.1.0",
     "",
-    "> Native Blood 0.0.28 state machine and crash-resilient durable workflow library (v0.1.0), paired with a freestanding WebAssembly simulation sandbox and live multi-service cluster hub.",
+    "> Native state machines and durable workflows for Blood 0.0.28. Give a coding agent one business rule, a catalogue pattern and a counterexample to test.",
     "",
-    "## Core Safety Invariants",
-    "- Never silently retry UnknownOutcome: expired InFlight activities require explicit reconcile_intent().",
-    "- Linear DispatchTicket accountability: sealed to flatline.workflow; consumed via complete_activity, fail_activity*, or mark_unknown_outcome.",
-    "- Fencing & optimistic concurrency: matching expected_revision on commits and expected_attempt on intent updates.",
-    "- Pre-alpha caution: Blood 0.0.28 crypto/TLS bindings remain unaudited; keep TLS termination behind established proxies.",
+    "## Build a workflow",
+    "- [Start with a business rule](/markdown/docs). [Find a system](/catalogue/v1/search?q=order&level=System), fetch its [bundle](/catalogue/v1/retail.order-system.bundle.json) and trace architecture.links to the smallest relevant decision.",
+    "- Inspect records[].reference.scope and sources[record.sourceIndex]. Pin a [scenario](/catalogue/v1/retail.order-system.brief.json?scenario=Duplicate%20checkout%20messages), name prohibited effects and [query Blood for callers](/markdown/docs/agents). Run the cited test before adapting the design. Add a failing case for the new requirement and verify recovery.",
+    "- [State Academy](/markdown/academy) teaches states, events and recovery through practical lessons. [Developer handbook](/markdown/docs) covers implementation.",
     "",
-    "## Documentation",
-    "- [Complete handbook](/llms-full.txt) with worked examples, commands and source references.",
-    "- Prepend /markdown to a guide path to read it as Markdown, for example [the agent guide](/markdown/docs/agents).",
-    "- [Why Flatline](/why) explains how coding agents can inspect Blood programs and how Flatline preserves business decisions across failures.",
-    "- [Recover an interrupted payment](/docs) with the local order demo.",
-    "- [Statecharts](/statecharts) with seven animated workflow examples.",
-    "- [Workflow console](/console) for the WebAssembly sandbox and live cluster.",
-    ...DOC_PAGES.map((p) => `- [${p.title}](/docs/${p.slug}): ${p.summary}`),
+    "## Working safely",
+    "- Read AGENTS.md and .agents/skills/{blood,blood-engineering}/SKILL.md in the [checkout](https://github.com/blood-works/flatline). For web changes also read .agents/skills/vesseljs/SKILL.md.",
+    "- Use the repository root, fetch locked dependencies once and run frozen checks. Report executed tests, skips and remaining risks.",
+    "- Never silently retry UnknownOutcome. Require verified evidence and explicit reconcile_intent. A coding assignment gives no authority to modify a live system.",
+    "- Consume every DispatchTicket. Check expected_revision on commits and expected_attempt on updates.",
+    "- Blood is pre-alpha. Its cryptography and TLS bindings remain unaudited. The synthetic examples give no uptime guarantee.",
     "",
-    "## Agent Skills (Repository Local)",
-    "- .agents/skills/blood/SKILL.md: Official Blood 0.0.28 toolchain skill (references/, std.sig, pkg.sig)",
-    "- .agents/skills/blood-engineering/SKILL.md: Verified Blood 0.0.28 engineering playbook for pkg/verify, pkg/schedule, linear types, service/layer, and std.sim",
-    "- .agents/skills/vesseljs/SKILL.md: Vessel React portal, server loaders, browser simulation and production builds",
+    "## Statechart catalogue",
+    "- [Pagination profiles](/statecharts/catalogue?evidence=Pagination) bind a shared PageRule reducer to published request and result fields. Inspect [a two-provider inventory](/catalogue/v1/mirror.analytics-inventory.bundle.json) for receipt checks, restart and publication policy.",
+    "- [Follow parcel 64 from a missing scan to a test](/markdown/docs/catalogue). For a new case, search by the failed action and record the catalogue ID, evidence type and scenario name.",
+    "- [Edit a chart in Blood](/lab/resilience.backoff?scenario=Unknown%20outcome). GET /api/lab/{id} for the starter function, states, events and expected paths. POST only {source} as JSON for Blood 0.0.28 WebAssembly. Run node web/scripts/lab.mjs {id} policy.blood locally for a JSON comparison. This verifies state transitions only.",
+    "- Append &step=N to a named scenario brief to get checkpoint.state and checkpoint.lastTransition after N events. Open checkpoint.replay to inspect the same step in a browser. The catalogue path is a synthetic example. A separate browser crash run has its own seed, workflow ID and evidence.",
+    "- Fetch /catalogue/v1/{id}.brief.json?scenario={URL-encoded name} for one trace with guards, commands, expected effects, owners and test scope. [Missing scan example](/catalogue/v1/retail.parcel-dispatch.brief.json?scenario=Missing%20scan). Omitting the scenario selects the first example. Use resources.scenarios to choose a different one.",
+    "- Treat catalogue examples as synthetic. A cited test may cover only a related mechanism. Identify the exact assertion, report test counts and describe missing adapter evidence. Stop if a real side effect or live evidence is required.",
+    "- [System designs](/statecharts/catalogue?level=System) compose [workflows](/statecharts/catalogue?level=Workflow) from [machines](/statecharts/catalogue?level=Machine). Follow components[].id down and usedBy up. Run `flatline --json catalogue search \"\" --level System` offline.",
+    "- [Publication index](/catalogue/v1/publications.json) links cited sections to record IDs and parent workflows and systems. [OFBiz source index](/statecharts/catalogue/ofbiz) and [JSON](/catalogue/v1/ofbiz.json) cover the framework and optional plugin release. Use ofbiz.status-change to check a reported move, ofbiz.rule-match for eligibility using supplied condition results, and eca.requirement-report for six selected commit rules. Static declarations alone do not prove execution.",
+    "- [ERP sales completion](/catalogue/v1/ofbiz.sales-close.bundle.json) joins order and delivery audits. Read the SQLite recovery test in the root record’s durability field for early delivery, version checks, lease expiry and atomic acknowledgement.",
+    "- [API sync and integration](/catalogue/v1/sync.md) covers initial imports, change feeds, webhook repair, conflicting writes, retry and SQLite restart behaviour.",
+    "- [Polling machines](/statecharts/catalogue?evidence=Waiter) run ordered service-specific conditions through WaitRule. Polling must never repeat the initiating mutation.",
+    "- [Specification examples](/statecharts/catalogue?evidence=Specification) provide dedicated tested Blood reducers. [API contracts](/statecharts/catalogue?evidence=API+contract) exercise operation-specific rules on a shared reducer. Read source.section, source.boundary and reference.scope. A provider acknowledgement alone cannot establish business completion.",
+    "- [Download a complete example](/catalogue/v1/sync-stack.drawing-release.bundle.json) or run `flatline catalogue show sync-stack.drawing-release --format bundle`. Follow architecture.links for each handoff. Each record points to its Blood excerpt in sources[record.sourceIndex].",
+    "- [Search workflows](/statecharts/catalogue) or [get JSON results](/catalogue/v1/search?q=lost+debit&limit=5). Filter by level, industry, pattern or evidence and paginate with offset. The Design collection contains illustrative adaptations.",
+    "- [Index and filter values](/catalogue/v1/manifest.json). Fetch one record by ID as [Markdown](/catalogue/v1/payments.account-transfer.md), [JSON](/catalogue/v1/payments.account-transfer.json) or [Mermaid](/catalogue/v1/payments.account-transfer.mmd).",
+    "- Offline, run `flatline --json catalogue search 'lost debit'` then `flatline catalogue show payments.account-transfer`. Check the evidence and reference scope. A design adapts a mechanism and needs its own implementation tests.",
     "",
-    "## WASM ABI (flatline_sim.wasm, ABI v1, 0 imports)",
-    "- Exports: memory, blood_alloc, blood_free, sim_abi_version, sim_create, sim_create_custom, sim_destroy, sim_step, sim_action, sim_inspect, sim_statecharts, sim_last_error, sim_free_buf",
-    `- Action kinds by numeric ID: ${actionCodes}`,
-    "- Console scenarios by sim_create ID: 0=Normal load, 1=Lost replies, 2=Mixed faults, 3=Power failure, 4=Sandbox",
+    "## Developer guides",
+    "- [JSON index](/docs.json) with section URLs, source paths and command labels. Fetch the matching Markdown page for code and prerequisites.",
+    "- [Full handbook](/llms-full.txt) with all guides, examples and compiler declarations.",
+    ...chapters.map((p) => {
+      const path = p.slug ? "/docs/" + p.slug : "/docs";
+      return `- [${p.title}](${markdownPath(path)}) · [HTML](${path}) — ${p.summary}`;
+    }),
     "",
-    "## Live Cluster HTTP Proxy (/api/live/*)",
-    "- GET /api/live/health",
-    "- GET /api/live/metrics",
-    "- GET /api/live/live/stats",
-    "- GET /api/live/live/frame?since_seq=N",
-    "- POST /api/live/live/events",
-    "- POST /api/live/live/chaos",
-    "- GET /api/live/admin/v1/workflows",
-    "- GET /api/live/admin/v1/workflows/{workflow_id}",
-    "- GET /api/live/admin/v1/workflows/{workflow_id}/audit",
-    "- GET /api/live/admin/v1/workflows/{workflow_id}/statechart",
-    "- GET /api/live/admin/v1/statecharts",
-    "- GET /api/live/admin/v1/statecharts/{workflow_type}",
-    "- GET /api/live/admin/v1/barriers/{barrier_id}",
-    "- GET /api/live/admin/v1/intents/dead-letters",
-    "- GET /api/live/admin/v1/intents/unknown-outcomes",
-    "- POST /api/live/admin/v1/intents/reconcile",
-    "- POST /api/live/admin/v1/intents/replay",
-    "- POST /api/live/admin/v1/intents/replay-bulk",
-    "- GET /api/live/admin/v1/queues/{queue}",
-    "- POST /api/live/admin/v1/queues/{queue}/pause (auto-resumes after 15s)",
-    "- POST /api/live/admin/v1/queues/{queue}/resume",
+    "## Public package declarations",
+    ...packages.map((p) => `- [${p.title}](/markdown/docs/${p.slug})`),
     "",
-  ];
-  return lines.join("\n");
+    "## Portal reading guides",
+    ...portal.map((p) => `- [${p.title}](${markdownPath(p.path)}) · [HTML](${p.path})`),
+    "",
+    "## WASM ABI v1",
+    table("wasm-abi").rows.map(([name]) => name).join(", "),
+    actionCodes,
+    "",
+    "## Simulation proxy",
+    ...table("http-proxy").rows.map(([method, path]) => "- " + method + " " + path),
+    "",
+  ].join("\n");
 }

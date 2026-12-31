@@ -1,0 +1,146 @@
+namespace flatline.patterns
+
+// Exercise each published guard, including a corrupt response, an ambiguous
+// attempt and a stale result. Every tested input is synthetic.
+priv fn exercise_operation(rule: OperationRule) needs { std.test.Asserts } {
+    let start = OperationState {}
+    let fields = rule.required.clone()
+    if !rule.token.is_empty() && !fields.contains(rule.token) { fields.push(rule.token.clone()) }
+    let submit = OperationEvent {
+        kind: .Submit, operation: rule.operation.clone(), key: "case-91", payload: "revision-1", attempt: 0,
+        fields: fields.clone(), token: "case-91",
+    }
+    let bad = submit.clone()
+    bad.operation = "wrong operation"
+    assert rule.step(start, bad).is_rejected()
+    bad = submit.clone()
+    for omitted in fields {
+        bad.fields = fields.filter { name => name != omitted }
+        assert rule.step(start, bad).is_rejected()
+    }
+    if !rule.token.is_empty() {
+        bad = submit.clone()
+        bad.token = "wrong key"
+        assert rule.step(start, bad).is_rejected()
+    }
+    let first = rule.step(start, submit)
+    let .Accepted(decision) = first else {
+        assert false
+        return
+    }
+    assert decision.commands == [OperationCommand.RecordIntent {
+        operation: rule.operation.clone(), key: "case-91", payload: "revision-1",
+    }]
+    let queued = first.state_cloned()
+    assert queued.phase == .Queued
+    assert rule.step(queued, submit).is_ignored()
+    let e = submit.clone()
+    e.kind = .Claimed
+    assert rule.step(queued, e).is_rejected()
+    e.attempt = 1
+    let running = rule.step(queued, e).state_cloned()
+    assert running.phase == .InFlight
+    let revised = rule.clone()
+    revised.publication = "different edition"
+    assert revised.step(running, e).is_rejected()
+    e.kind = .Submit
+    assert rule.step(running, e).is_ignored()
+    e.payload = "revision-2"
+    assert rule.step(running, e).is_rejected()
+    e.payload = "revision-1"
+    e.kind = .Lost
+    let uncertain = rule.step(running, e).state_cloned()
+    assert uncertain.phase == .Uncertain
+    assert rule.step(uncertain, e).is_rejected()
+    e.kind = .Fault
+    for code in rule.errors {
+        e.code = code.clone()
+        let fault = rule.step(running, e).state_cloned()
+        assert fault.phase == .Uncertain && fault.observed == code
+        assert rule.step(running, e) == flatline.state.accept_quiet(fault.clone())
+    }
+    e.code = "unexpected fault"
+    assert rule.step(running, e) == flatline.state.accept_quiet(uncertain.clone())
+    e.kind = .ConfirmAbsent
+    assert rule.step(uncertain, e).is_rejected()
+    e.evidence = "final investigation"
+    assert rule.step(uncertain, e).is_rejected()
+    e.late_commit_excluded = true
+    let reopened = rule.step(uncertain, e).state_cloned()
+    assert reopened.phase == .Queued && reopened.attempt == 1
+    e.kind = .ConfirmFailure
+    assert rule.step(uncertain, e).state_cloned().phase == .Failed
+    let again = submit.clone()
+    again.attempt = 1
+    assert rule.step(reopened, again).is_ignored()
+    again.kind = .Claimed
+    assert rule.step(reopened, again).is_rejected()
+    again.attempt = 2
+    let second = rule.step(reopened, again).state_cloned()
+    assert second.phase == .InFlight && second.attempt == 2
+    assert rule.step(reopened, again) == flatline.state.accept_quiet(second.clone())
+    assert rule.step(second, e).is_rejected()
+    e.kind = .Receipt
+    e.evidence = "response-71"
+    e.handle = "job-12"
+    e.code = rule.success.clone()
+    e.fields = []
+    assert rule.step(running, e).state_cloned().phase == .Uncertain
+    e.fields = [rule.receipts[0].clone()]
+    if !rule.status.is_empty() {
+        e.observed = "unsupported status"
+        assert rule.step(running, e).state_cloned().phase == .Uncertain
+        for value in rule.values {
+            e.observed = value.clone()
+            let observed = rule.step(running, e).state_cloned()
+            assert observed.observed == value && observed.phase == .Acknowledged
+        }
+    } else {
+        for field in rule.receipts {
+            e.fields = [field.clone()]
+            assert rule.step(running, e).state_cloned().phase != .Uncertain
+        }
+    }
+    let wrong = e.clone()
+    wrong.code = "unrecognised response"
+    assert rule.step(running, wrong).state_cloned().phase == .Uncertain
+    assert rule.step(second, e).is_rejected()
+    assert rule.step(uncertain, e).is_rejected()
+    let accepted = rule.step(running, e)
+    e.kind = .ConfirmReceipt
+    assert rule.step(uncertain, e) == accepted
+    let outcome = accepted.state_cloned()
+    if rule.tracking {
+        assert outcome.phase == .Awaiting
+        assert accepted == flatline.state.accept(outcome.clone(), [OperationCommand.Watch { handle: "job-12" }])
+        e.kind = .Running
+        assert rule.step(outcome, e).is_ignored()
+        e.kind = .Finished
+        e.handle = "job-13"
+        assert rule.step(outcome, e).is_rejected()
+        e.handle = "job-12"
+        let done = rule.step(outcome, e).state_cloned()
+        assert done.phase == .Completed
+        e.kind = .Failed
+        assert rule.step(outcome, e).state_cloned().phase == .Failed
+        assert rule.step(done, e).is_ignored()
+    } else {
+        assert outcome.phase == .Acknowledged
+        assert accepted == flatline.state.accept_quiet(outcome.clone())
+        assert rule.step(outcome, e).is_ignored()
+    }
+}
+
+test "OperationRule checks every published operation and its recovery path" {
+    let checked: u64 = 0
+    for blob in operation_examples() {
+        let packed = std.enc.base64_decode_vec(blob, .Standard)?
+        let bytes = std.compress.zstd.decompress(packed, 1024 * 1024)?
+        let rules = std.json.Cursor.new(bytes).decode<Vec<OperationRule>>()?
+        for rule in rules {
+            exercise_operation(rule)
+            checked += 1
+        }
+    }
+    assert checked > 0 && checked == OPERATION_EXAMPLE_COUNT
+}

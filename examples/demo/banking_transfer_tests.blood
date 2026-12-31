@@ -1,0 +1,164 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum TransferPreflight { Awaiting(u64), Checking(u64), Cleared, Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum PreflightInput { Authorised, Available(u64), Stop }
+
+@derive(Copy, Eq, Show)
+priv enum PreflightAction { Probe(u64), Clear(u64, u64), Hold }
+
+priv fn TransferPreflight.step(s: TransferPreflight, consent: u64, now: u64, e: PreflightInput)
+    -> flatline.state.Transition<TransferPreflight, PreflightAction> {
+    let key = match s {
+        .Awaiting(id) | .Checking(id) => id
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if consent == 0 || key != consent { return flatline.state.reject(s, "wrong consent") }
+    if e == .Stop { return flatline.state.accept(TransferPreflight.Blocked, [PreflightAction.Hold]) }
+    match e {
+        .Authorised if s is .Awaiting(_) => flatline.state.accept(TransferPreflight.Checking(key), [PreflightAction.Probe(key)])
+        .Available(at) if s is .Checking(_) && at <= now && now - at <= 30 =>
+            flatline.state.accept(TransferPreflight.Cleared, [PreflightAction.Clear(key, at)])
+        _ => flatline.state.reject(s, "need authorisation and fresh confirmation")
+    }
+}
+
+test "TransferPreflight issues clearance only for the approved consent and current funds check" {
+    let start = TransferPreflight.Awaiting(9)
+    assert start.step(9, 11, .Available(10)).is_rejected()
+    assert start.step(8, 11, .Authorised).is_rejected()
+    assert start.step(9, 11, .Stop).state_cloned() == TransferPreflight.Blocked
+    let probe = start.step(9, 11, .Authorised)
+    assert probe == flatline.state.accept(TransferPreflight.Checking(9), [PreflightAction.Probe(9)])
+    let active = probe.state_cloned()
+    assert active.step(9, 42, .Available(11)).is_rejected()
+    assert active.step(9, 40, .Available(41)).is_rejected()
+    assert active.step(9, 40, .Stop).state_cloned() == TransferPreflight.Blocked
+    assert active.step(9, 41, .Available(11)) == flatline.state.accept(TransferPreflight.Cleared, [PreflightAction.Clear(9, 11)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ExecutionMonitor { Both(u64), NeedSignatures(u64), NeedCredit(u64), Complete, Review }
+
+@derive(Copy, Eq, Show)
+priv enum ExecutionProof { Signed, Credited, Exception }
+
+@derive(Copy, Eq, Show)
+priv enum ExecutionAction { Confirm(u64), Investigate(u64) }
+
+priv fn ExecutionMonitor.step(s: ExecutionMonitor, order: u64, e: ExecutionProof)
+    -> flatline.state.Transition<ExecutionMonitor, ExecutionAction> {
+    let expected = match s {
+        .Both(id) | .NeedSignatures(id) | .NeedCredit(id) => id
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if order == 0 || order != expected { return flatline.state.reject(s, "foreign order") }
+    if e == .Exception { return flatline.state.accept(ExecutionMonitor.Review, [ExecutionAction.Investigate(order)]) }
+    match s {
+        .Both(_) if e == .Signed => flatline.state.accept_quiet(ExecutionMonitor.NeedCredit(order))
+        .Both(_) => flatline.state.accept_quiet(ExecutionMonitor.NeedSignatures(order))
+        .NeedCredit(_) if e == .Credited => flatline.state.accept(ExecutionMonitor.Complete, [ExecutionAction.Confirm(order)])
+        .NeedSignatures(_) if e == .Signed => flatline.state.accept(ExecutionMonitor.Complete, [ExecutionAction.Confirm(order)])
+        _ => flatline.state.ignore(s, "already recorded")
+    }
+}
+
+test "ExecutionMonitor joins two independent bank observations for one domestic payment" {
+    let open = ExecutionMonitor.Both(16)
+    let signed = open.step(16, .Signed).state_cloned()
+    assert signed.step(16, .Signed).is_ignored()
+    assert signed.step(17, .Credited).is_rejected()
+    let posted = open.step(16, .Credited).state_cloned()
+    assert posted.step(16, .Exception) == flatline.state.accept(ExecutionMonitor.Review, [ExecutionAction.Investigate(16)])
+    let done = signed.step(16, .Credited)
+    assert done == flatline.state.accept(ExecutionMonitor.Complete, [ExecutionAction.Confirm(16)])
+    assert posted.step(16, .Signed) == done
+    assert done.state_cloned().step(16, .Signed).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TransferDesk { Preparing(u64), Sending(u64), Reconciling(u64), Tracking(u64), Confirmed, Held }
+
+@derive(Copy, Eq, Show)
+priv enum TransferSignal { Clear(u64, u64, bool), Created(u64, u64), Lost, Verified(u64, u64), Confirm(u64), Hold }
+
+@derive(Copy, Eq, Show)
+priv enum TransferAction { Submit(u64), Inspect(u64), Monitor(u64), Record(u64), Escalate }
+
+// One immutable instruction and dispatch attempt. Verified comes only from
+// explicit reconciliation against the original submission, never a retry.
+priv fn TransferDesk.step(s: TransferDesk, now: u64, e: TransferSignal)
+    -> flatline.state.Transition<TransferDesk, TransferAction> {
+    if s == .Confirmed || s == .Held { return flatline.state.ignore(s, "case closed") }
+    if e == .Hold { return flatline.state.accept(TransferDesk.Held, [TransferAction.Escalate]) }
+    match e {
+        .Clear(c, at, true) if c > 0 && s == TransferDesk.Preparing(c) && at <= now && now - at <= 30 =>
+            flatline.state.accept(TransferDesk.Sending(c), [TransferAction.Submit(c)])
+        .Created(c, order) if order > 0 && s == TransferDesk.Sending(c) =>
+            flatline.state.accept(TransferDesk.Tracking(order), [TransferAction.Monitor(order)])
+        .Verified(c, order) if order > 0 && s == TransferDesk.Reconciling(c) =>
+            flatline.state.accept(TransferDesk.Tracking(order), [TransferAction.Monitor(order)])
+        .Confirm(order) if s == TransferDesk.Tracking(order) =>
+            flatline.state.accept(TransferDesk.Confirmed, [TransferAction.Record(order)])
+        .Lost => match s {
+            .Sending(c) => flatline.state.accept(TransferDesk.Reconciling(c), [TransferAction.Inspect(c)])
+            _ => flatline.state.reject(s, "no active submission")
+        }
+        _ => flatline.state.reject(s, "wrong order, phase or stale authority")
+    }
+}
+
+test "TransferDesk rejects expired clearance and forbids replay after lost submission" {
+    let start = TransferDesk.Preparing(9)
+    assert start.step(60, .Clear(9, 29, true)).is_rejected()
+    assert start.step(60, .Clear(9, 59, false)).is_rejected()
+    assert start.step(60, .Clear(8, 59, true)).is_rejected()
+    let submit = start.step(60, .Clear(9, 59, true))
+    assert submit == flatline.state.accept(TransferDesk.Sending(9), [TransferAction.Submit(9)])
+    let active = submit.state_cloned()
+    assert active.step(60, .Created(9, 0)).is_rejected()
+    let lost = active.step(61, .Lost).state_cloned()
+    assert lost.step(61, .Clear(9, 59, true)).is_rejected()
+    assert lost.step(61, .Created(9, 12)).is_rejected()
+    assert lost.step(61, .Verified(8, 12)).is_rejected()
+    assert lost.step(61, .Hold).state_cloned() == TransferDesk.Held
+    assert lost.step(61, .Verified(9, 12)) == active.step(61, .Created(9, 12))
+}
+
+test "TransferDesk integration recovers a lost order and waits for approval after creditor evidence" {
+    let check = TransferPreflight.Awaiting(9).step(9, 11, .Authorised).state_cloned()
+    let .Accepted(clearance) = check.step(9, 12, .Available(11)) else {
+        assert false
+        return
+    }
+    let .Clear(c, at) = clearance.commands[0] else {
+        assert false
+        return
+    }
+    let sending = TransferDesk.Preparing(9).step(13, .Clear(c, at, true)).state_cloned()
+    let lost = sending.step(14, .Lost).state_cloned()
+    let .Accepted(job) = lost.step(90, .Verified(c, 73)) else {
+        assert false
+        return
+    }
+    let .Monitor(order) = job.commands[0] else {
+        assert false
+        return
+    }
+    let pending = ExecutionMonitor.Both(order).step(order, .Credited).state_cloned()
+    assert pending == ExecutionMonitor.NeedSignatures(73)
+    let .Accepted(result) = pending.step(order, .Signed) else {
+        assert false
+        return
+    }
+    let .Confirm(id) = result.commands[0] else {
+        assert false
+        return
+    }
+    assert job.next.step(91, .Confirm(74)).is_rejected()
+    let done = job.next.step(91, .Confirm(id))
+    assert done == flatline.state.accept(TransferDesk.Confirmed, [TransferAction.Record(73)])
+    assert done.state_cloned().step(91, .Confirm(id)).is_ignored()
+}

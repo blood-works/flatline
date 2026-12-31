@@ -1,0 +1,257 @@
+# Statechart catalogue
+
+Search by the business operation or the failure you need to handle. The website at `/statecharts/catalogue` and the offline CLI share entry IDs. The CLI embeds the records and works without a running portal, database or provider credentials.
+
+```sh
+flatline --json catalogue search "" --level System
+flatline catalogue show sync-stack.drawing-release
+flatline catalogue show sync-stack.drawing-release --format architecture
+flatline catalogue show sync-stack.drawing-release --format bundle > drawing-release.json
+flatline --json catalogue show sync-stack.drawing-intake
+flatline catalogue show resilience.backoff
+flatline --json catalogue search "" --level Machine --evidence Specification
+flatline --json catalogue search "" --level Machine --evidence Waiter
+flatline --json catalogue search "" --level Machine --evidence Pagination
+flatline catalogue show mirror.analytics-inventory --format bundle > inventory.json
+flatline catalogue show pages.aws-dynamodb-list-tables
+flatline catalogue show waiter.ec2-instance-running
+flatline --json catalogue search "" --industry "API synchronisation"
+flatline --json catalogue search "lost debit" --industry Payments --limit 5
+flatline catalogue show payments.account-transfer
+flatline --json catalogue show payments.account-transfer
+flatline catalogue show payments.account-transfer --format mermaid
+```
+
+## Follow a decision through the system
+
+Start with the engineering drawing register. A reviewer approves edition 7. The upload completes after edition 8 has superseded it. Which service can prevent the old drawing reaching production?
+
+| Level | Start here | Decision |
+| --- | --- | --- |
+| System | `sync-stack.drawing-release` | The register compares the delivered edition with the current mandate before listing a drawing. A private upload receipt cannot publish a superseded edition. |
+| Workflow | `sync-stack.drawing-intake` | The reader commits the completed checkpoint with the staged edition and offer. An interrupted intermediate page cannot advance that checkpoint. |
+| Workflow | `sync-stack.drawing-transfer` | The transfer binds approval to immutable bytes and reconciles a lost upload reply before reporting delivery. |
+| Machine | `resilience.backoff` | A confirmed pre-send failure can arm one bounded timer. A stale wake cannot issue a new claim. A possible write requires investigation. |
+| Machine | `sync.microsoft-graph-delta` | The reader distinguishes page continuations from completed delta rounds and rejects obsolete results. |
+
+Follow `components[].id` down and `usedBy[].id` up. Each component states its role and handoff contract. Inspect `composition.storage` and `composition.failure` before choosing transaction boundaries. The [integrated test](../examples/demo/sync_stack_tests.blood) drives the timer, intake, transfer and register with synthetic events. Use the [SQLite restart example](../examples/demo/drive_sync_tests.blood) to test checkpoint persistence separately.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/sync_stack_tests.blood -k "DrawingRelease integration"
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/drive_sync_tests.blood -k DriveChangeMachine
+```
+
+The integration guide at `/statecharts/catalogue/sync` covers snapshots, incremental feeds, webhook recovery, conditional writes, conflicts and retry ownership. Browse `--level Contract` for individual provider operations. Read the receipt rules before mapping any provider response to a workflow event.
+
+## Choose an integration test
+
+Use these examples when a decision depends on more than one workflow. Each system has a test that passes outputs between its reducers. The last column identifies evidence an adapter must establish before delivering the corresponding event.
+
+| System ID | Integration test | Evidence the system needs |
+| --- | --- | --- |
+| `sync-stack.drawing-release` | [Retry a read, reconcile a lost upload and reject a stale edition](../examples/demo/sync_stack_tests.blood) | The release mandate still identifies the uploaded bytes at publication time |
+| `retail.order-system` | [Recover a missing custody receipt or reverse an unshipped order](../examples/demo/fulfilment_stack_tests.blood) | Which party has the parcel, whether reimbursement settled and whether stock may be restored |
+| `aerospace.archive-publication` | [Recover a registration reply and recheck the collection version](../examples/demo/service_stack_tests.blood) | The original membership role, verified product and unchanged base edition |
+| `defence-logistics.requisition-desk` | [Join a cancellation decision to the receiving record](../examples/demo/requisition_stack_tests.blood) | Matched line, official status and independent receiving documentation for routine supplies |
+| `security.directory-exit` | [Carry the approved subject through a lost directory reply](../examples/demo/directory_stack_tests.blood) | Prior suspension of access, roster replacement and verified absence of the retired subject |
+| `procurement.trade-case` | [Reconcile the dispatched quantity with the invoice response](../examples/demo/procurement_stack_tests.blood) | A buyer's payment report permits cash reconciliation. Actual cash settlement still requires ledger evidence |
+| `banking.transfer-desk` | [Resolve a lost transfer creation reply](../examples/demo/banking_transfer_tests.blood) | Current consent, attributable payment ID, signatory outcome and independent creditor settlement status |
+| `banking.statement-desk` | [Reconcile a booked debit with a payment](../examples/demo/banking_statement_tests.blood) | Current account access, transaction permissions, booking window and a matching immutable entry |
+| `mirror.analytics-inventory` | [Join DynamoDB and BigQuery traversals, then switch readers](../examples/demo/mirror_stack_tests.blood) | Two independently sealed manifests, the original pointer revision and proof of the committed local generation |
+| `collection.mirror` | [Stage a WebDAV change report](../examples/demo/collection_stack_tests.blood) | A complete sync report and conditional resource reads. A missing property alone cannot authorise deletion |
+| `settlement.payment-notices` | [Merge Stripe delivery and repair before publishing SQS notices](../examples/demo/settlement_stack_tests.blood) | The same payment and event identity across both inputs and a separate receipt for each batch member |
+| `erp.stock-audit` | [Follow a physical stock count to a posted order](../examples/demo/factory_erp_tests.blood) | Unique count line, finished recording, reviewed variance and a matching posting receipt |
+| `manufacturing.job-evidence` | [Archive execution and production yield](../examples/demo/factory_mes_tests.blood) | The same execution and output lot. A job ending alone cannot establish good quantity |
+| `logistics.trace-report` | [Trace a serialised case through a corrected history](../examples/demo/visibility_stack_tests.blood) | Pallet, order, location and condition evidence at a common history revision |
+| `circular.register` | [Reconcile a lost mail relay reply and pair two reports](../examples/demo/circular_stack_tests.blood) | Transfer acceptance, delivery status and a client display report for one recipient copy |
+| `staff.notice-service` | [Follow an XMPP office notice after a lost acknowledgement](../examples/demo/staff_stack_tests.blood) | Separate server handling and client receipt evidence. Neither proves a person read the notice |
+| `healthcare.referral-register` | [Reconcile a scheduling assignment and appointment](../examples/demo/healthcare_stack_tests.blood) | An accepted referral, the correct appointment occurrence and a verified administrative result |
+| `healthcare.claim-dossier` | [Assemble a claim response file](../examples/demo/healthcare_stack_tests.blood) | Eligibility evidence for the relevant date and the audited response for the submitted claim |
+| `benefits.remittance-desk` | [Match a payment notice to a remittance](../examples/demo/benefits_stack_tests.blood) | Two distinct allocations for one currency and revision. The file alone cannot prove bank settlement |
+| `transport.departure-board` | [Prepare GTFS Realtime departure rows](../examples/demo/transit_stack_tests.blood) | A valid entity, trip relationship and schedule context for each displayed departure |
+| `roaming.evidence-archive` | [Join an EV charging session and billing history](../examples/demo/roaming_stack_tests.blood) | Matching period history, original charge detail record and attributed credit or replacement |
+| `fix.cancel-register` | [Reconstruct a trade during a pending cancellation](../examples/demo/fix_stack_tests.blood) | Matching request and execution identities, status precedence, filled and remaining quantities |
+| `billing.invoice-audit` | [Check five Peppol totals including a rounding adjustment](../examples/demo/billing_stack_tests.blood) | One nonnegative supplier invoice, consistent currency and the sign of the payable adjustment |
+| `subscriptions.access-service` | [Revoke one subscription’s contribution to a feature](../examples/demo/subscriptions_stack_tests.blood) | The paid period, effective cancellation time and complete entitlement list for the customer |
+| `aviation.hold-register` | [Reject an old fare and verify the issued ticket](../examples/demo/airline_stack_tests.blood) | An accepted fare revision and a payment and ticket for the same booking |
+| `lodging.channel-register` | [Amend both rooms before acknowledging the channel](../examples/demo/lodging_stack_tests.blood) | One reservation revision, the affected room IDs and the original message token |
+| `maritime.booking-register` | [Follow changed booking terms through cancellation review](../examples/demo/maritime_stack_tests.blood) | A replacement booking revision and an explicit response to its cancellation request |
+| `industrial.telemetry-journal` | [Journal a redelivered MQTT sample before PUBACK](../examples/demo/industrial_stack_tests.blood) | The granted subscription, current session and a durable receipt for the application sample |
+| `telecoms.fault-case` | [Join alarm clearance to a replayed ticket update](../examples/demo/telecom_stack_tests.blood) | A verified correlation, clearance by the alarm owner and closure by the ticket owner |
+| `environment.river-register` | [Decode reordered SensorThings columns](../examples/demo/environment_stack_tests.blood) | A complete window, explicit column mapping and separate handling of absent times and zero values |
+| `imagery.scene-release` | [Continue after a short page of STAC results](../examples/demo/imagery_stack_tests.blood) | The collection identity, next link and final local commit for the staged search |
+| `education.grade-exchange` | [Recover a lost grade reply without clipping extra credit](../examples/demo/education_stack_tests.blood) | The assignment, learner, line item and exact revision of the reported score |
+| `library.circulation-desk` | [Clear an expired hold and preserve the next pickup](../examples/demo/library_stack_tests.blood) | The winning request, current item barcode and verified pickup or clearance scan |
+| `preservation.deposit` | [Reconcile repository accession after a lost reply](../examples/demo/preservation_stack_tests.blood) | An immutable BagIt package, validation of both manifests and the original accession request |
+| `release.evidence-service` | [Invalidate the report on a retired deployment](../examples/demo/release_stack_tests.blood) | Two rechecked snapshots for the same commit and deployment target |
+| `tender.publication-archive` | [Compare a public contract across two releases](../examples/demo/tender_stack_tests.blood) | An award linked to the contract and an amendment identifying the compared releases |
+| `alerts.exercise-console` | [Clear a superseded CAP exercise preview](../examples/demo/alerts_stack_tests.blood) | The isolated drill, designated audience, reference chain and effective window. No alert delivery |
+| `ofbiz.receivables-file` | [Reconcile a paid invoice on a frozen account](../examples/demo/ofbiz_lifecycles_tests.blood) | Independent inbound payment evidence and a cancelled movement on the same account |
+| `ofbiz.sales-close` | [Compare a completed sale to its delivery](../examples/demo/ofbiz_lifecycles_tests.blood) | A completed header and item and a delivery against the matching slot |
+| `ofbiz.production-costs` | [Join a closed run to its service and materials records](../examples/demo/ofbiz_lifecycles_tests.blood) | Matching asset, accounting period, current budget and completed allocation |
+| `ofbiz.reverse-desk` | [Separate refunded value from returned inventory](../examples/demo/ofbiz_lifecycles_tests.blood) | A processor credit tied to the original payment and a separate serial disposition |
+| `ofbiz.outbound-audit` | [Check outbound staging before handover](../examples/demo/ofbiz_lifecycles_tests.blood) | Matching pick, pack, route and slot evidence for a single consignment |
+| `ofbiz.audience-archive` | [Preserve a withdrawal across a publication change](../examples/demo/ofbiz_lifecycles_tests.blood) | The list membership, invitation and referenced content edition. This file cannot grant consent |
+| `ofbiz.engagement-desk` | [Reconcile project handover with a converted quote](../examples/demo/ofbiz_lifecycles_tests.blood) | The actual order, project mandate and attributed client communication |
+| `calendar.meeting-register` | [Resolve a meeting exception and order the attendee replies](../examples/demo/calendar_stack_tests.blood) | A current invitation, the exact recurrence instance and a direct reply for the invited attendee |
+| `absence.mailbox-planner` | [Filter automatic messages and compare the last vacation response](../examples/demo/absence_stack_tests.blood) | A personal address, eligible message, configured interval and recipient history. No mail is sent |
+| `ofbiz.quoted-sale` | [Trace an accepted quotation through order completion and collection](../examples/demo/ofbiz_lifecycles_tests.blood) | A single converted order, an applied invoice and an independently verified receipt |
+| `ofbiz.visit-file` | [Check a delegated service visit against the asset ticket](../examples/demo/ofbiz_lifecycles_tests.blood) | A resolved successor contact, completed request and matching maintenance record |
+| `ofbiz.project-hours` | [Attribute approved project hours to a reconciled period](../examples/demo/ofbiz_lifecycles_tests.blood) | Active assignment, approved time, current budget and reconciled ledger account |
+| `eca.requirement-report` | [Compare six published OFBiz requirement rules at commit](../examples/demo/eca_stack_tests.blood) | A frozen create or update context and the same requirement revision across both rule groups |
+
+These examples use synthetic inputs. The banking machines model a historical UK Open Banking v3.1.9 profile. The defence examples cover unclassified office correspondence and routine supplies. Healthcare examples handle administration. Use each record’s source edition and scope to decide what to verify against your own provider.
+
+To adapt a system, start with a failure in the second workflow. Delay its evidence, redeliver the first workflow’s output and change the authoritative revision. Assert that the system issues no duplicate effect and never applies a late decision to a replacement case. Repeat with a store restart between the commit and signal delivery.
+
+## Audit a published rule
+
+The [publication index](/catalogue/v1/publications.json) groups the cited records by publisher, title and URL. Start with a section and its record ID. Follow the workflow and system IDs to see how Flatline uses that rule. Two URLs may refer to sections of the same publication. A local orchestration carries its own integration test and assumptions.
+
+### Apache OFBiz 24.09.09
+
+Search [the source index](/statecharts/catalogue/ofbiz) by status, service, entity or action. The two pinned archives are [OFBiz Framework](https://github.com/apache/ofbiz-framework/tree/71067f24d15fb567b00af4dedba5b6a626d2051b) and [OFBiz Plugins](https://github.com/apache/ofbiz-plugins/tree/340eebfba4752ad704e49a90612611ddc7c0090d). The downloadable [ofbiz.json](/catalogue/v1/ofbiz.json) is also in the offline systems archive and the `ofbiz` field of the CLI record.
+
+| Source | Coverage | How to interpret it |
+| --- | --- | --- |
+| Production seed XML | 86 types and 318 distinct status IDs | 82 IDs participate in no listed pair. Do not invent paths from sequence numbers or status names. |
+| Framework and optional plugins | 330 distinct framework changes, seven Project Manager changes and 23 Scrum changes | [The Blood test](../examples/demo/ofbiz_status_tests.blood) checks all 360 directed pairs and counts every accepted pair across the 318 × 318 vocabulary. Both optional plugins default to off. Web POS adds IDs only. |
+| Service event-condition-action rules | 337 declarations in 20 registered files | Three example declarations and four declarations on a disabled component carry explicit flags. Check the target component configuration. |
+| Entity event-condition-action rules | 50 declarations in seven registered files | Inspect event, operation, reader, explicit attributes and ordered steps at the linked source lines. |
+
+Look up each `statuses.changes[].file` in `statuses.files` using a zero-based index. The model retains 19 cross-type moves. One repeated invoice pair is counted once. The extraction excludes demo status moves. A pair lets an adapter validate a reported change against published data. Custom seed rows, service code, permissions and transaction boundaries can change what a running installation permits.
+
+For example, search [the requirement update declarations](/statecharts/catalogue/ofbiz?kind=services&q=updateRequirement) and compare their conditions with [the requirement report](/statecharts/catalogue/eca.requirement-report). The Blood example checks the selection of six order and manufacturing rules. It does not invoke the selected services. For the full rule inventory, [the eligibility machine](/statecharts/catalogue/ofbiz.rule-match) checks every registered service and entity trigger against [generated fixtures](../examples/demo/ofbiz_rule_cases_tests.blood). One reducer handles all 387 rule bindings. It checks XML line order, short-circuiting, error and failure flags, mismatches and replay. Its output is a rule ID. The adapter supplies the actual comparison results, old entity values, active plugin set and event identity. An eligible rule alone cannot establish that a service ran.
+
+The release's [service checks](https://github.com/apache/ofbiz-framework/blob/71067f24d15fb567b00af4dedba5b6a626d2051b/framework/service/src/main/java/org/apache/ofbiz/service/eca/ServiceEcaRule.java#L123-L151) and [entity checks](https://github.com/apache/ofbiz-framework/blob/71067f24d15fb567b00af4dedba5b6a626d2051b/framework/entityext/src/main/java/org/apache/ofbiz/entityext/eca/EntityEcaRule.java#L128-L162) define the underlying gates. XML rule selection is one part of OFBiz behaviour. Imperative service logic, customised registrations, command execution and runtime ordering across multiple rules remain outside this projection.
+
+```sh
+flatline --json catalogue show ofbiz.status-change > ofbiz-status.json
+flatline catalogue show eca.requirement-report --format bundle > requirements.json
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/ofbiz_status_tests.blood -k ObStatusChange
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/ofbiz_routing_tests.blood -k ObRuleMatch
+```
+
+## Recover an out-of-order delivery
+
+A delivery receipt arrives before the order audit. Acknowledging it immediately would lose the only proof of delivery if the process stopped. The [SQLite example](../examples/demo/ofbiz_recovery_tests.blood) keeps that signal unacknowledged, records the order result and reopens the database. The next owner must wait for the lease to expire. It then commits the matching delivery and acknowledges the signal in one transaction. A changed order version is rejected and replay schedules no further closing intent.
+
+```sh
+flatline catalogue show ofbiz.sales-close --format bundle > sales-close.json
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/ofbiz_lifecycles_tests.blood -k "ObSalesClose integration"
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/ofbiz_recovery_tests.blood -k SalesCut
+```
+
+The 29 dedicated OFBiz lifecycle machines use reachable same-type `StatusValidChange` pairs from [Apache OFBiz 24.09.09](https://github.com/apache/ofbiz-framework/tree/71067f24d15fb567b00af4dedba5b6a626d2051b/applications/datamodel/data/seed). Each record links to its exact source file. Flatline chooses a starting snapshot and adds ordering and replay checks. The workflows and systems apply local reconciliation policies to authenticated records. Before sending receipts, bind the tenant, both record IDs and their revisions to an immutable case key. Check service permissions and any custom status tables in the target installation. These examples issue no ERP writes.
+
+## From a symptom to a test
+
+A worker disappears after issuing a debit. Did it reach the ledger? Open `payments.account-transfer` and inspect the `DebitOutcomeUnknown` transition. The transfer stays in `Debiting`. The expired activity moves to `UnknownOutcome`. A replacement worker must leave the debit alone.
+
+1. Match the original operation key, accounts, amount and attempt to authoritative ledger evidence. Treat an empty result on a lagging replica as inconclusive.
+2. Serialise reconciliation decisions per key. Check the current attempt under exclusive ownership. The `reconcile_intent` API accepts a key and an outcome. It cannot check an expected attempt for you.
+3. Reconcile a confirmed debit with the original output. Only proof of non-execution that excludes a late commit permits reopening the same intent. Keep the case open if that proof is unavailable.
+4. Run the [reference test](../sim-core/sim_flows_tests.blood) and add a test against your adapter. Simulate a committed debit followed by a lost reply. Check for one ledger debit, zero replacement debits and one credit after reconciliation.
+
+```sh
+blood --frozen test sim-core/sim_flows_tests.blood -k "payment saga e2e"
+```
+
+## Reading a record
+
+| Evidence | What the reference exercises | What you need to supply |
+| --- | --- | --- |
+| Composition | A local orchestration policy with child contracts, transition tests and a system integration trace | Persistent handoffs, consistent snapshots, authentication and adapter conformance |
+| Specification | A dedicated Blood reducer for selected rules in a named publication | Check the cited edition, excluded rules and operational assumptions |
+| Pagination | An API field binding tested on the shared [PageRule reducer](../patterns/page.blood) | Pin the source scope, validate projections, persist opaque token handles and verify durable page receipts |
+| Waiter | Ordered success, failure and retry conditions from an AWS Smithy model run through the [WaitRule reducer](../patterns/waiter.blood) | Authenticate the response, evaluate JMESPath, persist the observation and schedule a bounded wake |
+| API contract | A versioned operation binding tested on the shared [OperationRule](../patterns/operation.blood) reducer | Validate field values, authenticate receipts and prove the downstream business outcome independently |
+| Simulation | A Blood workflow with synthetic effects and an exported phase graph | Provider guarantees, deployment behaviour and real recovery tests |
+| Blood machine | A pure decision function and selected transition tests | Durable dispatch, storage, coordination and integrations |
+| Design | An industry adaptation of a shared protocol with a related tested mechanism | Validation of domain rules and implementation of the complete workflow |
+
+Qualification requires both a published source for the decision and passing Blood tests for the current implementation. Check `source.section`, `source.rule`, `source.boundary`, the named test and the actual executed count. Keep local coordination policy separate from published requirements. A composed system does not inherit qualification from its children. An operation binding counts once as a contract. Its scenarios, variants and reuse in other workflows do not count as independently designed machines. A passing local test does not establish provider certification or live interoperability.
+
+A scenario is one ordered event path. An unresolved path may deliberately end in a waiting state. The graph checker verifies each path and requires coverage of every documented edge. Guards and actions are written in prose. Test them in your implementation, including effects that must never be emitted.
+
+## HTTP access for agents
+
+Use these read-only paths on the portal. Fetch the manifest once to discover available values, then request individual workflows by ID.
+
+| GET path | Result |
+| --- | --- |
+| `/catalogue/v1/manifest.json` | Schema and toolchain versions, filter values, workflow IDs and titles |
+| `/catalogue/v1/coverage.json` | Level and evidence counts by industry. Each breakdown counts the same set of entries. |
+| `/catalogue/v1/search?level=System` | All system designs, paginated |
+| `/catalogue/v1/sync-stack.drawing-release.bundle.json` | The component graph, handoff rules, transition tables, scenarios, citations, Blood excerpts and test commands in one file |
+| `/catalogue/v1/sync-stack.drawing-release.architecture.mmd` | Mermaid diagram of the system, workflows and constituent machines. Arrows represent composition. The JSON record includes a role and contract for each connection in `architecture.links`. |
+| `/catalogue/v1/sync.md` or `/catalogue/v1/sync.json` | Integration reading paths and checkpoint restart test |
+| `/catalogue/v1/resilience.backoff.brief.json?scenario=Old%20timer` | One scenario with ordered guards, expected effects, test and evidence scope |
+| `/catalogue/v1/mirror.analytics-inventory.brief.json?scenario=Commit%20acknowledgement%20lost` | A system recovery trace with storage rules, failure boundaries, component handoffs and links to the complete architecture and offline command |
+| `/catalogue/v1/search?q=lost+debit&industry=Payments&limit=5` | Ranked summaries with `total`, `limit`, `offset` and `results` |
+| `/catalogue/v1/payments.account-transfer.json` | Full workflow, guards, scenarios, evidence and related IDs |
+| `/catalogue/v1/payments.account-transfer.md` | Human-readable reference with the test command |
+| `/catalogue/v1/payments.account-transfer.mmd` | Mermaid state diagram |
+
+Search accepts up to 256 bytes of query text. Filter with `level`, `industry`, `pattern` or `evidence`. Use `limit` from 1 to 100 and a zero-based `offset`. The CLI accepts the same options with a leading `--`. Use an empty query to browse by filter.
+
+The manifest groups records by `levelCounts`. Choose `System`, `Workflow` or `Machine` for implemented examples. The `Contract` collection holds provider bindings. The `Design` collection holds illustrative adaptations. Filter machines by `--evidence Specification` for dedicated reducers or `--evidence Waiter` for published polling rules.
+
+### Restarting a paginated read
+
+Read `mirror.analytics-inventory` for a complete example. DynamoDB returns a last evaluated table name. BigQuery returns a page token. Both profiles use [the same reducer](../patterns/page.blood). A profile represents one distinct input and output field combination. Count the underlying decision policy once when estimating how many different algorithms the library covers.
+
+1. Pin the tenant, source, version, filters and generation. Give each immutable run a fresh key. Bind a page budget and recoverable registry of opaque token handles.
+2. Check that the response projection includes the list, continuation and partial-result indicators before accepting an omitted field. A page with no items can still have a successor. Map a confirmed end to the empty field name and handle zero.
+3. Stage the bytes and pending cursor under the same page identity. Issue the next fetch only when the saved receipt matches. Reconcile an uncertain write under exclusive ownership. A late or mismatched receipt must leave the previous checkpoint intact.
+4. Keep the old inventory visible on a repeated token, partial result or expired cursor. A finished traversal alone cannot establish a consistent remote snapshot or authorise deletion.
+
+The [Smithy pagination trait](https://smithy.io/2.0/spec/behavior-traits.html#paginated-trait) and [Google pagination guidance](https://google.aip.dev/158) explain the API conventions. Each record links to the specific pinned operation model. The checkpoint and publication rules are local design decisions.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test patterns/page_tests.blood -k PageRule
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/mirror_stack_tests.blood -k "InventoryMirror integration"
+```
+
+The second command exercises the two-provider join and a separate SQLite close and reopen. The restart test uses real Flatline intents and outbox signals with synthetic provider responses and staging receipts.
+
+### Polling a remote operation
+
+A waiter observes an operation that has already started. Evaluate its ordered conditions against one authenticated response. Use the first match. An unmatched successful response means keep waiting. An unmatched error ends the wait. Keep the original mutation out of the polling loop. Follow the [Smithy waiter specification](https://smithy.io/2.0/additional-specs/waiters.html) for the matcher types and retry calculation. The adapter supplies the jittered delay. Flatline imposes an exclusive local deadline and issues no final request at expiry. A local timeout leaves the remote business outcome unresolved.
+
+Use `--format bundle` on any system or workflow. Join each record to its `architecture.nodes` entry by ID for ownership, invariants and storage. Read `sources[record.sourceIndex].code` for its implementation. Several reducers may share one source file. The bundle supplies examples for the pinned checkout. Run the commands there to resolve package dependencies.
+
+For JSON, check `schema`, `flatline` and `blood` first. Follow `edgeFields` to decode each transition tuple. Replay each scenario from `initial`, matching the current state and event together. Check `end` and turn `expect` into assertions about both state and effects. Read `reference.scope` before reusing code.
+
+## Maintaining the catalogue
+
+Author records in [web/src/catalogue](../web/src/catalogue). Keep public IDs stable when editing titles. Add a workflow when the owner, decision or evidence changes. Add a scenario for another path through the same decision. Include a failed or uncertain path, replay behaviour, fencing and the precise scope of the cited Blood test.
+
+For operation contracts the [extractor](../web/scripts/extract-contracts.py) pins upstream publications by commit. It selects explicit input and response members and deduplicates guard and receipt signatures. See [source notices](../web/public/catalogue-notices.txt). To check the projection from scratch use Python 3 and Ruby with its YAML library. The download reads public specification files. It makes no service calls to the operations being modelled.
+
+```sh
+cache="$(mktemp -d)"
+python3 web/scripts/extract-contracts.py "$cache" --download --check
+python3 web/scripts/extract-waiters.py "$cache" --check
+python3 web/scripts/extract-pagination.py "$cache" --check
+python3 web/scripts/extract-ofbiz.py "$cache" --download --check
+python3 web/scripts/extract-ofbiz-services.py "$cache" --check
+```
+
+Omit `--download` to reuse the cache offline. Omit `--check` to regenerate the projected records when updating publications. Review the differences and notices. Run these commands from the checkout after [setting up Blood and Vessel](vessel.md).
+
+```sh
+npm --prefix web run catalogue:generate
+npm --prefix web run test:catalogue
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_VM=1 blood --frozen test --skip-tag pg
+node web/scripts/test-catalogue-references.mjs
+out="$(mktemp -d)"
+blood --frozen build flatline.cli.main -o "$out/flatline"
+node web/scripts/test-catalogue-cli.mjs "$out/flatline"
+python3 web/scripts/export-systems.py "$out/flatline" "$out/flatline-systems.zip"
+```
+
+The reference check compares the four simulator graphs with the native export. The catalogue check decodes every embedded record, verifies the operation test vectors and exercises every documented path. The [Blood contract test](../patterns/operation_tests.blood) iterates over every binding, including negative cases. The native CLI check runs in an empty directory. It compares every search row, documents at each block boundary and format samples covering every pattern and evidence type.
+
+The [exporter](../web/scripts/export-systems.py) builds the offline reading pack from that binary. Open `README.md` to choose a system by industry or use `index.json` to find its bundle, test selector and component IDs. Each system directory contains Markdown, JSON and two Mermaid files. The archive includes the referenced source files and test fixtures. Run the tests inside the matching checkout.

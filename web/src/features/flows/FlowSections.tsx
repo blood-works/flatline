@@ -1,17 +1,21 @@
 import { Fragment, useEffect, useRef, useState, type Ref } from "react";
+import { flowLinks } from "../../content/flowLinks";
 import { AnimatedReading } from "../reliability/AnimatedNumber";
 import { useAnimation } from "../site/useAnimation";
 import type { ChartKind, loadCharts, Status } from "./controller";
 import "./flows.css";
 
 type Charts = Awaited<ReturnType<typeof loadCharts>>;
-type Example = { title: string; heading: string; description: string; path: string[] };
+type Example = { title: string; heading: string; description: [string, string, string]; path: string[] };
 const cases: Record<ChartKind, Example> = {
   stock: {
     title: "Backorders",
-    heading: "Fill a backorder when stock arrives.",
-    description:
-      "A customer orders two filters. The warehouse has none. A delivery of five restarts the order. Even if the delivery notice arrives twice, the warehouse gets one pick request for two filters.",
+    heading: "Fill a backorder when stock arrives",
+    description: [
+      "Two filters are on ",
+      "backorder",
+      ". Five arrive and the warehouse sends the receipt twice. Only one pick request should go out.",
+    ],
     path: [
       "Web order",
       "Check stock",
@@ -24,9 +28,12 @@ const cases: Record<ChartKind, Example> = {
   },
   enrichment: {
     title: "AI enrichment",
-    heading: "Resume AI enrichment after an outage.",
-    description:
-      "A reviewer corrects a company name extracted from a case file. The AI service goes offline before submission. A new worker restores the approval and retries on schedule, without repeating the review.",
+    heading: "Resume after an AI outage",
+    description: [
+      "A reviewer corrects a company name. When the AI service comes back online, a new worker uses the ",
+      "saved approval",
+      " and submits the corrected file.",
+    ],
     path: [
       "Read file",
       "Extract entities",
@@ -40,23 +47,32 @@ const cases: Record<ChartKind, Example> = {
   },
   supply: {
     title: "Stock reservation",
-    heading: "Reserve stock once.",
-    description:
-      "The warehouse sets aside three parts. The worker crashes before it records the confirmation. Its replacement checks the original reservation and dispatches the order without taking another three parts from stock.",
+    heading: "Reserve stock once",
+    description: [
+      "A worker crashes after reserving three parts. Its replacement looks up the ",
+      "stock reservation",
+      " by request key and ships the order without taking three more.",
+    ],
     path: ["Order", "Reserve", "Lose confirmation", "Check stock", "Authorise", "Dispatch"],
   },
   trade: {
     title: "Trade settlement",
-    heading: "Settle a trade once.",
-    description:
-      "The ledger debits 2,662 units from the buyer’s account. The reply never arrives. A replacement worker finds the debit in the ledger and credits the seller without charging the buyer again.",
+    heading: "Settle a trade after a lost reply",
+    description: [
+      "The bank debits 2,662 units and the reply gets lost. A replacement worker looks up the ",
+      "original transfer",
+      " before crediting the seller.",
+    ],
     path: ["Match tickets", "Debit", "Check ledger", "Credit", "Settle"],
   },
   shop: {
     title: "Order fulfilment",
-    heading: "Ship one parcel per order.",
-    description:
-      "The carrier collects a parcel but the warehouse never gets a receipt. The ERP finds the original shipment and returns its tracking number to Amazon or eBay. No replacement leaves the warehouse.",
+    heading: "Ship one parcel per order",
+    description: [
+      "The carrier collects a parcel but the receipt never reaches the warehouse. The ERP finds the ",
+      "original shipment",
+      " and returns its tracking number to Amazon or eBay.",
+    ],
     path: [
       "Import order",
       "Reserve",
@@ -68,16 +84,22 @@ const cases: Record<ChartKind, Example> = {
   },
   document: {
     title: "Document review",
-    heading: "Keep the reviewer’s decision.",
-    description:
-      "Two scans leave the text unclear. A reviewer approves the document, then the indexing worker crashes. Its replacement checks the index and adds the missing entry without asking for another review.",
+    heading: "Keep the reviewer’s decision",
+    description: [
+      "A reviewer approves a hard-to-read scan. The indexing worker crashes. Its replacement checks the ",
+      "document index",
+      " and adds the missing entry without another review.",
+    ],
     path: ["Read twice", "Human review", "Index", "Verify missing entry", "Retry"],
   },
   batch: {
     title: "Batch processing",
-    heading: "Retry only the failed job.",
-    description:
-      "Four jobs build one report. Job 2 stops while the others finish. Flatline saves their results, confirms that job 2 never ran and retries it before merging all four results.",
+    heading: "Retry only the failed job",
+    description: [
+      "Four jobs build one report. When job 2 stops, the ",
+      "batch workflow",
+      " keeps the other three results and checks that job 2 never ran before retrying it.",
+    ],
     path: ["Split into four jobs", "Check job 2", "Retry job 2", "Wait for all four", "Merge"],
   },
 };
@@ -123,7 +145,8 @@ function Chart({
   charts?: Charts;
   unavailable: boolean;
 }) {
-  const { title, heading, description, path } = cases[family];
+  const { title, heading, description: [lead, subject, detail], path } = cases[family];
+  const reading = flowLinks[family];
   const canvas = useRef<HTMLCanvasElement>(null);
   const [status, setStatus] = useState<Status>();
   const [draw, setDraw] = useState<ReturnType<Charts["createChart"]>>(null);
@@ -151,8 +174,15 @@ function Chart({
       <div className="size flowIntro">
         <h2>{heading}</h2>
         <p>
-          {description}
+          {lead}<a className="flowReference" href={"/statecharts/catalogue/" + reading.id}>{subject}</a>{detail}
           {unavailable ? " Static example." : source === "recorded" ? " Showing a recorded run." : ""}
+          {embedded ? (
+            <> <a className="flowReference" href={reading.guide}>How request keys work</a></>
+          ) : (
+            <a className="wideLink flowReading" href={reading.guide}>
+              {reading.label} <span className="forward" aria-hidden="true" />
+            </a>
+          )}
         </p>
       </div>
       <div className="flowSpace" ref={preview}>
@@ -223,16 +253,21 @@ export function FlowSections({ embedded = false }: { embedded?: boolean }) {
   }
   return (
     <>
-      <div className="size flowHeader">
+      <header className="size flowHeader">
         <h1>Statecharts</h1>
-        <div className="flowLinks">
+        <nav aria-label="Statechart resources" className="flowResources">
+          <a className="line" href="/academy">Learn to read a statechart</a>
+          <a className="wideLink" href="/statecharts/catalogue">Catalogue <span className="forward" aria-hidden="true" /></a>
+        </nav>
+        <details className="flowPicker">
+          <summary aria-controls="example-links">Jump to an example</summary>
+        </details>
+        <nav id="example-links" className="flowLinks" aria-label="Statechart examples">
           {examples.map((k) => (
-            <a key={k} href={"#" + k}>
-              {cases[k].title}
-            </a>
+            <a key={k} href={"#" + k}>{cases[k].title}</a>
           ))}
-        </div>
-      </div>
+        </nav>
+      </header>
       {examples.map((k) => (
         <Chart key={k} family={k} embedded={false} charts={charts} unavailable={unavailable} />
       ))}
@@ -253,7 +288,7 @@ export function FlowSections({ embedded = false }: { embedded?: boolean }) {
           <a className="line" href="/evidence/traffic.json" download>
             Background traffic
           </a>
-          <a className="line" href="/docs#unknown">
+          <a className="line" href="/docs/payment-recovery#unknown">
             Developer guide
           </a>
         </div>

@@ -1,0 +1,166 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum OfficeDispatch { Discovering(u64), Sending(u64), Checking(u64), Accepted, Held }
+
+@derive(Copy, Eq, Show)
+priv enum OfficeSendEvent { Supported, Block, Handled, Lost, Reconciled }
+
+@derive(Copy, Eq, Show)
+priv enum OfficeSendAction { Send(u64), Inspect(u64), Accepted(u64), Refer(u64) }
+
+// The key pins message ID, resource, immutable content and stream journal row.
+priv fn OfficeDispatch.step(s: OfficeDispatch, id: u64, e: OfficeSendEvent)
+    -> flatline.state.Transition<OfficeDispatch, OfficeSendAction> {
+    let expected = match s {
+        .Discovering(n) | .Sending(n) | .Checking(n) => n
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if expected != id || id == 0 { return flatline.state.reject(s, "wrong message") }
+    if e == .Block { return flatline.state.accept(OfficeDispatch.Held, [OfficeSendAction.Refer(id)]) }
+    match s {
+        .Discovering(_) if e == .Supported => flatline.state.accept(OfficeDispatch.Sending(id), [OfficeSendAction.Send(id)])
+        .Sending(_) if e == .Lost => flatline.state.accept(OfficeDispatch.Checking(id), [OfficeSendAction.Inspect(id)])
+        .Sending(_) if e == .Handled => flatline.state.accept(OfficeDispatch.Accepted, [OfficeSendAction.Accepted(id)])
+        .Checking(_) if e == .Reconciled => flatline.state.accept(OfficeDispatch.Accepted, [OfficeSendAction.Accepted(id)])
+        _ => flatline.state.reject(s, "unexpected transport evidence")
+    }
+}
+
+test "OfficeDispatch fences a lost acknowledgement without automatic retransmission" {
+    let start = OfficeDispatch.Discovering(9)
+    assert start.step(9, .Handled).is_rejected()
+    assert start.step(9, .Block).state_cloned() == OfficeDispatch.Held
+    let send = start.step(9, .Supported)
+    assert send == flatline.state.accept(OfficeDispatch.Sending(9), [OfficeSendAction.Send(9)])
+    let pending = send.state_cloned()
+    assert pending.step(10, .Handled).is_rejected()
+    let check = pending.step(9, .Lost)
+    assert check == flatline.state.accept(OfficeDispatch.Checking(9), [OfficeSendAction.Inspect(9)])
+    let uncertain = check.state_cloned()
+    assert uncertain.step(9, .Supported).is_rejected()
+    assert uncertain.step(9, .Handled).is_rejected()
+    assert uncertain.step(9, .Reconciled) == pending.step(9, .Handled)
+    assert uncertain.step(9, .Block) == flatline.state.accept(OfficeDispatch.Held, [OfficeSendAction.Refer(9)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum OfficeResponse { Watching(u64), Late(u64), Reported, Held }
+
+@derive(Copy, Eq, Show)
+priv enum OfficeResponseEvent { Warning, Deadline, Receipt, Error, Cutoff }
+
+@derive(Copy, Eq, Show)
+priv enum OfficeResponseAction { Received(u64), Review(u64) }
+
+priv fn OfficeResponse.step(s: OfficeResponse, id: u64, e: OfficeResponseEvent)
+    -> flatline.state.Transition<OfficeResponse, OfficeResponseAction> {
+    let expected = match s {
+        .Watching(n) | .Late(n) => n
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if id != expected || id == 0 { return flatline.state.reject(s, "wrong stanza") }
+    match e {
+        .Warning => flatline.state.ignore(s, "nonterminal warning")
+        .Deadline => flatline.state.accept_quiet(OfficeResponse.Late(id))
+        .Receipt => flatline.state.accept(OfficeResponse.Reported, [OfficeResponseAction.Received(id)])
+        .Error | .Cutoff => flatline.state.accept(OfficeResponse.Held, [OfficeResponseAction.Review(id)])
+    }
+}
+
+test "OfficeResponse treats silence as unconfirmed and suppresses duplicate receipt signals" {
+    let watching = OfficeResponse.Watching(9)
+    assert watching.step(9, .Warning).is_ignored()
+    assert watching.step(8, .Receipt).is_rejected()
+    let late = watching.step(9, .Deadline).state_cloned()
+    assert late == OfficeResponse.Late(9)
+    assert late.step(9, .Cutoff) == flatline.state.accept(OfficeResponse.Held, [OfficeResponseAction.Review(9)])
+    assert watching.step(9, .Error).state_cloned() == OfficeResponse.Held
+    let result = late.step(9, .Receipt)
+    assert result == watching.step(9, .Receipt)
+    assert result.state_cloned().step(9, .Receipt).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum StaffNotice { Draft, Open(u64), ServerOnly(u64), ClientOnly(u64), Verified, Review }
+
+@derive(Copy, Eq, Show)
+priv enum StaffStatus { Begin(bool), Accepted, Received, Refer }
+
+@derive(Copy, Eq, Show)
+priv enum StaffAction { Watch(u64), Dispatch(u64), RecordReceipt(u64), Investigate(u64) }
+
+// Begin(true) is an approved unclassified office notice. Commit the watcher
+// and dispatch request together. Receipt signals require a journalled send.
+priv fn StaffNotice.step(s: StaffNotice, id: u64, e: StaffStatus)
+    -> flatline.state.Transition<StaffNotice, StaffAction> {
+    if id == 0 { return flatline.state.reject(s, "missing message") }
+    let expected = match s {
+        .Draft if e == StaffStatus.Begin(true) =>
+            return flatline.state.accept(StaffNotice.Open(id), [StaffAction.Watch(id), StaffAction.Dispatch(id)])
+        .Draft => return flatline.state.reject(s, "approved office notice required")
+        .Open(n) | .ServerOnly(n) | .ClientOnly(n) => n
+        _ => return flatline.state.ignore(s, "report closed")
+    }
+    if expected != id { return flatline.state.reject(s, "foreign notice") }
+    if e == .Refer { return flatline.state.accept(StaffNotice.Review, [StaffAction.Investigate(id)]) }
+    match e {
+        .Accepted if s is .Open(_) => flatline.state.accept_quiet(StaffNotice.ServerOnly(id))
+        .Received if s is .Open(_) => flatline.state.accept_quiet(StaffNotice.ClientOnly(id))
+        .Accepted if s is .ClientOnly(_) => flatline.state.accept(StaffNotice.Verified, [StaffAction.RecordReceipt(id)])
+        .Received if s is .ServerOnly(_) => flatline.state.accept(StaffNotice.Verified, [StaffAction.RecordReceipt(id)])
+        .Begin(_) => flatline.state.reject(s, "already started")
+        _ => flatline.state.ignore(s, "duplicate child report")
+    }
+}
+
+test "StaffNotice records a client receipt once without claiming human attention" {
+    let start = StaffNotice.Draft
+    assert start.step(9, .Begin(false)).is_rejected()
+    assert start.step(9, .Received).is_rejected()
+    let open = start.step(9, .Begin(true)).state_cloned()
+    assert open.step(9, .Begin(true)).is_rejected()
+    assert open.step(8, .Received).is_rejected()
+    assert open.step(9, .Refer).state_cloned() == StaffNotice.Review
+    let server = open.step(9, .Accepted).state_cloned()
+    assert server.step(9, .Accepted).is_ignored()
+    assert server.step(9, .Refer).state_cloned() == StaffNotice.Review
+    let done = server.step(9, .Received)
+    assert done == flatline.state.accept(StaffNotice.Verified, [StaffAction.RecordReceipt(9)])
+    assert done.state_cloned().step(9, .Received).is_ignored()
+}
+
+test "StaffNotice integration receives a staff client receipt while the server result is uncertain" {
+    let .Accepted(start) = StaffNotice.Draft.step(9, .Begin(true)) else {
+        assert false
+        return
+    }
+    let .Watch(id) = start.commands[0] else {
+        assert false
+        return
+    }
+    assert start.commands[1] == StaffAction.Dispatch(id)
+    let send = OfficeDispatch.Discovering(id).step(id, .Supported).state_cloned()
+    let check = send.step(id, .Lost).state_cloned()
+    let late = OfficeResponse.Watching(id).step(id, .Deadline).state_cloned()
+    let .Accepted(response) = late.step(id, .Receipt) else {
+        assert false
+        return
+    }
+    let .Received(client) = response.commands[0] else {
+        assert false
+        return
+    }
+    let waiting = start.next.step(client, .Received).state_cloned()
+    assert waiting == StaffNotice.ClientOnly(9)
+    assert waiting.step(id, .Refer).state_cloned() == StaffNotice.Review
+    let .Accepted(recovered) = check.step(id, .Reconciled) else {
+        assert false
+        return
+    }
+    let .Accepted(server) = recovered.commands[0] else {
+        assert false
+        return
+    }
+    assert waiting.step(server, .Accepted) == flatline.state.accept(StaffNotice.Verified, [StaffAction.RecordReceipt(9)])
+}

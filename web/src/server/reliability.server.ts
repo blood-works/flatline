@@ -1,3 +1,4 @@
+import { previewUrl, useRailwayPreview } from "./railwayPreview.server.ts";
 import { readFrame, type Frame } from "../features/reliability/types.ts";
 
 // Shared by the private relay and the public read-only Vessel route.
@@ -81,17 +82,18 @@ export async function reliabilitySnapshot(request: Request): Promise<Response> {
   }
   try {
     // Only use the configured origin. Never forward cookies, query strings or writes.
-    const url = new URL(process.env.FLATLINE_ERP_URL ?? "");
+    const preview = useRailwayPreview();
+    const url = preview ? previewUrl("reliability") : new URL(process.env.FLATLINE_ERP_URL ?? "");
     if (
       !["http:", "https:"].includes(url.protocol) ||
       url.username ||
       url.password ||
-      url.pathname !== "/" ||
+      (!preview && url.pathname !== "/") ||
       url.search ||
       url.hash
     )
       throw new Error("Invalid origin");
-    url.pathname = "/snapshot";
+    if (!preview) url.pathname = "/snapshot";
     if (since !== null) url.searchParams.set("since", String(since));
     const response = await fetch(url, {
       redirect: "error",

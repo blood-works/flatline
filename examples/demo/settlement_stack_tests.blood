@@ -1,0 +1,320 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum IntentCatchup {
+    Open
+    Checking(u64, u64, u64, u64)
+    Applied(u64, u64, u64)
+    Stopped
+    Held
+}
+
+@derive(Copy, Eq, Show)
+priv enum IntentCatchupEvent {
+    Claim(u64, u64, u64, u64)
+    Replay(u64, u64)
+    Pending(u64)
+    Paid(u64, u64)
+    Closed(u64)
+    Conflict(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum IntentCatchupEffect {
+    ReadIntent(u64)
+    Acknowledge(u64)
+    AwaitChange(u64)
+    Release(u64, u64)
+    Stop(u64)
+    Alert(u64)
+}
+
+priv fn IntentCatchup.step(s: IntentCatchup, e: IntentCatchupEvent)
+    -> flatline.state.Transition<IntentCatchup, IntentCatchupEffect> {
+    match (s, e) {
+        (.Open, .Claim(intent, amount, event, digest)) if intent > 0 && amount > 0 && event > 0 && digest > 0 =>
+            flatline.state.accept(IntentCatchup.Checking(intent, amount, event, digest), [IntentCatchupEffect.ReadIntent(intent)])
+        (.Checking(id, total, event, digest), .Replay(key, hash)) if event == key && digest == hash =>
+            flatline.state.accept(IntentCatchup.Checking(id, total, event, digest), [IntentCatchupEffect.Acknowledge(event)])
+        (.Checking(id, total, event, digest), .Pending(intent)) if id == intent =>
+            flatline.state.accept(IntentCatchup.Checking(id, total, event, digest), [IntentCatchupEffect.AwaitChange(id)])
+        (.Checking(id, total, event, digest), .Paid(intent, amount)) if id == intent && amount == total =>
+            flatline.state.accept(IntentCatchup.Applied(id, event, digest), [IntentCatchupEffect.Release(id, total)])
+        (.Checking(id, _, _, _), .Closed(intent)) if id == intent =>
+            flatline.state.accept(IntentCatchup.Stopped, [IntentCatchupEffect.Stop(id)])
+        (.Checking(id, _, event, _), .Conflict(key)) if key == event =>
+            flatline.state.accept(IntentCatchup.Held, [IntentCatchupEffect.Alert(id)])
+        (.Applied(id, event, digest), .Replay(key, hash)) if key == event && digest == hash =>
+            flatline.state.accept(IntentCatchup.Applied(id, event, digest), [IntentCatchupEffect.Acknowledge(event)])
+        (.Applied(id, event, _), .Conflict(key)) if key == event =>
+            flatline.state.accept(IntentCatchup.Held, [IntentCatchupEffect.Alert(id)])
+        _ => flatline.state.reject(s, "unexpected phase or inconsistent evidence")
+    }
+}
+
+test "IntentCatchup separates durable acknowledgement from the release claim" {
+    assert IntentCatchup.Open.step(.Claim(48, 900, 7, 0)).is_rejected()
+    assert IntentCatchup.Open.step(.Claim(48, 900, 7, 23)) == flatline.state.accept(IntentCatchup.Checking(48, 900, 7, 23), [IntentCatchupEffect.ReadIntent(48)])
+    assert IntentCatchup.Checking(48, 900, 7, 23).step(.Replay(7, 23)) == flatline.state.accept(IntentCatchup.Checking(48, 900, 7, 23), [IntentCatchupEffect.Acknowledge(7)])
+    assert IntentCatchup.Checking(48, 900, 7, 23).step(.Pending(48)) == flatline.state.accept(IntentCatchup.Checking(48, 900, 7, 23), [IntentCatchupEffect.AwaitChange(48)])
+    assert IntentCatchup.Checking(48, 900, 7, 23).step(.Closed(48)) == flatline.state.accept(IntentCatchup.Stopped, [IntentCatchupEffect.Stop(48)])
+    assert IntentCatchup.Checking(48, 900, 7, 23).step(.Conflict(7)) == flatline.state.accept(IntentCatchup.Held, [IntentCatchupEffect.Alert(48)])
+    assert IntentCatchup.Checking(48, 900, 7, 23).step(.Paid(48, 899)).is_rejected()
+    assert IntentCatchup.Checking(48, 900, 7, 23).step(.Paid(49, 900)).is_rejected()
+    assert IntentCatchup.Checking(48, 900, 7, 23).step(.Paid(48, 900)) == flatline.state.accept(IntentCatchup.Applied(48, 7, 23), [IntentCatchupEffect.Release(48, 900)])
+    assert IntentCatchup.Applied(48, 7, 23).step(.Replay(7, 24)).is_rejected()
+    assert IntentCatchup.Applied(48, 7, 23).step(.Replay(8, 23)).is_rejected()
+    assert IntentCatchup.Applied(48, 7, 23).step(.Replay(7, 23)) == flatline.state.accept(IntentCatchup.Applied(48, 7, 23), [IntentCatchupEffect.Acknowledge(7)])
+    assert IntentCatchup.Applied(48, 7, 23).step(.Conflict(7)) == flatline.state.accept(IntentCatchup.Held, [IntentCatchupEffect.Alert(48)])
+    assert IntentCatchup.Applied(48, 7, 23).step(.Paid(48, 900)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptFanout {
+    Open
+    Sending(u64)
+    Waiting(u64, u64)
+    Investigating(u64)
+    Review(u64, u64, u64)
+    Repairing(u64, u64, u64)
+    Verifying(u64, u64, u64)
+    Accepted
+    Held
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptFanoutEvent {
+    Publish(u64)
+    NotSent(u64)
+    Wake(u64)
+    Exhausted
+    Lost
+    Pair(u64, u64)
+    VerifiedPair(u64, u64)
+    ApproveOne(u64)
+    Refused
+    Single(u64, u64)
+    VerifiedSingle(u64, u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptFanoutEffect {
+    SendPair(u64)
+    AwaitWake(u64)
+    Check(u64)
+    Inspect(u64)
+    SendOne(u64, u64)
+    Done(u64, u64, u64)
+    Alert(u64)
+}
+
+priv fn ReceiptFanout.step(s: ReceiptFanout, e: ReceiptFanoutEvent)
+    -> flatline.state.Transition<ReceiptFanout, ReceiptFanoutEffect> {
+    match (s, e) {
+        (.Open, .Publish(key)) if key > 0 =>
+            flatline.state.accept(ReceiptFanout.Sending(key), [ReceiptFanoutEffect.SendPair(key)])
+        (.Sending(key), .NotSent(g)) if g > 0 =>
+            flatline.state.accept(ReceiptFanout.Waiting(key, g), [ReceiptFanoutEffect.AwaitWake(g)])
+        (.Waiting(key, g), .Wake(current)) if current == g =>
+            flatline.state.accept(ReceiptFanout.Sending(key), [ReceiptFanoutEffect.SendPair(key)])
+        (.Waiting(key, _), .Exhausted) =>
+            flatline.state.accept(ReceiptFanout.Held, [ReceiptFanoutEffect.Alert(key)])
+        (.Sending(key), .Exhausted) =>
+            flatline.state.accept(ReceiptFanout.Held, [ReceiptFanoutEffect.Alert(key)])
+        (.Sending(key), .Lost) =>
+            flatline.state.accept(ReceiptFanout.Investigating(key), [ReceiptFanoutEffect.Check(key)])
+        (.Sending(key), .Pair(a, b)) if a > 0 && b > 0 && a != b =>
+            flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(key, a, b)])
+        (.Sending(key), .Pair(a, b)) if a == 0 || b == 0 =>
+            flatline.state.accept(ReceiptFanout.Review(key, a, b), [ReceiptFanoutEffect.Inspect(key)])
+        (.Investigating(key), .VerifiedPair(a, b)) if a > 0 && b > 0 && a != b =>
+            flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(key, a, b)])
+        (.Investigating(key), .VerifiedPair(a, b)) if a == 0 || b == 0 =>
+            flatline.state.accept(ReceiptFanout.Review(key, a, b), [ReceiptFanoutEffect.Inspect(key)])
+        (.Review(key, 0, b), .ApproveOne(1)) if b > 0 =>
+            flatline.state.accept(ReceiptFanout.Repairing(key, 1, b), [ReceiptFanoutEffect.SendOne(key, 1)])
+        (.Review(key, a, 0), .ApproveOne(2)) if a > 0 =>
+            flatline.state.accept(ReceiptFanout.Repairing(key, 2, a), [ReceiptFanoutEffect.SendOne(key, 2)])
+        (.Review(key, _, _), .Refused) =>
+            flatline.state.accept(ReceiptFanout.Held, [ReceiptFanoutEffect.Alert(key)])
+        (.Repairing(key, _, _), .Refused) =>
+            flatline.state.accept(ReceiptFanout.Held, [ReceiptFanoutEffect.Alert(key)])
+        (.Repairing(key, slot, saved), .Lost) =>
+            flatline.state.accept(ReceiptFanout.Verifying(key, slot, saved), [ReceiptFanoutEffect.Check(key)])
+        (.Repairing(key, 1, b), .Single(1, a)) if a > 0 && a != b =>
+            flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(key, a, b)])
+        (.Repairing(key, 2, a), .Single(2, b)) if b > 0 && b != a =>
+            flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(key, a, b)])
+        (.Verifying(key, 1, b), .VerifiedSingle(1, a)) if a > 0 && a != b =>
+            flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(key, a, b)])
+        (.Verifying(key, 2, a), .VerifiedSingle(2, b)) if b > 0 && b != a =>
+            flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(key, a, b)])
+        _ => flatline.state.reject(s, "unexpected phase or inconsistent evidence")
+    }
+}
+
+test "ReceiptFanout retains each accepted entry and never retries an unknown send" {
+    assert ReceiptFanout.Open.step(.Publish(48)) == flatline.state.accept(ReceiptFanout.Sending(48), [ReceiptFanoutEffect.SendPair(48)])
+    assert ReceiptFanout.Sending(48).step(.NotSent(7)) == flatline.state.accept(ReceiptFanout.Waiting(48, 7), [ReceiptFanoutEffect.AwaitWake(7)])
+    assert ReceiptFanout.Waiting(48, 7).step(.Wake(6)).is_rejected()
+    assert ReceiptFanout.Waiting(48, 7).step(.Wake(7)) == flatline.state.accept(ReceiptFanout.Sending(48), [ReceiptFanoutEffect.SendPair(48)])
+    assert ReceiptFanout.Waiting(48, 7).step(.Exhausted) == flatline.state.accept(ReceiptFanout.Held, [ReceiptFanoutEffect.Alert(48)])
+    assert ReceiptFanout.Sending(48).step(.Exhausted) == flatline.state.accept(ReceiptFanout.Held, [ReceiptFanoutEffect.Alert(48)])
+    assert ReceiptFanout.Sending(48).step(.Lost) == flatline.state.accept(ReceiptFanout.Investigating(48), [ReceiptFanoutEffect.Check(48)])
+    assert ReceiptFanout.Investigating(48).step(.NotSent(9)).is_rejected()
+    assert ReceiptFanout.Investigating(48).step(.Pair(11, 12)).is_rejected()
+    assert ReceiptFanout.Investigating(48).step(.VerifiedPair(11, 12)) == flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(48, 11, 12)])
+    assert ReceiptFanout.Sending(48).step(.Pair(11, 12)) == flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(48, 11, 12)])
+    assert ReceiptFanout.Sending(48).step(.Pair(11, 11)).is_rejected()
+    assert ReceiptFanout.Sending(48).step(.Pair(11, 0)) == flatline.state.accept(ReceiptFanout.Review(48, 11, 0), [ReceiptFanoutEffect.Inspect(48)])
+    assert ReceiptFanout.Investigating(48).step(.VerifiedPair(0, 12)) == flatline.state.accept(ReceiptFanout.Review(48, 0, 12), [ReceiptFanoutEffect.Inspect(48)])
+    assert ReceiptFanout.Review(48, 0, 0).step(.ApproveOne(1)).is_rejected()
+    assert ReceiptFanout.Review(48, 0, 0).step(.Refused) == flatline.state.accept(ReceiptFanout.Held, [ReceiptFanoutEffect.Alert(48)])
+    assert ReceiptFanout.Review(48, 11, 0).step(.ApproveOne(1)).is_rejected()
+    assert ReceiptFanout.Review(48, 11, 0).step(.ApproveOne(2)) == flatline.state.accept(ReceiptFanout.Repairing(48, 2, 11), [ReceiptFanoutEffect.SendOne(48, 2)])
+    assert ReceiptFanout.Review(48, 0, 12).step(.ApproveOne(1)) == flatline.state.accept(ReceiptFanout.Repairing(48, 1, 12), [ReceiptFanoutEffect.SendOne(48, 1)])
+    assert ReceiptFanout.Repairing(48, 2, 11).step(.Refused) == flatline.state.accept(ReceiptFanout.Held, [ReceiptFanoutEffect.Alert(48)])
+    assert ReceiptFanout.Repairing(48, 2, 11).step(.Single(1, 12)).is_rejected()
+    assert ReceiptFanout.Repairing(48, 2, 11).step(.Single(2, 11)).is_rejected()
+    assert ReceiptFanout.Repairing(48, 2, 11).step(.Single(2, 12)) == flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(48, 11, 12)])
+    assert ReceiptFanout.Repairing(48, 1, 12).step(.Single(1, 11)) == flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(48, 11, 12)])
+    assert ReceiptFanout.Repairing(48, 2, 11).step(.Lost) == flatline.state.accept(ReceiptFanout.Verifying(48, 2, 11), [ReceiptFanoutEffect.Check(48)])
+    assert ReceiptFanout.Verifying(48, 2, 11).step(.Single(2, 12)).is_rejected()
+    assert ReceiptFanout.Verifying(48, 2, 11).step(.ApproveOne(2)).is_rejected()
+    assert ReceiptFanout.Verifying(48, 2, 11).step(.VerifiedSingle(2, 12)) == flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(48, 11, 12)])
+    assert ReceiptFanout.Verifying(48, 1, 12).step(.VerifiedSingle(1, 11)) == flatline.state.accept(ReceiptFanout.Accepted, [ReceiptFanoutEffect.Done(48, 11, 12)])
+    assert ReceiptFanout.Accepted.step(.Publish(48)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum PaymentNotices {
+    Open
+    Checking(u64, u64)
+    Publishing(u64, u64)
+    Published(u64, u64)
+    Stopped
+    Held
+}
+
+@derive(Copy, Eq, Show)
+priv enum PaymentNoticesEvent {
+    Begin(u64, u64)
+    Release(u64, u64)
+    Stopped(u64)
+    Accepted(u64, u64, u64)
+    Incident(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum PaymentNoticesEffect {
+    CatchUp(u64, u64)
+    Publish(u64)
+    Existing(u64)
+    Archive(u64, u64, u64)
+    Close(u64)
+    Alert(u64)
+}
+
+priv fn PaymentNotices.step(s: PaymentNotices, e: PaymentNoticesEvent)
+    -> flatline.state.Transition<PaymentNotices, PaymentNoticesEffect> {
+    match (s, e) {
+        (.Open, .Begin(id, amount)) if id > 0 && amount > 0 =>
+            flatline.state.accept(PaymentNotices.Checking(id, amount), [PaymentNoticesEffect.CatchUp(id, amount)])
+        (.Checking(id, total), .Release(intent, amount)) if intent == id && amount == total =>
+            flatline.state.accept(PaymentNotices.Publishing(id, total), [PaymentNoticesEffect.Publish(id)])
+        (.Checking(id, _), .Stopped(intent)) if intent == id =>
+            flatline.state.accept(PaymentNotices.Stopped, [PaymentNoticesEffect.Close(id)])
+        (.Checking(id, _), .Incident(intent)) if intent == id =>
+            flatline.state.accept(PaymentNotices.Held, [PaymentNoticesEffect.Alert(id)])
+        (.Publishing(id, total), .Release(intent, amount)) if intent == id && amount == total =>
+            flatline.state.accept(PaymentNotices.Publishing(id, total), [PaymentNoticesEffect.Existing(id)])
+        (.Publishing(id, total), .Accepted(intent, a, b)) if intent == id && a > 0 && b > 0 && a != b =>
+            flatline.state.accept(PaymentNotices.Published(id, total), [PaymentNoticesEffect.Archive(id, a, b)])
+        (.Publishing(id, _), .Incident(intent)) if intent == id =>
+            flatline.state.accept(PaymentNotices.Held, [PaymentNoticesEffect.Alert(id)])
+        (.Published(id, total), .Release(intent, amount)) if intent == id && amount == total =>
+            flatline.state.accept(PaymentNotices.Published(id, total), [PaymentNoticesEffect.Existing(id)])
+        (.Published(id, _), .Incident(intent)) if intent == id =>
+            flatline.state.accept(PaymentNotices.Held, [PaymentNoticesEffect.Alert(id)])
+        _ => flatline.state.reject(s, "unexpected phase or inconsistent evidence")
+    }
+}
+
+test "PaymentNotices folds multiple events into a single payment publication" {
+    assert PaymentNotices.Open.step(.Begin(48, 900)) == flatline.state.accept(PaymentNotices.Checking(48, 900), [PaymentNoticesEffect.CatchUp(48, 900)])
+    assert PaymentNotices.Checking(48, 900).step(.Release(49, 900)).is_rejected()
+    assert PaymentNotices.Checking(48, 900).step(.Release(48, 901)).is_rejected()
+    assert PaymentNotices.Checking(48, 900).step(.Release(48, 900)) == flatline.state.accept(PaymentNotices.Publishing(48, 900), [PaymentNoticesEffect.Publish(48)])
+    assert PaymentNotices.Checking(48, 900).step(.Stopped(48)) == flatline.state.accept(PaymentNotices.Stopped, [PaymentNoticesEffect.Close(48)])
+    assert PaymentNotices.Checking(48, 900).step(.Incident(48)) == flatline.state.accept(PaymentNotices.Held, [PaymentNoticesEffect.Alert(48)])
+    assert PaymentNotices.Publishing(48, 900).step(.Release(48, 900)) == flatline.state.accept(PaymentNotices.Publishing(48, 900), [PaymentNoticesEffect.Existing(48)])
+    assert PaymentNotices.Publishing(48, 900).step(.Accepted(48, 11, 0)).is_rejected()
+    assert PaymentNotices.Publishing(48, 900).step(.Accepted(48, 11, 12)) == flatline.state.accept(PaymentNotices.Published(48, 900), [PaymentNoticesEffect.Archive(48, 11, 12)])
+    assert PaymentNotices.Publishing(48, 900).step(.Incident(48)) == flatline.state.accept(PaymentNotices.Held, [PaymentNoticesEffect.Alert(48)])
+    assert PaymentNotices.Published(48, 900).step(.Release(48, 900)) == flatline.state.accept(PaymentNotices.Published(48, 900), [PaymentNoticesEffect.Existing(48)])
+    assert PaymentNotices.Published(48, 900).step(.Incident(48)) == flatline.state.accept(PaymentNotices.Held, [PaymentNoticesEffect.Alert(48)])
+    assert PaymentNotices.Published(48, 900).step(.Accepted(48, 11, 12)).is_rejected()
+}
+
+test "PaymentNotices integration repairs only the rejected sibling across replay and lost acknowledgement" {
+    let .Accepted(start) = PaymentNotices.Open.step(.Begin(48, 900)) else {
+        assert false
+        return
+    }
+    let .CatchUp(id, total) = start.commands[0] else {
+        assert false
+        return
+    }
+    // Backfill claimed this event. An automatic webhook replay races it.
+    let inbox = IntentCatchup.Open.step(.Claim(id, total, 7, 23)).state_cloned()
+    assert inbox.step(.Replay(7, 23)) == flatline.state.accept(inbox, [IntentCatchupEffect.Acknowledge(7)])
+    let .Accepted(paid) = inbox.step(.Paid(id, 900)) else {
+        assert false
+        return
+    }
+    let .Release(intent, amount) = paid.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(outbox) = start.next.step(.Release(intent, amount)) else {
+        assert false
+        return
+    }
+    let .Publish(key) = outbox.commands[0] else {
+        assert false
+        return
+    }
+    let sending = ReceiptFanout.Open.step(.Publish(key)).state_cloned()
+    let uncertain = sending.step(.Lost).state_cloned()
+    assert uncertain.step(.NotSent(7)).is_rejected()
+    let inspect = uncertain.step(.VerifiedPair(11, 0)).state_cloned()
+    assert inspect.step(.ApproveOne(1)).is_rejected()
+    let .Accepted(repair) = inspect.step(.ApproveOne(2)) else {
+        assert false
+        return
+    }
+    assert repair.commands[0] == ReceiptFanoutEffect.SendOne(48, 2)
+    let parked = repair.next.step(.Lost).state_cloned()
+    // A different event about the same payment must reuse the active outbox.
+    let other = IntentCatchup.Open.step(.Claim(id, total, 8, 44)).state_cloned()
+    let .Accepted(second) = other.step(.Paid(id, total)) else {
+        assert false
+        return
+    }
+    let .Release(duplicate, q) = second.commands[0] else {
+        assert false
+        return
+    }
+    assert outbox.next.step(.Release(duplicate, q)) == flatline.state.accept(outbox.next, [PaymentNoticesEffect.Existing(48)])
+    let .Accepted(done) = parked.step(.VerifiedSingle(2, 12)) else {
+        assert false
+        return
+    }
+    let .Done(original, a, b) = done.commands[0] else {
+        assert false
+        return
+    }
+    let archived = outbox.next.step(.Accepted(original, a, b))
+    assert archived == flatline.state.accept(PaymentNotices.Published(48, 900), [PaymentNoticesEffect.Archive(48, 11, 12)])
+    assert paid.next.step(.Replay(7, 23)) == flatline.state.accept(paid.next, [IntentCatchupEffect.Acknowledge(7)])
+}

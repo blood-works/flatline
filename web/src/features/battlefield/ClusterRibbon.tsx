@@ -68,15 +68,15 @@ export function ClusterRibbon({ hud, counters, onHighlightService }: ClusterRibb
 
   const statusLabel = !hud.connected
     ? hud.error
-      ? "Hub Offline"
+      ? "Hub offline"
       : isLive
         ? "Connecting"
         : "Loading WASM"
     : isLive
       ? `Live · ${stats?.store_backend ?? "sqlite"}`
-      : "WASM Sandbox";
+      : "WASM sandbox";
 
-  const clockLabel = isLive ? "UPTIME" : "TICK";
+  const clockLabel = isLive ? "Uptime" : "Tick";
   const eventsCount = isLive ? stats?.events_ingested : snap?.total_workflows;
   const deliveriesCount = isLive ? stats?.consumer_deliveries : counters.frame?.consumer_deliveries;
   const transitionsCount = isLive ? stats?.transitions_processed : snap?.total_transitions;
@@ -93,6 +93,7 @@ export function ClusterRibbon({ hud, counters, onHighlightService }: ClusterRibb
     ? (hud.liveStats?.invariant_violations ?? hud.frame?.snapshot.violations.length ?? 0)
     : (hud.frame?.snapshot.violations.length ?? 0);
 
+  const hasReading = isLive ? !!hud.liveStats : !!hud.frame;
   const healthyInvariant = doubleExec === 0 && violations === 0;
 
   return (
@@ -141,34 +142,34 @@ export function ClusterRibbon({ hud, counters, onHighlightService }: ClusterRibb
           </span>
         </span>
         <span className={styles.statItem}>
-          <span className={styles.statLabel}>{isLive ? "EVENTS" : "WF"}</span>
+          <span className={styles.statLabel}>{isLive ? "Events" : "Workflows"}</span>
           <span className={styles.statCount}>
             <FittedCount value={eventsCount} label={isLive ? "Events" : "Workflows"} instant={hud.paused} />
           </span>
         </span>
         <span className={`${styles.statItem} ${styles.statItemOptional}`}>
-          <span className={styles.statLabel}>DELIV</span>
+          <span className={styles.statLabel}>Deliveries</span>
           <span className={styles.statCount}>
             <FittedCount value={deliveriesCount} label="Deliveries" instant={hud.paused} />
           </span>
         </span>
         <span className={`${styles.statItem} ${styles.statItemOptional}`}>
-          <span className={styles.statLabel}>TX</span>
+          <span className={styles.statLabel}>Transitions</span>
           <span className={styles.statCount}>
             <FittedCount value={transitionsCount} label="Transitions" instant={hud.paused} />
           </span>
         </span>
         <span className={styles.statItem}>
-          <span className={styles.statLabel}>{isLive ? "EV/S" : "TX/TK"}</span>
+          <span className={styles.statLabel}>{isLive ? "Events/s" : "Steps/tick"}</span>
           <span className={styles.statValue}><AnimatedNumber value={evPerSec} instant={hud.paused} /></span>
         </span>
         <span
           className={`${styles.invariantBadge}${healthyInvariant ? "" : ` ${styles.invariantBadgeFail}`}`}
-          title="Continuous ExternalWorld idempotency oracle"
+          title="Duplicate executions and invariant violations"
         >
-          {healthyInvariant
-            ? "0 DOUBLE-EXEC"
-            : `${doubleExec} DOUBLE · ${violations} VIOL`}
+          {!hasReading ? "Awaiting counts" : healthyInvariant
+            ? "0 duplicates"
+            : `${doubleExec} duplicates · ${violations} violations`}
         </span>
       </div>
     </div>

@@ -1,3 +1,4 @@
+import { previewUrl, useRailwayPreview } from "./railwayPreview.server.ts";
 import { readFileSync } from "node:fs";
 import type {
   Checks,
@@ -115,6 +116,31 @@ function readChecks(c: Checks | null, now: number): Checks | null {
 
 export async function deploymentInfo(request: Request): Promise<Response> {
   const headers = { "cache-control": "no-store" };
+  if (useRailwayPreview()) {
+    try {
+      const response = await fetch(previewUrl("deployment"), {
+        redirect: "error", cache: "no-store",
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(2500)]),
+      });
+      if (!response.ok || !response.body || Number(response.headers.get("content-length")) > maxDeploymentBytes) {
+        await response.body?.cancel();
+        throw Error("Deployment unavailable");
+      }
+      const { portal, relay, at, checks, nodes } = JSON.parse(await boundedBody(response.body));
+      const now = Date.now();
+      if (typeof portal?.project !== "string" || !uuid.test(portal.project) ||
+          typeof portal.environment !== "string" || !uuid.test(portal.environment) ||
+          !integer(at) || at > now + 2000 || now - at > 65000) throw Error("Invalid portal");
+      const verified = readService(relay, portal);
+      return Response.json({
+        portal: readService(portal, verified), relay: verified, at,
+        checks: readChecks(checks, now),
+        nodes: nodes === undefined ? undefined : readNodes(nodes, portal, verified),
+      }, { headers });
+    } catch {
+      return Response.json({ error: "deployment_unavailable" }, { headers, status: 503 });
+    }
+  }
   const portal = railwayService();
   if (!portal || portal.project !== process.env.FLATLINE_PUBLIC_RAILWAY_PROJECT_ID)
     return Response.json(null, { headers });
@@ -146,24 +172,7 @@ export async function deploymentInfo(request: Request): Promise<Response> {
       await upstream.body?.cancel();
       throw Error("Deployment unavailable");
     }
-    // Enforce the cap on decoded bytes too, even if the advertised length is smaller.
-    const body = new Uint8Array(maxDeploymentBytes);
-    const reader = upstream.body.getReader();
-    let length = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (length + value.byteLength > maxDeploymentBytes) throw Error("Deployment too large");
-        body.set(value, length);
-        length += value.byteLength;
-      }
-    } finally {
-      await reader.cancel();
-    }
-    const { service, checks, nodes } = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(body.subarray(0, length)),
-    );
+    const { service, checks, nodes } = JSON.parse(await boundedBody(upstream.body));
     const at = Date.now();
     const info: DeploymentInfo = {
       portal,
@@ -176,4 +185,23 @@ export async function deploymentInfo(request: Request): Promise<Response> {
   } catch {
     return Response.json({ error: "deployment_unavailable" }, { headers, status: 503 });
   }
+}
+
+async function boundedBody(source: ReadableStream<Uint8Array>) {
+  // Enforce the cap on decoded bytes too, even if the advertised length is smaller.
+  const body = new Uint8Array(maxDeploymentBytes);
+  const reader = source.getReader();
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (length + value.byteLength > maxDeploymentBytes) throw Error("Deployment too large");
+      body.set(value, length);
+      length += value.byteLength;
+    }
+  } finally {
+    await reader.cancel();
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(body.subarray(0, length));
 }
