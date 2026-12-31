@@ -12,17 +12,20 @@ const loadAudit = () => import("../AuditHistory");
 // Keep the fragment and a working evidence link available before the
 // release table is loaded. Only the table subscribes to the auditor.
 export const IndependentAudit = memo(function IndependentAudit({ durable }: { durable: boolean }) {
-  const section = useRef<HTMLElement>(null);
+  const section = useRef<HTMLDivElement>(null);
   const { module: audit, failed } = useNearbyModule(section, loadAudit, "800px");
-  if (audit) return <audit.AuditHistory durable={durable} />;
   return (
-    <section ref={section} id="history" className="size auditHistory">
-      <h2>Independent audit</h2>
-      <p className="auditIntro">
-        {failed ? "The release table couldn’t load. " : ""}
-        <a className="line" href="/api/history">Read the auditor’s records as JSON</a>
-      </p>
-    </section>
+    <div ref={section} id="history">
+      {audit ? <audit.AuditHistory durable={durable} /> : (
+        <section className="size auditHistory" aria-busy={!failed}>
+          <h2>Independent audit</h2>
+          <p className="auditIntro">
+            {failed ? "The release table couldn’t load. " : ""}
+            <a className="line" href="/api/history">Read the auditor’s records as JSON</a>
+          </p>
+        </section>
+      )}
+    </div>
   );
 });
 
@@ -42,7 +45,7 @@ export function History({ feed }: { feed: Feed }) {
               : "The chart compares orders received, completed and recovered over the last minute."}
           </p>
         )}
-        <div className="row runRecord">
+        <div className="row runRecord" id="order-totals">
           <h3>
             {!f
               ? "Order counts"
@@ -56,7 +59,8 @@ export function History({ feed }: { feed: Feed }) {
           </h3>
           {f && (
             <p>
-              Since {new Date(f.started_ms).toISOString().slice(0, 10)} · {utc(f.started_ms)} UTC
+              {f.durable ? "All releases since " : "Since "}
+              {new Date(f.started_ms).toISOString().slice(0, 10)} · {utc(f.started_ms)} UTC
             </p>
           )}
         </div>
@@ -65,17 +69,17 @@ export function History({ feed }: { feed: Feed }) {
           <Figure label="Completed" value={f?.completed} />
           <Figure label="In progress" value={f?.open} />
           <Figure label="Open over 30s" value={f?.overdue} alert={!!f?.overdue} />
-          <Figure label={f?.durable ? "Shortfall" : "Missing"} value={f?.missing} alert={!!f?.missing} />
-          <Figure label={f?.durable ? "Surplus" : "Duplicates"} value={f?.duplicates} alert={!!f?.duplicates} />
+          <Figure label="Unaccounted orders" value={f?.missing} alert={!!f?.missing} />
+          <Figure label={f?.durable ? "Excess orders" : "Duplicates"} value={f?.duplicates} alert={!!f?.duplicates} />
         </dl>
         <p className="runNote">
           {f && (
             <b className={f.audit_failures ? "exception" : undefined}>
-              <AnimatedNumber value={f.audit_failures} /> failed checks.{" "}
+              <AnimatedNumber value={f.audit_failures} /> failed ERP {f.audit_failures === 1 ? "check" : "checks"}{f.durable && " since restart"}.{" "}
             </b>
           )}
           {f?.durable
-            ? "The ERP compares accepted orders with completed and open ranges. Shortfall and surplus show the difference in totals. Failed checks count from the last ERP restart. "
+            ? "Every order received should be either completed or open. The ERP flags any shortfall or excess and checks stock and sales channel totals. "
             : "The simulator checks order totals and warehouse stock. "}
           Red bars show orders completed after recovery. Stripes mark simulated outages or missing
           service readings.

@@ -64,7 +64,7 @@ export const AuditHistory = memo(function AuditHistory({ durable }: { durable: b
     heading.current?.scrollIntoView({ block: "start" });
   }
   return (
-    <section className="size auditHistory" id="history" aria-labelledby="audit-heading">
+    <section className="size auditHistory" aria-labelledby="audit-heading" aria-busy={data === undefined && !offline}>
       <div className="row">
         <h2 id="audit-heading">Independent audit</h2>
         {data && <p>Last check · {date.format(data.sampled_ms)} · <AnimatedReading value={utc(data.sampled_ms)} instant={offline} /> UTC</p>}
@@ -83,8 +83,9 @@ export const AuditHistory = memo(function AuditHistory({ durable }: { durable: b
       ) : (
         <>
           <p className="auditIntro">
-            A separate service compares each batch of orders with the warehouse records, bank
-            authorisation, carrier booking and ERP confirmation.
+            A separate service compares each order batch with the warehouse records, bank
+            authorisation, carrier booking and ERP confirmation. Each mismatch counts as one
+            failed audit check, even if it affects several orders.
           </p>
           <p role="status" className="exception">{warnings.join(" ")}</p>
           <dl className="auditFigures">
@@ -97,8 +98,8 @@ export const AuditHistory = memo(function AuditHistory({ durable }: { durable: b
               <dd><FittedCount label="Awaiting evidence" value={data.pending} /></dd>
             </div>
             <div className={data.lifetime.mismatches ? "exception" : undefined}>
-              <dt>Audit exceptions</dt>
-              <dd><FittedCount label="Audit exceptions" value={data.lifetime.mismatches} /></dd>
+              <dt>Failed audit checks</dt>
+              <dd><FittedCount label="Failed audit checks" value={data.lifetime.mismatches} /></dd>
             </div>
             <div>
               <dt>Services reporting</dt>

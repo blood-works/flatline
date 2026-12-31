@@ -85,9 +85,9 @@ export function Method({ feed }: { feed: Feed }) {
           </p>
         )}
         <p className="small">
-          Elapsed time includes interruptions since the run began. It does not measure
-          availability. If the feed stops, the clock holds at the last sample. A gap
-          in the graph means readings are missing.
+          {distributed && "The simulation keeps its start time and order totals across releases. Each service’s uptime resets when that process restarts. "}
+          Elapsed time includes interruptions. If the feed stops, the clock holds at the last
+          sample. A gap in the graph means readings are missing.
         </p>
       </div>
     </section>

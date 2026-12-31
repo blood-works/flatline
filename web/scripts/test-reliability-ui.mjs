@@ -5,13 +5,31 @@ import { compactCount, rollDirection } from "../src/utils/counts.ts";
 import { drill, flowAlert, summarise } from "../src/features/reliability/metrics.ts";
 import { storyCaption } from "../src/features/reliability/story.ts";
 import { readFrame } from "../src/features/reliability/types.ts";
-import { orderTrend, runAge } from "../src/features/reliability/soakReadings.ts";
+import { orderTrend, testPauses } from "../src/features/reliability/soakReadings.ts";
 
-test("the soak clock keeps complete days and uses the last measured interval", () => {
-  assert.equal(runAge(0), "00:00:00");
-  assert.equal(runAge(86_399_999), "23:59:59");
-  assert.equal(runAge(86_400_000), "1d 00:00:00");
-  assert.equal(runAge(365 * 86_400_000 + 3_661_741), "365d 01:01:01");
+test("the shared simulation clock keeps complete days and stops at the last reading", () => {
+  assert.equal(summarise([]).elapsed, undefined);
+  assert.equal(summarise([sample(0)]).elapsed, "00:00:00");
+  assert.equal(summarise([sample(86_399_999)]).elapsed, "23:59:59");
+  assert.equal(summarise([sample(86_400_000)]).elapsed, "1d 00:00:00");
+  assert.equal(summarise([sample(365 * 86_400_000 + 3_661_741)]).elapsed, "365d 01:01:01");
+});
+
+test("a deployment gap keeps the ledger clock and totals, a fresh journal resets both", () => {
+  const start = 1_798_680_936_975;
+  const reading = (ms, completed) => ({
+    ...sample(ms, 8, completed), durable: true, started_ms: start, sampled_ms: start + ms,
+  });
+  const previous = reading(50_400_000, 17_500_000);
+  const resumed = reading(50_490_000, 17_500_009);
+  const run = summarise([previous, resumed]);
+  assert.equal(run.elapsed, "14:01:30");
+  assert.equal(run.frame.completed, 17_500_009);
+  assert.equal(run.rate(f => f.completed), undefined);
+  assert.equal(summarise([resumed]).elapsed, run.elapsed);
+  const fresh = summarise([resumed, { ...reading(50_491_000, 0), started_ms: resumed.sampled_ms }]);
+  assert.equal(fresh.elapsed, "00:00:01");
+  assert.equal(fresh.frame.completed, 0);
 });
 
 test("the open order trace leaves gaps, drops previous runs and distinguishes zero from no samples", () => {
@@ -25,7 +43,22 @@ test("the open order trace leaves gaps, drops previous runs and distinguishes ze
     {...sample(59_000, 100), started_ms: 2}, sample(60_000, 8), sample(61_000, 0),
   ]);
   assert.equal(interrupted.peak, 8);
+  assert.equal(interrupted.area, "M10.0 54.0L20.0 38.0V70H10.0ZM590.0 6.0L600.0 70.0V70H590.0Z");
   assert.equal(interrupted.path, "M10.0 54.0L20.0 38.0M590.0 6.0L600.0 70.0");
+});
+
+test("the trace marks measured service pauses once and never guesses from the schedule", () => {
+  const frame = (ms, down) => {
+    const data = { ...sample(ms), durable: true };
+    if (down) data[down].down = true;
+    return data;
+  };
+  const frames = [frame(79000), frame(80000,"payment"), frame(81000,"payment"), frame(84000)];
+  assert.deepEqual(testPauses(frames), [{ time: 80001, label: "Bank" }]);
+  assert.deepEqual(testPauses(frames.slice(1)), []);
+  assert.deepEqual(testPauses([frame(79000), frame(80000)]), []);
+  assert.deepEqual(testPauses([frame(79000), frame(80000,"shipping")]), []);
+  assert.deepEqual(testPauses([...frames, {...frame(85000), started_ms: 85000}]), []);
 });
 
 test("compact counts never round up to a milestone or roll for hidden increments", () => {
@@ -63,7 +96,7 @@ test("caption transitions follow the outage and recovery, not each recovered ord
   }
   const healthy = next(79000, false, 0);
   const paused = next(80000, true, 0);
-  assert.match(healthy.lead, /Every 20 seconds/);
+  assert.match(healthy.lead, /Orders stay open/);
   assert.match(paused.lead, /pause the bank/);
   assert.notEqual(healthy.key, paused.key);
   assert.equal(next(81000, true, 0).key, paused.key);
@@ -73,7 +106,10 @@ test("caption transitions follow the outage and recovery, not each recovered ord
   const draining = next(83000, false, 22);
   assert.equal(draining.key, restored.key);
   assert.equal(draining.value, 5);
-  assert.equal(next(86000, false, 22).key, healthy.key);
+  const recovered = next(86000, false, 22);
+  assert.equal(recovered.value, 22);
+  assert.match(recovered.lead, /Flatline has recovered/);
+  assert.equal(recovered.key, next(87000, false, 24).key);
   const stale = storyCaption({ frames, live: false, ...summarise(frames) });
   assert.match(stale.lead, /Waiting for a fresh reading/);
 });

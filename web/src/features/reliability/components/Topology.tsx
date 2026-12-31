@@ -2,9 +2,8 @@ import { useContext, useEffect, useMemo, useRef, type CSSProperties } from "reac
 import { MotionState, useAnimation } from "../../../global/useAnimation";
 import { Icon } from "../../../components/Icon";
 import { StoryCaption } from "../StoryCaption";
-import { AnimatedNumber } from "../../../components/AnimatedNumber";
 import { network, phoneMap, queueX } from "../network";
-import { digits, orderCapacity } from "../metrics";
+import { digits } from "../metrics";
 import { queueHistory, queueSeconds } from "../strip";
 import { stages, type Frame, type Partner } from "../types";
 import { useChartMotion, useSweep } from "../useSweep";
@@ -103,7 +102,7 @@ function Network({ feed }: { feed: Feed }) {
       <figcaption className="srOnly">
         {f && (
           <>
-            Web store {digits(f.web)}, marketplace {digits(f.marketplace)}, trade {digits(f.trade)}.{" "}
+            Orders received this run from the web store {digits(f.web)}, marketplace {digits(f.marketplace)}, trade {digits(f.trade)}.{" "}
             Central ERP has {digits(f.stock.queued)} queued. Payments and dispatch have{" "}
             {f.durable && "approximately "}{digits(f.payment.queued)} and {digits(f.shipping.queued)} queued.{" "}
           </>
@@ -115,30 +114,12 @@ function Network({ feed }: { feed: Feed }) {
 }
 
 export function Topology({ feed }: { feed: Feed }) {
-  const { frame: f, rate, live, accounted, unbalanced, fault } = feed;
+  const { frame: f, accounted, unbalanced, fault } = feed;
   const unavailable = !f && feed.status === "offline";
   const warning = f && (feed.alert || !accounted || unbalanced || f.overdue > 0 || f.audit_failures > 0);
   return (
     <section aria-labelledby="run-heading" className="size">
-      <div className="runIntro">
-        <h2 className="srOnly" id="run-heading">European order flow</h2>
-        {unavailable ? (
-          <p>The diagram shows the order routes. Traffic and totals will return when the feed reconnects.</p>
-        ) : (
-          <dl className="rateFigures">
-            <Figure value={live ? rate((s) => s.received) : undefined} label="Orders in /s" />
-            <Figure value={live ? rate((s) => s.transitions) : undefined} label={f?.durable ? "ERP steps /s" : "ERP transitions /s"} />
-            <Figure value={live ? rate((s) => s.completed) : undefined} label="Completed /s" />
-            <div className={f && f.open >= orderCapacity ? "exception" : undefined}>
-              <dt>Open orders</dt>
-              <dd className="runCapacity">
-                <AnimatedNumber value={f?.open} instant={!live} />
-                <small> / {digits(orderCapacity)}</small>
-              </dd>
-            </div>
-          </dl>
-        )}
-      </div>
+      <h2 className="srOnly" id="run-heading">European order flow</h2>
       <Network feed={feed} />
       {unavailable ? (
         <div className="runAlternatives" id="throughput">
@@ -153,7 +134,7 @@ export function Topology({ feed }: { feed: Feed }) {
           <dl>
             <Figure value={feed.waiting} label={f?.durable ? "Processing (est.)" : "In processing"} />
             <Figure value={feed.queued} label={f?.durable ? "Queued (est.)" : "Queued"} />
-            <Figure value={f?.missing} alert={!!f?.missing} label={f?.durable ? "Shortfall" : "Missing"} />
+            <Figure value={f?.missing} alert={!!f?.missing} label="Unaccounted orders" />
           </dl>
         </div>
       )}

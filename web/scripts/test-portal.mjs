@@ -150,11 +150,15 @@ try {
   assert.match(landing, /data-flow="supply"/);
   assert.match(landing, /href="\/reliability">Live simulations<\/a>/);
   const strip = landing.match(/<section class="demoSummary"([\s\S]*?)<\/section>/)?.[1] ?? "";
-  assert.match(strip, /ERP uptime/);
+  assert.match(strip, /Elapsed · all releases/);
+  assert.doesNotMatch(strip, /ERP uptime/);
   assert.match(strip, /Orders completed/);
-  assert.equal((strip.match(/<dt>/g) ?? []).length, 10);
+  assert.match(strip, /href="\/reliability#order-totals"[^>]*>Unaccounted orders/);
+  assert.match(strip, /href="\/reliability#history"[^>]*>Failed audit checks/);
+  assert.equal((strip.match(/<dt>/g) ?? []).length, 12);
   const stats = strip.split('<div class="demoBrands"')[0];
-  assert.equal((stats.match(/class="reading digitRoll"/g) ?? []).length, 10);
+  assert.equal((stats.match(/class="reading digitRoll"/g) ?? []).length, 12);
+  assert.doesNotMatch(stats, />0</);
   assert.doesNotMatch(stats, /demoTrack|railBadge/);
   assert.equal((strip.match(/class="demoTrack"/g) ?? []).length, 1);
   assert.match(strip, /aria-label="MOTERV"/);
@@ -166,8 +170,13 @@ try {
   assert.match(badge, /href="\/reliability"/);
   assert.match(badge, /data-live="false"/); // Never claim live status in prerendered HTML.
   const network = await prerendered("/reliability");
+  assert.match(network, /id="order-totals"/);
+  assert.match(network, /id="history"/);
   assert.match(network, /<h1>Live simulations<\/h1>/);
-  assert.match(network, /soak test interrupts services/);
+  assert.match(network, /Every 20 seconds, we pause a service on Railway/);
+  assert.match(network, /Open orders/);
+  assert.match(network, /Last 60 seconds/);
+  assert.ok(network.indexOf("rateFigures") < network.indexOf('role="tablist"'));
   assert.match(network, /Includes interruptions/);
   assert.match(network, /role="tablist" aria-label="Simulation views"/);
   for (const id of ["orders","deployment","method"]) {

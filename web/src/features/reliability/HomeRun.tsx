@@ -1,7 +1,9 @@
 import { createContext, memo, useContext, useRef, type ReactNode } from "react";
 import { AnimatedReading, FittedCount } from "../../components/AnimatedNumber";
-import { duration, utc } from "./metrics";
+import { failedAuditChecks } from "./history";
+import { utc } from "./metrics";
 import { DeploymentProvider, Observed } from "./state/deployment";
+import { useHistory } from "./state/useHistory";
 import { RailwayBadge } from "./RailwayBadge";
 import { useNearbyModule } from "../../global/useDeferredModule";
 import { useFeed, type Feed } from "./useFeed";
@@ -54,30 +56,33 @@ const ProjectMarks = memo(function ProjectMarks() {
 
 function HomeHeadline({ feed }: { feed: Feed }) {
   const { data, stale } = useContext(Observed);
-  const frame = feed.frame;
-  const lastSample = !feed.live && frame ? frame.sampled_ms : undefined;
-  // The ERP's boot clock is independent of the ledger, which survives restarts.
-  const uptime = !stale && data ? duration(data.relay.uptime * 1000) : undefined;
+  const { frame, live } = feed;
+  const audit = useHistory(0, live && !!frame?.durable);
+  const failures = live && !audit.offline ? failedAuditChecks(audit.data, frame) : undefined;
+  const lastSample = !live && frame ? frame.sampled_ms : undefined;
+  const excess = live && !!frame?.duplicates && !frame.missing;
+  const difference = excess ? frame.duplicates : frame?.missing;
   const readings = [
     ["Orders received", frame?.received],
     ["Orders completed", frame?.completed],
-    ["Orders recovered", frame?.recovered],
     ["Open orders", frame?.open],
+    [excess ? "Excess orders" : "Unaccounted orders", live ? difference : undefined,
+      "/reliability#order-totals", "Compare orders received with completed and open orders"],
+    ["Failed audit checks", failures, "/reliability#history",
+      failures === undefined ? "Check independent audit coverage" : "Conflicting records since independent checks began"],
     ["Services reporting", stale ? undefined : data?.nodes?.length],
-    ["Orders in /s", feed.live ? feed.rate((s) => s.received) : undefined],
-    ["ERP steps /s", feed.live ? feed.rate((s) => s.transitions) : undefined],
+    ["Orders in /s", live ? feed.rate((s) => s.received) : undefined],
+    ["ERP steps /s", live ? feed.rate((s) => s.transitions) : undefined],
     ["Order retries", frame?.retries],
     ["Receipts reconciled", frame?.reconciled],
+    ["Orders recovered", frame?.recovered],
   ] as const;
   return (
     <section className="demoSummary" aria-label="ERP simulation">
       <div className="demoBar">
         {feed.status === "offline" && !frame ? (
           <div className="size demoUnavailable" role="status">
-            <span>
-              Live order totals are unavailable.{" "}
-              {uptime ? <>ERP uptime <AnimatedReading value={uptime} /></> : "We’ll keep checking."}
-            </span>
+            <span>Live order totals are unavailable. We’ll keep checking.</span>
             <a className="line" href="/reliability">View the order network</a>
           </div>
         ) : (
@@ -90,14 +95,16 @@ function HomeHeadline({ feed }: { feed: Feed }) {
                 </dd>
               </div>
             ) : (
-              <div title="Time since the demo ERP process last started">
-                <dt>ERP uptime</dt>
-                <dd><AnimatedReading value={uptime} /></dd>
+              <div className="demoElapsed" title="Time since the simulation began, including interruptions and deployments">
+                <dt>Elapsed · all releases</dt>
+                <dd data-long={(feed.elapsed?.length ?? 0) > 12 || undefined}>
+                  <AnimatedReading value={feed.elapsed} />
+                </dd>
               </div>
             )}
-            {readings.map(([label, value]) => (
-              <div key={label}>
-                <dt>{label}</dt>
+            {readings.map(([label, value, href, title]) => (
+              <div key={href ?? label} className={href && value ? "exception" : undefined}>
+                <dt>{href ? <a href={href} title={title}>{label}</a> : label}</dt>
                 <dd><FittedCount value={value} label={label} /></dd>
               </div>
             ))}

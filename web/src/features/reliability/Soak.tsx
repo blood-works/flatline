@@ -1,43 +1,93 @@
-import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
-import { AnimatedReading } from "../../components/AnimatedNumber";
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { AnimatedNumber, AnimatedReading } from "../../components/AnimatedNumber";
 import { RailwayBadge } from "./RailwayBadge";
-import { utc, digits } from "./metrics";
-import { orderTrend, runAge } from "./soakReadings";
+import { Figure } from "./components/Figure";
+import { utc, digits, orderCapacity } from "./metrics";
+import { orderTrend, testPauses } from "./soakReadings";
+import { useChartMotion, useSweep } from "./useSweep";
+import { origin, minute, sweepBufferMs } from "./strip";
 import type { Feed } from "./useFeed";
 import "./soak.css";
 
-export function SoakIntro({ feed }: { feed: Feed }) {
+function OrderTrace({ feed }: { feed: Feed }) {
+  const plot = useRef<HTMLElement>(null);
   const { frame, live } = feed;
   const trend = orderTrend(feed.frames);
-  const elapsed = frame && runAge(frame.sampled_ms - frame.started_ms);
+  const time = frame?.sampled_ms ?? 0;
+  const pauses = trend ? testPauses(feed.frames) : [];
+  const moving = useChartMotion(plot);
+  const track = useSweep(time, moving && !!trend);
+  // Use the same measured clock and rolling minute grid as the throughput chart.
+  const offset = (time - origin(time) - minute) / 100;
   return (
-    <header className="soakIntro size">
-      <div>
-        <h1>Live simulations</h1>
-        <p>
-          We run Flatline around the clock. This soak test interrupts services as simulated
-          orders arrive, then checks for lost orders and stock discrepancies after recovery.
-        </p>
-      </div>
-      <div className="soakRecord">
-        <div className="soakClock">
-          <span>{frame && !live ? "Elapsed at last sample" : "Time since run started"}</span>
-          <strong className={elapsed?.includes("d") ? "withDays" : undefined}>
-            <AnimatedReading value={elapsed} instant={!live} />
-          </strong>
-          <small>Includes interruptions</small>
+    <figure className="soakPlot" ref={plot}>
+      <figcaption>
+        <div>
+          <span>Open orders</span>
+          <strong><AnimatedNumber value={frame?.open} instant={!live} /></strong>
+          <span className="limit"> / {digits(orderCapacity)}</span>
         </div>
-        <figure className="soakPlot">
-          <svg viewBox="0 0 600 76" preserveAspectRatio="none" aria-hidden="true">
-            {trend && <path d={trend.path} vectorEffect="non-scaling-stroke" />}
+        <span>Peak <b><AnimatedNumber value={trend?.peak} instant={!live} /></b></span>
+        {!!pauses.length && <span className="srOnly">
+          Service pauses in the last minute. {pauses.map(p => p.label + " at " + utc(p.time) + " UTC").join(", ")}.
+        </span>}
+      </figcaption>
+      <div className="traceWindow" aria-hidden="true">
+        <div className="traceTrack" ref={track}>
+          <svg viewBox="0 0 600 76" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="orderTint" x1="0" y1="0" x2="0" y2="1">
+                <stop stopColor="#ff4450" stopOpacity=".45" />
+                <stop offset="1" stopColor="#ff3048" stopOpacity=".04" />
+              </linearGradient>
+              <pattern id="orderRibs" width="4" height="80" patternUnits="userSpaceOnUse">
+                <path d="M1 0V80" stroke="#ff5362" strokeWidth="1.6" />
+              </pattern>
+            </defs>
+            {trend && <g transform={`translate(${offset})`}>
+              <path d={trend.area} fill="url(#orderTint)" />
+              <path d={trend.area} fill="url(#orderRibs)" opacity=".64" />
+              <path d={trend.path} vectorEffect="non-scaling-stroke" stroke="#ff5362"
+                strokeWidth="2" strokeLinejoin="round" fill="none" />
+            </g>}
           </svg>
-          <figcaption>
-            {trend ? <>
-              <span>Open orders · 60s</span>
-              <span>Peak {digits(trend.peak)}</span>
-            </> : feed.status === "offline" ? "Order readings unavailable" : "Waiting for order samples"}
-          </figcaption>
-        </figure>
+          {pauses.map(({ time: start, label }) => (
+            <span key={start} className="traceMarker"
+              style={{
+                left: (start - origin(time)) / minute * 100 + "%",
+                "--from-end": (time - start - (moving ? sweepBufferMs : 0)) / minute * 100 + "cqi",
+              } as CSSProperties}>
+              <span>{label}</span>
+            </span>
+          ))}
+        </div>
+        {!trend && <span>{feed.status === "offline" ? "Order readings unavailable" : "Waiting for order samples"}</span>}
+      </div>
+      <div className="traceAxis">
+        <span>Last 60 seconds</span>
+        {frame && <time dateTime={new Date(time).toISOString()}>
+          {!live && "Last sample "}<AnimatedReading value={utc(time)} instant={!live} /> UTC
+        </time>}
+      </div>
+    </figure>
+  );
+}
+
+export function SoakIntro({ feed }: { feed: Feed }) {
+  const { live, rate, frame } = feed;
+  return (
+    <header className="soakIntro">
+      <div className="size">
+        <div className="soakLead">
+          <h1>Live simulations</h1>
+          <p>Every 20 seconds, we pause a service on Railway. Watch Flatline clear the backlog while new orders keep arriving.</p>
+          <dl className="rateFigures">
+            <Figure value={live ? rate(s => s.received) : undefined} label="Orders in /s" />
+            <Figure value={live ? rate(s => s.transitions) : undefined} label="ERP steps /s" />
+            <Figure value={live ? rate(s => s.completed) : undefined} label="Completed /s" />
+          </dl>
+        </div>
+        <OrderTrace key={frame?.started_ms} feed={feed} />
       </div>
     </header>
   );
@@ -49,7 +99,7 @@ type View = { id: string; label: string; compact: string; content: ReactNode | (
 // mounted so switching between a workflow and its topology never resets time.
 export function SimulationViews({ feed, views }: { feed: Feed; views: View[] }) {
   const [selected, select] = useState(views[0].id);
-  const { frame, live } = feed;
+  const { elapsed, live } = feed;
   const keys = views.map(view => view.id).join(" ");
   useEffect(() => {
     let scroll = 0;
@@ -111,13 +161,12 @@ export function SimulationViews({ feed, views }: { feed: Feed; views: View[] }) 
           ))}
         </div>
         <div className="runOrigin">
+          <span className="soakClock" title="Time since the simulation began, including interruptions and deployments">
+            Elapsed{" "}
+            <b><AnimatedReading value={elapsed} instant={!live} /></b>
+            <span className="srOnly"> Includes interruptions across releases</span>
+          </span>
           <span role="status"><RailwayBadge feed={feed} /></span>
-          {frame && (
-            <time dateTime={new Date(frame.sampled_ms).toISOString()}>
-              {!live && "Last sample "}
-              <AnimatedReading value={utc(frame.sampled_ms)} instant={!live} /> UTC
-            </time>
-          )}
         </div>
       </div>
       {views.map(({ id, content }) =>
