@@ -55,7 +55,7 @@ export type Inventory = Record<Site, Depot>;
 export type Product = Inventory & { sku: string };
 export type Frame = Record<(typeof totals)[number], number> &
   Record<Partner, Stage> &
-  Inventory & { trace?: OrderTrace; products?: Product[] };
+  Inventory & { durable?: boolean; trace?: OrderTrace; products?: Product[] };
 
 function record(raw: unknown) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw Error("Expected record");
@@ -94,6 +94,10 @@ function inventory(raw: Record<string, unknown>): Inventory {
 export function readFrame(value: unknown): Frame {
   const raw = record(value);
   const out = {} as Frame;
+  if (raw.durable !== undefined) {
+    if (typeof raw.durable !== "boolean") throw Error("Invalid execution mode");
+    out.durable = raw.durable;
+  }
   for (const key of totals) out[key] = count(raw[key]);
   if (!out.started_ms || out.sampled_ms < out.started_ms || out.sampled_ms > 8.64e15)
     throw Error("Invalid clock");

@@ -1,0 +1,148 @@
+namespace flatline.sim.rail
+
+priv fn number(key: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(key) else { return fallback }
+    std.num.parse_u64(raw) ?? 0
+}
+
+priv fn settings() -> Info needs { std.sys.Env, std.sys.Clock } {
+    Info {
+        role: std.sys.Env.var("ERP_ROLE") ?? (std.sys.Env.var("RAILWAY_SERVICE_NAME") ?? "")
+        project: std.sys.Env.var("RAILWAY_PROJECT_ID") ?? ""
+        environment: std.sys.Env.var("RAILWAY_ENVIRONMENT_ID") ?? ""
+        id: std.sys.Env.var("RAILWAY_DEPLOYMENT_ID") ?? ""
+        replica: std.sys.Env.var("RAILWAY_REPLICA_REGION") ?? ""
+        boot: wall_ms()
+    }
+}
+
+priv fn restore(info: Info) -> Option<Runtime> needs { flatline.workflow.Store, std.sys.Clock } {
+    let .Ok(journal) = try open_journal(info.role) else { return .None }
+    if journal.payload.is_empty() && journal.revision == 0 {
+        let initial = Ledger { role: info.role.clone(), started: info.boot }
+        let .Ok(revision) = try commit(info.role, 0, std.json.encode(initial), "Started") else { return .None }
+        return .Some(Runtime { info: info.clone(), ledger: move initial, revision })
+    }
+    let .Ok(ledger) = try std.json.decode<Ledger>(journal.payload) else { return .None }
+    if ledger.role != info.role || ledger.started == 0 || ledger.d.bins.len() != 6 { return .None }
+    .Some(Runtime { info: info.clone(), ledger: move ledger, revision: journal.revision })
+}
+
+priv fn listener(port: u64, public: bool, h: std.sync.Shared<std.sync.Mutex<Runtime>>)
+    needs { Routes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    serve(port.to_u16(), public) catch {
+        std.sys.IoError { kind, path: _ } => std.sys.Stdio.eprintln("Listener failed: ${std.text.show(kind)}")
+        conflict => std.sys.Stdio.eprintln("Invalid route: ${std.text.show(conflict)}")
+    }
+    std.sync.Shared.with_mutex(h) { mut rt => rt.failed = true }
+}
+
+priv fn maintain(store: flatline.store.sqlite.Store, h: std.sync.Shared<std.sync.Mutex<Runtime>>, info: Info, path: str, ceiling: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let next = 0u64
+    let cleaned = 0u64
+    while true {
+        let now = wall_ms()
+        if now >= next {
+            let paused = journal_pressure(store, path, ceiling)
+            let changed = std.sync.Shared.with_mutex(h) { mut rt =>
+                let before = rt.paused
+                rt.paused = paused
+                before != paused
+            }
+            if changed {
+                if paused { std.sys.Stdio.eprintln("Storage limit or inspection error. Workflow writes paused.") }
+                else { std.sys.Stdio.eprintln("Workflow storage available. Resuming.") }
+            }
+        }
+        let (stop, rev) = std.sync.Shared.with_mutex(h) { mut rt =>
+            if info.role == "flatline-erp" && now >= next {
+                sample(mut rt.display, rt.ledger, rt.peers, now)
+            }
+            (rt.failed, rt.revision)
+        }
+        if stop { break }
+        if now >= next { next = now + 1000 }
+        // Revisions can advance several times between maintenance ticks.
+        let boundary = rev - rev % 64
+        if boundary > cleaned {
+            compact(store, info.role, boundary) catch {
+                _ => std.sys.Stdio.eprintln("Rail audit retention failed")
+            }
+            cleaned = boundary
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
+        let info = settings()
+        let nodes = endpoints()
+        let port = number("PORT", 4336)
+        let viewer = number("ERP_VIEWER_PORT", 4337)
+        let limit = number("FLATLINE_LIMIT", 0)
+        let ceiling = number("FLATLINE_JOURNAL_BYTES", 2147483648)
+        let interval = number("FLATLINE_INTERVAL_MS", 360)
+        if address(info.role).is_empty() || port == 0 || port > 65535 || viewer == 0 || viewer > 65535 || interval == 0 {
+            std.sys.Stdio.eprintln("Invalid Blood service settings")
+            return 2
+        }
+        let mount = std.sys.Env.var("RAILWAY_VOLUME_MOUNT_PATH") ?? ""
+        let path = if !info.project.is_empty() {
+            if mount != "/data" {
+                std.sys.Stdio.eprintln("Refusing ephemeral workflow storage, mount /data")
+                return 2
+            }
+            "/data/flatline.sqlite"
+        } else {
+            std.sys.Env.var("FLATLINE_DB") ?? ""
+        }
+        if path.is_empty() || path == ":memory:" { return 2 }
+        let store = flatline.store.sqlite.Store.open(path) catch {
+            _ => {
+                std.sys.Stdio.eprintln("Cannot open the durable workflow database")
+                return 1
+            }
+        }
+        defer flatline.store.sqlite.Store.close(move store)
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let .Some(rt) = restore(info) else {
+                std.sys.Stdio.eprintln("Cannot restore the workflow journal")
+                return 1
+            }
+            rt.paused = journal_pressure(store, path, ceiling)
+            if rt.paused { std.sys.Stdio.eprintln("Storage limit or inspection error. Workflow writes paused.") }
+            let h = std.sync.Shared.new_mutex(move rt)
+            defer std.sync.Shared.release_mutex(move h)
+            provide {
+                Routes.Live(h.share())
+            } {
+                std.sys.Stdio.eprintln("Flatline ${info.role} serving durable workflows")
+                scope {
+                    let api = fork { listener(port, false, h) }
+                    let read_only = fork {
+                        if info.role == "flatline-erp" { listener(viewer, true, h) }
+                    }
+                    let collector = fork {
+                        if info.role == "flatline-erp" { provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { poll_peers(nodes, h) } }
+                    }
+                    let worker = fork { provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { sender(nodes, h, limit, interval) } }
+                    maintain(store, h, info, path, ceiling)
+                    std.tasks.Task.cancel(move worker)
+                    std.tasks.Task.cancel(move collector)
+                    std.tasks.Task.cancel(move read_only)
+                    std.tasks.Task.cancel(move api)
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("Stopped after a listener or journal failure")
+        1
+    }
+}
+priv layer Routes.Live(move h: std.sync.Shared<std.sync.Mutex<Runtime>>): Routes
+    needs { flatline.workflow.Store, std.sys.Clock } {
+    fn handle(method: str, path: str, body: str, viewer: bool) -> Response {
+        std.sync.Shared.with_mutex(h) { mut rt => route(mut rt, method, path, body, viewer) }
+    }
+}

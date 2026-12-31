@@ -59,7 +59,7 @@ const services = [
     60,
     265,
     465,
-    "Simulates the bank’s responses to payment requests and checks against the original key.",
+    "Records simulated payment authorisations and returns a receipt.",
   ],
   [
     "dispatch",
@@ -85,7 +85,7 @@ const services = [
 type Name = (typeof services)[number][0];
 
 // Each link has a desktop and a portrait path. Direction follows order data,
-// including the ERP's reads from each channel and the dispatch receipt.
+// including channel submissions and the dispatch receipt.
 const routes: [Name, Name, string, string][] = [
   [
     "web-store",
@@ -164,10 +164,10 @@ export const ServicePlate = memo(function ServicePlate({
 
 export function ServiceDetails({
   service,
-  elapsed,
+  durable,
 }: {
   service: LiveService | ServiceNode;
-  elapsed: number;
+  durable?: boolean;
 }) {
   return (
     <dl>
@@ -175,7 +175,7 @@ export function ServiceDetails({
         <>
           {service.transitions !== undefined && (
             <div className="railTransitions">
-              <dt>Blood transitions</dt>
+              <dt>{durable ? "Order steps" : "Blood transitions"}</dt>
               <dd>
                 <AnimatedNumber value={service.transitions} />
               </dd>
@@ -204,7 +204,7 @@ export function ServiceDetails({
             </div>
           )}
           <div className="railBatches">
-            <dt>HTTP batches</dt>
+            <dt>{durable ? "Delivery attempts" : "HTTP batches"}</dt>
             <dd>
               <AnimatedNumber value={service.requests} />
             </dd>
@@ -220,7 +220,7 @@ export function ServiceDetails({
       <div>
         <dt>Process uptime</dt>
         <dd>
-          <AnimatedReading value={duration(service.uptime * 1000 + elapsed)} />
+          <AnimatedReading value={duration(service.uptime * 1000)} />
         </dd>
       </div>
       {service.memoryMiB !== null && (
@@ -246,7 +246,7 @@ export function ServiceMap({
   portal,
   at,
   previous,
-  elapsed,
+  durable,
   moving,
   stale,
 }: {
@@ -254,7 +254,7 @@ export function ServiceMap({
   portal: LiveService;
   at: number;
   previous?: DeploymentInfo;
-  elapsed: number;
+  durable: boolean;
   moving: boolean;
   stale: boolean;
 }) {
@@ -310,7 +310,7 @@ export function ServiceMap({
         </span>
         {native > 0 && (
           <span className="railRuntime">
-            <AnimatedNumber value={native} /> reporting Blood transitions
+            <AnimatedNumber value={native} /> reporting {durable ? "order steps" : "Blood transitions"}
           </span>
         )}
         <span>Select a service to inspect its deployment.</span>
@@ -381,7 +381,7 @@ export function ServiceMap({
                   ) : node.transitions !== undefined ? (
                     <>
                       <AnimatedNumber key={node.id} value={node.transitions} />{" "}
-                      {node.transitions === 1 ? "transition" : "transitions"}
+                      {durable ? "steps" : node.transitions === 1 ? "transition" : "transitions"}
                     </>
                   ) : (
                     <>
@@ -407,7 +407,7 @@ export function ServiceMap({
             </h3>
             <p>{role}</p>
             {active ? (
-              <ServiceDetails key={active.id} service={active} elapsed={elapsed} />
+              <ServiceDetails key={active.id} service={active} durable={durable} />
             ) : (
               <p className="exception">
                 This service did not report. Its current readings are unavailable.
@@ -420,18 +420,16 @@ export function ServiceMap({
         </div>
       </div>
       <p className="railCaption" id="rail-map-caption">
-        {nodes.some((node) => node.ingress !== undefined) &&
-          "Record totals count requests and replies at each service. A sales channel can receive one request and send many orders. Inventory polls, health checks, telemetry and lost replies are excluded. "}
-        {native > 0 &&
-          "Each transition is a step accepted by a Flatline state machine running in Blood. "}
-        HTTP batches include retries and can carry several orders. Moving lines connect services that both
-        recorded activity since the previous reading.
+        {durable
+          ? "Each step counts the orders affected by a workflow decision. Delivery attempts count orders sent, including retries. Record totals include generated orders and local receipts. "
+          : "HTTP batches can carry several orders. "}
+        Moving lines connect services that both recorded activity since the previous reading.
       </p>
       <details className="railPortal railServices">
         <summary>
           VesselJS website <span>Separate web service</span>
         </summary>
-        <ServiceDetails service={portal} elapsed={elapsed} />
+        <ServiceDetails service={portal} />
       </details>
     </>
   );

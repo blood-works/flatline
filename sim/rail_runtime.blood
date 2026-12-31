@@ -1,0 +1,189 @@
+namespace flatline.sim.rail
+
+priv struct Runtime {
+    info: Info
+    ledger: Ledger
+    revision: u64
+    peers: Vec<Identity> = []
+    display: Display = Display {}
+    failed: bool = false
+    paused: bool = false
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / schedule.MS
+}
+
+// Publish only committed revisions. If the store itself fails, stop serving
+// until the supervisor has reopened the last durable revision.
+priv fn save(mut rt: Runtime, move candidate: Ledger, event: str) -> bool
+    needs { flatline.workflow.Store, std.sys.Clock } {
+    if rt.failed || rt.paused { return false }
+    let .Ok(revision) = try commit(rt.info.role, rt.revision, std.json.encode(candidate), event) else {
+        rt.failed = true
+        return false
+    }
+    rt.ledger = move candidate
+    rt.revision = revision
+    true
+}
+
+priv fn result(state: str) -> Response {
+    Response { body: std.json.encode(state) }
+}
+
+priv fn snapshot_path(path: str) -> bool {
+    if path == "/snapshot" { return true }
+    let prefix = "/snapshot?since="
+    if !path.starts_with(prefix) || path.len() == prefix.len() || path.len() > prefix.len() + 16 { return false }
+    for i in prefix.len()..path.len() {
+        if !std.text.is_ascii_digit(path.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn route(mut rt: Runtime, method: str, path: str, body: str, viewer: bool) -> Response
+    needs { flatline.workflow.Store, std.sys.Clock } {
+    if rt.failed { return Response { status: 503 } }
+    if method == "GET" {
+        if path == "/health" {
+            if rt.paused { return Response { status: 503, body: std.json.encode("storage paused") } }
+            return result("ok")
+        }
+        if rt.info.role == "flatline-erp" {
+            if path == "/" && viewer { return Response { status: 302 } }
+            if snapshot_path(path) {
+                return Response { body: snapshot(rt.display, path) }
+            }
+            if path == "/deployment" && !viewer {
+                return Response { body: deployment(identity(rt.info, rt.ledger, wall_ms()), rt.peers) }
+            }
+        }
+        if !viewer {
+            if path == "/ready" && !rt.paused { return result("ok") }
+            if path == "/identity" { return Response { body: std.json.encode(identity(rt.info, rt.ledger, wall_ms())) } }
+            if path == "/audit" { return Response { body: std.json.encode(rt.ledger) } }
+        }
+    }
+    if viewer || method != "POST" || (path != "/receipt" && path != "/ingress" && path != "/ingress?retry=1") {
+        return Response { status: 404 }
+    }
+    let .Ok(packet) = try std.json.decode<Packet>(body) else { return Response { status: 400 } }
+    let prior = receipt(rt.ledger, packet)
+    if prior == "conflict" { return Response { status: 409 } }
+    if path == "/receipt" || prior == "accepted" { return result(prior) }
+    if rt.paused { return result("busy") }
+    let candidate = rt.ledger.clone()
+    let lose_reply = packet.seq % 53 == 1
+    let state = ingest(mut candidate, packet, wall_ms(), lose_reply || path == "/ingress?retry=1")
+    if state == "busy" { return result("busy") }
+    if state != "committed" { return Response { status: 409 } }
+    if !save(mut rt, move candidate, "Received/${packet.send.action}") { return Response { status: 503 } }
+    // Deterministic fault after COMMIT. The next attempt must use /receipt.
+    if lose_reply { return Response { status: 503 } }
+    result("accepted")
+}
+
+
+priv fn address(role: str) -> str needs { std.sys.Env } {
+    let key = match role {
+        "web-store" => "ORIGIN_WEB_STORE"
+        "marketplace" => "ORIGIN_MARKETPLACE"
+        "trade" => "ORIGIN_TRADE"
+        "flatline-erp" => "ORIGIN_FLATLINE_ERP"
+        "manchester" => "ORIGIN_MANCHESTER"
+        "rotterdam" => "ORIGIN_ROTTERDAM"
+        "leipzig" => "ORIGIN_LEIPZIG"
+        "payments" => "ORIGIN_PAYMENTS"
+        "bank-api" => "ORIGIN_BANK_API"
+        "dispatch" => "ORIGIN_DISPATCH"
+        "carrier-api" => "ORIGIN_CARRIER_API"
+        _ => return ""
+    }
+    std.sys.Env.var(key) ?? "http://$role.railway.internal:4336"
+}
+
+priv struct Endpoint {
+    role: str
+    url: str
+}
+
+priv fn endpoints() -> Vec<Endpoint> needs { std.sys.Env } {
+    let peers: Vec<Endpoint> = []
+    for role in ["web-store","marketplace","trade","manchester","rotterdam","leipzig","payments","dispatch","bank-api","carrier-api","flatline-erp"] {
+        peers.push(Endpoint { role: role.clone(), url: address(role) })
+    }
+    peers
+}
+
+priv fn send_packet(nodes: Vec<Endpoint>, p: Packet, retried: bool) -> str needs { http.Client } {
+    let url = ""
+    for node in nodes {
+        if node.role == p.send.target { url = node.url.clone() }
+    }
+    let body = std.json.encode(p)
+    let .Some(prior) = request(url, "/receipt", body) else { return "unknown" }
+    if prior == std.json.encode("accepted") { return "reconciled" }
+    if prior != std.json.encode("absent") { return "unknown" }
+    let path = if retried { "/ingress?retry=1" } else { "/ingress" }
+    let .Some(reply) = request(url, path, body) else { return "unknown" }
+    if reply == std.json.encode("accepted") { "accepted" } else { "pending" }
+}
+
+priv fn producer_tick(mut rt: Runtime, now: u64, limit: u64, interval: u64) -> (Option<Packet>, bool)
+    needs { flatline.workflow.Store, std.sys.Clock } {
+    if rt.paused || rt.failed { return (.None, false) }
+    if order_source(rt.info.role) && rt.ledger.outbox.is_empty() && rt.ledger.next_order <= now {
+        let candidate = rt.ledger.clone()
+        if produce(mut candidate, now, limit, interval) {
+            let _ = save(mut rt, move candidate, "OrdersPlaced")
+        }
+    }
+    let .Some(p) = due(rt.ledger, now) else { return (.None, false) }
+    for item in rt.ledger.outbox {
+        if item.packet == p { return (.Some(move p), item.attempts > 0) }
+    }
+    (.None, false)
+}
+
+priv fn sender(nodes: Vec<Endpoint>, h: std.sync.Shared<std.sync.Mutex<Runtime>>, limit: u64, interval: u64)
+    needs { flatline.workflow.Store, std.sys.Clock, http.Client } {
+    while true {
+        let (pending, retried) = std.sync.Shared.with_mutex(h) { mut rt =>
+            producer_tick(mut rt, wall_ms(), limit, interval)
+        }
+        let .Some(p) = pending else {
+            std.time.sleep(std.time.millis(8))
+            continue
+        }
+        // No mutex or SQL transaction across network calls.
+        let outcome = send_packet(nodes, p, retried)
+        std.sync.Shared.with_mutex(h) { mut rt =>
+            let candidate = rt.ledger.clone()
+            if rt.paused {
+                // Resume by checking the immutable receipt on the next pass.
+            } else if record_delivery(mut candidate, p, outcome, wall_ms()) {
+                let _ = save(mut rt, move candidate, "Delivery/${p.send.action}/$outcome")
+            } else {
+                rt.failed = true
+            }
+        }
+    }
+}
+
+priv fn poll_peers(nodes: Vec<Endpoint>, h: std.sync.Shared<std.sync.Mutex<Runtime>>)
+    needs { std.sys.Clock, http.Client } {
+    while true {
+        let start = wall_ms()
+        let peers: Vec<Identity> = []
+        for node in nodes {
+            if node.role == "flatline-erp" { continue }
+            let .Some(body) = request(node.url, "/identity", "") else { continue }
+            let .Ok(reading) = try std.json.decode<Identity>(body) else { continue }
+            if reading.name == node.role { peers.push(move reading) }
+        }
+        std.sync.Shared.with_mutex(h) { mut rt => rt.peers = move peers }
+        let elapsed = std.u64.saturating_sub(wall_ms(), start)
+        if elapsed < 950 { std.time.sleep(std.time.millis((950 - elapsed).to_i64())) }
+    }
+}

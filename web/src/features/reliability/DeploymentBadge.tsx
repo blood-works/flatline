@@ -10,10 +10,6 @@ import "./deployment.css";
 type Observation = { data?: DeploymentInfo; previous?: DeploymentInfo; stale: boolean };
 const interval = 5000;
 const Observed = createContext<Observation>({ stale: false });
-export function useDistributedDeployment() {
-  return useContext(Observed).data?.nodes !== undefined;
-}
-
 export function DeploymentProvider({ children }: { children: ReactNode }) {
   const [info, update] = useState<Observation>({ stale: false });
   useEffect(() => {
@@ -81,7 +77,7 @@ export function Deployment() {
   );
 }
 
-export function DeploymentNumbers({ sample }: { sample?: number }) {
+export function DeploymentNumbers({ live, durable }: { live: boolean; durable: boolean }) {
   const { data, previous, stale } = useContext(Observed);
   const { paused } = useContext(MotionState);
   const section = useRef<HTMLElement>(null);
@@ -99,8 +95,6 @@ export function DeploymentNumbers({ sample }: { sample?: number }) {
       </section>
     );
   const { portal, relay, checks } = data;
-  // Advance only with measured order samples, never with the visitor's clock.
-  const elapsed = stale ? 0 : Math.min(interval, Math.max(0, (sample ?? data.at) - data.at));
   return (
     <section
       ref={section}
@@ -130,15 +124,15 @@ export function DeploymentNumbers({ sample }: { sample?: number }) {
           at={data.at}
           previous={previous}
           portal={portal}
-          elapsed={elapsed}
-          moving={!!sample && !paused}
+          durable={durable}
+          moving={live && !paused}
           stale={stale}
         />
       ) : (
         <>
           <div
             className="railMap"
-            data-moving={!!sample && !paused && !stale}
+            data-moving={live && !paused && !stale}
             aria-label="Deployment architecture"
             role="group"
           >
@@ -159,7 +153,7 @@ export function DeploymentNumbers({ sample }: { sample?: number }) {
             {[portal, relay].map((s, i) => (
               <div key={s.id}>
                 <h3>{i === 0 ? "Public web service" : "Private simulator"}</h3>
-                <ServiceDetails service={s} elapsed={elapsed} />
+                <ServiceDetails service={s} />
               </div>
             ))}
           </div>
@@ -185,10 +179,11 @@ export function DeploymentNumbers({ sample }: { sample?: number }) {
               Restarting the ERP resets this record.
             </p>
           ) : (
-            <p>Waiting for the next check of the public feed.</p>
+            <p>No independent availability measurements are available for this feed.</p>
           )}
           <p className="small">
-            Process uptime starts at the latest restart. These checks run only while the ERP is online.
+            Process uptime measures time since the service last started.
+            {checks && " The ERP can only run checks while it is online."}
           </p>
         </div>
       </div>

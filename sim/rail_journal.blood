@@ -1,0 +1,150 @@
+namespace flatline.sim.rail
+
+// A single revision covers the inbox, business state and outbox. The caller
+// must publish the new in-memory ledger only after this transition commits.
+@derive(std.Json, Eq, Show)
+priv struct Journal {
+    revision: u64
+    payload: str
+}
+
+priv struct JournalWrite {
+    expected: u64
+    payload: str
+    event: str
+}
+
+@derive(Copy)
+priv struct JournalMachine {}
+
+impl flatline.state.Machine<Journal, JournalWrite, flatline.workflow.CommandSpec> for JournalMachine {
+    fn initial(_m: JournalMachine) -> Journal {
+        Journal { revision: 0, payload: "" }
+    }
+
+    fn step(
+        _m: JournalMachine,
+        current: Journal,
+        write: JournalWrite,
+    ) -> flatline.state.Transition<Journal, flatline.workflow.CommandSpec> {
+        // apply_event reads the latest envelope itself. Also fence the
+        // revision used to compute the incoming business decision.
+        if current.revision != write.expected {
+            return flatline.state.reject(current.clone(), "stale ledger revision")
+        }
+        flatline.state.accept_quiet(Journal {
+            revision: current.revision + 1
+            payload: write.payload.clone()
+        })
+    }
+
+    fn events(_m: JournalMachine, _s: Journal, mut _out: Vec<JournalWrite>) {}
+
+    fn event_name(_m: JournalMachine, write: JournalWrite) -> str {
+        write.event.clone()
+    }
+}
+
+priv fn journal_id(role: str) -> str {
+    "rail/$role"
+}
+
+priv fn open_journal(role: str) -> Journal needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    let id = journal_id(role)
+    let _ = flatline.workflow.init_workflow_deduped<JournalMachine, Journal, JournalWrite, flatline.workflow.CommandSpec>(
+        JournalMachine {}, id, 1,
+        flatline.workflow.InitWorkflowOptions {
+            workflow_type: "rail"
+            dedupe_key: .Some(id.clone())
+        },
+    )?
+    let (revision, journal) = flatline.workflow.load_state<Journal>(id, 1, { _version, raw => raw.clone() })?
+    if journal.revision != revision {
+        fail flatline.workflow.WorkflowError.Store(.InvalidState { detail: "journal revision mismatch" })
+    }
+    journal
+}
+
+priv fn commit(
+    role: str,
+    revision: u64,
+    payload: str,
+    event: str,
+) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    if revision == std.u64.MAX || payload.is_empty() {
+        fail flatline.workflow.WorkflowError.Store(.InvalidState { detail: "invalid journal write" })
+    }
+    let applied = flatline.workflow.apply_event<JournalMachine, Journal, JournalWrite, flatline.workflow.CommandSpec>(
+        JournalMachine {}, journal_id(role), 1,
+        JournalWrite { expected: revision, payload: payload.clone(), event: event.clone() },
+        flatline.workflow.ApplyEventOptions {},
+        { _version, raw => raw.clone() },
+        { cmd => cmd.clone() },
+    )?
+    if !applied.transition.is_accepted() {
+        fail flatline.workflow.WorkflowError.Store(.Conflict {
+            expected_revision: revision
+            actual_revision: applied.revision
+        })
+    }
+    applied.revision
+}
+
+// The durable snapshot is authoritative. Retain the newest 128 diagnostics
+// per role, including the MAX(seq) used by the store to allocate the next row.
+// Never rely on revision as a sequence number (rejections also log events).
+priv fn compact(
+    store: flatline.store.sqlite.Store,
+    role: str,
+    revision: u64,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    if revision < 128 || revision % 64 != 0 { return }
+    let handle = store.handle()
+    defer std.sync.Shared.release_mutex_with(move handle) { move db =>
+        bsqlite.Database.close(move db)
+    }
+    std.sync.Shared.with_mutex(handle) { mut db =>
+        let _ = db.exec_params(
+            """
+DELETE FROM audit_log WHERE workflow_id = ?1 AND seq < (
+    SELECT seq FROM audit_log WHERE workflow_id = ?1 ORDER BY seq DESC LIMIT 1 OFFSET 127
+)
+""",
+            [bsqlite.OwnedVal.text(journal_id(role))],
+        ) catch {
+            err => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+        }
+    }
+}
+
+// The demo owns a dedicated volume per process. Bound application files
+// independently of Railway's provisioned volume size. Recheck every second
+// and leave the read-only receipts available while writes are paused.
+priv fn file_bytes(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(stat) => stat.len
+        .Err(err) => {
+            if err.kind == .NotFound { return 0 }
+            fail err
+        }
+    }
+}
+
+priv fn journal_pressure(store: flatline.store.sqlite.Store, path: str, ceiling: u64) -> bool needs { std.sys.Fs } {
+    let .Ok(main_file) = try std.sys.Fs.stat(path) else { return true }
+    let .Ok(wal) = try file_bytes("${path}-wal") else { return true }
+    let .Ok(shared) = try file_bytes("${path}-shm") else { return true }
+    let .Ok(rollback) = try file_bytes("${path}-journal") else { return true }
+    if wal >= 33554432 {
+        let handle = store.handle()
+        defer std.sync.Shared.release_mutex_with(move handle) { move db =>
+            bsqlite.Database.close(move db)
+        }
+        let failed = std.sync.Shared.with_mutex(handle) { mut db =>
+            let .Ok(_) = try db.query("PRAGMA wal_checkpoint(TRUNCATE)") else { return true }
+            false
+        }
+        if failed { return true }
+    }
+    main_file.len + wal + shared + rollback >= ceiling
+}

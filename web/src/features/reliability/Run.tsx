@@ -11,7 +11,6 @@ import {
   Deployment,
   DeploymentNumbers,
   DeploymentProvider,
-  useDistributedDeployment,
 } from "./DeploymentBadge";
 import "./run.css";
 
@@ -80,7 +79,7 @@ function explanation(feed: Feed) {
         ? "Connecting to the order simulator…"
         : "The order simulator is offline. The network shows the routes without traffic.";
   if (!f) return "";
-  if (!accounted) return "The order counts disagree. Check the open, missing and duplicate orders below.";
+  if (!accounted) return "The order counts disagree. Compare received orders with completed and open orders below.";
   if (unbalanced)
     return "Warehouse stock does not balance. Check deliveries against available, reserved and shipped units.";
   if (feed.alert === "Order flow stalled")
@@ -94,6 +93,12 @@ function explanation(feed: Feed) {
       </>
     );
   if (f.audit_failures) return "A previous stock or order check failed. The current sample balances.";
+  if (fault && f.durable)
+    return {
+      stock: "A warehouse is unavailable. The ERP keeps its reservations queued for delivery.",
+      shipping: "Dispatch is waiting for carrier receipts. Orders stay open until shipment is confirmed.",
+      payment: "Payment processing is interrupted. Dispatch needs a bank receipt before it can proceed.",
+    }[fault];
   if (fault)
     return {
       stock:
@@ -116,7 +121,7 @@ function explanation(feed: Feed) {
         {diverted === 1 ? " order" : " orders"} to another warehouse in the last second.
       </>
     );
-  return "The ERP checks stock across three warehouses before requesting payment and booking delivery.";
+  return "The ERP closes an order once the carrier has accepted the booking and the warehouse confirms shipment.";
 }
 
 function Topology({ feed }: { feed: Feed }) {
@@ -154,7 +159,7 @@ function Topology({ feed }: { feed: Feed }) {
         </div>
         <dl className="rateFigures">
           <Figure value={live ? rate((s) => s.received) : undefined} label="Orders in /s" />
-          <Figure value={live ? rate((s) => s.transitions) : undefined} label="ERP transitions /s" />
+          <Figure value={live ? rate((s) => s.transitions) : undefined} label={f?.durable ? "ERP order steps /s" : "ERP transitions /s"} />
           <Figure value={live ? rate((s) => s.completed) : undefined} label="Completed /s" />
         </dl>
       </div>
@@ -162,9 +167,9 @@ function Topology({ feed }: { feed: Feed }) {
       <div className="runStory" data-alert={!!(warning || fault)}>
         <p>{explanation(feed)}</p>
         <dl>
-          <Figure value={feed.waiting} label="In processing" />
-          <Figure value={feed.queued} label="Queued" />
-          <Figure value={f?.missing} alert={!!f?.missing} label="Missing" />
+          <Figure value={feed.waiting} label={f?.durable ? "Processing (est.)" : "In processing"} />
+          <Figure value={feed.queued} label={f?.durable ? "Queued (est.)" : "Queued"} />
+          <Figure value={f?.missing} alert={!!f?.missing} label={f?.durable ? "Shortfall" : "Missing"} />
         </dl>
       </div>
     </section>
@@ -180,7 +185,7 @@ function History({ feed }: { feed: Feed }) {
           <h2>Throughput and recovery</h2>
           {f && (
             <p>
-              {live ? "Run time" : "At last sample"}{" "}
+              {live ? "Elapsed time" : "At last sample"}{" "}
               <b>
                 <AnimatedReading value={duration(f.sampled_ms - f.started_ms)} instant={!live} />
               </b>
@@ -201,7 +206,7 @@ function History({ feed }: { feed: Feed }) {
                 : f.audit_failures || feed.unbalanced
                   ? "Check the audit history"
                   : live
-                    ? (feed.alert ?? "Every received order accounted for")
+                    ? (feed.alert ?? "Order totals balance")
                     : "Last known order counts"}
           </h3>
           {f && (
@@ -215,8 +220,8 @@ function History({ feed }: { feed: Feed }) {
           <Figure label="Completed" value={f?.completed} />
           <Figure label="In progress" value={f?.open} />
           <Figure label="Open over 30s" value={f?.overdue} alert={!!f?.overdue} />
-          <Figure label="Missing" value={f?.missing} alert={!!f?.missing} />
-          <Figure label="Duplicates" value={f?.duplicates} alert={!!f?.duplicates} />
+          <Figure label={f?.durable ? "Shortfall" : "Missing"} value={f?.missing} alert={!!f?.missing} />
+          <Figure label={f?.durable ? "Surplus" : "Duplicates"} value={f?.duplicates} alert={!!f?.duplicates} />
         </dl>
         <p className="runNote">
           {f && (
@@ -224,8 +229,11 @@ function History({ feed }: { feed: Feed }) {
               <AnimatedNumber value={f.audit_failures} /> failed checks.{" "}
             </b>
           )}
-          Each second the simulator checks every open order ID and the stock of each product. Red bars
-          show completions after faults. Stripes mark partial outages.
+          {f?.durable
+            ? "The ERP compares accepted orders with completed and open ranges. Shortfall and surplus show the difference in totals. Failed checks count from the last ERP restart. "
+            : "The simulator checks order totals and warehouse stock. "}
+          Red bars show orders completed after recovery. Stripes mark simulated outages or missing
+          service readings.
         </p>
       </div>
     </section>
@@ -274,8 +282,9 @@ function Stock({ feed }: { feed: Feed }) {
           )}
         </div>
         <p>
-          Each warehouse reserves its own stock. If it runs short, the ERP checks the same item at the
-          other two sites. A rerouted order counts once, at the site that accepted it.
+          {f?.durable
+            ? "Each warehouse replenishes a product in lots of 10,000 units when the next batch exceeds available stock. Dispatch moves the reserved units into shipped stock."
+            : "Each warehouse tracks available stock, reservations and shipments for six products."}
         </p>
       </div>
       <table
@@ -286,7 +295,7 @@ function Stock({ feed }: { feed: Feed }) {
           <tr>
             <th scope="col">Warehouse</th>
             <th scope="col">Allocated orders</th>
-            <th scope="col">Rerouted in</th>
+            {!f?.durable && <th scope="col">Rerouted in</th>}
             <th scope="col">Units received</th>
             <th scope="col">Available</th>
             <th scope="col">Reserved</th>
@@ -312,7 +321,7 @@ function Stock({ feed }: { feed: Feed }) {
               <tr key={site}>
                 <th scope="row">{site === "all" ? "All warehouses" : location[site]}</th>
                 <td data-title="Allocated">{n("orders")}</td>
-                <td data-title="Rerouted in">{n("rerouted")}</td>
+                {!f?.durable && <td data-title="Rerouted in">{n("rerouted")}</td>}
                 <td data-title="Units received">{n("inbound")}</td>
                 <td data-title="Available">{n("available")}</td>
                 <td data-title="Reserved">{n("reserved")}</td>
@@ -369,7 +378,7 @@ const Trace = memo(
       </div>
     );
   },
-  (previous, next) => previous.trace?.id === next.trace?.id,
+  (previous, next) => previous.trace?.id === next.trace?.id && previous.trace?.channel === next.trace?.channel,
 );
 
 function Decisions({ feed }: { feed: Feed }) {
@@ -380,13 +389,13 @@ function Decisions({ feed }: { feed: Feed }) {
         <div>
           <h2>Retry or reconcile?</h2>
           <p>
-            A service that refuses an order before starting work can be asked again. A missing payment
-            reply is different. Flatline checks the original key with the bank before the order can move
-            on.
+            {f?.durable
+              ? "If a reply goes missing, the sender checks the receiver’s saved receipt. A match lets work continue. If the receiver has no record of the batch, the sender can deliver it again."
+              : "A missing payment reply leaves the outcome uncertain. The sender needs to check the original request before deciding whether to try again."}
           </p>
           <dl className="decisionCounts">
-            <Figure label="Partner outages" value={f?.outages} />
-            <Figure label="Retry attempts" value={f?.retries} />
+            <Figure label={f?.durable ? "Outages since restart" : "Partner outages"} value={f?.outages} />
+            <Figure label={f?.durable ? "Order retries" : "Retry attempts"} value={f?.retries} />
             <Figure label="Receipts reconciled" value={f?.reconciled} />
             <Figure label="Orders recovered" value={f?.recovered} />
           </dl>
@@ -410,7 +419,7 @@ export function Run() {
         <History feed={feed} />
         <Stock feed={feed} key={f?.started_ms} />
         <Decisions feed={feed} />
-        <DeploymentNumbers sample={feed.live ? f?.sampled_ms : undefined} />
+        <DeploymentNumbers live={feed.live} durable={!!f?.durable} />
         <Method feed={feed} />
       </div>
     </DeploymentProvider>
@@ -418,19 +427,19 @@ export function Run() {
 }
 
 function Method({ feed }: { feed: Feed }) {
-  const distributed = useDistributedDeployment();
   const f = feed.frame;
+  const distributed = f?.durable;
   return (
     <section className="size split method">
       <div>
         <h2>How this runs</h2>
         <ol className="pipeline" aria-label="Service architecture">
           <li>
-            Flatline in Blood<span>Order state machines</span>
+            Flatline in Blood<span>{distributed ? "Durable workflows" : "Order state machines"}</span>
           </li>
           <li>
-            {distributed ? "Railway services" : "Private relay"}
-            <span>{distributed ? "HTTP batches" : "One sample per second"}</span>
+            {distributed ? "11 services" : "ERP simulation"}
+            <span>{distributed ? "Private HTTP batches" : "One sample per second"}</span>
           </li>
           <li>
             VesselJS website<span>Read-only metrics</span>
@@ -449,37 +458,34 @@ function Method({ feed }: { feed: Feed }) {
       </div>
       <div>
         {distributed ? (
-          <p>
-            The ERP collects simulated orders for six products from three sales channels. It runs the
-            order state machines in Blood and asks the warehouses to reserve stock. The payment service
-            checks with the bank. Dispatch then books a carrier and returns confirmation to the ERP.
-          </p>
+          <>
+            <p>
+              Three sales channels send simulated orders to the ERP. Each batch covers a range of
+              order numbers for one product and warehouse. The ERP admits up to 50,000 open orders.
+              New batches wait at the source until there’s room.
+            </p>
+            <p>
+              All 11 services run Blood. Each saves its Flatline workflow, receipts and outgoing work
+              together on its own SQLite volume. After a restart it reloads that record and checks
+              pending deliveries. The bank, carrier and outages are simulated.
+            </p>
+            <p>
+              Each order contributes one ERP step at intake, one on dispatch confirmation and
+              one on final shipment. Moving marks group orders travelling together. The split between stages is an estimate from service readings, which can lag
+              during outages.
+            </p>
+            <p>
+              The VesselJS website publishes read-only samples without a login. Elapsed time
+              includes interruptions since the ERP ledger began. It does not measure availability.
+            </p>
+          </>
         ) : (
           <p>
-            A native Blood process runs Flatline’s order state machines in memory. It simulates purchases,
-            stock deliveries, partner replies and service failures. A private relay sends measured totals
-            to the website every second.
+            The simulator follows purchases through stock reservation, payment and dispatch.
+            Moving marks represent groups of requests. The website reads the latest samples
+            without controlling the run.
           </p>
         )}
-        {distributed && (
-          <p>
-            Each of the 11 services runs a Flatline state machine in native Blood. Node.js moves batches
-            over Railway’s private network and schedules the simulated delays. The bank and carrier are
-            simulations. The VesselJS website reads the results once a second.
-          </p>
-        )}
-        <p>
-          Each moving mark on the order chart represents a group of requests. Queue histories show the
-          last 36 samples.{" "}
-          {feed.partners.payment.measured || feed.partners.shipping.measured
-            ? "Received counts come from the partner APIs. An ERP retry only counts there if it reaches that partner."
-            : "Sent counts include ERP retries. A lost reply leaves a gap even after a lookup confirms payment."}
-        </p>
-        <p>
-          The simulation runs in memory and continues when you leave the page. Restarting the ERP resets
-          its order counts. Elapsed time measures this run only. See the storage tests for recovery after
-          a crash.
-        </p>
         <dl className="partnerTotals">
           {stages.map((key) => (
             <div key={key}>
@@ -493,13 +499,13 @@ function Method({ feed }: { feed: Feed }) {
               <dd>
                 <span>
                   <AnimatedNumber value={feed.partners[key].requests} />{" "}
-                  {feed.partners[key].measured ? "received" : "sent"}
+                  {distributed && key === "stock" ? "accepted" : feed.partners[key].measured ? "received" : "sent"}
                 </span>
                 <span>
-                  <AnimatedNumber value={feed.partners[key].replies} /> replies
+                  <AnimatedNumber value={feed.partners[key].replies} /> {distributed ? "receipts" : "replies"}
                 </span>
                 <span>
-                  <AnimatedNumber value={f?.[key].waiting} /> in ERP
+                  <AnimatedNumber value={f?.[key].waiting} /> {distributed ? "waiting (est.)" : "in ERP"}
                 </span>
               </dd>
             </div>

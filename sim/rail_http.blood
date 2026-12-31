@@ -1,0 +1,105 @@
+namespace flatline.sim.rail
+
+priv struct Response {
+    status: u64 = 200
+    body: str = ""
+}
+
+priv shareable service Routes {
+    fn handle(method: str, path: str, body: str, viewer: bool) -> Response
+}
+
+priv fn wire_response(move result: Response) -> http.Response {
+    let Response { status, body } = move result
+    let response = http.Response.text(status.to_u16(), move body)
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+    if status == 302 {
+        return response.with_header("Location", "https://flatline-erp.up.railway.app/reliability#deployment")
+    }
+    response
+}
+
+priv layer RailApp(viewer: bool): http.App needs { Routes } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/*path", 1)?
+        if !viewer {
+            b.add(.Post, "/*path", 2)?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let method = match req.method() {
+            .Get => "GET",
+            .Post if !viewer => "POST",
+            _ => return http.Response.status(405),
+        }
+        let path = std.bytes.to_str(req.rx.view_span(req.head.target)) catch {
+            std.Malformed { .. } => return http.Response.status(400)
+        }
+        let body = std.bytes.to_str(req.body_bytes()) catch {
+            std.Malformed { .. } => return http.Response.status(400)
+        }
+        wire_response(Routes.handle(method, path, body, viewer))
+    }
+}
+
+priv fn serve(port: u16, viewer: bool)
+    needs { Routes, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.unspecified_v6(port),
+        std.sys.ListenOptions { v6_only: .Some(false) },
+    ) catch {
+        _ => http.listen_on(0, port)?
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let options = http.ServeOptions {
+        max_conns: 128
+        config: http.Config {
+            max_body: if viewer { 1024 } else { 1048576 }
+            idle_ms: 5000
+            read_progress_ms: 3000
+            write_ms: 5000
+        }
+    }
+    provide { RailApp(viewer) } {
+        http.serve_on(listener, options) { _ms => http.TickAction.Continue }?
+    }
+}
+
+// Only fixed service origins, with loopback permitted for the local cluster.
+// Client.Reactor makes one attempt and never follows redirects. Unknown outcomes
+// belong to the workflow, so this adapter cannot retry a POST.
+priv fn private_origin(origin: str) -> bool {
+    let url = http.parse_url(origin) catch { http.BadUrl { .. } => return false }
+    url.scheme == .Http && url.target == "/" && !origin.ends_with("/") && !origin.contains("#")
+        && (url.host.ends_with(".railway.internal") || url.host == "127.0.0.1"
+            || url.host == "localhost" || url.host == "[::1]")
+}
+
+priv fn request(origin: str, path: str, body: str) -> Option<str>
+    needs { http.Client } {
+    if !private_origin(origin) || !path.starts_with("/") || body.len() > 1048576 {
+        return .None
+    }
+    let url = "$origin$path"
+    let req = if body.len() == 0 {
+        http.ClientRequest.get(url)
+    } else {
+        http.ClientRequest.post(url).with_json_body(body)
+    }
+    let timed = req.with_max_response_bytes(1048576).with_timeout(http.ClientTimeout {
+        connect_ms: 500
+        headers_ms: 1500
+        idle_ms: 1000
+        total_ms: 2000
+    })
+    let .Ok(response) = try http.Client.execute(timed) else { return .None }
+    if response.status != 200 {
+        return .None
+    }
+    let .Ok(text) = try response.text() else { return .None }
+    .Some(move text)
+}

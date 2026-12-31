@@ -65,7 +65,7 @@ function paths(phone: boolean) {
           [1045, mid],
           [1235, mid],
         ],
-    (f) => f.authorised,
+    (f) => f.durable ? f.payment.partnerReceived ?? f.payment.sent : f.authorised,
   );
   for (const [i, key] of services.entries()) {
     const x = i ? 1295 : 996;
@@ -274,7 +274,7 @@ export function network() {
       }
       c.globalAlpha = 1;
       text(
-        (d) => digits(d.frame?.[key].queued) + " queued" + (d.frame?.[key].down ? " · Outage" : ""),
+        (d) => (d.frame?.durable && key !== "stock" ? "≈ " : "") + digits(d.frame?.[key].queued) + " queued" + (d.frame?.[key].down ? " · Outage" : ""),
         x,
         410,
         false,
@@ -342,7 +342,7 @@ export function network() {
       );
       node(bx, by, i ? "parcel" : "bank", fault ? 0.9 : 0, phone ? 0.83 : 0.9);
       text(i ? "Dispatch" : "Payments", x, y + (phone ? 41 : 49), true);
-      text((d) => digits(d.frame?.[key].waiting) + " waiting", x, y + (phone ? 62 : 75));
+      text((d) => (d.frame?.durable ? "≈ " : "") + digits(d.frame?.[key].waiting) + " waiting", x, y + (phone ? 62 : 75));
       text(i ? "Carrier API" : "Bank API", bx, by + (phone ? 41 : -60), true, fault ? red : ink);
       const partnerRate = (direction: "incoming" | "outgoing") => (d: Summary) => {
         const measured = live ? d.partners[key][direction] : undefined;
@@ -354,7 +354,7 @@ export function network() {
         text((d) => sent(d) + " →", 199, y - 32);
         text((d) => "← " + back(d), 199, y + 32, false, red);
         text(
-          (d) => (d.frame?.[key].down ? "Partial outage" : digits(d.frame?.[key].queued) + " queued"),
+          (d) => (d.frame?.[key].down ? "Partial outage" : (d.frame?.durable ? "≈ " : "") + digits(d.frame?.[key].queued) + " queued"),
           bx,
           by + 62,
           false,
@@ -364,7 +364,7 @@ export function network() {
         text(sent, x - 28, 135, false, ink, "right");
         text(back, x + 28, 135, false, red, "left");
         text(data.partners[key].measured ? "received" : "sent", x - 28, 158, false, grey, "right");
-        text("replies", x + 28, 158, false, grey, "left");
+        text(frame?.durable ? "receipts" : "replies", x + 28, 158, false, grey, "left");
         queue(x, key);
       }
     }
