@@ -85,11 +85,13 @@ Open [European order flow](http://127.0.0.1:3000/reliability). The homepage char
 
 ## Railway service layout
 
-The [public demo](https://flatline-erp.up.railway.app/reliability) uses the [railway-demo branch](https://github.com/blood-works/flatline/tree/railway-demo). It contains the read-only site, statechart WASM build and native ERP and auditor dependencies. The demo redirects `/console` to `/reliability` and omits the writable hub proxy. The full development workspace still serves both. Publishing this branch is a separate release step. Review its explicit file list and the reduced Blood workspace before updating it.
+The [public demo](https://flatline-erp.up.railway.app/reliability) deploys from [main](https://github.com/blood-works/flatline/tree/main). Keep the repository root as the build context. The portal uses `Dockerfile` and `/api/health`. The eleven order services use `Dockerfile.node` with `/health` on the ten peers and `/ready` on the ERP. The auditor uses `Dockerfile.auditor` and `/health`. PostgreSQL stays on the official Railway image.
+
+Set the Dockerfile path and health check on each service. Keep the portal example named `railway.portal.toml`. A root `railway.toml` can cause Railway to build the portal image for every service. Leave `FLATLINE_BACKEND_URL` unset on the public portal so the optional console uses its local sandbox and the hub proxy has no upstream.
 
 The [public service map](https://flatline-erp.up.railway.app/reliability#deployment) shows the eleven services and their live counters. Select a service to see the last accepted event, record counts, process uptime and deployment ID. The [Railway dashboard](https://railway.com/project/7150745c-94eb-45d2-8488-f43bb55ba3b0?environmentId=f14dd529-c2bf-44f3-826e-c16b37a81764) may require a login even with project visibility set to public.
 
-The TEC 2000 layout has eleven order services, one independent Blood auditor, one PostgreSQL 18 service named `Postgres` and one VesselJS portal. Use one always-on replica of each in Amsterdam. The city names represent simulated warehouses. A regional outage can affect the whole demo. [Railway's GitHub integration](https://docs.railway.com/deployments/github-autodeploys) watches the public demo branch. Include the appropriate Dockerfile and shared Blood dependencies in each service’s watch paths. Deploy the auditor separately for storage changes. The portal can ship frontend-only changes independently.
+The TEC 2000 layout has eleven order services, one independent Blood auditor, one PostgreSQL 18 service named `Postgres` and one VesselJS portal. Use one always-on replica of each in Amsterdam. The city names represent simulated warehouses. A regional outage can affect the whole demo. [Railway's GitHub integration](https://docs.railway.com/deployments/github-autodeploys) watches `main`. Include the appropriate Dockerfile and shared Blood dependencies in each service’s watch paths. Deploy the auditor separately for storage changes. The portal can ship frontend-only changes independently.
 
 | Service | Durable work | Outgoing work |
 | --- | --- | --- |
@@ -205,6 +207,6 @@ If the docs gain JavaScript, inspect `build.browser.reason` and the imports shar
 
 Use the repository root as the build context for [Dockerfile](../Dockerfile). It builds the WASM, installs the locked npm dependencies, builds the portal and starts Vessel on the supplied `PORT`. Keep `.vessel/build` private and `.vessel` writable by the runtime user. The default listener on supported systems is Blood, with Node handling React, loaders and API routes. The same build can use the Node listener with `npm start -- --engine node`.
 
-[railway.toml](../railway.toml) uses `/api/health` for the portal. Set `FLATLINE_BACKEND_URL` to the private hub address on the server. [Dockerfile.blood](../Dockerfile.blood) builds the separate cluster services. Use test data and keep the experimental listener behind an established proxy for TLS termination.
+[The portal example](../railway.portal.toml) uses `/api/health` for the portal. Set `FLATLINE_BACKEND_URL` to the private hub address on the server. [Dockerfile.blood](../Dockerfile.blood) builds the separate cluster services. Use test data and keep the experimental listener behind an established proxy for TLS termination.
 
 Check that the deployed proxy forwards streamed HTML without buffering it. If the host enforces a script content security policy, follow Vessel’s guidance for the request nonce used to reveal Suspense content. Verify the WASM response separately. The pinned listener serves it with the correct MIME type but leaves compression to the hosting layer.
