@@ -1,5 +1,5 @@
 import { useEffect, useState, type RefObject } from "react";
-import { mergeFrames, summarise } from "./metrics";
+import { flowAlert, mergeFrames, summarise } from "./metrics";
 import type { Frame } from "./types";
 
 type Status = "connecting" | "live" | "offline";
@@ -82,6 +82,7 @@ export function useFeed(section?: RefObject<HTMLElement | null>) {
       document.removeEventListener("visibilitychange", resume);
     };
   }, [section]);
-  return { frames, status, live: status === "live", ...summarise(frames) };
+  const live = status === "live";
+  return { frames, status, live, alert: flowAlert(frames, live), ...summarise(frames) };
 }
 export type Feed = ReturnType<typeof useFeed>;

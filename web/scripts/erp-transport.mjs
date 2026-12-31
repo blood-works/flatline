@@ -61,7 +61,7 @@ async function decode(message) {
 
 // node:http keeps private connections alive and never follows redirects.
 // One deadline covers connection setup, response headers and the entire body.
-function exchange(url, body) {
+function exchange(url, body, onSent) {
   return new Promise((resolve, reject) => {
     const req = request(
       url,
@@ -80,6 +80,7 @@ function exchange(url, body) {
         }
       },
     );
+    if (onSent) req.once("finish", onSent);
     req.on("error", reject);
     req.end(body);
   });
@@ -88,7 +89,13 @@ function exchange(url, body) {
 export function createTransport({ role, env = process.env, onConfirm, now, seed }) {
   const allowed = actions.get(role);
   if (!allowed) throw Error("Unknown ERP role");
-  let batches = 0;
+  let batches = 0,
+    ingress = 0,
+    egress = 0;
+  const traffic = () => ({ ingress, egress });
+  // A lost acknowledgement marker lets the simulator inject a fault. It
+  // does not represent a reply received by the upstream workflow.
+  const delivered = (rows) => rows.reduce((n, row) => n + Number(row?.status !== "lost"), 0);
   const requests = () => batches;
 
   async function observe(target) {
@@ -119,12 +126,51 @@ export function createTransport({ role, env = process.env, onConfirm, now, seed 
       throw Error("Waiting for matching ERP revision");
   }
 
+  async function callbackReady() {
+    if (!env.RAILWAY_DEPLOYMENT_ID) return true;
+    const peer = await exchange(new URL("/callback", origin(env, "dispatch")));
+    return peer?.id === env.RAILWAY_DEPLOYMENT_ID;
+  }
+
+  async function meter(target) {
+    const stats = await exchange(new URL("/meter", origin(env, target)));
+    if (
+      stats?.name !== target ||
+      !Number.isSafeInteger(stats.partnerReceived) ||
+      !Number.isSafeInteger(stats.partnerReplied) ||
+      stats.partnerReceived < stats.partnerReplied ||
+      stats.partnerReplied < 0
+    )
+      throw Error("Invalid partner reading");
+    return stats;
+  }
+
   async function call(target, action, items) {
     if (!actions.get(target)?.includes(action) || !Array.isArray(items))
       throw Error("Unsupported ERP batch");
-    const result = await exchange(new URL("/batch", origin(env, target)), encode({ action, items }));
+    const url = new URL("/batch", origin(env, target));
+    let sent = false,
+      result;
+    try {
+      result = await exchange(url, encode({ action, items }), () => {
+        sent = true;
+        if (action !== "inventory") egress += items.length;
+      });
+    } catch (error) {
+      // A failed DNS lookup or refused connection cannot have committed
+      // an effect. Timeouts and resets remain ambiguous even without a reply.
+      if (
+        !sent &&
+        ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "EHOSTUNREACH"].includes(error.code) &&
+        ["reserve", "pay", "dispatch", "ship"].includes(action)
+      ) {
+        return items.map(({ cents }) => ({ status: "busy", cents }));
+      }
+      throw error;
+    }
     const count = action === "inventory" ? 6 : action === "orders" ? items[0]?.count : items.length;
     if (!Array.isArray(result) || result.length !== count) throw Error("Incomplete ERP response");
+    if (action !== "inventory") ingress += delivered(result);
     return result;
   }
 
@@ -184,6 +230,17 @@ export function createTransport({ role, env = process.env, onConfirm, now, seed 
       res.writeHead(200, { "content-type": "application/json", "content-length": body.length });
       res.end(body);
     }
+    if (req.method === "GET" && req.url === "/callback" && role === "dispatch") {
+      try {
+        const callback = await observe("flatline-erp");
+        return reply({ id: callback?.id });
+      } catch {
+        return res.writeHead(503).end();
+      }
+    }
+    if (req.method === "GET" && req.url === "/meter" && role.endsWith("-api")) {
+      return reply({ name: role, id: env.RAILWAY_DEPLOYMENT_ID, ...getStats() });
+    }
     if (req.method === "GET" && req.url === "/ready") {
       try {
         await checkLinks();
@@ -202,7 +259,9 @@ export function createTransport({ role, env = process.env, onConfirm, now, seed 
     }
     if (req.method === "GET" && req.url === "/identity") {
       const service = railwayService();
-      return reply(service && { ...service, name: role, requests: requests(), ...getStats() });
+      return reply(
+        service && { ...service, name: role, requests: requests(), ...traffic(), ...getStats() },
+      );
     }
     if (req.method !== "POST" || req.url !== "/batch") return res.writeHead(404).end();
     if (req.headers["content-type"] !== "application/json") return res.writeHead(415).end();
@@ -224,11 +283,30 @@ export function createTransport({ role, env = process.env, onConfirm, now, seed 
       return res.writeHead(400).end();
     batches++;
     try {
-      reply(await batch(payload.action, payload.items));
+      const countRecords = payload.action !== "inventory";
+      if (countRecords) ingress += payload.items.length;
+      const results = await batch(payload.action, payload.items);
+      if (countRecords)
+        res.once("finish", () => {
+          egress += delivered(results);
+        });
+      reply(results);
     } catch {
       res.writeHead(502).end();
     }
   });
   server.once("close", () => node?.close());
-  return { server, call, requests, observe, ready, checkLinks, getStats, ping: () => node?.ping() };
+  return {
+    server,
+    call,
+    requests,
+    observe,
+    ready,
+    checkLinks,
+    getStats,
+    traffic,
+    meter,
+    callbackReady,
+    ping: () => node?.ping(),
+  };
 }

@@ -11,6 +11,7 @@ export function createRelay(
   now = Date.now,
   {
     coordinator,
+    ready,
     identity = railwayService,
     host = process.env.FLATLINE_PROBE_HOST,
     fetchImpl = fetch,
@@ -30,6 +31,7 @@ export function createRelay(
     } catch {
       return res.writeHead(400).end();
     }
+    if (ready && url.pathname === "/ready") return res.writeHead(ready() ? 200 : 503).end();
     if (url.pathname === "/deployment") {
       const service = identity();
       if (!service) return res.writeHead(404).end();

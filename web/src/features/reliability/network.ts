@@ -17,7 +17,11 @@ const channels = [
 const services = ["payment", "shipping"] as const;
 type Pen = CanvasRenderingContext2D;
 type Count = (frame: Frame) => number;
-type Line = { path: Route; read: Count; kind: "main" | "call" | "ack" | "return" };
+type Line = {
+  path: Route;
+  read: (d: Summary) => number | undefined;
+  kind: "main" | "call" | "ack" | "return";
+};
 const top = 65,
   mid = 232,
   base = 399;
@@ -28,7 +32,7 @@ const lane = [76, 200, 324];
 function paths(phone: boolean) {
   const lines: Line[] = [];
   const wire = (points: Point[], read: Count, kind: Line["kind"] = "main") =>
-    lines.push({ path: route(points), read, kind });
+    lines.push({ path: route(points), read: (d) => d.rate(read), kind });
   function link(from: Point, to: Point, read: Count) {
     const [x, y] = from,
       [u, v] = to;
@@ -70,11 +74,11 @@ function paths(phone: boolean) {
       const offset = back ? 10 : -10;
       const start: Point = phone ? [145, y + offset] : [x + offset, 184];
       const end: Point = phone ? [250, y + offset] : [x + offset, 108];
-      wire(
-        back ? [end, start] : [start, end],
-        (f) => (back ? f[key].replies : f[key].sent),
-        back ? "ack" : "call",
-      );
+      lines.push({
+        path: route(back ? [end, start] : [start, end]),
+        read: (d) => (back ? d.partners[key].outgoing : d.partners[key].incoming),
+        kind: back ? "ack" : "call",
+      });
     }
   }
   const returnLine: Point[] = phone
@@ -279,9 +283,9 @@ export function network() {
     };
     const pulse = (shift: number) => 0.1 + 0.67 * Math.pow((1 + Math.cos(time * 3.2 - shift)) * 0.5, 4);
     (phone ? narrow : wide).forEach((line, i) => {
-      const next = live ? rate(line.read) : undefined;
-      const old = before?.rate(line.read);
-      const volume = next === undefined ? 0 : old === undefined ? next : old + (next - old) * mix;
+      const next = live ? line.read(data) : undefined;
+      const old = before && line.read(before);
+      const volume = !next ? 0 : old === undefined ? next : old + (next - old) * mix;
       moving(c, line, time, volume, i, phone);
     });
 
@@ -308,7 +312,7 @@ export function network() {
     }
     const x = phone ? 202 : 365,
       y = phone ? 212 : mid;
-    node(x, y, "layers", 0.55 + pulse(0) * 0.55, phone ? 1 : 1.19);
+    node(x, y, "layers", rate((f) => f.transitions) ? 0.55 + pulse(0) * 0.55 : 0, phone ? 1 : 1.19);
     text("Central ERP", x, y + (phone ? 43 : 56), true);
     text((source) => digits(source.total((d) => d.available)) + " available", x, y + (phone ? 62 : 82));
     if (!phone) {
@@ -329,13 +333,23 @@ export function network() {
       const bx = phone ? 294 : x,
         by = phone ? y : top + 11;
       const fault = s?.down;
-      node(x, y, i ? "truck" : "card", rate((f) => f[key].sent) ? pulse(i + 3) : 0, phone ? 0.85 : 1.07);
+      node(
+        x,
+        y,
+        i ? "truck" : "card",
+        data.partners[key].incoming ? pulse(i + 3) : 0,
+        phone ? 0.85 : 1.07,
+      );
       node(bx, by, i ? "parcel" : "bank", fault ? 0.9 : 0, phone ? 0.83 : 0.9);
       text(i ? "Dispatch" : "Payments", x, y + (phone ? 41 : 49), true);
       text((d) => digits(d.frame?.[key].waiting) + " waiting", x, y + (phone ? 62 : 75));
       text(i ? "Carrier API" : "Bank API", bx, by + (phone ? 41 : -60), true, fault ? red : ink);
-      const sent = per((f) => f[key].sent),
-        back = per((f) => f[key].replies);
+      const partnerRate = (direction: "incoming" | "outgoing") => (d: Summary) => {
+        const measured = live ? d.partners[key][direction] : undefined;
+        return measured === undefined ? "—" : digits(measured) + "/s";
+      };
+      const sent = partnerRate("incoming"),
+        back = partnerRate("outgoing");
       if (phone) {
         text((d) => sent(d) + " →", 199, y - 32);
         text((d) => "← " + back(d), 199, y + 32, false, red);
@@ -349,7 +363,7 @@ export function network() {
       } else {
         text(sent, x - 28, 135, false, ink, "right");
         text(back, x + 28, 135, false, red, "left");
-        text("sent", x - 28, 158, false, grey, "right");
+        text(data.partners[key].measured ? "received" : "sent", x - 28, 158, false, grey, "right");
         text("replies", x + 28, 158, false, grey, "left");
         queue(x, key);
       }

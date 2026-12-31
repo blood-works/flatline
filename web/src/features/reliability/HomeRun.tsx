@@ -5,12 +5,17 @@ import { useFeed } from "./useFeed";
 
 export function HomeRun() {
   const section = useRef<HTMLDivElement>(null);
-  const { live, frames, status } = useFeed(section);
+  const { live, frames, status, alert } = useFeed(section);
   return (
     <div ref={section} className="homeRun">
       <div className="row">
         <h3>
-          {live ? "Live order flow" : frames.length ? "Last observed order flow" : "European order flow"}
+          {alert ??
+            (live
+              ? "Live order flow"
+              : frames.length
+                ? "Last observed order flow"
+                : "European order flow")}
         </h3>
         <a href="/reliability" className="wideLink">
           Explore the ERP simulation <Icon name="arrow-right" />

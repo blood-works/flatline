@@ -60,7 +60,9 @@ export function createNativeNode(
     tail = Promise.resolve(),
     pending,
     failure;
-  let stats = { transitions: 0, event: "" };
+  const partner = role === "bank-api" || role === "carrier-api";
+  const stats = { transitions: 0, event: "" };
+  if (partner) Object.assign(stats, { partnerReceived: 0, partnerReplied: 0 });
 
   function stop(error) {
     if (failure) return;
@@ -81,7 +83,14 @@ export function createNativeNode(
   replies.once("close", () => stop(Error("Native node stream closed")));
   replies.on("line", (line) => {
     try {
-      const { seq: id, transitions, event, results } = JSON.parse(line);
+      const {
+        seq: id,
+        transitions,
+        event,
+        results,
+        partner_received: partnerReceived,
+        partner_replied: partnerReplied,
+      } = JSON.parse(line);
       if (
         !pending ||
         seq !== id ||
@@ -91,7 +100,18 @@ export function createNativeNode(
         !Array.isArray(results)
       )
         throw Error("Invalid node response");
-      stats = { transitions, event };
+      if (partner) {
+        if (
+          !unsigned(partnerReceived) ||
+          !unsigned(partnerReplied) ||
+          partnerReceived - stats.partnerReceived !== results.length ||
+          partnerReplied < stats.partnerReplied ||
+          partnerReplied - stats.partnerReplied > results.length
+        )
+          throw Error("Invalid partner counters");
+        Object.assign(stats, { partnerReceived, partnerReplied });
+      }
+      Object.assign(stats, { transitions, event });
       if (results.length !== pending.count) pending.reject(Error("Rejected node batch"));
       else pending.resolve(project(role, pending.action, results));
       clearTimeout(pending.timer);

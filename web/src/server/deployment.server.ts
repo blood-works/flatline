@@ -76,12 +76,13 @@ function readNodes(nodes: unknown, portal: LiveService, relay: LiveService): Ser
   const ids = new Set<string>();
   return nodes.map((node: ServiceNode) => {
     const service = readService(node, portal);
-    const { name, requests, transitions, event } = node;
+    const { name, requests, transitions, event, ingress, egress } = node;
     const id = service.id.toLowerCase();
     const isRelay = id === relay.id.toLowerCase();
     if (
       !nodeNames.has(name) ||
       !integer(requests) ||
+      ((ingress !== undefined || egress !== undefined) && (!integer(ingress) || !integer(egress))) ||
       (transitions !== undefined && !integer(transitions)) ||
       (event !== undefined &&
         (typeof event !== "string" || event.length > 64 || /[^A-Za-z0-9 .,'():_-]/.test(event))) ||
@@ -92,7 +93,7 @@ function readNodes(nodes: unknown, portal: LiveService, relay: LiveService): Ser
       throw Error("Unverified service node");
     names.add(name);
     ids.add(id);
-    return { ...service, name, requests, transitions, event: event || undefined };
+    return { ...service, name, requests, transitions, event: event || undefined, ingress, egress };
   });
 }
 

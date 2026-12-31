@@ -55,7 +55,8 @@ async function run() {
     return;
   }
   coordinator = createCoordinator();
-  const { server, record } = createRelay(Date.now, { coordinator });
+  let deployable = false;
+  const { server, record } = createRelay(Date.now, { coordinator, ready: () => deployable });
   services.push(server);
   server.listen(port, host);
   if (process.env.ERP_VIEWER_PORT) {
@@ -72,6 +73,16 @@ async function run() {
       if (list !== previous) console.log("Waiting for private service links", list);
       previous = list;
       await delay(1500);
+    }
+    if (stopping) return;
+    await coordinator.verifyMachine();
+    deployable = true;
+    // Railway switches the private address after its readiness check.
+    // Do not issue an order while callbacks still go to the previous ERP.
+    const cutoff = Date.now() + 120000;
+    while (!stopping && !(await coordinator.transport.callbackReady().catch(() => false))) {
+      if (Date.now() > cutoff) throw Error("ERP callback not routed");
+      await delay(500);
     }
     if (!stopping) await coordinator.runLoop(record);
   } catch {

@@ -181,13 +181,29 @@ export function ServiceDetails({
               </dd>
             </div>
           )}
+          {service.ingress !== undefined && service.egress !== undefined && (
+            <>
+              <div className="railRecords">
+                <dt>Records received</dt>
+                <dd>
+                  <AnimatedNumber value={service.ingress} />
+                </dd>
+              </div>
+              <div className="railRecords">
+                <dt>Records sent</dt>
+                <dd>
+                  <AnimatedNumber value={service.egress} />
+                </dd>
+              </div>
+            </>
+          )}
           {service.event && (
             <div className="railEvent">
               <dt>Last event</dt>
               <dd>{service.event}</dd>
             </div>
           )}
-          <div>
+          <div className="railBatches">
             <dt>HTTP batches</dt>
             <dd>
               <AnimatedNumber value={service.requests} />
@@ -262,7 +278,14 @@ export function ServiceMap({
     nodes
       .filter((node) => {
         const prior = previous?.nodes?.find((s) => s.name === node.name && s.id === node.id);
-        return prior && node.requests > prior.requests;
+        if (!prior) return false;
+        if (node.transitions !== undefined || prior.transitions !== undefined)
+          return (
+            node.transitions !== undefined &&
+            prior.transitions !== undefined &&
+            node.transitions > prior.transitions
+          );
+        return node.requests > prior.requests;
       })
       .map((s) => s.name),
   );
@@ -397,10 +420,12 @@ export function ServiceMap({
         </div>
       </div>
       <p className="railCaption" id="rail-map-caption">
+        {nodes.some((node) => node.ingress !== undefined) &&
+          "Record totals count requests and replies at each service. A sales channel can receive one request and send many orders. Inventory polls, health checks, telemetry and lost replies are excluded. "}
         {native > 0 &&
           "Each transition is a step accepted by a Flatline state machine running in Blood. "}
         HTTP batches include retries and can carry several orders. Moving lines connect services that both
-        received batches since the previous reading.
+        recorded activity since the previous reading.
       </p>
       <details className="railPortal railServices">
         <summary>

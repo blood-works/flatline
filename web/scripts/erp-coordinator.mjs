@@ -5,6 +5,7 @@ import { createMachine } from "./native-machine.mjs";
 import { createTransport } from "./erp-transport.mjs";
 import { railwayService } from "../src/server/deployment.server.ts";
 
+export const MAX_OPEN = 50_000;
 const sources = ["web-store", "marketplace", "trade"];
 const sites = ["manchester", "rotterdam", "leipzig"];
 const nodes = [...sources, ...sites, "payments", "bank-api", "dispatch", "carrier-api"];
@@ -38,6 +39,7 @@ export function createCoordinator({
   machine = createMachine(),
   now = Date.now,
   random = Math.random,
+  outage,
 } = {}) {
   let run = now();
   const live = new Map();
@@ -89,6 +91,36 @@ export function createCoordinator({
   });
   const { call } = transport;
   const work = [];
+  const readings = new Map();
+  // Count the observations at the two API services, not attempts to reach
+  // them. Start a new baseline on deployment and hold the last totals when
+  // the provider cannot be sampled. Never turn a failed poll into traffic.
+  async function measurePartners(baseline = false) {
+    await Promise.all(
+      [
+        ["payment", "bank-api"],
+        ["shipping", "carrier-api"],
+      ].map(async ([key, target]) => {
+        const stage = partners[key];
+        const value = await transport.meter(target).catch(() => null);
+        stage.partnerReceived ??= 0;
+        stage.partnerReplied ??= 0;
+        if (!value) return;
+        const last = readings.get(key);
+        readings.set(key, value);
+        if (
+          baseline ||
+          (last &&
+            (last.id !== value.id ||
+              last.partnerReceived > value.partnerReceived ||
+              last.partnerReplied > value.partnerReplied))
+        )
+          return;
+        stage.partnerReceived += value.partnerReceived - (last?.partnerReceived ?? 0);
+        stage.partnerReplied += value.partnerReplied - (last?.partnerReplied ?? 0);
+      }),
+    );
+  }
   function log(o, label) {
     if (o.events.length === 40) o.events.splice(1, 1);
     o.events.push(now() - o.start + " ms · " + label);
@@ -125,6 +157,7 @@ export function createCoordinator({
       channel: ["Web store", "Marketplace", "Trade"][source],
       events: [],
       attempt: 0,
+      checks: 0,
     };
     totals[["web", "marketplace", "trade"][source]]++;
     live.set(o.id, o);
@@ -164,13 +197,19 @@ export function createCoordinator({
       if (action === "pay") accept(o, "lost");
       if (!lookup.has(action))
         log(o, action === "pay" ? "Payment reply lost" : "No confirmation · checking original receipt");
-      return route(o, statusQuery[action] ?? action, lookup.has(action) ? 3000 : 900);
+      // Never resubmit an ambiguous effect. Space unresolved receipt reads
+      // further apart so a damaged link cannot starve healthy orders.
+      const wait = lookup.has(action)
+        ? Math.min(60_000, 3000 * 2 ** Math.min(5, o.checks++)) * (0.75 + random() * 0.25)
+        : 900;
+      return route(o, statusQuery[action] ?? action, wait);
     }
     if (lookup.has(action)) {
       totals.reconciled++;
       log(o, "Original receipt confirmed");
     }
     o.attempt = 0;
+    o.checks = 0;
     switch (action) {
       case "reserve":
       case "reservation":
@@ -217,7 +256,7 @@ export function createCoordinator({
     const key = actionStage[action],
       partner = partners[key];
     const items = group.map((o) => {
-      if (o.attempt) totals.retries++;
+      if (o.attempt && !lookup.has(action)) totals.retries++;
       if (!["ship", "shipped"].includes(action)) partner.sent++;
       if (!lookup.has(action) || o.attempt === 0)
         log(
@@ -240,7 +279,7 @@ export function createCoordinator({
         quantity: o.quantity,
         cents: o.cents,
         preferred: o.preferred,
-        primary: o.primary,
+        primary: outage ? true : o.primary,
         down: partner.down,
       };
     });
@@ -262,7 +301,10 @@ export function createCoordinator({
   }
   async function tick() {
     const t = now();
-    if (t >= nextFault) {
+    if (outage) {
+      const down = outage();
+      for (const k of stages) partners[k].down = k === down;
+    } else if (t >= nextFault) {
       const down = stages[totals.outages++ % 3];
       for (const k of stages) partners[k].down = k === down;
       restore = t + 5000 + Math.floor(random() * 4000);
@@ -281,14 +323,15 @@ export function createCoordinator({
       groups.set(key, group);
     }
     const demand = Math.floor(31 + random() * 9 + ((t - run) % 37000 < 6000 ? 24 : 0));
+    // Allocate the remaining slots before issuing parallel requests. No
+    // channel generates an order that has to be discarded at the cap.
+    let remaining = MAX_OPEN - live.size;
     const arrivals = await Promise.all(
-      sources.map((source, i) =>
-        live.size > 16000
-          ? []
-          : call(source, "orders", [{ count: Math.round(demand * [0.55, 0.34, 0.11][i]) }]).catch(
-              () => [],
-            ),
-      ),
+      sources.map((source, i) => {
+        const count = Math.min(remaining, Math.round(demand * [0.55, 0.34, 0.11][i]));
+        remaining -= count;
+        return count > 0 ? call(source, "orders", [{ count }]).catch(() => []) : [];
+      }),
     );
     for (const [source, rows] of arrivals.entries()) for (const row of rows) issue(row, source);
     while (work.length) {
@@ -305,7 +348,10 @@ export function createCoordinator({
     await Promise.all([...groups.values()].map(send));
   }
   async function snapshot() {
-    const inventory = await Promise.all(sites.map((site) => call(site, "inventory", [{ run }])));
+    const [inventory] = await Promise.all([
+      Promise.all(sites.map((site) => call(site, "inventory", [{ run }]))),
+      measurePartners(),
+    ]);
     const sample = { ...totals, open: live.size, overdue: 0, sampled_ms: now(), trace };
     const ids = new Set();
     for (const key of stages) sample[key] = { ...partners[key], waiting: 0, queued: 0 };
@@ -346,6 +392,9 @@ export function createCoordinator({
     snapshot,
     observe,
     transport,
+    async verifyMachine() {
+      await machine.apply([]);
+    },
     async pendingServices() {
       const unavailable = await Promise.all(
         nodes.map(async (name) => {
@@ -367,6 +416,7 @@ export function createCoordinator({
               ...service,
               name: "flatline-erp",
               requests: transport.requests(),
+              ...transport.traffic(),
               transitions: totals.transitions,
               event,
             },
@@ -380,6 +430,7 @@ export function createCoordinator({
     },
     async runLoop(record) {
       // Deployment wait time is not part of the measured run.
+      await measurePartners(true);
       run = totals.started_ms = now();
       nextFault = run + 7500;
       let due = run + 1000,

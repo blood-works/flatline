@@ -2,6 +2,8 @@
 export type Stage = {
   sent: number;
   replies: number;
+  partnerReceived?: number;
+  partnerReplied?: number;
   waiting: number;
   queued: number;
   down: boolean;
@@ -105,6 +107,12 @@ export function readFrame(value: unknown): Frame {
       waiting: count(s.waiting),
       down: s.down,
     };
+    // Older snapshots only counted ERP attempts. Native partner readings always
+    // come as a pair, including a measured zero during an interruption.
+    if (key !== "stock" && (s.partnerReceived !== undefined || s.partnerReplied !== undefined)) {
+      out[key].partnerReceived = count(s.partnerReceived);
+      out[key].partnerReplied = count(s.partnerReplied);
+    }
   }
   Object.assign(out, inventory(raw));
   if (raw.products !== undefined) {

@@ -20,6 +20,8 @@ export type ServiceNode = LiveService & {
   requests: number;
   transitions?: number;
   event?: string;
+  ingress?: number;
+  egress?: number;
 };
 export type DeploymentInfo = {
   nodes?: ServiceNode[];

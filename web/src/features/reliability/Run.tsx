@@ -3,7 +3,7 @@ import { MotionState, useAnimation } from "../site/useAnimation";
 import { Icon } from "../site/Icon";
 import { Throughput } from "./Throughput";
 import { useFeed, type Feed } from "./useFeed";
-import { digits, duration, location, service, utc } from "./metrics";
+import { digits, duration, location, orderCapacity, service, utc } from "./metrics";
 import { sites, stages, type OrderTrace, type Depot } from "./types";
 import { network } from "./network";
 import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
@@ -62,8 +62,7 @@ function Network({ feed }: { feed: Feed }) {
       <figcaption className="srOnly">
         {f && (
           <>
-            Web store {digits(f.web)}, marketplace {digits(f.marketplace)}, trade {digits(f.trade)}
-            .{" "}
+            Web store {digits(f.web)}, marketplace {digits(f.marketplace)}, trade {digits(f.trade)}.{" "}
           </>
         )}
         Counts update every second. Moving marks show relative traffic.
@@ -81,10 +80,13 @@ function explanation(feed: Feed) {
         ? "Connecting to the order simulator…"
         : "The order simulator is offline. The network shows the routes without traffic.";
   if (!f) return "";
-  if (!accounted)
-    return "The order counts disagree. Check the open, missing and duplicate orders below.";
+  if (!accounted) return "The order counts disagree. Check the open, missing and duplicate orders below.";
   if (unbalanced)
     return "Warehouse stock does not balance. Check deliveries against available, reserved and shipped units.";
+  if (feed.alert === "Order flow stalled")
+    return "Orders are still open. The ERP has recorded no completions for at least 10 seconds.";
+  if (feed.alert === "Intake paused")
+    return "The ERP has reached its open order limit. It can accept new orders as existing work finishes.";
   if (f.overdue)
     return (
       <>
@@ -119,16 +121,16 @@ function explanation(feed: Feed) {
 
 function Topology({ feed }: { feed: Feed }) {
   const { frame: f, rate, live, status, accounted, unbalanced, fault } = feed;
-  const warning = f && (!accounted || unbalanced || f.overdue > 0 || f.audit_failures > 0);
+  const warning = f && (feed.alert || !accounted || unbalanced || f.overdue > 0 || f.audit_failures > 0);
   return (
     <section aria-labelledby="run-heading" className="size">
       <div className="runIntro">
         <div>
           <h1 id="run-heading">European order flow</h1>
-          <div className="runOrigin" data-live={live}>
-            <span>
+          <div className="runOrigin" data-live={live} data-alert={!!feed.alert}>
+            <span role="status">
               {live
-                ? "Live ERP simulation"
+                ? (feed.alert ?? "Live ERP simulation")
                 : status === "connecting"
                   ? "Connecting to simulation"
                   : "Simulation offline"}
@@ -140,6 +142,14 @@ function Topology({ feed }: { feed: Feed }) {
               </time>
             )}
           </div>
+          {f && (
+            <p className="runCapacity">
+              Open orders · <AnimatedNumber value={f.open} instant={!live} /> / {digits(orderCapacity)}
+              {live && f.open >= orderCapacity && feed.alert !== "Intake paused" && (
+                <strong> · Intake paused</strong>
+              )}
+            </p>
+          )}
           <Deployment />
         </div>
         <dl className="rateFigures">
@@ -191,7 +201,7 @@ function History({ feed }: { feed: Feed }) {
                 : f.audit_failures || feed.unbalanced
                   ? "Check the audit history"
                   : live
-                    ? "Every received order accounted for"
+                    ? (feed.alert ?? "Every received order accounted for")
                     : "Last known order counts"}
           </h3>
           {f && (
@@ -446,41 +456,50 @@ function Method({ feed }: { feed: Feed }) {
           </p>
         ) : (
           <p>
-            A native Blood process runs Flatline’s order state machines in memory. It simulates
-            purchases, stock deliveries, partner replies and service failures. A private relay sends
-            measured totals to the website every second.
+            A native Blood process runs Flatline’s order state machines in memory. It simulates purchases,
+            stock deliveries, partner replies and service failures. A private relay sends measured totals
+            to the website every second.
           </p>
         )}
         {distributed && (
           <p>
-            Each of the 11 services runs a Flatline state machine in native Blood. Node.js moves
-            batches over Railway’s private network and schedules the simulated delays. The bank and
-            carrier are simulations. The VesselJS website reads the results once a second.
+            Each of the 11 services runs a Flatline state machine in native Blood. Node.js moves batches
+            over Railway’s private network and schedules the simulated delays. The bank and carrier are
+            simulations. The VesselJS website reads the results once a second.
           </p>
         )}
         <p>
           Each moving mark on the order chart represents a group of requests. Queue histories show the
-          last 36 samples. A lost bank reply leaves a gap between requests and replies even after a
-          lookup confirms payment.
+          last 36 samples.{" "}
+          {feed.partners.payment.measured || feed.partners.shipping.measured
+            ? "Received counts come from the partner APIs. An ERP retry only counts there if it reaches that partner."
+            : "Sent counts include ERP retries. A lost reply leaves a gap even after a lookup confirms payment."}
         </p>
         <p>
           The simulation runs in memory and continues when you leave the page. Restarting the ERP resets
-          its order counts. Elapsed time measures this run only. See the storage tests for recovery
-          after a crash.
+          its order counts. Elapsed time measures this run only. See the storage tests for recovery after
+          a crash.
         </p>
         <dl className="partnerTotals">
           {stages.map((key) => (
             <div key={key}>
-              <dt>{service[key]}</dt>
+              <dt>
+                {feed.partners[key].measured
+                  ? key === "payment"
+                    ? "Bank API"
+                    : "Carrier API"
+                  : service[key]}
+              </dt>
               <dd>
                 <span>
-                  <AnimatedNumber value={f?.[key].sent} /> sent
+                  <AnimatedNumber value={feed.partners[key].requests} />{" "}
+                  {feed.partners[key].measured ? "received" : "sent"}
                 </span>
                 <span>
-                  <AnimatedNumber value={f?.[key].replies} /> replies
+                  <AnimatedNumber value={feed.partners[key].replies} /> replies
                 </span>
                 <span>
-                  <AnimatedNumber value={f?.[key].waiting} /> waiting
+                  <AnimatedNumber value={f?.[key].waiting} /> in ERP
                 </span>
               </dd>
             </div>
