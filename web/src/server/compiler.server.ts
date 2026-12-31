@@ -61,7 +61,8 @@ function compilerHome() {
 // Every invocation has a private package, store and output. Share only the
 // compiler's ordinary object cache. No checkout, shell, network packages,
 // user flags, general-purpose source uploads or native execution.
-export async function compile(m: Model, source: string, signal?: AbortSignal) {
+export async function compile(m: Model, source: string,
+  {signal, timeout = 60_000}: {signal?: AbortSignal; timeout?: number} = {}) {
   const text = policy(m,source);
   const root = await mkdtemp(join(tmpdir(),"flatline-lab-"));
   const cwd = join(root,"chart");
@@ -69,10 +70,13 @@ export async function compile(m: Model, source: string, signal?: AbortSignal) {
   const env = {
     PATH: process.env.PATH, HOME: compilerHome(), TMPDIR: root,
     BLOOD_DB: join(root,"store"),
+    // Only the portal image provides a prebuilt, non-root object cache.
+    // Never inherit a developer's own BLOOD_CACHE_DIR or package store.
+    ...(process.env.FLATLINE_LAB_CACHE ? {BLOOD_CACHE_DIR:process.env.FLATLINE_LAB_CACHE} : {}),
     BLOOD_CC: process.env.BLOOD_CC || (brew ? brew + "/opt/llvm/bin/clang" : "clang"),
     BLOOD_WASM_LD: process.env.BLOOD_WASM_LD || (brew ? brew + "/opt/lld/bin/wasm-ld" : "wasm-ld"),
   };
-  const options = { cwd, env, timeout: 60000, maxBuffer: 64 * 1024, signal };
+  const options = { cwd, env, timeout, maxBuffer: 64 * 1024, signal };
   try {
     await mkdir(cwd);
     const version = (await execute("blood", ["--version"], options)).stdout.trim();
