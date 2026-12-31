@@ -18,7 +18,7 @@ export default function WhyPage() {
             We wanted coding agents to follow a rule through an entire codebase. We also needed to
             know what would happen to a customer’s money if the program stopped halfway through a payment.
           </p>
-          <img src="/why.svg" width="900" height="560" alt="" />
+          <img fetchPriority="high" src="/why.svg" width="900" height="560" alt="" />
         </div>
       </section>
 

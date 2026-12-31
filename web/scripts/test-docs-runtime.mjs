@@ -1,7 +1,7 @@
 // Usage: node web/scripts/test-docs-runtime.mjs DIR_WITH_BUILT_BINARIES
 // Use synthetic data, ephemeral ports and local processes only.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -150,6 +150,18 @@ try {
   await waitFor(admin + "/workflows/order%3Ademo-ok-1", (w) => w.envelope.status_tag === "Completed");
   assert.match(local("Read the parked intent and its workflow", origin), /UnknownOutcome/);
   assert.match(local("Inspect the local worker and queues", origin), /charge_payment/);
+  // Exercise the exact portable JS on CI and on Bun when available.
+  // Use a separate order from the curl example and only the ephemeral demo.
+  const checkout = guides.find(g => g.slug === "quickstart").sections.find(s => s.id === "bun");
+  assert.equal(checkout.code.language, "js");
+  const script = checkout.code.code.replace("http://127.0.0.1:8080", origin);
+  const bun = spawnSync("bun", ["--version"], { encoding: "utf8", timeout: 5000 });
+  const [engine, ...flags] = bun.error?.code === "ENOENT"
+    ? [process.execPath, "--input-type=module", "--eval"] : ["bun", "--eval"];
+  const submittedOrders = JSON.parse(run(engine, [...flags, script]));
+  assert.deepEqual(submittedOrders.map(o => [o.workflow_id, o.deduplicated]),
+    [["order:bun-42", false], ["order:bun-42", true]]);
+  console.log("PASS checkout client", engine === "bun" ? "Bun " + bun.stdout.trim() : process.version);
   const orders = local("Send two identical local requests", origin).trim().split("\n").map((s) => JSON.parse(s));
   assert.deepEqual(orders.map((o) => o.deduplicated), [false, true]);
   assert.ok(orders.every((o) => o.workflow_id === "order:agent-42"));

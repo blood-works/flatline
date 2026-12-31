@@ -47,6 +47,11 @@ export type PageRule = {
   items:string; mandatory:boolean; pageSize:string; partial:string[];
 };
 export type Workflow = {
+  lifecycle?: {
+    repo:string; version:string; sha:string; model:string;
+    limits:Record<string,string>; aliases:string[];
+    openEnded:boolean;
+  };
   pagination?: PageRule;
   waiter?: WaitRule;
   composition?: {

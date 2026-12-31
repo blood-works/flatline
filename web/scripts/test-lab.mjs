@@ -4,11 +4,67 @@ import { readFileSync } from "node:fs";
 import { entry } from "../src/catalogue/library.ts";
 import { handbook } from "../src/content/generated.ts";
 import { cases, lesson } from "../src/features/lab/lesson.ts";
+import { course } from "../src/content/academy.ts";
+import { experiment } from "../src/content/experiments.ts";
+import { decisionLine, playback, firstDifference } from "../src/features/academy/playback.ts";
 import { model, parse, play, verify } from "../src/features/lab/model.ts";
 import { policy } from "../src/server/compiler.server.ts";
 import { labApi, labPage } from "../src/server/lab.server.ts";
 
+test("every Academy frame and code line follows the catalogue and stops on a changed rule", () => {
+  for (const lesson of course) {
+    const demo = experiment(lesson);
+    const table = parse(demo.chart,demo.chart.source);
+    assert.equal(firstDifference(demo,table),null);
+    assert.equal(decisionLine(demo.chart,demo.chart.source,undefined),0);
+    assert.equal(demo.paths.length,3);
+    const start = demo.paths[0];
+    assert.equal(start.stopAt, Number(new URL("http://localhost"+lesson.checkpoint).searchParams.get("step")));
+    assert.equal(new Set(demo.paths.map(p=>p.label)).size,3);
+    for (const [index,path] of demo.paths.entries()) {
+      const scenario = demo.chart.scenarios.find(s=>s.name===path.scenario);
+      const events = path.steps.map(s=>s.event);
+      assert.deepEqual(events,scenario.events);
+      const expected = play(demo.chart,table,events);
+      assert.equal(expected.at(-1).state,scenario.end);
+      for (const [i,s] of path.steps.entries()) {
+        const frame = playback(demo,index,i+1,table);
+        assert.equal(frame.changed,false);
+        assert.equal(frame.to,expected[i].to);
+        assert.deepEqual(frame.trail.at(-1),{from:s.from,to:s.to});
+        const number = table.find(r=>r.from===s.from&&r.event===s.event).line;
+        const source = demo.chart.source;
+        assert.equal(decisionLine(demo.chart,source,frame.event),number);
+        assert.equal(decisionLine(demo.chart,"// draft\n\n"+source,frame.event),number+2);
+        const removed = source.split("\n");
+        removed[number-1] = "// removed branch, expect _ => .None";
+        const fallback = removed.indexOf("        _ => .None");
+        removed[fallback] = "        _  =>   .None // no match";
+        assert.equal(decisionLine(demo.chart,removed.join("\n"),frame.event),fallback+1);
+        const broken = table.filter(r=>r.from!==s.from||r.event!==s.event);
+        const stopped = playback(demo,index,events.length,broken);
+        assert.ok(stopped.changed);
+        assert.equal(stopped.to,null);
+        assert.ok(stopped.cursor<=i+1);
+        assert.equal(stopped.trail.length,stopped.cursor-1);
+        assert.ok(firstDifference(demo,broken));
+      }
+    }
+  }
+});
+
 const m=model(entry("resilience.backoff"));
+
+test("Blood variants preserve the original catalogue labels and reject ambiguous mappings", () => {
+  const chart = model(entry("sylius.checkout"));
+  assert.ok(chart.source.includes(".PaymentSelected"));
+  assert.deepEqual(parse(chart,chart.source).map(({from,event,to})=>({from,event,to})),
+    chart.edges.map(({from,event,to})=>({from,event,to})));
+  const item = entry("sylius.checkout");
+  assert.throws(()=>model({...item,edges:[...item.edges,["PaymentSelected","Extra","",item.initial,""]]}),
+    /Invalid Blood variants/);
+});
+
 const url="http://localhost"+m.endpoint;
 const post=(source,headers={},body=JSON.stringify({source})) => labApi(m.id,new Request(url,{
   method:"POST",headers:{"content-type":"application/json",...headers},body,

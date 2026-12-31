@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type CSSProperties } from "react";
-import { stackState, type SymbolName } from "../flows/plates";
-import { AnimatedNumber, AnimatedReading, FittedCount } from "./AnimatedNumber";
+import { stackState, type SymbolName } from "../../components/canvas/plates.ts";
+import { AnimatedNumber, AnimatedReading, FittedCount } from "../../components/AnimatedNumber";
 import type { DeploymentInfo, LiveService, ServiceNode } from "./deployment";
 import { duration, utc } from "./metrics";
 import "./servicePreview.css";

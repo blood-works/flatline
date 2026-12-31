@@ -1,8 +1,9 @@
 import { createContext, memo, useContext, useRef, type ReactNode } from "react";
-import { AnimatedReading, FittedCount } from "./AnimatedNumber";
+import { AnimatedReading, FittedCount } from "../../components/AnimatedNumber";
 import { duration, utc } from "./metrics";
-import { DeploymentProvider, Observed, RailwayBadge } from "./RailwayBadge";
-import { Throughput } from "./Throughput";
+import { DeploymentProvider, Observed } from "./state/deployment";
+import { RailwayBadge } from "./RailwayBadge";
+import { useNearbyModule } from "../../global/useDeferredModule";
 import { useFeed, type Feed } from "./useFeed";
 
 const HomeFeed = createContext<Feed | null>(null);
@@ -108,21 +109,25 @@ function HomeHeadline({ feed }: { feed: Feed }) {
   );
 }
 
+const loadChart = () => import("./Throughput");
+
 export function HomeRun() {
+  const plot = useRef<HTMLDivElement>(null);
+  const { module: chart, failed } = useNearbyModule(plot, loadChart);
   const feed = useContext(HomeFeed);
   if (!feed) throw Error("HomeRun needs HomeSimulation");
   return (
-    <div className="homeRun">
+    <div className="homeRun" ref={plot}>
       <div className="row">
         <h3>European order flow</h3>
         <RailwayBadge feed={feed} toSimulation />
       </div>
       <div className={feed.status === "offline" && feed.frames.length < 2 ? undefined : "homePlot"}>
-        {feed.frames.length > 1 ? (
-          <Throughput frames={feed.frames} compact live={feed.live} />
+        {chart && feed.frames.length > 1 ? (
+          <chart.Throughput frames={feed.frames} compact live={feed.live} />
         ) : (
           <p>
-            {feed.status === "offline"
+            {failed ? "Open the live simulation to see throughput and recovery." : feed.status === "offline"
               ? "Throughput will appear here when the simulation feed reconnects."
               : "The simulation follows stock reservations, payments and dispatch across three European warehouses."}
           </p>

@@ -6,7 +6,7 @@ export const operations: DocPage = {
   slug: "operations",
   shortTitle: "Uptime and recovery",
   title: "Keep work moving during a failure",
-  summary: "When a payment worker disappears, keep unrelated work running and isolate the affected charge. Measure how long users wait, how much work accumulates and whether the recovered records agree.",
+  summary: "A shop can be online while nobody can check out. Your agent needs a deadline for the customer’s order, a rule for missing payments and a way to tell whether healthy orders are still moving.",
   diagram: { caption: "Two paths after a worker disappears", paths: [
     ["Expired InFlight", "UnknownOutcome", "Check provider"],
     ["Other ready work", "Available worker", "Record completion"],
@@ -15,7 +15,7 @@ export const operations: DocPage = {
     {
       id: "triage", heading: "Find the affected work",
       paragraphs: [
-        "Start with read-only checks on the [local demo](/docs/payment-recovery#demo). Compare workflow progress with the health response. A listener can respond while a queue is stalled. Separate an ambiguous external effect from a known failure that exhausted its retries.",
+        "In the [payment example](/docs/payment-recovery#demo), the agent compares actual progress with the health response. A listener can respond while a queue is stalled. Separate an ambiguous external effect from a known failure that exhausted its retries.",
       ],
       code: shell("Inspect the local worker and queues", `base=http://127.0.0.1:8080
 curl -fsS "$base/health"
@@ -48,15 +48,21 @@ curl -fsS "$base/admin/v1/intents/dead-letters?queue=payments"`),
     },
     {
       id: "restart", heading: "Rehearse shutdown and restart",
+      guarantee: {
+        given: "Separate planned drain, SQLite close and reopen, and receipt-write failure fixtures.",
+        required: "Drain the current handler, retain persisted progress on reopen and park the ambiguous activity after lease expiry and recovery.",
+        forbidden: "A new claim during drain or automatic redispatch of the unresolved activity.",
+        excludes: "Physical storage failure, failover time or measured service availability.",
+      },
       paragraphs: [
-        "Run the tests independently. A planned shutdown stops new claims and lets existing work finish. The second test reopens a temporary SQLite file. The third simulates a lost receipt write. A clean reopen alone cannot tell you what happened during an abrupt failure.",
+        "A planned shutdown stops new claims and lets existing work finish. Your agent checks that separately from reopening a SQLite file and losing a receipt during a write. A clean reopen alone cannot tell you what happened during an abrupt failure.",
       ],
       examples: [
         test("Drain the active handler", "runner/runner_tests.blood", "drains mid-flight activity"),
         test("Reopen a file-backed store", "stores/sqlite/sqlite_tests.blood", "survives close and reopen"),
         source.fault, test("Check the failed write", "workflow/workflow_tests.blood", "receipt write fault"),
       ],
-      callout: { tone: "info", title: "Acceptance criteria", body: "The drain leaves the next intent unclaimed. The reopened store retains the workflow, signals and progress. After receipt loss the intent remains InFlight until expiry and recovery mark it UnknownOutcome. [Run simulated power cuts separately](/docs/workflows#oracles)." },
+      callout: { tone: "info", title: "Acceptance criteria", body: "The drain leaves the next intent unclaimed. The reopened store retains the workflow, signals and progress. After receipt loss the intent remains InFlight until expiry and recovery mark it UnknownOutcome. [Simulated power cuts](/docs/workflows#oracles) cover another failure mode." },
     },
     {
       id: "partition", heading: "When the network drops a reply",
@@ -81,9 +87,9 @@ curl -fsS "$base/admin/v1/intents/dead-letters?queue=payments"`),
     {
       id: "availability", heading: "Measure service availability separately",
       paragraphs: [
-        "Define a successful user operation and its deadline before the drill. For example, count unique accepted orders that finish within the agreed window. Measure failed submissions separately so an intake outage cannot disappear from the denominator.",
-        "Use an external probe from the user’s network. Record the first failed probe, the first sustained recovery, the oldest unfinished order and when the backlog returns to baseline. Compare a restored copy with committed receipts to measure any data loss. Keep gaps visible.",
-        "Set a recovery time objective (RTO) and a recovery point objective (RPO). Suppose the outage starts at 09:00, the last consistent restore point is 08:58, service recovers at 09:07 and the queue clears at 09:19. Compare seven minutes of downtime and a two-minute window of potential loss with your targets. Report the additional twelve minutes of backlog separately. Reconcile missing receipts before declaring the records complete.",
+        "The business sets a deadline for a successful order. The agent counts unique orders that finish on time, late completions and rejected submissions. Counting only accepted orders would hide an outage at checkout.",
+        "An independent checkout probe can show when service returns. Queue age tells a different story. The agent compares restored records with committed receipts and flags any missing samples or orders.",
+        "Imagine checkout fails at 09:00 and returns at 09:07. The last consistent backup is from 08:58. Seven minutes of downtime and two minutes of potentially missing orders are separate risks. If the queue clears at 09:19, existing customers may wait another twelve minutes after service returns.",
       ],
       diagram: { caption: "Record separate times during a drill", paths: [
         ["First failed probe", "Service responds", "Backlog clears"],
@@ -97,10 +103,16 @@ Last verified checkpoint and missing records:
 Next decision, owner and review time:` },
     },
     {
-      id: "evidence", heading: "Read the order simulation’s evidence",
+      id: "evidence", heading: "What the order simulation can tell an agent",
+      guarantee: {
+        given: "A configured eleven-service simulation with an auditor and successive samples during active work.",
+        required: "Check that sampled_ms advances, reporting reaches 11, gaps is zero and lifetime.verified rises as orders finish. Inspect mismatches and overdue records.",
+        forbidden: "Reporting complete coverage from null history, missing services, stale samples or unresolved mismatches.",
+        excludes: "External availability, downtime outside the sampled window and any environment without the auditor.",
+      },
       paragraphs: [
-        "The [order simulation](/reliability) and [audit history](/reliability#history) use synthetic orders. The web service polls the ERP and auditor independently. With a locally configured [Vessel deployment](https://github.com/blood-works/flatline/blob/main/docs/vessel.md), compare successive samples.",
-        "Check that `sampled_ms` advances, `reporting` reaches 11, `gaps` is zero and `lifetime.verified` rises as work completes. Inspect overdue evidence and mismatches. A missing feed, JSON null or a stale timestamp means coverage is uncertain. The regional auditor cannot establish external uptime.",
+        "The [order simulation](/reliability) and [audit history](/reliability#history) use synthetic orders. The [Vessel service](https://github.com/blood-works/flatline/blob/main/docs/vessel.md) samples order progress and the independent audit separately.",
+        "An agent can compare progress across the eleven services, identify gaps and trace overdue orders. If a feed is missing or stale, the agent has to leave that interval unverified. The regional audit cannot establish what a particular customer experienced.",
       ],
       code: shell("Read aggregate data from the local portal", `curl -fsS http://127.0.0.1:3000/api/reliability
 echo

@@ -1,11 +1,13 @@
-import { Fragment, useEffect, useRef, useState, type Ref } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { flowLinks } from "../../content/flowLinks";
-import { AnimatedReading } from "../reliability/AnimatedNumber";
-import { useAnimation } from "../site/useAnimation";
-import type { ChartKind, loadCharts, Status } from "./controller";
+import { AnimatedReading } from "../../components/AnimatedNumber";
+import { useAnimation } from "../../global/useAnimation";
+import { whenNear } from "../../utils/whenNear";
+import { createChartLoader, type ChartLoader } from "./chartLoader";
+import type { ChartKind, Status } from "./controller";
 import "./flows.css";
 
-type Charts = Awaited<ReturnType<typeof loadCharts>>;
+type ChartData = Awaited<ReturnType<ChartLoader>>;
 type Example = { title: string; heading: string; description: [string, string, string]; path: string[] };
 const cases: Record<ChartKind, Example> = {
   stock: {
@@ -135,35 +137,44 @@ function Explanation({ status }: { status?: Status }) {
 function Chart({
   family,
   embedded,
-  preview,
-  charts,
-  unavailable,
+  load,
 }: {
   family: ChartKind;
   embedded: boolean;
-  preview?: Ref<HTMLDivElement>;
-  charts?: Charts;
-  unavailable: boolean;
+  load?: ChartLoader;
 }) {
   const { title, heading, description: [lead, subject, detail], path } = cases[family];
   const reading = flowLinks[family];
   const canvas = useRef<HTMLCanvasElement>(null);
   const [status, setStatus] = useState<Status>();
-  const [draw, setDraw] = useState<ReturnType<Charts["createChart"]>>(null);
+  const [source, setSource] = useState<ChartData["source"] | "summary">("summary");
+  const [unavailable, setUnavailable] = useState(false);
+  const [draw, setDraw] = useState<ReturnType<ChartData["createChart"]>>(null);
   useEffect(() => {
-    if (!canvas.current || !charts) return;
-    const paint = charts.createChart(family, canvas.current, setStatus);
-    setDraw(() => paint);
-  }, [charts, family]);
+    const element = canvas.current;
+    if (!element || !load) return;
+    let active = true;
+    const stop = whenNear(element, () => {
+      load(family)
+        .then(({ source, createChart }) => {
+          if (!active) return;
+          const paint = createChart(element, setStatus);
+          if (!paint) return setUnavailable(true);
+          setSource(source);
+          setDraw(() => paint);
+        })
+        .catch((err) => {
+          if (!active) return;
+          console.error("Unable to prepare Flatline example", family, err);
+          setUnavailable(true);
+        });
+    }, embedded ? "0px" : "160px");
+    return () => {
+      active = false;
+      stop();
+    };
+  }, [load, family, embedded]);
   useAnimation(canvas, draw);
-  const illustrative = family === "stock" || family === "enrichment";
-  const source = !charts
-    ? "summary"
-    : illustrative
-      ? "illustrative"
-      : charts.recorded
-        ? "recorded"
-        : "wasm";
   return (
     <section
       className="flowSection"
@@ -185,7 +196,7 @@ function Chart({
           )}
         </p>
       </div>
-      <div className="flowSpace" ref={preview}>
+      <div className="flowSpace">
         <canvas ref={canvas} role="img" aria-label={title + ". " + path.join(", then ") + "."} />
         <ol className="flowFallback">
           {path.map((label) => (
@@ -211,65 +222,31 @@ function Chart({
 }
 
 export function FlowSections({ embedded = false }: { embedded?: boolean }) {
-  const preview = useRef<HTMLDivElement>(null);
-  const [charts, setCharts] = useState<Charts>();
-  const [unavailable, setUnavailable] = useState(false);
+  const [load, setLoad] = useState<ChartLoader>();
   useEffect(() => {
     const request = new AbortController();
-    const { signal } = request;
-    function load() {
-      import("./controller")
-        .then(({ loadCharts }) => loadCharts(embedded ? ["supply"] : examples, signal))
-        .then((result) => {
-          if (!signal.aborted) setCharts(result);
-        })
-        .catch((err) => {
-          if (!signal.aborted) {
-            console.error("Unable to prepare Flatline examples", err);
-            setUnavailable(true);
-          }
-        });
-    }
-
-    // The home hero can paint without downloading or starting the simulation engine.
-    if (!preview.current) {
-      load();
-      return () => request.abort();
-    }
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting || signal.aborted) return;
-      observer.disconnect();
-      load();
-    });
-    observer.observe(preview.current);
-    return () => {
-      observer.disconnect();
-      request.abort();
-    };
+    setLoad(() => createChartLoader(embedded ? ["supply"] : examples, request.signal));
+    return () => request.abort();
   }, [embedded]);
 
-  if (embedded) {
-    return <Chart family="supply" embedded preview={preview} charts={charts} unavailable={unavailable} />;
-  }
+  if (embedded) return <Chart family="supply" embedded load={load} />;
   return (
     <>
-      <header className="size flowHeader">
-        <h1>Statecharts</h1>
-        <nav aria-label="Statechart resources" className="flowResources">
-          <a className="line" href="/academy">Learn to read a statechart</a>
-          <a className="wideLink" href="/statecharts/catalogue">Catalogue <span className="forward" aria-hidden="true" /></a>
-        </nav>
+      <div className="size flowHeader">
         <details className="flowPicker">
-          <summary aria-controls="example-links">Jump to an example</summary>
+          <summary aria-controls="example-links">Examples</summary>
         </details>
         <nav id="example-links" className="flowLinks" aria-label="Statechart examples">
           {examples.map((k) => (
             <a key={k} href={"#" + k}>{cases[k].title}</a>
           ))}
         </nav>
-      </header>
+        <a className="wideLink chartLesson" href="/academy">
+          How to read a chart <span className="forward" aria-hidden="true" />
+        </a>
+      </div>
       {examples.map((k) => (
-        <Chart key={k} family={k} embedded={false} charts={charts} unavailable={unavailable} />
+        <Chart key={k} family={k} embedded={false} load={load} />
       ))}
       <div className="size origin">
         <h2>About these statecharts</h2>

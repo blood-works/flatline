@@ -1,3 +1,4 @@
+import { matchingSource } from "./source";
 import { useHydrated } from "vessel-react";
 import { highlight } from "../../content/highlight";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -37,6 +38,13 @@ export function Inspector({ data, focus, assignment, brief, match, navigation:na
   const [full, setFull] = useState("");
   const [status, setStatus] = useState("");
   const [whole, setWhole] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setFull("");
+    setWhole(false);
+    setStatus("");
+    return () => request.current?.abort();
+  }, [data.brief.id, code, !!match]);
   const showing = whole && full.includes(code);
   const text = showing ? full : code;
   const offset = showing ? full.slice(0,full.indexOf(code)).split("\n").length - 1 : 0;
@@ -48,15 +56,18 @@ export function Inspector({ data, focus, assignment, brief, match, navigation:na
   async function toggleFile() {
     if (showing) return setWhole(false);
     if (full.includes(code)) return setWhole(true);
+    request.current?.abort();
+    const current = new AbortController();
+    request.current = current;
     setStatus("Loading…");
     try {
-      const response = await fetch("/api/source/" + data.brief.id + (match ? "?sandbox=1" : ""), {signal:AbortSignal.timeout(12000)});
-      const body = await response.text();
-      if (!response.ok || !body.includes(code)) throw Error();
+      const body = await matchingSource(data.brief.id, code, !!match, current.signal);
+      if (current.signal.aborted) return;
       setFull(body);
       setWhole(true);
       setStatus("");
     } catch {
+      if (current.signal.aborted) return;
       setStatus("Matching file unavailable. The excerpt is still shown.");
     }
   }

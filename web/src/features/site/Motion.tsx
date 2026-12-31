@@ -1,7 +1,8 @@
-import { useContext, useMemo, useRef, useState, type ReactNode } from "react";
-import { Icon } from "./Icon";
-import * as painters from "./artwork";
-import { MotionState, useAnimation } from "./useAnimation";
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Icon } from "../../components/Icon";
+import type { Painter } from "./artwork";
+import { whenNear } from "../../utils/whenNear";
+import { MotionState, useAnimation } from "../../global/useAnimation";
 import "./motion.css";
 
 export function MotionPage({ page, children }: { page: "index" | "sponsor"; children: ReactNode }) {
@@ -26,9 +27,33 @@ export function PauseAnimations() {
   );
 }
 
-export function Artwork({ kind }: { kind: keyof typeof painters }) {
+// The landing page provides its first-frame painter synchronously. Other
+// routes never import the river, and the stack downloads only near its canvas.
+type ArtworkProps = { kind: "river"; paint: Painter } | { kind: "stack"; paint?: never };
+
+export function Artwork({ kind, paint }: ArtworkProps) {
   const ref = useRef<HTMLCanvasElement>(null);
+  const [stack, setStack] = useState<Painter>();
+  useEffect(() => {
+    if (kind !== "stack" || !ref.current || stack) return;
+    let active = true;
+    const stop = whenNear(ref.current, () => {
+      import("./artwork")
+        .then(({ stack }) => {
+          if (active) setStack(() => stack);
+        })
+        .catch((error) => {
+          if (active) console.error("Unable to load the stack artwork", error);
+        });
+    });
+    return () => {
+      active = false;
+      stop();
+    };
+  }, [kind, stack]);
+  const painter = paint ?? stack;
   const draw = useMemo(() => {
+    if (!painter) return null;
     let time = 0.75;
     return (dt: number) => {
       const canvas = ref.current;
@@ -46,9 +71,9 @@ export function Artwork({ kind }: { kind: keyof typeof painters }) {
       }
       time += dt;
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
-      painters[kind](ctx, w, h, time);
+      painter(ctx, w, h, time);
     };
-  }, [kind]);
+  }, [painter]);
   useAnimation(ref, draw, kind === "river" ? 15 : 24);
   return <canvas data-art={kind} ref={ref} aria-hidden="true" />;
 }

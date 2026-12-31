@@ -1,0 +1,69 @@
+namespace flatline.example.demo
+
+// Rejection and retraction can both return a publication to private. The
+// journal must preserve the authorised action as well as its destination.
+@derive(Eq, Show, std.Json)
+priv struct EditionNotice { key: u64, source: str, phase: str, revision: u64 }
+
+priv fn encode_edition(cmd: (u64, str, str, u64)) -> flatline.workflow.CommandSpec {
+    let (key, source, phase, revision) = cmd
+    let notice = EditionNotice { key, source: source.clone(), phase: phase.clone(), revision }
+    flatline.workflow.CommandSpec { activity_name: "observed-edition", payload_json: std.json.encode(notice) }
+}
+
+priv fn edition_read(_version: u32, json: str) -> str { json.clone() }
+
+priv fn record_edition(m: SimpleItem, action: str, grant: str, version: u64)
+    -> flatline.workflow.AppliedTransition<SimpleItemSnapshot, (u64, str, str, u64)>
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    let event = SimpleItemEvent {
+        key: m.key, origin: "plone.publication", action: action.clone(), version, grant: grant.clone(),
+    }
+    flatline.workflow.apply_event<SimpleItem, SimpleItemSnapshot, SimpleItemEvent, (u64, str, str, u64)>(
+        m, "extract-9", 1, event, flatline.workflow.ApplyEventOptions {}, edition_read, encode_edition,
+    )?
+}
+
+test "EditionNotice retains the authorised action through reopen and rejects a conflicting path to the same destination" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("publication")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("report.db")?
+        let m = SimpleItem { key: 9 }
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let _ = flatline.workflow.init_workflow<SimpleItem, SimpleItemSnapshot, SimpleItemEvent, (u64, str, str, u64)>(m, "extract-9", 1)?
+                assert record_edition(m, "submit", "Request review", 1)?.revision == 1
+                let denied = record_edition(m, "reject", "Request review", 2)?
+                assert denied.transition.is_rejected() && denied.scheduled_keys.is_empty()
+                let returned = record_edition(m, "reject", "Review portal content", 2)?
+                assert returned.revision == 2 && returned.scheduled_keys.len() == 1
+            }
+        }
+        let db = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move db)
+        provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+            let (revision, saved) = flatline.workflow.load_state<SimpleItemSnapshot>("extract-9", 1, edition_read)?
+            assert revision == 2 && saved.phase == "private" && saved.version == revision
+            let .Some(previous) = saved.previous else {
+                assert false
+                return
+            }
+            assert previous.action == "reject" && previous.grant == "Review portal content"
+            let replay = record_edition(m, "reject", "Review portal content", 2)?
+            assert replay.transition.is_ignored() && replay.scheduled_keys.is_empty()
+            let conflict = record_edition(m, "retract", "Request review", 2)?
+            assert conflict.transition.is_rejected() && conflict.scheduled_keys.is_empty()
+            assert record_edition(SimpleItem { key: 10 }, "publish", "Review portal content", 3)?.transition.is_rejected()
+            assert record_edition(m, "publish", "Review portal content", 4)?.transition.is_rejected()
+            let published = record_edition(m, "publish", "Review portal content", 3)?
+            assert published.revision == 3 && published.scheduled_keys.len() == 1
+            let notice = flatline.workflow.Store.load_intent(published.scheduled_keys[0])?
+            assert std.json.decode<EditionNotice>(notice.payload_json)? == EditionNotice {
+                key: 9, source: "plone.publication", phase: "published", revision: 3,
+            }
+        }
+    }
+}

@@ -10,7 +10,7 @@ function Prose({ parts }: { parts: Inline[] }) {
   );
 }
 
-function GuidePaths({ diagram }: { diagram: NonNullable<Guide["diagram"]> }) {
+export function GuidePaths({ diagram }: { diagram: NonNullable<Guide["diagram"]> }) {
   return (<> {diagram.payment ? (
     <figure className="payment-plate">
       <figcaption>{diagram.caption}</figcaption>
@@ -33,7 +33,21 @@ function GuidePaths({ diagram }: { diagram: NonNullable<Guide["diagram"]> }) {
   )}</>);
 }
 
-function ReferenceSection({ section }: { section: Guide["sections"][number] }) {
+function Snippet({ snippet }: { snippet: Guide["sections"][number]["snippets"][number] }) {
+  return (
+    <figure>
+      <figcaption>
+        <span>{snippet.label}</span>
+        {snippet.source
+          ? <span>{snippet.declaration ? "Source" : "Blood excerpt"} · <a href={`https://github.com/blood-works/flatline/blob/main/${snippet.source}`}>{snippet.source}</a></span>
+          : snippet.language !== "text" && <span>{snippet.language}</span>}
+      </figcaption>
+      <pre className="cmd" tabIndex={0} aria-label={snippet.label}><code>{snippet.tokens.map(({ value, tone }, i) => tone ? <span key={i} className={tone}>{value}</span> : value)}</code></pre>
+    </figure>
+  );
+}
+
+export function ReferenceSection({ section }: { section: Guide["sections"][number] }) {
   const { id, headingParts, paragraphs, bullets, table, snippets, diagram, callout } = section;
   return (
     <section id={id}>
@@ -70,17 +84,12 @@ function ReferenceSection({ section }: { section: Guide["sections"][number] }) {
           </table>
         </div>
       )}
-      {snippets.map((snippet) => (
-        <figure key={snippet.label}>
-          <figcaption>
-            <span>{snippet.label}</span>
-            {snippet.source
-              ? <span>{snippet.declaration ? "Source" : "Blood excerpt"} · <a href={`https://github.com/blood-works/flatline/blob/main/${snippet.source}`}>{snippet.source}</a></span>
-              : snippet.language !== "text" && <span>{snippet.language}</span>}
-          </figcaption>
-          <pre className="cmd" tabIndex={0} aria-label={snippet.label}><code>{snippet.tokens.map(({ value, tone }, i) => tone ? <span key={i} className={tone}>{value}</span> : value)}</code></pre>
-        </figure>
-      ))}
+      {snippets.map((snippet) => snippet.language === "sh" || snippet.language === "text" ? (
+        <details className="agent-notes" key={snippet.label}>
+          <summary>{snippet.language === "sh" ? "Agent commands" : "Agent brief"} · {snippet.label}</summary>
+          <Snippet snippet={snippet} />
+        </details>
+      ) : <Snippet key={snippet.label} snippet={snippet} />)}
       {callout && (
         <p className={callout.tone === "warn" ? "small" : "reference-note"}>
           <strong><Prose parts={callout.title} /></strong> <Prose parts={callout.body} />
@@ -91,7 +100,7 @@ function ReferenceSection({ section }: { section: Guide["sections"][number] }) {
           <a className="case-title" href={item.html}>{item.question}</a>
           <p>{item.scenario} · {item.evidence}</p>
           <details className="guide-run">
-            <summary>Step through the statechart</summary>
+            <summary>How the decision changes</summary>
             <form>
               <fieldset>
                 <legend>{item.title} · Choose an event</legend>
@@ -146,7 +155,7 @@ export function DocsShell({ page, navItems, prev, next }: ReturnType<typeof load
           <a href="/statecharts/catalogue">Statechart catalogue</a>
           <a href="/llms.txt">Agent index</a>
           <a href="/llms-full.txt">Full handbook</a>
-          <a href="/console">Workflow console</a>
+          <a href="/reliability">Live simulations</a>
         </nav>
       </aside>
       <article className={page.reference ? "api-page" : undefined}>
@@ -161,14 +170,14 @@ export function DocsShell({ page, navItems, prev, next }: ReturnType<typeof load
             <ul>{page.sections.map(({ id, heading }) => <li key={id}><a href={"#" + id}>{heading}</a></li>)}</ul>
           </details>
           {page.reference && <a href="/docs/api-reference#packages">All packages</a>}
-          <a rel="alternate" type="text/markdown" href={page.markdown}>Markdown</a>
+          <a rel="alternate" type="text/markdown" href={page.markdown}>Markdown for agents</a>
         </div>
         {page.diagram && <GuidePaths diagram={page.diagram} />}
         {page.sections.map((section) => <ReferenceSection key={section.id} section={section} />)}
         {page.start && <nav aria-label="Payment recovery">
           {/* Static links keep old bookmarks working on Vessel's HTML-only docs routes. */}
           <a className="legacy-payment" id="experiment" href="/docs/payment-recovery#experiment">Explore the payment failure</a>
-          <a className="legacy-payment" id="demo" href="/docs/payment-recovery#demo">Run the payment demo</a>
+          <a className="legacy-payment" id="demo" href="/docs/payment-recovery#demo">How the payment recovers</a>
           <a className="legacy-payment" id="unknown" href="/docs/payment-recovery#unknown">Inspect an unknown outcome</a>
           <a className="legacy-payment" id="decision" href="/docs/payment-recovery#decision">Check the retry decision</a>
           <a className="legacy-payment" id="audit" href="/docs/payment-recovery#audit">Inspect the payment audit</a>

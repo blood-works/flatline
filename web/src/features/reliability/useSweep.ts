@@ -1,5 +1,5 @@
 import { useContext, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { MotionState } from "../site/useAnimation";
+import { MotionState } from "../../global/useAnimation";
 import { createSweep } from "./strip";
 
 // Observe the fixed viewport, not the track as it moves past the edges.

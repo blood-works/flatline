@@ -15,19 +15,76 @@ const actionCodes = "0 crash a worker, 1 cut power, 2 duplicate a webhook, 3 tog
 export const DOC_PAGES: readonly DocPage[] = [
   {
     slug: "quickstart",
-    title: "Run Flatline locally",
-    shortTitle: "Quickstart",
+    title: "One checkout, two requests",
+    shortTitle: "Bun and Blood",
     summary:
-      "A customer taps the order button twice. Start with a pure test, then send both requests to a disposable service. You should see two responses and one workflow ID.",
+      "A customer taps Buy, the page stalls and they tap again. The checkout can send the order twice. The business still owes them one order. Here’s how an agent connects a Bun application to Flatline to make that happen.",
     sections: [
       {
-        id: "prerequisites",
-        heading: "Install the tools and run the tests",
+        id: "bun",
+        heading: "The checkout remembers the order number",
         paragraphs: [
-          "Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and Clang 16 or newer. Skip the first two commands if you are already in the repository root. Fetch the locked packages and native archives once. All subsequent Blood commands here use the local cache.",
+          "Before the first request, the application gives this purchase a stable order ID. Both taps carry it. A new ID on every tap would make two requests look like two purchases.",
+          "Bun can host the TypeScript checkout. In this example it sends JSON to the [Blood order service](/docs/payment-recovery#demo). Flatline uses the ID to find the existing workflow when the same order arrives again. The agent can test both sides of that HTTP boundary independently.",
+        ],
+        diagram: { caption: "One identity across the application", paths: [["Bun client", "POST /orders", "Blood handler", "Flatline workflow"]] },
+        guarantee: {
+          given: "A fresh synthetic order service and two sequential submissions of the same bun-42 payload.",
+          required: "Both responses identify order:bun-42. The deduplicated flags are false then true.",
+          forbidden: "A second workflow ID or a second response claiming a new order.",
+          excludes: "Concurrent submissions, reuse with a different payload, real payments and persistence across restarts.",
+        },
+        code: { language: "js", label: "Bun · Two submissions of the same synthetic order", code: `const order = { order_id: "bun-42", customer_id: "local", amount_cents: 1250 };
+
+async function submit() {
+  const response = await fetch("http://127.0.0.1:8080/orders", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(order),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error("Order request failed " + response.status);
+  return response.json();
+}
+
+const first = await submit();
+const repeat = await submit();
+if (first.workflow_id !== "order:bun-42" || repeat.workflow_id !== first.workflow_id ||
+    first.deduplicated !== false || repeat.deduplicated !== true) {
+  throw new Error("Expected one order and one duplicate");
+}
+console.log(JSON.stringify([first, repeat]));` },
+        callout: { tone: "info", title: "Where the guarantee ends.", body: "The demo uses one local store. A production application needs a trusted customer identity, an order key scoped to that customer and a policy for conflicting amounts. A real timeout leaves the outcome unresolved." },
+      },
+      {
+        id: "deduplicate",
+        heading: "What the customer sees",
+        paragraphs: [
+          "The second tap takes the customer back to the same order. In a separate [local example](/docs/payment-recovery#demo), the agent checks that both responses identify `order:agent-42`. The second response can show a later stage because work continued between taps.",
+        ],
+        diagram: { caption: "Two identical submissions", paths: [
+          ["First request", "Create workflow", "order:agent-42"],
+          ["Same order ID", "Return existing ID", "order:agent-42"],
+        ] },
+        examples: [
+          shell("Send two identical local requests", `for n in 1 2; do
+  curl -fsS http://127.0.0.1:8080/orders \\
+    -H 'Content-Type: application/json' \\
+    -d '{"order_id":"agent-42","customer_id":"local","amount_cents":1250}'
+  echo
+done`),
+          shell("Inspect the resulting workflow", "curl -fsS http://127.0.0.1:8080/admin/v1/workflows/order%3Aagent-42"),
+        ],
+        callout: { tone: "info", title: "What did the test establish?", body: "A repeated submission returns the same workflow. A bank can still process a charge and lose the reply. [Payment recovery](/docs/payment-recovery#unknown) covers that separate risk." },
+      },
+      {
+        id: "prerequisites",
+        heading: "What the agent needs in its workspace",
+        paragraphs: [
+          "The [Blood 0.0.28 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 16 or newer and the locked packages let a coding agent reproduce the decision locally. Bun is optional for the HTTP client. The portal uses Node.js and npm.",
         ],
         bullets: [
-          "For WebAssembly, use a wasm32-capable Clang and wasm-ld.",
+          "A wasm32-capable Clang and wasm-ld for WebAssembly.",
           "Node.js 22.24+ and npm 10+ for the Vessel React web portal and ABI smoke tests.",
           "Optional PostgreSQL 16 for multi-worker concurrency and @tag(\"pg\") verification.",
         ],
@@ -43,31 +100,10 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test state/state_tests.blood -k 'prevent
         },
       },
       {
-        id: "deduplicate",
-        heading: "Submit one order twice",
-        paragraphs: [
-          "With a fresh [demo running](/docs/payment-recovery#demo), use a second terminal and curl. The first response should have `deduplicated` set to false, the second to true. Both must identify `order:agent-42`. The status can advance between requests.",
-        ],
-        diagram: { caption: "Two identical submissions", paths: [
-          ["First request", "Create workflow", "order:agent-42"],
-          ["Same order ID", "Return existing ID", "order:agent-42"],
-        ] },
-        examples: [
-          shell("Send two identical local requests", `for n in 1 2; do
-  curl -fsS http://127.0.0.1:8080/orders \\
-    -H 'Content-Type: application/json' \\
-    -d '{"order_id":"agent-42","customer_id":"local","amount_cents":1250}'
-  echo
-done`),
-          shell("Inspect the resulting workflow", "curl -fsS http://127.0.0.1:8080/admin/v1/workflows/order%3Aagent-42"),
-        ],
-        callout: { tone: "info", title: "What did the test establish?", body: "One order ID maps to one workflow. To check what happens after an external call loses its reply, try [payment recovery](/docs/payment-recovery#unknown). See the [wider verification commands](/docs/agents#lint-rules) before submitting changes." },
-      },
-      {
         id: "build-wasm",
-        heading: "Build the browser simulation",
+        heading: "How the agent reproduces a failure",
         paragraphs: [
-          "The browser and the native simulator share the same Blood code in flatline.sim.core. The WebAssembly build runs locally in the browser, so you can step through a failure with the server offline.",
+          "The browser and native simulators share `flatline.sim.core`. The agent can replay a failure with synthetic inputs while the [Academy lesson](/academy/worker-crash) illustrates what happens to the order.",
         ],
         code: {
           label: "Compile flatline_sim.wasm and run ABI smoke suite",
@@ -78,9 +114,9 @@ node web/scripts/test-wasm-abi.mjs`,
       },
       {
         id: "live-cluster",
-        heading: "Start a disposable local cluster",
+        heading: "Two workers, one queue",
         paragraphs: [
-          "Run these commands in separate terminals, starting from the repository root. The first starts a local producer, two workers and an HTTP server. The second starts the website. Open [the local console](http://127.0.0.1:3000/console) to follow the workers as they process orders.",
+          "Start two workers and a local producer against a disposable SQLite service. Have the agent [read a frame and inspect parked work](/docs/api-reference#http-proxy) to see which worker owns each activity. This setup discards its records at shutdown.",
         ],
         code: {
           label: "Run the SQLite cluster and the Vessel site",
@@ -96,7 +132,7 @@ FLATLINE_BACKEND_URL="http://127.0.0.1:8081" npm start -- --host 127.0.0.1 --por
         },
         callout: {
           tone: "warn",
-          title: "Keep this exercise local.",
+          title: "Local simulation only.",
           body: "Blood 0.0.28 is pre-alpha. Its cryptography and TLS bindings remain unaudited. Use an established proxy for production TLS termination.",
         },
       },
@@ -107,17 +143,17 @@ FLATLINE_BACKEND_URL="http://127.0.0.1:8081" npm start -- --host 127.0.0.1 --por
     title: "Develop with a coding agent",
     shortTitle: "Coding agents",
     summary:
-      "A worker disappears halfway through a paid extraction. Your agent suggests a retry. Before changing a line, ask it to show where a second charge could happen and which assertion blocks it.",
+      "A document service charges for each extraction. A worker sends a file, then disappears. Did the provider finish it? Your agent can identify which operation might be billed twice, find the guard that blocks a second request and test how the service recovers.",
     sections: [
       {
         id: "brief",
-        heading: "Turn an incident into a testable assignment",
+        heading: "The rule the agent has to protect",
         paragraphs: [
-          "Start with the last fact you trust. The worker sent the request. The provider may have acted. No receipt reached your store. Those three facts rule out a blind retry, even if the deadline is close.",
-          "Search the [statechart catalogue](/statecharts/catalogue) for the failed action. Give the agent a [system bundle](/docs#context) for the overall design and a [scenario brief](/docs/catalogue#handoff) for one incident. Pin the ID, scenario and evidence type in the task. Ask the agent to separate observations from assumptions before suggesting code.",
-          "For a worked example, follow [a parcel that appears to be missing](/docs/catalogue). For this paid extraction, stay in the local workflow tests. Both cases need evidence that belongs to the original request.",
+          "The worker sent the request. The provider may have acted. No receipt reached the store. Those three facts rule out a blind retry, even if the deadline is close.",
+          "An agent can [search the catalogue](/statecharts/catalogue) by the failed action, follow a [system bundle](/docs#context) to the workflow and pin a [scenario brief](/docs/catalogue#handoff). Another agent can then challenge the same decision with a different failure.",
+          "The same question comes up when [a parcel appears to be missing](/docs/catalogue). What record would settle who has it? The agent can implement that requirement. The business decides which source is authoritative.",
         ],
-        table: { caption: "What to put in a review", columns: ["Question", "What the agent should return"], rows: [
+        table: { caption: "What a second agent can verify", columns: ["Question", "What the implementing agent records"], rows: [
           ["What could happen twice?", "The external effect, original key and workflow revision"],
           ["What decision prevents it?", "Source path, symbol, event, guard and resulting commands"],
           ["How would we catch a regression?", "A counterexample, exact command and non-zero executed count"],
@@ -126,8 +162,8 @@ FLATLINE_BACKEND_URL="http://127.0.0.1:8081" npm start -- --host 127.0.0.1 --por
       },
       {
         id: "inspect",
-        heading: "Trace a decision before changing it",
-        diagram: { caption: "A change you can review", paths: [["Trace callers", "Reproduce failure", "Test the change", "Review evidence"]] },
+        heading: "How Blood helps the agent find the decision",
+        diagram: { caption: "From a caller to a checked change", paths: [["Trace callers", "Reproduce failure", "Test the change", "Check effects"]] },
         examples: [{ label: "Read-only task for your coding agent", language: "text", code: `From the Flatline root, read AGENTS.md and both local Blood skills.
 Trace reconcile_intent from its definition to the crash test.
 Show which state blocks the second claim and what unlocks it.
@@ -146,16 +182,22 @@ blood --frozen --json show --callers flatline.workflow.reconcile_intent`,
         },
         callout: {
           tone: "info",
-          title: "What to look for.",
+          title: "What Blood returns.",
           body: "The function takes the original request key and a ReconciliationOutcome. It needs a store and a clock. The caller list includes the workflow test that blocks a silent retry.",
         },
       },
       {
         id: "reproduce",
-        heading: "Reproduce the failure",
+        guarantee: {
+          given: "The original worker loses its ticket mid-flight and recovery processes the expired claim.",
+          required: "Reject a new claim with IntentNotClaimable while the effect is UnknownOutcome. Resolve the original key explicitly.",
+          forbidden: "An automatic retry or a fresh key to bypass reconciliation.",
+          excludes: "Whether a real provider performed the operation.",
+        },
+        heading: "Why a second worker has to wait",
         examples: [source.claimed],
         paragraphs: [
-          "Run the test you found in workflow/workflow_tests.blood. It uses a simulated document worker to exercise the recovery rule that also applies to payments.",
+          "The coding agent reproduces the interruption in `workflow/workflow_tests.blood`. The same recovery rule applies to payments. Once the first worker’s lease expires, its replacement must still wait for the provider’s answer.",
         ],
         code: {
           label: "Run the focused recovery test",
@@ -164,15 +206,15 @@ blood --frozen --json show --callers flatline.workflow.reconcile_intent`,
         },
         callout: {
           tone: "info",
-          title: "Review the decision.",
+          title: "The second claim is blocked.",
           body: "The test fixture deliberately drops a ticket to simulate a crash. The first worker disappears. After its lease expires, a second worker tries to claim the same activity and receives IntentNotClaimable. The test confirms that the original action succeeded and records the result without running the action again.",
         },
       },
       {
         id: "change",
-        heading: "Ask for a regression test",
+        heading: "What if saving the receipt fails?",
         paragraphs: [
-          "Now change the failure point. The worker received the result, but the store failed to save it. A proposed fix that immediately runs the extraction again could charge twice. Give the agent a narrow task with a checkable result.",
+          "The worker received a result, but the store failed to save it. A proposed fix that repeats the extraction could bill the customer again. The agent needs a test that fails if the second worker can claim the same request.",
         ],
         examples: [
           { label: "A test-only change request", language: "text", code: `In workflow/workflow_tests.blood inspect the receipt write fault test.
@@ -185,13 +227,13 @@ Report executed case counts and any untested storage backends.` },
           test("Reproduce the receipt failure", "workflow/workflow_tests.blood", "receipt write fault"),
           shell("Review the scope", "git diff -- workflow/workflow_tests.blood"),
         ],
-        callout: { tone: "info", title: "Review the negative case.", body: "Would the new test fail if a second claim succeeded? Check that it uses the original key, that the lease really expired and that the unexpected success branch fails. A filtered run that selected zero tests gives no evidence." },
+        callout: { tone: "info", title: "A check on the agent’s test.", body: "A reviewing agent can remove the guard in an isolated copy and check that the test catches a second claim. A filter that selects zero tests leaves the rule unverified." },
       },
       {
         id: "skills",
-        heading: "Give your agent the project context",
+        heading: "Where the agent learns the project conventions",
         paragraphs: [
-          "Load both Blood skills for Blood code and manifests. Use the VesselJS skill for the web portal and all three for changes across the browser and simulation.",
+          "The repository includes versioned guidance for Blood code, manifests and Vessel pages. Changes spanning the simulation and browser involve all three skills.",
         ],
         bullets: [
           ".agents/skills/blood/SKILL.md — Official Blood 0.0.28 toolchain reference, references/, std.sig, and pkg.sig.",
@@ -201,9 +243,9 @@ Report executed case counts and any untested storage backends.` },
       },
       {
         id: "lint-rules",
-        heading: "Check the wider impact",
+        heading: "How agents check the wider impact",
         paragraphs: [
-          "After a change, ask the agent for the commands it ran, the results and any tests it skipped. The checks below exclude live PostgreSQL. The web checks assume you have built the WebAssembly module and installed the site dependencies. If examples or declarations changed, follow the [handbook maintenance guide](https://github.com/blood-works/flatline/blob/main/docs/handbook.md) to check for drift.",
+          "The agent records the revision, executed cases, failures and skips with its change. This selection excludes live PostgreSQL. Web checks depend on the WebAssembly build and portal dependencies. The [maintenance guide](https://github.com/blood-works/flatline/blob/main/docs/handbook.md) covers documentation drift.",
         ],
         code: {
           label: "Agent verification checklist",
@@ -218,15 +260,15 @@ BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
       },
       {
         id: "llms-txt",
-        heading: "Share the documentation index",
+        heading: "How another agent checks the same change",
         code: shell("Read one guide locally from the repository root", `node --input-type=module -e '
   import { markdownFor } from "./web/src/content/markdown.ts"
   console.log(markdownFor("/docs/agents"))
 '`),
         paragraphs: [
-          "Open the [payment example](/lab/resilience.backoff?scenario=Unknown%20outcome). Choose “What if a timer fires?” and see why the shop waits for evidence. Select “The bank’s reply gets lost” again, then “Edit & test”. Change `Investigating` to `Waiting` in the `Uncertain` rule. Run the tests and try the timer again. This version could let the shop charge the customer twice. Restore the original and verify again.",
-          "Download the [decision model](/api/lab/resilience.backoff). Edit its `source` field using the listed variants and save the function as `policy.blood`. From the checkout, run `node web/scripts/lab.mjs resilience.backoff policy.blood Uncertain Wake`. Exit 0 means every pair and named path matches, 1 reports differences and 2 means verification failed to run. Report the first difference. Run the original tests separately for commands and durable effects.",
-          "Use the [agent index](/llms.txt) for discovery, the [JSON index](/docs.json) for section links and source files, [this page in Markdown](/markdown/docs/agents) for a focused task or [the complete handbook](/llms-full.txt) for offline reading. From a checkout with Node 22.24+, print the same guide without starting a server.",
+          "In the [payment model](/lab/resilience.backoff?scenario=Unknown%20outcome), a change from `Investigating` to `Waiting` could let a timer authorise another attempt. A reviewing agent can deliberately introduce this defect in a private draft. If the checks stay green, the rule needs a better test.",
+          "The agent can compare the [decision model](/api/lab/resilience.backoff) with a local draft using `node web/scripts/lab.mjs resilience.backoff policy.blood Uncertain Wake`. Exit 0 means all pairs and named paths match, 1 indicates differences and 2 indicates verification could not finish. Separate native tests check commands and durable effects.",
+          "The [agent index](/llms.txt) and [JSON guide index](/docs.json) identify relevant guarantees and examples. [Markdown](/markdown/docs/agents) carries the exact instructions. The [full handbook](/llms-full.txt) supports offline use.",
         ],
       },
     ],
@@ -305,15 +347,16 @@ blood --frozen --json show --sig flatline.workflow.complete_activity`),
       {
         id: "web-boundary",
         heading: "Vessel portal and live cluster proxy",
-        diagram: { caption: "Two distinct console data sources", paths: [
-          ["Browser sandbox", "WASM bridge", "Memory store"],
-          ["Live console", "Vessel proxy", "Simulation hub"],
+        diagram: { caption: "Where the simulation data comes from", paths: [
+          ["Seeded statechart", "WASM bridge", "Memory store"],
+          ["Live simulations", "/api/reliability", "European order flow"],
+          ["Local API client", "/api/live", "Simulation hub"],
         ] },
         code: shell("Check the HTML delivery budget after building", `cd web
 npm run --silent explain -- /docs --json
 npm run --silent explain -- /docs/api-reference --json`),
         paragraphs: [
-          "The homepage and /statecharts illustrate workflow recovery through animated statecharts. The developer guides render as HTML and CSS. On /console, Vessel streams the page while the server checks the live cluster. The browser loads the Three.js viewport separately after hydration.",
+          "The [statecharts](/statecharts) run local examples. The browser loads WebAssembly when a seeded example approaches the viewport. [Live simulations](/reliability) shows measured order traffic from the separate ERP simulation. The developer guides render as HTML and CSS.",
           "Browser requests to /api/live/* pass through web/src/server/liveProxy.server.ts, which enforces strict GET/POST route allowlists, path-traversal rejection, 64 KiB body caps, a 20 writes/min per-IP sliding-window limiter, 5-second upstream abort timeouts, and automatic queue resume timers after public pause calls.",
         ],
         callout: {
@@ -329,7 +372,7 @@ npm run --silent explain -- /docs/api-reference --json`),
     title: "Workflows in the simulator",
     shortTitle: "Simulation",
     summary:
-      "Run transfers, orders, document reviews and batch jobs together. The simulator tracks money, stock and unfinished work as workers fail and recover.",
+      "Transfers, orders, document reviews and batch jobs compete for workers. The simulator tracks money, stock and unfinished work as workers fail and recover.",
     sections: [
       {
         id: "families",
@@ -371,10 +414,16 @@ npm run --silent explain -- /docs/api-reference --json`),
       },
       {
         id: "oracles",
+        guarantee: {
+          given: "The combined SimFs simulation for seeds 0 through 4.",
+          required: "seeds_run = 5, all_drained = true, disk_crashes_survived > 0, total_double_executions = 0 and total_violations = 0. Retain the seed and replay_command on failure.",
+          forbidden: "A duplicate external effect or an invariant violation in these simulations.",
+          excludes: "Production uptime, real disk failure rates, load capacity and recovery deadlines.",
+        },
         heading: "What the simulator checks",
         diagram: { caption: "One simulated disk interruption", paths: [["SQLite write", "Simulated cut", "Reopen image", "Check invariants"]] },
         code: shell("Run five seeds on simulated storage", `blood --frozen run flatline.sim.main -- run --profile combined --seeds 0:5 --store simfs --json`),
-        callout: { tone: "info", title: "Read the result before declaring success.", body: "Require `seeds_run` of 5, `all_drained` true and zero `total_double_executions` and `total_violations`. Check `disk_crashes_survived` to see whether cuts occurred. Preserve the seed and replay_command on failure. Compare the [recorded run](/evidence/storage.txt). These are simulated faults." },
+        callout: { tone: "info", title: "How an agent interprets the simulation.", body: "The agent checks that every workload finishes, at least one simulated power cut occurs and no external effect happens twice. The [recorded results](/evidence/storage.txt) describe that workload only." },
         paragraphs: [
           "After each step or injected fault, the simulator checks for unexpected changes in the accounts, inventory and workflow records. At the end of a batch run, it also checks for unfinished work.",
         ],
@@ -389,11 +438,11 @@ npm run --silent explain -- /docs/api-reference --json`),
       },
       {
         id: "scenarios",
-        heading: "Workflow console scenarios",
+        heading: "Simulation scenarios",
         examples: [test("Check compensation, settlement and timers", "patterns/e2e_financial_saga_tests.blood"),
           test("Run the simulator’s invariant tests", "sim-core/sim_oracle_tests.blood")],
         paragraphs: [
-          "Choose a preset in the [/console](/console) sandbox or pass its numeric ID to sim_create. The examples use the same settings as flatline.sim.core.Config.for_scenario(scenario, seed).",
+          "Run a [private WebAssembly session](/docs/api-reference#session) or pass the scenario’s numeric ID to sim_create. The presets use the same settings as flatline.sim.core.Config.for_scenario(scenario, seed).",
         ],
         bullets: [
           "Normal load (ID 0) runs steady traffic with no injected crashes and a 5% chance of duplicate webhooks.",
@@ -440,7 +489,7 @@ blood --frozen --json show --sig flatline.workflow.replay_dead_letter`),
         id: "session",
         heading: "Step a private simulation",
         paragraphs: [
-          "After [building the WASM module](/docs/quickstart#build-wasm), run this from the checkout root with Node 22.24+. The bridge reads the local binary. Expect a Sandbox frame with a cursor and no background missions.",
+          "An agent with Node 22.24+ can exercise the [local WASM build](/docs/quickstart#build-wasm) without a server. The expected first frame has a cursor and no background missions.",
         ],
         diagram: { caption: "Session and buffer ownership", paths: [["Create handle", "Step and copy", "Destroy session", "Dispose bridge"]] },
         code: shell("Run one tick without a server", `node --input-type=module <<'JS'
@@ -596,6 +645,11 @@ export function buildLlmsTxt() {
     "",
     "> Native state machines and durable workflows for Blood 0.0.28. Give a coding agent one business rule, a catalogue pattern and a counterexample to test.",
     "",
+    "## Agent verification",
+    "- Read verification and guides[].sections[].guarantee in [docs.json](/docs.json). Each gives expected behaviour, forbidden effects and limits. Follow cases[].brief for the catalogue scenario and match commands to the Markdown examples.",
+    "- Keep test results with the change. Tell the owner what changes for users, whether the agreed deadline and cost targets hold, and which decisions remain open. Avoid treating missing measurements as successes.",
+    "- [Bun checkout](/markdown/docs/quickstart) uses an optional HTTP client. Start a fresh local fixture from [the demo section](/markdown/docs/payment-recovery), then evaluate the JS example as a module with Bun. Keep all requests on loopback.",
+    "",
     "## Build a workflow",
     "- [Start with a business rule](/markdown/docs). [Find a system](/catalogue/v1/search?q=order&level=System), fetch its [bundle](/catalogue/v1/retail.order-system.bundle.json) and trace architecture.links to the smallest relevant decision.",
     "- Inspect records[].reference.scope and sources[record.sourceIndex]. Pin a [scenario](/catalogue/v1/retail.order-system.brief.json?scenario=Duplicate%20checkout%20messages), name prohibited effects and [query Blood for callers](/markdown/docs/agents). Run the cited test before adapting the design. Add a failing case for the new requirement and verify recovery.",
@@ -618,6 +672,7 @@ export function buildLlmsTxt() {
     "- [System designs](/statecharts/catalogue?level=System) compose [workflows](/statecharts/catalogue?level=Workflow) from [machines](/statecharts/catalogue?level=Machine). Follow components[].id down and usedBy up. Run `flatline --json catalogue search \"\" --level System` offline.",
     "- [Publication index](/catalogue/v1/publications.json) links cited sections to record IDs and parent workflows and systems. [OFBiz source index](/statecharts/catalogue/ofbiz) and [JSON](/catalogue/v1/ofbiz.json) cover the framework and optional plugin release. Use ofbiz.status-change to check a reported move, ofbiz.rule-match for eligibility using supplied condition results, and eca.requirement-report for six selected commit rules. Static declarations alone do not prove execution.",
     "- [ERP sales completion](/catalogue/v1/ofbiz.sales-close.bundle.json) joins order and delivery audits. Read the SQLite recovery test in the root record’s durability field for early delivery, version checks, lease expiry and atomic acknowledgement.",
+    "- [Published lifecycles](/catalogue/v1/lifecycles.json) maps pinned Sylius, Plone, Apache Helix and ROS 2 definitions to named actions, guards and Blood machines. Begin with sylius.checkout-register, plone.release-register, helix.read-inventory or ros.cancel-register. Check plone.publication for SQLite recovery across two actions with the same destination.",
     "- [API sync and integration](/catalogue/v1/sync.md) covers initial imports, change feeds, webhook repair, conflicting writes, retry and SQLite restart behaviour.",
     "- [Polling machines](/statecharts/catalogue?evidence=Waiter) run ordered service-specific conditions through WaitRule. Polling must never repeat the initiating mutation.",
     "- [Specification examples](/statecharts/catalogue?evidence=Specification) provide dedicated tested Blood reducers. [API contracts](/statecharts/catalogue?evidence=API+contract) exercise operation-specific rules on a shared reducer. Read source.section, source.boundary and reference.scope. A provider acknowledgement alone cannot establish business completion.",

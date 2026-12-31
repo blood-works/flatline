@@ -1,4 +1,5 @@
-import { Icon } from "../../src/features/site/Icon";
+import { PortalApp } from "../../src/components/PortalApp";
+import { Icon } from "../../src/components/Icon";
 import { Artwork, MotionPage, PauseAnimations } from "../../src/features/site/Motion";
 import "./sponsor.css";
 
@@ -6,6 +7,7 @@ export const prerender = true;
 export default function SponsorPage() {
   return (
     <MotionPage page="sponsor">
+      <PortalApp />
       <link rel="alternate" type="text/markdown" href="/markdown/sponsor" />
       <title>Support maintenance | Flatline</title>
       <meta

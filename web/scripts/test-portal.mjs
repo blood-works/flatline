@@ -6,11 +6,12 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { markdownPath, portal } from "../src/content/portal.ts";
 import { fullHandbook, markdownFor } from "../src/content/markdown.ts";
+import { experiment } from "../src/content/experiments.ts";
 import { course, history } from "../src/content/academy.ts";
 import { buildLlmsTxt, guides } from "../src/content/docs.ts";
-import { verify } from "../src/features/lab/model.ts";
+import { parse, verify } from "../src/features/lab/model.ts";
 import { lessons } from "../src/catalogue/brief.ts";
-import { flowLinks } from "../src/content/flowLinks.ts";
+import { flowLinks, paymentBrief } from "../src/content/flowLinks.ts";
 import { handbook as generated } from "../src/content/generated.ts";
 import { loadWasmBridge } from "../src/engine/wasmBridge.ts";
 import { validateProxyTarget } from "../src/server/liveProxy.server.ts";
@@ -46,28 +47,34 @@ function explain(path) {
 
 const home = explain("/");
 assert.equal(home.mode, "production");
-const consolePage = explain("/console");
-assert.ok(consolePage.serverOnly.includes("src/server/hub.server.ts"));
-for (const page of [home, explain("/statecharts"), explain("/sponsor"), explain("/reliability")]) {
+const statecharts = explain("/statecharts");
+const live = explain("/reliability");
+for (const page of [home, statecharts, explain("/sponsor"), live]) {
   assert.ok(page.prerender.eligible);
   assert.ok(!page.serverOnly.includes("src/server/hub.server.ts"));
-  assert.ok(!page.browser.contributors.some(({ file }) => file === "three"));
+  for (const { file } of page.browser.contributors) {
+    assert.doesNotMatch(file, /^(?:three$|src\/(?:server|engine)\/)/, page.route);
+    assert.doesNotMatch(file, /reliability\/(?:AuditHistory|Throughput|ServiceMap|DeploymentBadge)\.tsx$/, page.route);
+  }
 }
-for (const path of ["/why", "/docs", "/docs/api-reference", "/performance", "/academy", "/academy/history", "/academy/lost-reply"]) {
+// A route can stay under its size budget while accidentally importing a
+// whole neighbouring feature. Verify the production entry points as well.
+for (const { file } of live.browser.contributors) assert.doesNotMatch(file, /features\/flows\//);
+for (const { file } of statecharts.browser.contributors) assert.doesNotMatch(file, /features\/reliability\//);
+for (const path of ["/why", "/docs", "/docs/api-reference", "/performance", "/academy", "/academy/history"]) {
   const { browser, prerender } = explain(path);
   assert.equal(browser.mode, "html");
   assert.equal(browser.wireBytesWithGzip, 0);
   assert.ok(prerender.eligible);
 }
 
-// Hold the probe open until the page starts arriving. No latency threshold is needed.
-let releaseProbe;
-const gate = new Promise((resolve) => {
-  releaseProbe = resolve;
-});
-const hub = createServer(async (req, res) => {
+const interactiveLesson = explain("/academy/lost-reply");
+assert.ok(interactiveLesson.prerender.eligible);
+assert.ok(interactiveLesson.browser.wireBytesWithGzip > 0 && interactiveLesson.browser.wireBytesWithGzip <= 100000);
+assert.ok(!interactiveLesson.browser.contributors.some(({file}) => file.includes("catalogue/library")));
+
+const hub = createServer((req, res) => {
   if (req.url === "/health") {
-    await gate;
     res.end("ok");
   } else if (req.url === "/live/frame?since_seq=7") {
     res.end(JSON.stringify({ seq: 8 }));
@@ -101,6 +108,31 @@ try {
     return text;
   }
   const landing = await prerendered("/");
+  assert.match(landing, /rel="manifest" href="\/manifest.webmanifest"/);
+  const manifest = await get("/manifest.webmanifest");
+  assert.match(manifest.headers.get("content-type"), /^application\/manifest\+json/);
+  const app = await manifest.json();
+  assert.equal(app.start_url, "/");
+  assert.equal(app.display, "standalone");
+  for (const size of [192, 512]) {
+    const icon = app.icons.find((i) => i.sizes === size + "x" + size);
+    const png = Buffer.from(await (await get(icon.src)).arrayBuffer());
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [size, size]);
+  }
+  assert.match((await get("/sw.js")).headers.get("content-type"), /javascript/);
+  for (const path of ["/offline.html", "/reading/docs", "/reading/docs/payment-recovery", "/reading/docs/agents"]) {
+    const page = await get(path);
+    assert.equal(page.status, 200, path);
+    assert.match(page.headers.get("cache-control"), /public/, path);
+    assert.match(page.headers.get("content-type"), /text\/html/, path);
+    const body = await page.text();
+    assert.match(body, /<title>[^<]+Flatline<\/title>/);
+    assert.doesNotMatch(body, /<script\b|<iframe\b|<img\b/);
+    if (path.startsWith("/reading/")) assert.match(body, /Offline copy/);
+  }
+  for (const path of ["/reading/reliability", "/reading/docs/not-a-guide", "/reading/docs?x=1"]) {
+    assert.equal((await get(path)).status, 404, path);
+  }
   const hero = landing.match(/<div class="headline">([\s\S]*?)<\/section>/)?.[1] ?? "";
   assert.match(hero.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "), /State machines and durable workflows for Blood/);
   assert.match(hero, /href="\/why"/);
@@ -134,6 +166,15 @@ try {
   assert.match(badge, /href="\/reliability"/);
   assert.match(badge, /data-live="false"/); // Never claim live status in prerendered HTML.
   const network = await prerendered("/reliability");
+  assert.match(network, /<h1>Live simulations<\/h1>/);
+  assert.match(network, /soak test interrupts services/);
+  assert.match(network, /Includes interruptions/);
+  assert.match(network, /role="tablist" aria-label="Simulation views"/);
+  for (const id of ["orders","deployment","method"]) {
+    assert.ok(network.includes('aria-controls="' + id + '"'));
+    assert.ok(network.includes('role="tabpanel" aria-labelledby="view-' + id + '"'));
+  }
+  assert.doesNotMatch(network, /Live on Railway/);
   assert.match(network, /European order flow/);
   assert.match(network, /Global stock/);
   assert.match(network, /Manchester/);
@@ -197,7 +238,17 @@ try {
   assert.match(await (await get(formats + ".md")).text(), /DebitOutcomeUnknown/);
   assert.match(await (await get(formats + ".mmd")).text(), /^stateDiagram-v2/);
   assert.equal((await (await get("/catalogue/v1/search?q=lost+debit")).json()).results[0].id, "payments.account-transfer");
-  assert.match(examples, /<h1>Statecharts<\/h1>/);
+  const heading = examples.match(/<h1>(.*?)<\/h1>/)?.[1].replace(/<[^>]+>/g, "");
+  assert.match(heading, /AI agents.*context.*fault-tolerant systems/i);
+  assert.match(examples, /href="\/academy"/);
+  assert.ok(examples.includes('href="' + paymentBrief + '"'));
+  assert.match(examples, /download="payment-recovery\.brief\.json"/);
+  assert.ok((await (await get("/markdown/statecharts")).text()).includes(paymentBrief));
+  const sample = await (await get(paymentBrief)).json();
+  assert.equal(sample.id, "payments.account-transfer");
+  assert.equal(sample.scenario.steps[1].event, "DebitOutcomeUnknown");
+  assert.match(sample.scenario.steps[1].action, /issue no command/);
+  assert.equal(sample.scenario.end, "Settled");
   assert.match(landing, /href="\/statecharts"/);
   assert.match(landing, /href="\/why"/);
   assert.doesNotMatch(landing + examples, /flowTrace|integrationNote/);
@@ -221,6 +272,7 @@ try {
     "/fonts/public-sans.woff2",
     "/pulse.svg",
     "/why.svg",
+    "/statecharts.svg",
     "/evidence/cases.json",
     "/evidence/traffic.json",
     "/evidence/extra.json",
@@ -233,31 +285,20 @@ try {
     assert.equal(asset.status, 200, path);
     assert.ok((await asset.arrayBuffer()).byteLength > 0, path);
   }
-  const bookmark = await fetch(origin + "/battlefield", {
-    redirect: "manual",
-    signal: AbortSignal.timeout(10_000),
-  });
-  assert.equal(bookmark.status, 308);
-  assert.equal(bookmark.headers.get("location"), "/console");
-  const page = await get("/console");
-  assert.equal(page.status, 200);
-  const reader = page.body.pipeThrough(new TextDecoderStream()).getReader();
-  let html = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    html += value;
-    if (html.includes("Checking live cluster")) releaseProbe();
+  for (const [from, to] of [["/console", "/reliability"], ["/battlefield", "/reliability"], ["/markdown/console", "/markdown/reliability"]]) {
+    const bookmark = await fetch(origin + from, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(bookmark.status, 308, from);
+    assert.equal(bookmark.headers.get("location"), to, from);
   }
-  assert.match(html, /Live Cluster Online/);
-  assert.match(html, /Workflow console \| Flatline/);
-  assert.ok(!html.includes(backend));
+  assert.equal(await (await get("/api/live/health")).text(), "ok");
   assert.deepEqual(await (await get("/api/live/live/frame?since_seq=7")).json(), { seq: 8 });
   assert.equal((await get("/api/live/frame")).status, 403);
 
   hub.close();
   hub.closeAllConnections();
-  assert.match(await (await get("/console")).text(), /Private WASM Sandbox Ready/);
   assert.equal((await get("/api/live/health")).status, 503);
   assert.equal(await (await get("/api/health")).text(), "ok");
 
@@ -269,7 +310,7 @@ try {
     if (path === "/why") assert.match(content, /href="\/statecharts#enrichment"/);
     if (path === "/why" || path === "/docs") assert.match(content, /href="\/docs\/agents#inspect"/, path);
     if (path === "/docs") {
-      assert.match(content, /Get the agent task/);
+      assert.match(content, /Duplicate dispatch investigation/);
       assert.match(content, /href="\/academy"/);
       assert.match(content, /retail\.order-system\.bundle\.json/);
       assert.match(content, /id="demo"/);
@@ -280,7 +321,7 @@ try {
       assert.match(content, /id="inspect"/);
       assert.match(content, /show --callers flatline\.workflow\.reconcile_intent/);
     }
-    if (path.startsWith("/docs/")) assert.match(content, /href="\/console"/, path);
+    if (path.startsWith("/docs/")) assert.match(content, /href="\/reliability"/, path);
   }
   for (const [query, status] of [["?step=-1",400], ["?step=94",400], ["?step=1&step=2",400],
     ["?scenario=X&scenario=Y",400], ["?scenario=Unknown",404]]) {
@@ -322,13 +363,19 @@ try {
   assert.equal(directory.schema, 1);
   assert.match(directory.version, /Blood 0\.0\.28/);
   assert.equal(directory.guides.length, guides.length);
+  assert.ok(directory.verification.blocked.includes("zero selected tests"));
+  assert.ok(directory.verification.performance.compare.includes("cost per completed order"));
+  for (const href of ["/docs#test", "/docs/quickstart#bun", "/docs/payment-recovery#audit", "/docs/operations#restart"]) {
+    const section = directory.guides.flatMap(g => g.sections).find(s => s.href === href);
+    assert.ok(section.guarantee.required && section.guarantee.forbidden && section.guarantee.excludes, href);
+  }
   assert.equal(directory.guides.flatMap(g => g.sections.flatMap(s => s.cases)).length, lessons.length);
   assert.deepEqual(directory.portal.map((p) => p.html), portal.map((p) => p.path));
   const handbook = await (await get("/llms-full.txt")).text();
   assert.equal(handbook, fullHandbook());
   for (const { path } of portal) {
     const url = markdownPath(path);
-    const page = path === "/console" ? html : await prerendered(path);
+    const page = await prerendered(path);
     assert.ok(page.includes(url) && page.includes('href="/llms.txt"'), path);
     assert.ok(buildLlmsTxt().includes(url), path);
     const raw = await get(url);
@@ -368,7 +415,7 @@ try {
   assert.equal(new Set(course.map(l => l.href)).size, course.length);
   for (const path of ["/academy", "/academy/history", ...course.map(l => l.href)]) {
     const html = await prerendered(path);
-    assert.doesNotMatch(html, /<script\b/i);
+    if (path === "/academy" || path === "/academy/history") assert.doesNotMatch(html, /<script\b/i);
     const raw = await get("/markdown" + path);
     assert.equal(raw.status, 200);
     const md = await raw.text();
@@ -379,6 +426,25 @@ try {
     const lesson = course.find(l => l.href === path);
     if (!lesson) continue;
     assert.ok(school.includes('href="' + path + '"'));
+    const {chart, paths, native} = experiment(lesson);
+    const owningFile = readFileSync(new URL("../../" + native.file, import.meta.url), "utf8");
+    assert.ok(normalise(owningFile).includes(normalise(native.code)), native.file);
+    assert.ok(decode(html).includes(native.code) && md.includes(native.code), path);
+    const stage = html.match(/<div class="ac-stage">([\s\S]*?)<noscript>/)?.[1];
+    assert.ok(stage?.includes('class="ac-chart"') && stage.includes('class="ac-actions"'),path);
+    const source = stage.match(/<div class="ac-source">[\s\S]*?<pre[^>]*><code>([\s\S]*?)<\/code><\/pre>/)?.[1];
+    assert.ok(source, path);
+    assert.equal(decode(source), chart.source.trimEnd(), path);
+    const point = paths[0].steps[paths[0].stopAt-1];
+    const expected = parse(chart,chart.source).find(r=>r.event===point.event && r.from===point.from);
+    const selected = [...source.matchAll(/data-line="(\d+)" data-current="true"/g)];
+    assert.deepEqual(selected.map(m=>Number(m[1])), [expected.line], path);
+    assert.ok(md.includes(chart.source.trimEnd()), path);
+    assert.ok(html.includes('id="decision-code"') && html.includes("Run &amp; verify"));
+    for (const p of paths) {
+      assert.ok(decode(html).includes(p.label) && md.includes(p.label), p.label);
+      for (const s of p.steps) assert.ok(md.includes(s.detail), s.event);
+    }
     const listing = directory.academy.lessons.find(l => l.html === path);
     const brief = await (await get(listing.checkpoint)).json();
     assert.deepEqual(brief.checkpoint.lastTransition, lesson.step);
@@ -414,6 +480,16 @@ try {
     assert.ok(markdown.startsWith("# " + guide.title + "\n"), path);
     assert.ok(handbook.includes(markdown), path);
     const content = htmlPages.get(path);
+    assert.doesNotMatch(guide.title, /^Run /);
+    assert.doesNotMatch(content.replace(/<details class="agent-notes">[\s\S]*?<\/details>/g, ""),
+      /<figcaption>\s*<span>[^<]*<\/span><span>sh<\/span>/);
+    for (const [i,section] of guide.sections.entries()) {
+      assert.deepEqual(listing.sections[i].guarantee,section.guarantee);
+      if (section.guarantee) {
+        assert.ok(listing.sections[i].commands.length || section.code?.language === "js");
+        for (const rule of Object.values(section.guarantee)) assert.ok(markdown.includes(rule),rule);
+      }
+    }
     for (const section of listing.sections) {
       for (const item of section.cases) {
         for (const link of [item.html, item.replay, item.brief, item.mermaid, item.markdown]) {
@@ -465,7 +541,12 @@ try {
     for (const section of guide.sections) {
       assert.ok(content.includes('id="' + section.id + '"'), section.id);
       for (const sample of [...(section.code ? [section.code] : []), ...(section.examples ?? [])]) {
-        assert.ok(["text", "blood", "sh"].includes(sample.language) && sample.code?.trim(), sample.label);
+        assert.ok(["text", "blood", "sh", "js"].includes(sample.language) && sample.code?.trim(), sample.label);
+        if (sample.language === "js") {
+          // Each new JS example needs an explicit runtime exercise in test-docs-runtime.
+          assert.equal(guide.slug + "#" + section.id, "quickstart#bun");
+          assert.equal(sample, section.code);
+        }
         assert.ok(markdown.includes(sample.code), sample.label);
         if (sample.language === "blood") assert.ok(sample.source, sample.label);
         if (!sample.source || sample.declaration) continue;
@@ -488,10 +569,9 @@ try {
   const bridge = await loadWasmBridge({ wasmUrl });
   bridge.dispose();
   console.log(
-    `PASS Vessel production routes, streaming, proxy and WASM (${home.browser.wireBytesWithGzip} B initial JS)`,
+    `PASS Vessel production routes, redirects, proxy and WASM (${home.browser.wireBytesWithGzip} B initial JS)`,
   );
 } finally {
-  releaseProbe();
   if (hub.listening) {
     hub.close();
     hub.closeAllConnections();

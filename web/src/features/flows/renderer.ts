@@ -1,7 +1,8 @@
-import { stackState, type SymbolName } from "./plates";
-import { layout, type Point, type Route } from "./diagram";
+import { stackState, type SymbolName } from "../../components/canvas/plates.ts";
+import type { Point, Route } from "../../components/canvas/paths.ts";
+import { layout } from "./diagram.ts";
 import type { Fleet } from "./model";
-import { phases, type Pose, type ChartKind, type ChartRun } from "./timeline";
+import { phases, type Pose, type ChartKind, type ChartRun } from "./timeline.ts";
 type Pen = CanvasRenderingContext2D;
 type Label = [string, string, SymbolName];
 const { min, max, abs, exp, PI } = Math;

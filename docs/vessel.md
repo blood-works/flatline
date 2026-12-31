@@ -1,8 +1,10 @@
 # Build the Flatline portal with Vessel
 
-Use **Vessel’s regular server build**. The console at `/console` checks the live cluster on each request, and the proxy handles reads and writes. The same server can deliver the public documentation as prerendered HTML. A static export loses the live API. The standalone executable in this release rejects the catch-all routes used by the docs and proxy. See [Vessel’s deployment guide](https://vesseljs.com/deployment).
+Use **Vessel’s regular server build**. Vessel serves prerendered HTML alongside the live ERP feeds, the Blood editor and the optional simulation hub proxy. A static export loses the live API. The standalone executable in this release rejects the catch-all routes used by the docs and proxy. See [Vessel’s deployment guide](https://vesseljs.com/deployment).
 
 Flatline consumes [Vessel](https://vesseljs.com/) from npm. [web/package.json](../web/package.json) pins `vessel-react@0.2.0-alpha.32` and React 19.3.1. The package bundles the HTTP listener for supported platforms. The separate Blood compilation below builds **Flatline’s browser simulation**. You can build the portal without cloning [handotdev/vessel](https://github.com/handotdev/vessel).
+
+See [portal architecture](portal-architecture.md) for feature boundaries, loading behaviour and performance checks.
 
 ## Build from a clean checkout
 
@@ -26,7 +28,7 @@ npm run test:flows
 npm run test:lab
 npm run test:portal
 npm run test:proxy
-node scripts/test-scene-math.mjs
+npm run test:architecture
 ```
 
 The first build writes `web/public/flatline_sim.wasm`. Vessel copies public files into its production output, so regenerate the WASM **before** rebuilding Vessel after a simulation change. Keep `web/.vessel/`, the generated WASM and `node_modules/` out of Git. The [CI workflow](../.github/workflows/ci.yml) runs the corresponding checks.
@@ -35,15 +37,15 @@ The first build writes `web/public/flatline_sim.wasm`. Vessel copies public file
 
 - **Homepage and statecharts.** Vessel prerenders the public pages. The homepage shows a stock reservation. Seven inline examples live at `/statecharts`. The hero river and the red equipment drawings use local canvas renderers. The river is illustrative. Offscreen drawings stop, and reduced motion shows the chart’s result without requiring a player.
 - **Integration examples.** The backorder and enrichment diagrams use [local TypeScript state machines](../web/src/features/flows/examples.ts) and synthetic events. They restore serialised checkpoints in memory. They make no external calls. The backorder policy rechecks availability after a matching delivery, while the native order example compensates for insufficient stock. Enrichment retries on a timer only after a known pre-submission outage. [Transition tests](../web/scripts/test-examples.mjs) cover restart, approval and duplicate inputs.
-- **Event provenance.** After hydration the chart controller loads the in-memory WASM engine, runs each seeded example through its reconciliation probe and releases the session. If the engine cannot load, the chart labels its recorded fallback. Background traffic uses separate recorded paths. Trade tickets and external marketplace, warehouse and payment messages are illustrative. No connected accounts are involved. [Flow tests](../web/scripts/test-flows.mjs) compare the WASM states, events, balances and rendered paths against the [published evidence](../web/public/evidence/).
-- **Live console.** Find the controls, 3D scene and inspector at `/console`. The page uses [Vessel streaming](https://vesseljs.com/rendering) during the 300 ms hub probe. The server passes only a boolean to the browser. Keep the probe request-specific and forward cancellation.
-- **Browser code.** [vessel.config.json](../web/vessel.config.json) caps initial JavaScript for interactive routes at 115,000 bytes with gzip accepted. It excludes the deferred chart controller, WASM, recordings and the optional console’s Three.js viewport. Inspect the network waterfall for total cost.
+- **Event provenance.** The [chart loader](../web/src/features/flows/chartLoader.ts) requests the in-memory WASM engine when the first seeded chart approaches the viewport. It prepares each example on demand and reuses its trace during the visit. If the engine cannot load, the chart labels its recorded fallback. Background traffic uses separate recorded paths. Trade tickets and external marketplace, warehouse and payment messages are illustrative. No connected accounts are involved. [Flow tests](../web/scripts/test-flows.mjs) compare the WASM states, events, balances and rendered paths against the [published evidence](../web/public/evidence/).
+- **Live simulations.** The order network at `/reliability` uses measured samples from the ERP simulation. Its live feed is independent of the local simulation hub. The [statecharts](../web/app/statecharts/page.tsx) and replay pages demonstrate individual failure and recovery paths.
+- **Browser code.** [vessel.config.json](../web/vessel.config.json) sets a compressed initial JavaScript budget for each route. The initial budget excludes the deferred chart controller, WASM and recordings. Inspect the network waterfall for total cost.
 - **HTML pages.** Direct visits to [Why Flatline](../web/app/why/page.tsx) at `/why`, `/performance`, `/docs` and its reference guides use zero initial JavaScript. The [payment guide](../web/app/docs/page.tsx) links into the reference pages. The catch-all route uses `loadDoc` and lists paths with `generateStaticParams`. Keep private fields out of the entire loader result because navigation JSON also exposes it.
 - **Proxy.** Keep the hub URL in server code and use request handlers for the existing JSON API. Live frames and health checks must reflect the current hub, so leave shared loader caching off.
 
 ## Interactive Blood editor
 
-[State Academy](../web/src/content/academy.ts) pairs questions with named catalogue scenarios. Pin the event, occurrence and expected state. The public lesson, editor, JSON checkpoint and Markdown use the same decision. The course and [developer handbook](../web/src/content/start.ts) are separate entries in `/docs.json`. Run `npm run test:portal` after building to check answers, links and delivery, and `npm run test:docs` for the native reference tests.
+[State Academy](../web/src/content/academy.ts) pairs questions with named catalogue scenarios. [Lesson experiments](../web/src/content/experiments.ts) supply the diagram layout and narrative for three paths per lesson. The browser steps through catalogue events, highlights the corresponding Blood rule and uses the same compiler and WebAssembly verifier as the standalone editor. A changed transition stops the story at its first divergence. Only interactive lesson pages hydrate, with a 100,000-byte compressed initial JavaScript budget. The Academy index, history and developer handbook remain HTML-only. The worker crash loads a separate seeded simulation on demand. Pin the event, occurrence and expected state. The public lesson, editor, JSON checkpoint and Markdown use the same decision. The course and [developer handbook](../web/src/content/start.ts) are separate entries in `/docs.json`. Run `npm run test:portal` after building to check answers, links and delivery, and `npm run test:docs` for the native reference tests.
 
 From any replay, choose **Edit chart in Blood**. The [editor](../web/src/features/lab/Lab.tsx) runs on its own interactive route so the guides stay HTML-only. The [compiler adapter](../web/src/server/compiler.server.ts) rebuilds a validated decision function from catalogue variants, embeds the generated copy of `state/machine.blood`, then calls the pinned compiler with a frozen, dependency-free package and no host capabilities. Each compilation uses a private temporary store. Local runs keep a temporary cache per process. The portal image precompiles the freestanding runtime objects into a dedicated cache as the unprivileged runtime user. A second process tests edited rules before the image can ship. The server never executes the WebAssembly. The browser checks every transition, including absent pairs, and all named scenario paths. See [the exercise and agent command](handbook.md#edit-a-failure-rule).
 
@@ -54,7 +56,7 @@ From any replay, choose **Edit chart in Blood**. The [editor](../web/src/feature
 
 ## Run locally
 
-From `web/`, run `npm run dev -- --no-open` and open the address printed by Vessel. The home page and `/reliability` can display the public [Railway demo](https://flatline-erp.up.railway.app/reliability) without a local ERP or credentials. The development server polls the public, read-only `/api/reliability`, `/api/deployment` and `/api/history` feeds. Only validated sample and history cursors go upstream. The demo processes synthetic orders. The console hub at `/console` is configured separately.
+From `web/`, run `npm run dev -- --no-open` and open the address printed by Vessel. The home page and `/reliability` can display the public [Railway demo](https://flatline-erp.up.railway.app/reliability) without a local ERP or credentials. The development server polls the public, read-only `/api/reliability`, `/api/deployment` and `/api/history` feeds. Only validated sample and history cursors go upstream. The demo processes synthetic orders.
 
 To opt out for one session, run `FLATLINE_ERP_URL='' npm run dev -- --no-open`. The live feeds will be unavailable unless you supply local services. Setting either `FLATLINE_ERP_URL` or `FLATLINE_AUDITOR_URL` disables the public fallback for all three feeds so local and public results stay separate. The fallback is disabled in production and when a Railway project ID is present. Test the routing offline with `node --test scripts/test-railway-preview.mjs` in `web/`.
 
@@ -64,7 +66,7 @@ To inspect the production build, start a fresh process after the build succeeds.
 FLATLINE_BACKEND_URL=http://127.0.0.1:8081 npm start -- --host 127.0.0.1 --port 3000
 ```
 
-Open [the portal](http://127.0.0.1:3000/), [the statecharts](http://127.0.0.1:3000/statecharts), [State Academy](http://127.0.0.1:3000/academy), [the console](http://127.0.0.1:3000/console) or [the docs](http://127.0.0.1:3000/docs). The browser sandbox works with the hub offline. For a local live cluster, start the following in a second terminal from the repository root using disposable SQLite data.
+Open [the portal](http://127.0.0.1:3000/), [the statecharts](http://127.0.0.1:3000/statecharts), [State Academy](http://127.0.0.1:3000/academy), [live simulations](http://127.0.0.1:3000/reliability) or [the docs](http://127.0.0.1:3000/docs). The statecharts work with the hub offline. To [query a local cluster](http://127.0.0.1:3000/docs/api-reference#http-proxy) through `/api/live`, start the following in a second terminal from the repository root using disposable SQLite data.
 
 ```sh
 blood --frozen run flatline.sim.main -- serve --host 127.0.0.1 --port 8081 --sqlite :memory:
@@ -92,6 +94,12 @@ FLATLINE_ERP_URL=http://127.0.0.1:4336 npm start -- --host 127.0.0.1 --port 3000
 
 Open [European order flow](http://127.0.0.1:3000/reliability). The homepage chart uses the same run. [Performance](http://127.0.0.1:3000/performance) keeps the reproducible benchmarks separate. The private service exposes `/health` and `/snapshot`. The web service exposes only projected fields through `GET /api/reliability`. A `since` cursor in epoch milliseconds requests incremental samples. An unknown cursor returns the full window. The relay retains at most 61 frames and includes the product breakdown and example order on the newest frame. The endpoint returns 503 when the feed is absent or over five seconds old. The simulation has no public mutation endpoint and uses no real orders, accounts or external partner APIs.
 
+### Live simulation views
+
+The [order flow](/reliability#orders), [service topology](/reliability#deployment) and [test method](/reliability#method) show the same continuous soak test. The hero uses the simulator’s first and latest timestamps. Elapsed time includes interruptions. The graph shows open orders over the last minute and leaves gaps when samples are missing. A stale stream freezes the clock and labels the last reading.
+
+Add a view in [Run.tsx](../web/src/features/reliability/Run.tsx) with a stable fragment ID, a full label and a short phone label. [SimulationViews](../web/src/features/reliability/Soak.tsx) supports keyboard selection, history navigation and a render function for panels that load on demand. Keep the subscription outside the tabs so a view change preserves the current run. A different industry simulation needs its own source, clock, units, failure schedule and accounting checks. Only show a live status once that source has supplied fresh evidence.
+
 ### Reading the numbers
 
 - Each admitted order runs the [Flatline order state machine](../sim-core/flows.blood) in memory. A transition counts only when the machine accepts an event. Arrival bursts, unequal demand for six products and regional preferences generate a synthetic workload. Time between samples determines the displayed rates. Missing intervals leave gaps.
@@ -103,7 +111,7 @@ Open [European order flow](http://127.0.0.1:3000/reliability). The homepage char
 
 The [public demo](https://flatline-erp.up.railway.app/reliability) deploys from [main](https://github.com/blood-works/flatline/tree/main). Keep the repository root as the build context. The portal uses `Dockerfile` and `/api/health`. The eleven order services use `Dockerfile.node` with `/health` on the ten peers and `/ready` on the ERP. The auditor uses `Dockerfile.auditor` and `/health`. PostgreSQL stays on the official Railway image.
 
-Set the Dockerfile path and health check on each service. Keep the portal example named `railway.portal.toml`. A root `railway.toml` can cause Railway to build the portal image for every service. Leave `FLATLINE_BACKEND_URL` unset on the public portal so the optional console uses its local sandbox and the hub proxy has no upstream.
+Set the Dockerfile path and health check on each service. Keep the portal example named `railway.portal.toml`. A root `railway.toml` can cause Railway to build the portal image for every service. Keep the simulation hub private. Set `FLATLINE_BACKEND_URL` to an empty string on the public portal to disable the hub proxy’s upstream.
 
 The [public service map](https://flatline-erp.up.railway.app/reliability#deployment) shows the eleven services and their live counters. Select a service to see the last accepted event, record counts, process uptime and deployment ID. The [Railway dashboard](https://railway.com/project/7150745c-94eb-45d2-8488-f43bb55ba3b0?environmentId=f14dd529-c2bf-44f3-826e-c16b37a81764) may require a login even with project visibility set to public.
 
@@ -202,14 +210,14 @@ The homepage and order-flow graphs buffer about 1.6 seconds of measured data to 
 
 ## Verify the production result
 
-`npm run test:portal` starts a local production listener and a disposable HTTP hub. It holds the health response until the streamed fallback arrives, checks online and offline behavior, and verifies the built docs, index and WASM. Run it from `web/` after building.
+`npm run test:portal` starts a local production listener and a disposable HTTP hub. It checks legacy redirects, proxy responses with and without a hub, offline reading copies, the built docs, index and WASM. Run it from `web/` after building.
 
 | Request or check | Expected result |
 | --- | --- |
 | `/`, `/statecharts`, `/sponsor` | Prerendered public pages with interactive graphics. Public examples work without the cluster. |
 | `/reliability` | Prerendered topology with an incremental order stream after hydration. Losing the feed stops the traffic and marks the last sample. |
 | `/api/history` | HTTP 200 with aggregate history or JSON `null` when unconfigured. Invalid cursors return 400. An unavailable or invalid configured upstream returns 503. |
-| `/console` | Streamed request-time health probe and interactive React UI. The browser sandbox works when the hub is unavailable. |
+| `/console`, `/battlefield` | HTTP 308 to `/reliability`. The former `/markdown/console` redirects to `/markdown/reliability`. |
 | `/why`, `/docs`, `/docs/api-reference` and `/performance` | On a direct anonymous visit, `X-Bless-Cache: prerender` and no scripts. Each explain report should show `build.browser.mode` of `html` and `wireBytesWithGzip` of 0. |
 | `/docs/does-not-exist` | HTTP 404. |
 | `/llms.txt` | The GET handler returns plain text prepared from the documentation when the server module loads. |
@@ -223,6 +231,6 @@ If the docs gain JavaScript, inspect `build.browser.reason` and the imports shar
 
 Use the repository root as the build context for [Dockerfile](../Dockerfile). It builds the WASM, installs the locked npm dependencies, builds the portal and starts Vessel on the supplied `PORT`. Keep `.vessel/build` private and `.vessel` writable by the runtime user. The default listener on supported systems is Blood, with Node handling React, loaders and API routes. The same build can use the Node listener with `npm start -- --engine node`.
 
-[The portal example](../railway.portal.toml) uses `/api/health` for the portal. Set `FLATLINE_BACKEND_URL` to the private hub address on the server. [Dockerfile.blood](../Dockerfile.blood) builds the separate cluster services. Use test data and keep the experimental listener behind an established proxy for TLS termination.
+[The portal example](../railway.portal.toml) uses `/api/health` for the portal. For an isolated development deployment only, set `FLATLINE_BACKEND_URL` to the private hub address on the server. [Dockerfile.blood](../Dockerfile.blood) builds the separate cluster services. Use test data and keep the experimental listener behind an established proxy for TLS termination.
 
-Check that the deployed proxy forwards streamed HTML without buffering it. If the host enforces a script content security policy, follow Vessel’s guidance for the request nonce used to reveal Suspense content. Verify the WASM response separately. The pinned listener serves it with the correct MIME type but leaves compression to the hosting layer.
+Verify the deployed WASM response. The pinned listener serves it with the correct MIME type but leaves compression to the hosting layer.

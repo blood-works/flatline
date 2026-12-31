@@ -1,6 +1,5 @@
-export { river } from "./river";
 type Point = [number, number];
-type Painter = (c: CanvasRenderingContext2D, width: number, height: number, time: number) => void;
+export type Painter = (c: CanvasRenderingContext2D, width: number, height: number, time: number) => void;
 const { sin, cos, min } = Math;
 function grad(c: CanvasRenderingContext2D, a: Point, b: Point, ...stops: string[]) {
   let g = c.createLinearGradient(...a, ...b);

@@ -46,6 +46,7 @@ export interface SimController {
   setSpeed(speed: SimSpeed): void;
   setPaused(paused: boolean): void;
   triggerAction(action: SimAction): Promise<boolean>;
+  loadStatecharts(): Promise<void>;
   inspectWorkflow(workflowId: string): Promise<void>;
   clearSelection(): void;
   highlightService(serviceId: string | null): void;
@@ -54,7 +55,15 @@ export interface SimController {
 }
 
 function emptyChallenge(): ChallengeState {
-  return { spawned: false, crashed: false, shielded: false, conserved: false };
+  return {
+    spawned: false,
+    crashed: false,
+    shielded: false,
+    conserved: false,
+    powerCut: false,
+    duplicateWebhook: false,
+    inspected: false,
+  };
 }
 
 function updateChallengeFromFrame(
@@ -62,12 +71,14 @@ function updateChallengeFromFrame(
   frame: FramePacket,
   events: readonly VisualEvent[],
 ): ChallengeState {
-  let { spawned, crashed, shielded, conserved } = current;
+  let { spawned, crashed, shielded, conserved, powerCut, duplicateWebhook } = current;
   for (const ev of events) {
     const kind = getVisualEventKind(ev);
     if (kind === "MissionSpawned") spawned = true;
     else if (kind === "PodCrashed") crashed = true;
     else if (kind === "UnknownShieldRaised") shielded = true;
+    else if (kind === "VaultPowerCut") powerCut = true;
+    else if ("WebhookDelivered" in ev && ev.WebhookDelivered.duplicate) duplicateWebhook = true;
   }
   const snap = frame.snapshot;
   const stockSum = snap.stock_available + snap.stock_reserved + snap.stock_shipped;
@@ -83,12 +94,14 @@ function updateChallengeFromFrame(
   if (
     spawned === current.spawned &&
     crashed === current.crashed &&
+    powerCut === current.powerCut &&
+    duplicateWebhook === current.duplicateWebhook &&
     shielded === current.shielded &&
     conserved === current.conserved
   ) {
     return current;
   }
-  return { spawned, crashed, shielded, conserved };
+  return { ...current, spawned, crashed, shielded, conserved, powerCut, duplicateWebhook };
 }
 
 export function createSimController(options: SimControllerOptions = {}): SimController {
@@ -123,6 +136,7 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
     recentVisualEvents: [],
     challenge: emptyChallenge(),
     lastUpdatedMs: 0,
+    lastStepMs: null,
   };
 
   let activeSource: SimDataSource | null = null;
@@ -131,6 +145,8 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
   let pendingHudEmit = false;
   let lastHudEmitMs = 0;
   let switchGen = 0;
+  let inspection = 0;
+  let loadingCharts = false;
   let disposed = false;
 
   const clearTickTimer = (): void => {
@@ -179,8 +195,9 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
   };
 
   const scheduleNextWasmTick = (gen: number): void => {
+    if (disposed || gen !== switchGen) return;
     clearTickTimer();
-    if (disposed || gen !== switchGen || state.mode !== "wasm" || state.paused || !activeSource) {
+    if (state.mode !== "wasm" || !state.backendAvailable || state.paused || !activeSource) {
       return;
     }
     const delayMs = Math.max(40, Math.round(baseTickMs / state.speed));
@@ -217,6 +234,7 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
     state = {
       ...state,
       frame,
+      lastStepMs: status?.lastStepMs ?? null,
       connected: status?.connected ?? true,
       backendAvailable: status?.backendAvailable ?? state.backendAvailable,
       error: status?.error ?? null,
@@ -244,6 +262,7 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
     clearTickTimer();
     const prev = activeSource;
     activeSource = null;
+    loadingCharts = false;
     if (prev) {
       prev.stop();
     }
@@ -259,6 +278,8 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
     state = {
       ...state,
       mode,
+      lastStepMs: null,
+      statecharts: [],
       connected: false,
       backendAvailable: true,
       error: null,
@@ -284,22 +305,10 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
       },
     );
 
-    if (disposed || gen !== switchGen || activeSource !== source) {
-      source.stop();
-      return;
-    }
+    // stopActiveSource already released the old generation, which may now be restarting.
+    if (disposed || gen !== switchGen || activeSource !== source) return;
 
-    try {
-      const charts = await source.getStatecharts();
-      if (!disposed && gen === switchGen && charts.length > 0) {
-        state = { ...state, statecharts: charts };
-        scheduleHudEmit(true);
-      }
-    } catch {
-      // Non-fatal: statecharts drawer degrades gracefully if unreachable.
-    }
-
-    if (mode === "wasm") {
+    if (mode === "wasm" && state.backendAvailable) {
       scheduleNextWasmTick(gen);
     }
   };
@@ -329,7 +338,7 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
 
     async setMode(mode) {
       if (disposed) return;
-      if (state.mode === mode && activeSource) return;
+      if (state.mode === mode && activeSource && state.backendAvailable) return;
       await startMode(mode);
     },
 
@@ -387,9 +396,17 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
       const gen = switchGen;
       try {
         const res = await activeSource.triggerAction(action);
-        if (!disposed && gen === switchGen) {
-          scheduleHudEmit(true);
+        if (disposed || gen !== switchGen) return false;
+        // Acknowledged commands count even if the live event arrives in a later delta.
+        if (res) {
+          const step = action.kind === "crash_pod" ? "crashed"
+            : action.kind === "power_cut" ? "powerCut"
+            : action.kind === "dup_webhook" ? "duplicateWebhook" : null;
+          if (step && !state.challenge[step]) {
+            state = { ...state, challenge: { ...state.challenge, [step]: true } };
+          }
         }
+        scheduleHudEmit(true);
         return res !== null;
       } catch (err) {
         if (!disposed && gen === switchGen) {
@@ -400,19 +417,49 @@ export function createSimController(options: SimControllerOptions = {}): SimCont
       }
     },
 
+    async loadStatecharts() {
+      if (disposed || !activeSource || loadingCharts || state.statecharts.length > 0) return;
+      const gen = switchGen;
+      loadingCharts = true;
+      try {
+        const charts = await activeSource.getStatecharts();
+        if (gen === switchGen && charts.length > 0) {
+          state = { ...state, statecharts: charts };
+          scheduleHudEmit(true);
+        }
+      } catch {
+        // This optional tab can retry the next time it opens.
+      } finally {
+        if (gen === switchGen) loadingCharts = false;
+      }
+    },
+
     async inspectWorkflow(workflowId) {
       if (disposed || !activeSource) return;
       const gen = switchGen;
-      state = { ...state, selectedWorkflowId: workflowId };
+      const request = ++inspection;
+      const current = () => !disposed && gen === switchGen && inspection === request &&
+        state.selectedWorkflowId === workflowId;
+      state = {
+        ...state,
+        selectedWorkflowId: workflowId,
+        inspectedWorkflow: state.selectedWorkflowId === workflowId ? state.inspectedWorkflow : null,
+      };
       scheduleHudEmit(true);
       try {
         const detail: WorkflowInspectDetail | null = await activeSource.inspectWorkflow(workflowId);
-        if (!disposed && gen === switchGen && state.selectedWorkflowId === workflowId) {
-          state = { ...state, inspectedWorkflow: detail };
+        if (current()) {
+          state = {
+            ...state,
+            inspectedWorkflow: detail,
+            challenge: detail && !state.challenge.inspected
+              ? { ...state.challenge, inspected: true }
+              : state.challenge,
+          };
           scheduleHudEmit(true);
         }
       } catch (err) {
-        if (!disposed && gen === switchGen) {
+        if (current()) {
           state = { ...state, error: err instanceof Error ? err.message : String(err) };
           scheduleHudEmit(true);
         }

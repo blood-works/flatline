@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "rea
 import { useChartMotion, useSweep } from "./useSweep";
 import type { Frame } from "./types";
 import { utc } from "./metrics";
-import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
+import { AnimatedNumber, AnimatedReading } from "../../components/AnimatedNumber";
 import { history, minute, origin } from "./strip";
 import "./throughput.css";
 

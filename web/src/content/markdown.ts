@@ -1,5 +1,6 @@
 import { portal, markdownPath } from "./portal.ts";
 import { linksFor } from "../catalogue/brief.ts";
+import { experiment } from "./experiments.ts";
 import { course, history, definition, intro, originLead, project, projectBundle, units } from "./academy.ts";
 import { guides } from "./docs.ts";
 import { repo, version, type Diagram, type DocPage } from "./model.ts";
@@ -11,11 +12,19 @@ function diagram({ caption, paths }: Diagram) {
 function render(page: DocPage) {
   const path = page.slug ? "/docs/" + page.slug : "/docs";
   const parts = ["# " + page.title, version + " · [HTML](" + path + ")", page.summary];
-  if (!page.slug) parts.push("[Set up Blood](/docs/quickstart) · [Find a pattern](/statecharts/catalogue) · [Agent workflow](/docs/agents) · [State Academy](/academy)");
+  if (!page.slug) parts.push("[Agent setup](/markdown/docs/quickstart) · [Find a pattern](/statecharts/catalogue) · [Agent workflow](/docs/agents) · [State Academy](/academy)");
   if (page.diagram) parts.push(...diagram(page.diagram));
   for (const section of page.sections) {
     const { heading, paragraphs, bullets, table, code, examples, callout } = section;
     parts.push("## " + heading, "[Section](" + path + "#" + section.id + ")", ...paragraphs);
+    if (section.guarantee) {
+      const g = section.guarantee;
+      parts.push("### Agent verification criteria", [
+        "- Given " + g.given, "- Required behaviour — " + g.required,
+        "- Forbidden effect — " + g.forbidden, "- Outside this check — " + g.excludes,
+        "- Apply the verification policy in [docs.json](/docs.json). Record observed results separately from these expectations.",
+      ].join("\n"));
+    }
     if (bullets) parts.push(bullets.map((item) => "- " + item).join("\n"));
     if (section.diagram) parts.push(...diagram(section.diagram));
     if (table) {
@@ -56,12 +65,21 @@ academy.set("/academy/history", [
 ].join("\n\n"));
 for (const l of course) {
   const { step, link } = l;
+  const { paths, chart, native } = experiment(l);
   academy.set(l.href, [
     "# " + l.title, `[State Academy](/markdown/academy) · [Lesson ${l.number}](${l.href}) · ${l.subject}`,
     l.story, l.question, `- ${l.right}\n- ${l.wrong}`,
     "## " + l.right, l.reason, l.mistake,
     `${step.from} → ${step.event} → ${step.to}. ${step.action} [Decision](${l.checkpoint})`,
-    "## Try it yourself", l.tryIt, ...(l.slug === "capstone" ? ["[Order system bundle](" + projectBundle + ") · [Agent task](/docs#assignment)", ...project] : []),
+    "## Try it yourself", l.tryIt,
+    ...paths.map(p => "**" + p.label + "** · " + p.scenario + "\n\n" +
+      p.steps.map(s => "- `" + s.from + "` → `" + s.event + "` → `" + s.to + "`. " + s.detail).join("\n")),
+    "## Blood " + chart.blood + " decision function",
+    ["```blood", chart.source.trimEnd(), "```"].join("\n"),
+    chart.scope + " [Open this rule in the lesson](" + l.href + "#decision-code).",
+    "## Inside Flatline", native.note, "Source excerpt · `" + native.file + "`",
+    ["```blood", native.code, "```"].join("\n"),
+    ...(l.slug === "capstone" ? ["[Order system bundle](" + projectBundle + ") · [Agent task](/docs#assignment)", ...project] : []),
     `[Walkthrough](${link.replay}) · [Blood editor](${l.edit}) · [Agent brief](${link.brief}) · [Guide](${l.guide})`,
     ...(l.reflection ?? []),
     ...(l.reading ? [`[${l.reading[0]}](${l.reading[1]})`] : []),

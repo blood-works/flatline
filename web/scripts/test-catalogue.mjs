@@ -7,6 +7,7 @@ import { cataloguePage, catalogueResponse } from "../src/server/catalogue.server
 import { ofbizMachines } from "../src/catalogue/ofbizStack.ts";
 import { tables, ofbizRelease } from "../src/catalogue/ofbizTables.ts";
 import { ofbizPage } from "../src/server/ofbizPage.server.ts";
+import { releases } from "../src/catalogue/lifecycleTables.ts";
 
 // Check the documented graph and its examples independently of the compiled
 // pack. A valid path does not demonstrate that an adapter enforces its guards.
@@ -16,7 +17,8 @@ function checkChart(w) {
   const seen = new Map();
   const covered = new Set();
   assert.ok(states.has(w.initial), w.id);
-  assert.ok(w.terminals.length && w.scenarios.length >= 3);
+  assert.ok(w.terminals.length || w.lifecycle?.openEnded, "missing terminal for " + w.id);
+  assert.ok(w.scenarios.length >= 3,w.id);
   for (const t of w.terminals) {
     assert.ok(!states.has(t) && w.edges.some(e => e[3] === t), "invalid terminal " + t);
   }
@@ -119,8 +121,8 @@ test("dedicated decisions remain distinct after renaming states and reordering e
 
 test("systems compose tested workflows and link to machines in both directions", () => {
   const systems = search({q:"", level:"sYsTem", limit:100});
-  assert.ok(systems.total >= 50);
-  assert.ok(search({q:"",level:"Workflow"}).total >= 100);
+  assert.ok(systems.total >= 73);
+  assert.ok(search({q:"",level:"Workflow"}).total >= 141);
   const symbols = new Set();
   const policies = new Set();
   for (const {id, level} of index) {
@@ -158,6 +160,122 @@ test("systems compose tested workflows and link to machines in both directions",
     }
   }
   assert.ok(entry("resilience.backoff").usedBy.some(w=>w.id === "sync-stack.drawing-intake"));
+});
+
+test("published lifecycle index accounts for every definition, guard and open-ended graph", async () => {
+  async function get(path) {
+    const response = await catalogueResponse(new Request("http://localhost"+path),path.split("/").at(-1));
+    assert.equal(response.status,200,path);
+    return response.json();
+  }
+  const manifest = await get("/catalogue/v1/manifest.json");
+  assert.equal(manifest.lifecycles,"/catalogue/v1/lifecycles.json");
+  const model = await get(manifest.lifecycles);
+  assert.deepEqual(model.edgeFields,["from","action","to","permission"]);
+  assert.deepEqual(model.releases,releases);
+  const file = "examples/demo/published_lifecycles_tests.blood";
+  assert.equal(model.test,"BLOOD_NO_VERDICT_CACHE=1 blood --frozen test "+file);
+  const source = readFileSync(new URL("../../"+file,import.meta.url),"utf8");
+  const expected = {
+    sylius:["v2.3.6",13,107], plone:["6.2.4",6,37],
+    helix:["helix-2.0.1",7,43], ros:["10.6.3",2,33],
+  };
+  const unclaimed = new Set();
+  let transitions = 0;
+  for (const [repo,{version,graphs,sha}] of Object.entries(model.releases)) {
+    const rows = Object.values(graphs).reduce((n,g)=>n+g.edges.length,0);
+    assert.deepEqual([version,Object.keys(graphs).length,rows],expected[repo],repo);
+    assert.match(sha,/^[a-f0-9]{40}$/);
+    transitions += rows;
+    for (const name of Object.keys(graphs)) unclaimed.add(repo+"/"+name);
+  }
+  assert.equal(unclaimed.size,28);
+  assert.equal(transitions,220);
+  const aliases = {};
+  const open = [];
+  const limits = {
+    "helix.role":{LEADER:"one leader",STANDBY:"the replica count"},
+    "helix.online":{ONLINE:"the replica count"},
+    "helix.bootstrap":{ONLINE:"the replica count"},
+    "helix.schema":{MASTER:"the candidate count"},
+    "helix.scheduled":{COMPLETED:"one completion"},
+  };
+  assert.equal(Object.keys(model.mappings).length,23);
+  for (const [id,binding] of Object.entries(model.mappings)) {
+    const {repo,model:name} = binding;
+    assert.ok(unclaimed.delete(repo+"/"+name),id);
+    const release = model.releases[repo];
+    const graph = release.graphs[name];
+    const url = key=>"https://github.com/"+release.repo+"/blob/"+release.sha+"/"+release.graphs[key].file;
+    const row = entry(id);
+    assert.equal(row.level,"Machine",id);
+    assert.equal(row.reference.file,file,id);
+    assert.equal(row.initial,graph.initial,id);
+    assert.equal(row.source.url,url(name),id);
+    assert.deepEqual(binding.limits,limits[id] ?? {},id);
+    const terminal = graph.states.filter(s=>!graph.edges.some(([from])=>from===s));
+    assert.deepEqual([...row.terminals].sort(),terminal,id);
+    if (!terminal.length) open.push(id);
+    assert.deepEqual(row.lifecycle,{
+      repo:release.repo, version:release.version, sha:release.sha, model:name,
+      aliases:binding.aliases.map(url), limits:binding.limits, openEnded:!terminal.length,
+    },id);
+    if (binding.aliases.length) aliases[id] = binding.aliases;
+    for (const alias of binding.aliases) {
+      assert.ok(unclaimed.delete(repo+"/"+alias),alias);
+      const copy = release.graphs[alias];
+      assert.notEqual(copy.file,graph.file);
+      assert.deepEqual(copy,{...graph,file:copy.file},alias);
+    }
+    // Match by origin and action. Two differently authorised events can reach the same state.
+    const edges = new Map(row.edges.map(edge=>[edge[0]+"/"+edge[1],edge]));
+    assert.equal(edges.size,row.edges.length,id);
+    for (const [from,action,to,permission] of graph.edges) {
+      const key = from+"/"+action;
+      const edge = edges.get(key);
+      assert.ok(edge,id+" "+key);
+      assert.equal(edge[3],to,id+" "+key);
+      if (repo==="plone") assert.ok(permission && edge[2].includes(permission),id+" "+key);
+      else assert.equal(permission,"");
+      if (binding.limits[to]) assert.ok(edge[2].includes(binding.limits[to]),id+" "+key);
+      edges.delete(key);
+    }
+    assert.deepEqual([...edges.keys()].sort(),["Gap","WrongCase"].map(event=>row.initial+"/"+event),id);
+    for (const edge of edges.values()) assert.equal(edge[3],row.initial,id);
+    checkChart(row);
+  }
+  assert.deepEqual(aliases,{
+    "sylius.order":["sylius_order_order"], "sylius.request":["sylius_payment_request_payment"],
+    "sylius.parcel":["sylius_shipment_shipping"],
+  });
+  assert.deepEqual(open.sort(),["plone.folder","plone.intranet","plone.intranet-folder","plone.item","plone.publication","sylius.promotion"]);
+  assert.equal(model.companions.length,2);
+  for (const {repo,model:name,reason} of model.companions) {
+    assert.ok(reason && unclaimed.delete(repo+"/"+name),name);
+  }
+  assert.equal(unclaimed.size,0);
+  const fixed = releases.plone.graphs.one_state_workflow;
+  assert.deepEqual(fixed.states,["published"]);
+  assert.deepEqual(fixed.edges,[]);
+  const {MasterSlave,LeaderStandby} = releases.helix.graphs;
+  const rename = value=>({MASTER:"LEADER",SLAVE:"STANDBY"})[value] ?? value;
+  assert.equal(MasterSlave.initial,LeaderStandby.initial);
+  assert.deepEqual(MasterSlave.edges.map(edge=>edge.map(rename)).sort(),[...LeaderStandby.edges].sort());
+  assert.match(source,/test "FixedPublication /);
+  assert.match(source,/test "ArchiveMaster /);
+});
+
+test("Plone publication includes the SQLite reopen test for conflicting actions", () => {
+  const row = entry("plone.publication");
+  const recovery = row.durability;
+  assert.equal(recovery.file,"examples/demo/publication_recovery_tests.blood");
+  assert.ok(recovery.command.endsWith(recovery.file+" -k EditionNotice"));
+  assert.equal(recovery.excerpt.trim(),readFileSync(new URL("../../"+recovery.file,import.meta.url),"utf8").trim());
+  assert.equal(recovery.excerpt.match(/sqlite\.Store\.open\(path\)/g)?.length,2);
+  assert.match(recovery.excerpt,/test "EditionNotice /);
+  assert.match(recovery.excerpt,/replay\.transition\.is_ignored\(\)/);
+  assert.match(recovery.excerpt,/conflict\.transition\.is_rejected\(\)/);
+  assert.ok(markdown(row.id).includes(recovery.excerpt));
 });
 
 test("OFBiz lifecycles preserve published moves and differ even without status names", () => {
@@ -356,6 +474,7 @@ test("downloaded component bundles include every reachable decision and its actu
       assert.deepEqual(item.pagination,original.pagination);
       assert.deepEqual(item.waiter,original.waiter);
       assert.deepEqual(item.reference,original.reference);
+      assert.deepEqual(item.lifecycle,original.lifecycle);
       assert.deepEqual(item.durability,original.durability);
       assert.equal(sources[item.sourceIndex].file,original.reference.file);
       assert.ok(sources[item.sourceIndex].code.includes(original.excerpt));

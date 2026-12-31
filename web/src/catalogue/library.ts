@@ -183,6 +183,11 @@ export function entry(id: string) {
       command: "BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/ofbiz_recovery_tests.blood -k SalesCut",
       excerpt: excerpts.SalesCut,
       scope: "The SQLite fixture keeps an early delivery signal unacknowledged. A second owner reclaims it after reopen and lease expiry, rejects a different order version and creates one closing intent.",
+    }} : id === "plone.publication" ? { durability: {
+      file: "examples/demo/publication_recovery_tests.blood",
+      command: "BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/publication_recovery_tests.blood -k EditionNotice",
+      excerpt: excerpts.EditionNotice,
+      scope: "After SQLite reopen the importer retains the authorised editorial action and rejects a conflicting action at the same revision, even if both actions reach the same state.",
     }} : {}),
     scope: item.composition ? "Tested orchestration example. The coordination policy belongs to this design. Check each component’s evidence and implement the external adapters."
       : item.contract ? "Source-backed operation boundary. The shared Blood reducer checks this operation’s submission, evidence and recovery guards with synthetic inputs."
@@ -215,6 +220,7 @@ export function bundle(id: string) {
     const {id,title,level,evidence,summary,scope,initial,terminals,edges,scenarios,identity,recovery,reference,source} = item;
     return {id,title,level,evidence,summary,scope,initial,terminals,edges,scenarios,identity,recovery,
       reference,sourceIndex,...(source ? {source} : {}),...(item.waiter ? {waiter:item.waiter} : {}),...(item.pagination ? {pagination:item.pagination} : {}),
+      ...(item.lifecycle ? {lifecycle:item.lifecycle} : {}),
       ...(item.durability ? {durability:item.durability} : {})};
   });
   return {...version,root:id,architecture:root.architecture,edgeFields:root.edgeFields,guidance,records,sources};
@@ -248,7 +254,7 @@ export function markdown(id: string) {
     "", "## Ownership and identity", "", item.owner, "", item.identity,
     "", "## Invariant", "", item.invariant, "", "## Recovery", "", item.recovery,
     "", "## Transitions", "",
-    `Initial state **${item.initial}**. Terminal states **${item.terminals.join(", ")}**.`, "",
+    `Initial state **${item.initial}**. ` + (item.terminals.length ? `Terminal states **${item.terminals.join(", ")}**.` : "The lifecycle can continue indefinitely. Pin the revision used for each observation."), "",
     "| From | Event | Guard | To | Action |", "| --- | --- | --- | --- | --- |",
     ...item.edges.map(edge => "| " + edge.map(s => s.replaceAll("|", "\\|")).join(" | ") + " |"),
     "", "## Scenarios", "",

@@ -1,3 +1,4 @@
+import { evidence } from "./evidence.ts";
 import {
   INITIAL_BANK_TOTAL,
   INITIAL_TOTAL_STOCK,
@@ -414,39 +415,65 @@ export function projectFlow(family: Family, trace: Trace): FlowRun {
   };
 }
 
-async function evidence<T>(name: string, signal: AbortSignal): Promise<T> {
-  const response = await fetch(`/evidence/${name}.json`, { signal });
-  if (!response.ok) throw new Error(`Cannot load ${name} evidence`);
-  return response.json();
-}
-
-async function prepareRuns(families: Family[], signal: AbortSignal) {
-  const bridge = await loadWasmBridge({ signal }).catch((error) => {
+// A page shares a single streaming instantiation, but each requested scenario
+// gets its own short-lived session. simulate() releases it before returning.
+export async function openScenarios(families: Family[], signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (!families.length) throw new Error("No native scenarios requested");
+  let bridge = await loadWasmBridge({ signal }).catch((error) => {
     signal.throwIfAborted();
     if (!(error instanceof WasmBridgeError) || error.code !== "LOAD_FAILED") throw error;
     return null;
   });
-  const runs: Partial<Record<Family, FlowRun[]>> = {};
-  try {
-    const recordings = new Map<string, Record<Family, { crash: Trace }>>();
-    for (const family of new Set(families)) {
-      signal.throwIfAborted();
-      const name = family === "document" || family === "batch" ? "extra" : "cases";
-      if (!bridge && !recordings.has(name)) recordings.set(name, await evidence(name, signal));
-      const trace = bridge ? simulate(bridge, family) : recordings.get(name)![family].crash;
-      const run = projectFlow(family, trace);
-      runs[family] = family === "shop" ? [run, { ...run, market: "eBay" }] : [run];
-    }
-    return { runs, recorded: !bridge };
-  } finally {
+  const recorded = !bridge;
+  const pending = new Set(families);
+  const recordings = new Map<string, Promise<Record<Family, { crash: Trace }>>>();
+  function close() {
+    signal.removeEventListener("abort", close);
     bridge?.dispose();
+    bridge = null;
+    recordings.clear();
   }
+  // Streaming compilation may finish after navigation cancelled the request.
+  if (signal.aborted) close();
+  signal.throwIfAborted();
+  signal.addEventListener("abort", close, { once: true });
+
+  async function run(family: Family) {
+    signal.throwIfAborted();
+    if (!pending.delete(family)) throw new Error("Unexpected scenario: " + family);
+    try {
+      let trace: Trace;
+      if (bridge) {
+        trace = simulate(bridge, family);
+      } else {
+        const name = family === "document" || family === "batch" ? "extra" : "cases";
+        if (!recordings.has(name)) recordings.set(name, evidence(name, signal));
+        const capture = await recordings.get(name)!;
+        signal.throwIfAborted();
+        trace = capture[family].crash;
+      }
+      const run = projectFlow(family, trace);
+      return family === "shop" ? [run, { ...run, market: "eBay" as const }] : [run];
+    } finally {
+      if (!pending.size) close();
+    }
+  }
+  return { recorded, run };
 }
 
+// Batch entry point for checking all published captures against the engine.
 export async function prepareFlows(families: Family[], signal: AbortSignal) {
   signal.throwIfAborted();
+  if (!families.length) return { runs: {}, recorded: false, fleet: await evidence<Fleet>("traffic", signal) };
   const [simulation, fleet] = await Promise.all([
-    prepareRuns(families, signal),
+    openScenarios(families, signal).then(async ({ run, recorded }) => {
+      const runs: Partial<Record<Family, FlowRun[]>> = {};
+      await Promise.all([...new Set(families)].map(async (family) => {
+        runs[family] = await run(family);
+      }));
+      return { runs, recorded };
+    }),
     evidence<Fleet>("traffic", signal),
   ]);
   return { ...simulation, fleet };

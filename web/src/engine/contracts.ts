@@ -266,6 +266,9 @@ export type SimAction =
 export interface ChallengeState {
   spawned: boolean;
   crashed: boolean;
+  powerCut: boolean;
+  duplicateWebhook: boolean;
+  inspected: boolean;
   shielded: boolean;
   conserved: boolean;
 }
@@ -288,4 +291,5 @@ export interface HudSnapshot {
   recentVisualEvents: VisualEvent[];
   challenge: ChallengeState;
   lastUpdatedMs: number;
+  lastStepMs: number | null;
 }

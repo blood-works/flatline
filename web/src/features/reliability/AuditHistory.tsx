@@ -1,8 +1,8 @@
-import { memo, useEffect, useRef, useState } from "react";
-import { AnimatedNumber, AnimatedReading, FittedCount } from "./AnimatedNumber";
-import { auditWarnings, type Audit, type Release, type Totals } from "./history";
+import { useHistory } from "./state/useHistory";
+import { memo, useRef, useState } from "react";
+import { AnimatedNumber, AnimatedReading, FittedCount } from "../../components/AnimatedNumber";
+import { auditWarnings, type Release, type Totals } from "./history";
 import { digits, utc } from "./metrics";
-import "./history.css";
 
 const columns = [
   ["received", "Received"],
@@ -23,54 +23,6 @@ const date = new Intl.DateTimeFormat("en-GB", {
 
 function at(ms: number) {
   return date.format(ms) + " · " + utc(ms) + "\u00a0UTC";
-}
-
-type Result = { data?: Audit | null; offline: boolean; page: number; now: number };
-
-// The auditor continues to report when the ERP is unreachable. Its freshness,
-// history cursor and polling lifecycle are independent of the live chart.
-function useHistory(before: number | undefined) {
-  const page = before ?? 0;
-  const path = before ? "/api/history?before=" + before : "/api/history";
-  const [read, set] = useState<Result>({ offline: false, page, now: 0 });
-  useEffect(() => {
-    const abort = new AbortController();
-    let pending = false;
-    let timer = 0;
-    async function poll() {
-      if (document.hidden || pending || abort.signal.aborted) return;
-      pending = true;
-      try {
-        const response = await fetch(path, {
-          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4000)]),
-          cache: "no-store",
-        });
-        if (!response.ok) throw Error("History unavailable");
-        const data: Audit | null = await response.json();
-        if (abort.signal.aborted) return;
-        set({ data, offline: false, page, now: Date.now() });
-        if (!data) return;
-      } catch {
-        if (abort.signal.aborted) return;
-        set((last) => ({ data: last.page === page ? last.data : undefined, offline: true, page, now: Date.now() }));
-      } finally {
-        pending = false;
-      }
-      timer = window.setTimeout(poll, 5000);
-    }
-    function resume() {
-      window.clearTimeout(timer);
-      if (!document.hidden) void poll();
-    }
-    document.addEventListener("visibilitychange", resume);
-    void poll();
-    return () => {
-      abort.abort();
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", resume);
-    };
-  }, [page, path]);
-  return { ...read, path, changing: read.page !== page };
 }
 
 function ReleaseName({ release }: { release: Release }) {

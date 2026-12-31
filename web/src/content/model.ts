@@ -23,6 +23,13 @@ export interface DocSection {
   id: string;
   heading: string;
   paragraphs: readonly string[];
+  // An obligation for the coding agent, never a precomputed verdict.
+  guarantee?: {
+    given: string;
+    required: string;
+    forbidden: string;
+    excludes: string;
+  };
   bullets?: readonly string[];
   diagram?: Diagram;
   code?: DocCodeExample;

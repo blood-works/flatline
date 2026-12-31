@@ -1,0 +1,586 @@
+namespace flatline.example.demo
+
+// One authenticated, supported operation per observation key. No IPP traffic.
+@derive(Copy, Eq, Show)
+priv enum IppHold { Awaiting(u64), Held, Pending, Impossible }
+
+@derive(Copy, Eq, Show)
+priv enum IppHoldFrom { Pending, PendingHeld, Processing, ProcessingStopped, Completed, Canceled, Aborted }
+
+priv fn IppHold.step(s: IppHold, key: u64, before: IppHoldFrom, due: bool, other: bool) -> IppHold {
+    if key == 0 || s != .Awaiting(key) { return s }
+    match before {
+        .Pending | .PendingHeld => {
+            if due && !other { return .Pending }
+            .Held
+        }
+        .Processing | .ProcessingStopped | .Completed | .Canceled | .Aborted => IppHold.Impossible
+    }
+}
+
+test "IppHold covers the nine Hold-Job table rows including immediate eligibility" {
+    let s = IppHold.Awaiting(12)
+    assert s.step(11, .Pending, false, false) == s
+    for from_job in [IppHoldFrom.Pending, IppHoldFrom.PendingHeld] {
+        let held = s.step(12, from_job, false, false)
+        assert held == IppHold.Held
+        assert held.step(12, from_job, true, false) == held
+        assert s.step(12, from_job, true, false) == IppHold.Pending
+        assert s.step(12, from_job, true, true) == IppHold.Held
+    }
+    for from_job in [IppHoldFrom.Processing, IppHoldFrom.ProcessingStopped, IppHoldFrom.Completed,
+        IppHoldFrom.Canceled, IppHoldFrom.Aborted] {
+        assert s.step(12, from_job, false, false) == IppHold.Impossible
+    }
+}
+
+// Classify the printer's response and corroborate it against the exact
+// operation-bound state report. A later scheduler snapshot is insufficient.
+@derive(Copy, Eq, Show)
+priv enum IppRelease {
+    Reading(u64), Reported(u64, IppJobPhase, IppReply),
+    Eligible, StillHeld, NoEffect, Impossible, Conflict,
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppJobPhase { Pending, PendingHeld, Processing, ProcessingStopped, Completed, Canceled, Aborted }
+
+@derive(Copy, Eq, Show)
+priv enum IppReply { Success, NotPossible }
+
+priv fn IppRelease.observe(s: IppRelease, key: u64, before: IppJobPhase, reply: IppReply) -> IppRelease {
+    if key == 0 || s != .Reading(key) { return s }
+    .Reported(key, before, reply)
+}
+
+priv fn IppRelease.verify(s: IppRelease, key: u64, after: IppJobPhase, requested: bool, other: bool) -> IppRelease {
+    let .Reported(expected, before, reply) = s else { return s }
+    if key != expected || key == 0 { return s }
+    // requested means either the timed hold or its reason is still present.
+    if reply == .Success && requested { return .Conflict }
+    match before {
+        .PendingHeld => {
+            if reply != .Success { return .Conflict }
+            if other && after == .PendingHeld { return .StillHeld }
+            if !other && after == .Pending { return .Eligible }
+            .Conflict
+        }
+        .Pending | .Processing | .ProcessingStopped => {
+            if reply == .Success && after == before { return .NoEffect }
+            .Conflict
+        }
+        .Completed | .Canceled | .Aborted => {
+            if reply == .NotPossible && after == before { return .Impossible }
+            .Conflict
+        }
+    }
+}
+
+test "IppRelease reconciles every Table 6 reply against the observed state and remaining holds" {
+    let s = IppRelease.Reading(14)
+    assert s.observe(13, .PendingHeld, .Success) == s
+    assert s.verify(14, .Pending, false, false) == s
+    let seen = s.observe(14, .PendingHeld, .Success)
+    assert seen.observe(14, .Completed, .NotPossible) == seen
+    assert seen.verify(13, .Pending, false, false) == seen
+    assert seen.verify(14, .PendingHeld, false, true) == IppRelease.StillHeld
+    assert seen.verify(14, .PendingHeld, false, false) == IppRelease.Conflict
+    assert seen.verify(14, .Pending, false, true) == IppRelease.Conflict
+    assert seen.verify(14, .Pending, true, false) == IppRelease.Conflict
+    let ready = seen.verify(14, .Pending, false, false)
+    assert ready == IppRelease.Eligible
+    assert ready.verify(14, .PendingHeld, false, true) == ready
+    let states = [IppJobPhase.Pending, IppJobPhase.PendingHeld, IppJobPhase.Processing,
+        IppJobPhase.ProcessingStopped, IppJobPhase.Completed, IppJobPhase.Canceled, IppJobPhase.Aborted]
+    let rows: u64 = 0
+    for before in states {
+        for reply in [IppReply.Success, IppReply.NotPossible] {
+            let observed = s.observe(14, before, reply)
+            for after in states {
+                let other = after == IppJobPhase.PendingHeld
+                let result = observed.verify(14, after, false, other)
+                if result != IppRelease.Conflict { rows += 1 }
+                if reply == IppReply.Success {
+                    assert observed.verify(14, after, true, other) == IppRelease.Conflict
+                }
+            }
+        }
+    }
+    assert rows == 8
+    for phase in [IppJobPhase.Pending, IppJobPhase.Processing, IppJobPhase.ProcessingStopped] {
+        assert s.observe(14, phase, .Success).verify(14, phase, false, false) == IppRelease.NoEffect
+    }
+    for phase in [IppJobPhase.Completed, IppJobPhase.Canceled, IppJobPhase.Aborted] {
+        assert s.observe(14, phase, .NotPossible).verify(14, phase, false, false) == IppRelease.Impossible
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppPause { Requested(u64), Draining(u64), Paused }
+
+@derive(Copy, Eq, Show)
+priv enum IppPauseSignal { Idle, AlreadyStopped, Immediate, Moving, OutputStopped }
+
+priv fn IppPause.step(s: IppPause, key: u64, e: IppPauseSignal) -> IppPause {
+    if key == 0 { return s }
+    match e {
+        .Idle | .AlreadyStopped | .Immediate if s == .Requested(key) => IppPause.Paused
+        .Moving if s == .Requested(key) => IppPause.Draining(key)
+        .OutputStopped if s == .Draining(key) => IppPause.Paused
+        _ => s
+    }
+}
+
+test "IppPause covers four pause outcomes and waits for all device output" {
+    let start = IppPause.Requested(8)
+    for e in [IppPauseSignal.Idle, IppPauseSignal.Immediate, IppPauseSignal.AlreadyStopped] {
+        assert start.step(8, e) == IppPause.Paused
+    }
+    assert start.step(8, .OutputStopped) == start
+    let active = start.step(8, .Moving)
+    assert active == IppPause.Draining(8)
+    assert active.step(7, .OutputStopped) == active
+    assert active.step(8, .Moving) == active
+    let done = active.step(8, .OutputStopped)
+    assert done == IppPause.Paused
+    assert done.step(8, .Moving) == done
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppResume { Inspect(u64), Idle, Processing, Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum IppResumeFrom { Idle, Processing, Stopped }
+
+priv fn IppResume.step(s: IppResume, key: u64, before: IppResumeFrom, waiting: bool, blocked: bool) -> IppResume {
+    if key == 0 || s != .Inspect(key) { return s }
+    match before {
+        .Idle => IppResume.Idle
+        .Processing => IppResume.Processing
+        .Stopped if blocked => IppResume.Blocked
+        .Stopped if waiting => IppResume.Processing
+        .Stopped => IppResume.Idle
+    }
+}
+
+test "IppResume covers four resume rows and a stopped device with a remaining fault" {
+    let s = IppResume.Inspect(10)
+    assert s.step(9, .Stopped, true, false) == s
+    assert s.step(10, .Idle, false, false) == IppResume.Idle
+    assert s.step(10, .Processing, true, false) == IppResume.Processing
+    assert s.step(10, .Stopped, true, false) == IppResume.Processing
+    assert s.step(10, .Stopped, false, false) == IppResume.Idle
+    let jam = s.step(10, .Stopped, true, true)
+    assert jam == IppResume.Blocked
+    assert jam.step(10, .Stopped, true, false) == jam
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppReservation { Observe(u64), Protected(u64), Releasing(u64), Eligible, Unprotected, OtherHold }
+
+@derive(Copy, Eq, Show)
+priv enum IppReservationRead { TimedHold, NotProtected, Authorise(u64), Released, Remains }
+
+priv fn IppReservation.step(s: IppReservation, key: u64, e: IppReservationRead) -> IppReservation {
+    if key == 0 { return s }
+    match e {
+        .TimedHold if s == .Observe(key) => IppReservation.Protected(key)
+        .NotProtected if s == .Observe(key) => IppReservation.Unprotected
+        .Authorise(next) if s == .Protected(key) && next > key => IppReservation.Releasing(next)
+        .Released if s == .Releasing(key) => IppReservation.Eligible
+        .Remains if s == .Releasing(key) => IppReservation.OtherHold
+        _ => s
+    }
+}
+
+test "IppReservation fences a release to a later operation on the same job" {
+    let s = IppReservation.Observe(12)
+    assert s.step(12, .NotProtected) == IppReservation.Unprotected
+    let held = s.step(12, .TimedHold)
+    assert held.step(12, .Released) == held
+    assert held.step(12, .Authorise(12)) == held
+    let waiting = held.step(12, .Authorise(14))
+    assert waiting == IppReservation.Releasing(14)
+    assert waiting.step(12, .Released) == waiting
+    assert waiting.step(14, .Remains) == IppReservation.OtherHold
+    let ready = waiting.step(14, .Released)
+    assert ready == IppReservation.Eligible
+    assert ready.step(14, .Released) == ready
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppInterruption { Pausing(u64), Draining(u64), Stopped(u64), Resuming(u64), Available, Fault }
+
+@derive(Copy, Eq, Show)
+priv enum IppControl { Moving, Paused, ResumeObserved(u64), Available, Fault }
+
+priv fn IppInterruption.step(s: IppInterruption, key: u64, e: IppControl) -> IppInterruption {
+    if key == 0 { return s }
+    match e {
+        .Moving if s == .Pausing(key) => IppInterruption.Draining(key)
+        .Paused if s == .Pausing(key) || s == .Draining(key) => IppInterruption.Stopped(key)
+        .ResumeObserved(next) if s == .Stopped(key) && next > key => IppInterruption.Resuming(next)
+        .Available if s == .Resuming(key) => IppInterruption.Available
+        .Fault if s == .Resuming(key) => IppInterruption.Fault
+        _ => s
+    }
+}
+
+test "IppInterruption prevents an early resume and stale availability" {
+    let s = IppInterruption.Pausing(8)
+    let moving = s.step(8, .Moving)
+    assert moving.step(8, .ResumeObserved(10)) == moving
+    let stopped = moving.step(8, .Paused)
+    assert stopped == s.step(8, .Paused)
+    assert stopped.step(8, .ResumeObserved(8)) == stopped
+    let live = stopped.step(8, .ResumeObserved(10))
+    assert live.step(8, .Available) == live
+    assert live.step(10, .Fault) == IppInterruption.Fault
+    let done = live.step(10, .Available)
+    assert done == IppInterruption.Available
+    assert done.step(10, .Available) == done
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppQueueDesk { Job(u64, u64), Device(u64, u64), Release(u64, u64), Eligible, Review }
+
+@derive(Copy, Eq, Show)
+priv enum IppQueueRead { Protected, Operational, Pending(u64), Exception }
+
+priv fn IppQueueDesk.step(s: IppQueueDesk, epoch: u64, e: IppQueueRead)
+    -> flatline.state.Transition<IppQueueDesk, u64> {
+    let (expected, id) = match s {
+        .Job(k, j) | .Device(k, j) | .Release(k, j) => (k, j)
+        _ => return flatline.state.ignore(s, "case closed")
+    }
+    if epoch == 0 || id == 0 || expected != epoch { return flatline.state.reject(s, "old queue cycle") }
+    match e {
+        .Protected if s == .Job(epoch, id) => flatline.state.accept(IppQueueDesk.Device(epoch, id), [])
+        .Operational if s == .Device(epoch, id) => flatline.state.accept(IppQueueDesk.Release(epoch, id), [])
+        .Pending(job) if s == .Release(epoch, id) && job == id => flatline.state.accept(IppQueueDesk.Eligible, [job])
+        .Exception => flatline.state.accept(IppQueueDesk.Review, [])
+        _ => flatline.state.reject(s, "out of order")
+    }
+}
+
+test "IppQueueDesk integration waits for drainage and confirmed resume before releasing a protected job" {
+    let .Held = IppHold.Awaiting(12).step(12, .Pending, false, false) else {
+        assert false
+        return
+    }
+    let .Protected(hold) = IppReservation.Observe(12).step(12, .TimedHold) else {
+        assert false
+        return
+    }
+    let s = IppQueueDesk.Job(5, 41)
+    assert s.step(5, .Exception).state_cloned() == IppQueueDesk.Review
+    let device = s.step(5, .Protected).state_cloned()
+    assert device.step(5, .Pending(41)).is_rejected()
+    let .Draining(key) = IppPause.Requested(8).step(8, .Moving) else {
+        assert false
+        return
+    }
+    let moving = IppInterruption.Pausing(key).step(key, .Moving)
+    let .Paused = IppPause.Draining(key).step(key, .OutputStopped) else {
+        assert false
+        return
+    }
+    let stopped = moving.step(key, .Paused)
+    let .Resuming(resume) = stopped.step(key, .ResumeObserved(10)) else {
+        assert false
+        return
+    }
+    let .Idle = IppResume.Inspect(resume).step(resume, .Stopped, false, false) else {
+        assert false
+        return
+    }
+    let .Available = IppInterruption.Resuming(resume).step(resume, .Available) else {
+        assert false
+        return
+    }
+    assert device.step(5, .Exception).state_cloned() == IppQueueDesk.Review
+    let release = device.step(5, .Operational).state_cloned()
+    let .Releasing(next) = IppReservation.Protected(hold).step(hold, .Authorise(14)) else {
+        assert false
+        return
+    }
+    let observed = IppRelease.Reading(next).observe(next, .PendingHeld, .Success)
+    assert observed.verify(next, .Pending, false, true) == IppRelease.Conflict
+    let .Eligible = observed.verify(next, .Pending, false, false) else {
+        assert false
+        return
+    }
+    let .Eligible = IppReservation.Releasing(next).step(next, .Released) else {
+        assert false
+        return
+    }
+    assert release.step(5, .Exception).state_cloned() == IppQueueDesk.Review
+    assert release.step(4, .Pending(41)).is_rejected()
+    assert release.step(5, .Pending(42)).is_rejected()
+    let ready = release.step(5, .Pending(41))
+    assert ready == flatline.state.accept(IppQueueDesk.Eligible, [41u64])
+    assert ready.state_cloned().step(5, .Pending(41)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppLease { Inspect(u64), Finite(u64), Infinite, Expired }
+
+priv fn IppLease.step(s: IppLease, epoch: u64, uptime: u64, expiration: u64) -> IppLease {
+    if epoch == 0 || s != .Inspect(epoch) || expiration > 2147483647 || uptime > 2147483647 { return s }
+    if expiration == 0 { return .Infinite }
+    if uptime >= expiration { return .Expired }
+    .Finite(expiration)
+}
+
+test "IppLease checks per-printer uptime in one boot epoch" {
+    let start = IppLease.Inspect(4)
+    assert start.step(3, 19, 20) == start
+    assert start.step(4, 19, 20) == IppLease.Finite(20)
+    assert start.step(4, 20, 20) == IppLease.Expired
+    assert start.step(4, 21, 20) == IppLease.Expired
+    assert start.step(4, 21, 2147483648) == start
+    let open = start.step(4, 21, 0)
+    assert open == IppLease.Infinite
+    assert open.step(4, 21, 0) == open
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppSequence { Cursor(u64, u64), Next(u64), Wrapped, Duplicate, Gap }
+
+priv fn IppSequence.step(s: IppSequence, subscription: u64, incoming: u64) -> IppSequence {
+    let .Cursor(id, prior) = s else { return s }
+    if id == 0 || id != subscription || prior > 2147483647 || incoming > 2147483647 { return s }
+    if incoming == prior { return .Duplicate }
+    if prior == 2147483647 && incoming == 0 { return .Wrapped }
+    if incoming == prior + 1 { return .Next(incoming) }
+    .Gap
+}
+
+test "IppSequence distinguishes retry, skipped notifications and MAX to zero wrap" {
+    let start = IppSequence.Cursor(27, 0)
+    assert start.step(26, 1) == start
+    assert start.step(27, 2147483648) == start
+    assert start.step(27, 1) == IppSequence.Next(1)
+    let last = IppSequence.Cursor(27, 2147483647)
+    assert last.step(27, 2147483647) == IppSequence.Duplicate
+    assert last.step(27, 1) == IppSequence.Gap
+    let wrap = last.step(27, 0)
+    assert wrap == IppSequence.Wrapped
+    assert wrap.step(27, 0) == wrap
+    assert IppSequence.Cursor(27, 3).step(27, 2) == IppSequence.Gap
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppJobEvent { Listening(u64), Completed, Canceled, Aborted, Purged, Inconsistent }
+
+@derive(Copy, Eq, Show)
+priv enum IppTerminalState { Completed, Canceled, Aborted, Other }
+
+priv fn IppJobEvent.step(s: IppJobEvent, job: u64, phase: IppTerminalState, purge_known: bool) -> IppJobEvent {
+    if job == 0 || s != .Listening(job) { return s }
+    if purge_known && phase != .Canceled { return .Inconsistent }
+    match phase {
+        .Completed => IppJobEvent.Completed
+        .Canceled if purge_known => IppJobEvent.Purged
+        .Canceled => IppJobEvent.Canceled
+        .Aborted => IppJobEvent.Aborted
+        .Other => IppJobEvent.Inconsistent
+    }
+}
+
+test "IppJobEvent separates completion, cancellation, purge and abortion" {
+    let start = IppJobEvent.Listening(41)
+    assert start.step(42, .Completed, false) == start
+    assert start.step(41, .Completed, false) == IppJobEvent.Completed
+    assert start.step(41, .Canceled, false) == IppJobEvent.Canceled
+    assert start.step(41, .Aborted, false) == IppJobEvent.Aborted
+    assert start.step(41, .Completed, true) == IppJobEvent.Inconsistent
+    assert start.step(41, .Other, false) == IppJobEvent.Inconsistent
+    let removed = start.step(41, .Canceled, true)
+    assert removed == IppJobEvent.Purged
+    assert removed.step(41, .Completed, false) == removed
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppReason { Reading(u64), Forwarded, Clean, Warnings, Errors, Indeterminate }
+
+priv fn IppReason.step(s: IppReason, job: u64, queued: bool, success: bool, warnings: bool, errors: bool)
+    -> IppReason {
+    if job == 0 || s != .Reading(job) { return s }
+    if queued { return .Forwarded }
+    if success && !warnings && !errors { return .Clean }
+    if !success && warnings && !errors { return .Warnings }
+    if !success && !warnings && errors { return .Errors }
+    .Indeterminate
+}
+
+test "IppReason never promotes forwarding to confirmed device output" {
+    let start = IppReason.Reading(41)
+    assert start.step(42, false, true, false, false) == start
+    assert start.step(41, false, true, false, false) == IppReason.Clean
+    assert start.step(41, false, false, true, false) == IppReason.Warnings
+    assert start.step(41, false, false, false, true) == IppReason.Errors
+    assert start.step(41, false, false, false, false) == IppReason.Indeterminate
+    assert start.step(41, false, true, true, false) == IppReason.Indeterminate
+    let forwarded = start.step(41, true, true, false, false)
+    assert forwarded == IppReason.Forwarded
+    assert forwarded.step(41, false, true, false, false) == forwarded
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppInbox { Lease(u64), Sequence(u64, u64), Accepted(u64), Duplicate, Refresh }
+
+@derive(Copy, Eq, Show)
+priv enum IppInboxEvent { ValidUntil(u64), Expired, Contiguous(u64), Duplicate, Gap }
+
+priv fn IppInbox.step(s: IppInbox, generation: u64, uptime: u64, e: IppInboxEvent) -> IppInbox {
+    if generation == 0 { return s }
+    match s {
+        .Lease(k) if k == generation => match e {
+            .ValidUntil(end) if end == 0 || uptime < end => IppInbox.Sequence(k, end)
+            .Expired | .ValidUntil(_) => IppInbox.Refresh
+            _ => s
+        }
+        .Sequence(k, end) if k == generation => {
+            if end != 0 && uptime >= end { return .Refresh }
+            match e {
+                .Contiguous(n) if n <= 2147483647 => IppInbox.Accepted(n)
+                .Duplicate => IppInbox.Duplicate
+                .Gap => IppInbox.Refresh
+                _ => s
+            }
+        }
+        _ => s
+    }
+}
+
+test "IppInbox checks lease expiry again when accepting the notification cursor" {
+    let start = IppInbox.Lease(8)
+    assert start.step(8, 1, .Expired) == IppInbox.Refresh
+    let checking = start.step(8, 1, .ValidUntil(3))
+    assert checking.step(7, 2, .Contiguous(2)) == checking
+    assert checking.step(8, 2, .Duplicate) == IppInbox.Duplicate
+    assert checking.step(8, 2, .Gap) == IppInbox.Refresh
+    assert checking.step(8, 3, .Contiguous(2)) == IppInbox.Refresh
+    let open = start.step(8, 1, .ValidUntil(0))
+    let accepted = open.step(8, 9, .Contiguous(0))
+    assert accepted == IppInbox.Accepted(0)
+    assert accepted.step(8, 9, .Contiguous(0)) == accepted
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppDisposition { Event(u64), Reasons(u64), Success, Unsuccessful, Downstream, Check }
+
+@derive(Copy, Eq, Show)
+priv enum IppDispositionRead { Finished, Negative, Invalid, Forwarded, Clean, Unclear }
+
+priv fn IppDisposition.step(s: IppDisposition, job: u64, e: IppDispositionRead) -> IppDisposition {
+    if job == 0 { return s }
+    match e {
+        .Finished if s == .Event(job) => IppDisposition.Reasons(job)
+        .Negative if s == .Event(job) => IppDisposition.Unsuccessful
+        .Invalid if s == .Event(job) => IppDisposition.Check
+        .Forwarded if s == .Reasons(job) => IppDisposition.Downstream
+        .Clean if s == .Reasons(job) => IppDisposition.Success
+        .Unclear if s == .Reasons(job) => IppDisposition.Check
+        _ => s
+    }
+}
+
+test "IppDisposition cannot use a successful reason without completed state" {
+    let start = IppDisposition.Event(41)
+    assert start.step(41, .Clean) == start
+    assert start.step(41, .Negative) == IppDisposition.Unsuccessful
+    assert start.step(41, .Invalid) == IppDisposition.Check
+    let read = start.step(41, .Finished)
+    assert read.step(40, .Clean) == read
+    assert read.step(41, .Forwarded) == IppDisposition.Downstream
+    assert read.step(41, .Unclear) == IppDisposition.Check
+    let done = read.step(41, .Clean)
+    assert done == IppDisposition.Success
+    assert done.step(41, .Negative) == done
+}
+
+@derive(Copy, Eq, Show)
+priv enum IppDeliveryDesk { Inbox(u64, u64), Classifying(u64, u64, u64), Filed, Suppressed, Reconcile }
+
+@derive(Copy, Eq, Show)
+priv enum IppDeliveryRead { Cursor(u64), Duplicate, Success(u64), Negative(u64), Uncertain }
+
+priv fn IppDeliveryDesk.step(s: IppDeliveryDesk, generation: u64, job: u64, e: IppDeliveryRead)
+    -> flatline.state.Transition<IppDeliveryDesk, bool> {
+    let (key, expected) = match s {
+        .Inbox(k, j) | .Classifying(k, j, _) => (k, j)
+        _ => return flatline.state.ignore(s, "delivery resolved")
+    }
+    if key == 0 || job == 0 || key != generation || job != expected { return flatline.state.reject(s, "foreign notification") }
+    match e {
+        .Cursor(n) if s is .Inbox(_, _) && n <= 2147483647 => flatline.state.accept(IppDeliveryDesk.Classifying(key, job, n), [])
+        .Duplicate if s is .Inbox(_, _) => flatline.state.accept(IppDeliveryDesk.Suppressed, [])
+        .Success(n) if s == .Classifying(key, job, n) => flatline.state.accept(IppDeliveryDesk.Filed, [true])
+        .Negative(n) if s == .Classifying(key, job, n) => flatline.state.accept(IppDeliveryDesk.Filed, [false])
+        .Uncertain => flatline.state.accept(IppDeliveryDesk.Reconcile, [])
+        _ => flatline.state.reject(s, "out of order or stale cursor")
+    }
+}
+
+test "IppDeliveryDesk integration accepts rollover but separates queued output and negative completion" {
+    let .Finite(end) = IppLease.Inspect(4).step(4, 20, 30) else {
+        assert false
+        return
+    }
+    let sequence = IppInbox.Lease(8).step(8, 21, .ValidUntil(end))
+    let .Wrapped = IppSequence.Cursor(27, 2147483647).step(27, 0) else {
+        assert false
+        return
+    }
+    let .Accepted(n) = sequence.step(8, 22, .Contiguous(0)) else {
+        assert false
+        return
+    }
+    let start = IppDeliveryDesk.Inbox(8, 41)
+    assert start.step(8, 41, .Uncertain).state_cloned() == IppDeliveryDesk.Reconcile
+    assert start.step(8, 41, .Duplicate).state_cloned() == IppDeliveryDesk.Suppressed
+    let classify = start.step(8, 41, .Cursor(n)).state_cloned()
+    let .Classifying(key, id, cursor) = classify else {
+        assert false
+        return
+    }
+    let .Completed = IppJobEvent.Listening(id).step(id, .Completed, false) else {
+        assert false
+        return
+    }
+    let reasons = IppDisposition.Event(id).step(id, .Finished)
+    let .Forwarded = IppReason.Reading(id).step(id, true, false, false, false) else {
+        assert false
+        return
+    }
+    let .Downstream = reasons.step(id, .Forwarded) else {
+        assert false
+        return
+    }
+    assert classify.step(key, id, .Uncertain).state_cloned() == IppDeliveryDesk.Reconcile
+    assert classify.step(7, id, .Success(cursor)).is_rejected()
+    assert classify.step(key, 42, .Success(cursor)).is_rejected()
+    assert classify.step(key, id, .Success(1)).is_rejected()
+    let .Clean = IppReason.Reading(id).step(id, false, true, false, false) else {
+        assert false
+        return
+    }
+    let .Success = reasons.step(id, .Clean) else {
+        assert false
+        return
+    }
+    let filed = classify.step(key, id, .Success(cursor))
+    assert filed == flatline.state.accept(IppDeliveryDesk.Filed, [true])
+    assert filed.state_cloned().step(key, id, .Success(cursor)).is_ignored()
+    let .Aborted = IppJobEvent.Listening(id).step(id, .Aborted, false) else {
+        assert false
+        return
+    }
+    let .Unsuccessful = IppDisposition.Event(id).step(id, .Negative) else {
+        assert false
+        return
+    }
+    assert classify.step(key, id, .Negative(cursor)) == flatline.state.accept(IppDeliveryDesk.Filed, [false])
+}

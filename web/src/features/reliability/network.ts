@@ -1,5 +1,5 @@
-import { curve, route, type Point, type Route } from "../flows/diagram";
-import { stackState, type SymbolName } from "../flows/plates";
+import { curve, route, type Point, type Route } from "../../components/canvas/paths.ts";
+import { stackState, type SymbolName } from "../../components/canvas/plates.ts";
 import { sites, type Frame } from "./types";
 import { location, maxSampleMs, type Summary } from "./metrics";
 import { networkCount } from "./networkCounts";

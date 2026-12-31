@@ -1,3 +1,4 @@
+import { PortalApp } from "../../../src/components/PortalApp";
 import type { LoadContext, PageProps } from "vessel-react";
 import { labPage } from "../../../src/server/lab.server";
 import { Lab } from "../../../src/features/lab/Lab";
@@ -8,5 +9,5 @@ export function load({ params, request }: LoadContext<"id">) {
 }
 
 export default function LabPage({data}: PageProps<typeof load>) {
-  return <Lab key={[data.chart.id,data.index,data.cursor].join("/")} {...data} />;
+  return <><PortalApp /><Lab key={[data.chart.id,data.index,data.cursor].join("/")} {...data} /></>;
 }

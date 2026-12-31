@@ -1,4 +1,4 @@
-import { flowLinks } from "./flowLinks.ts";
+import { flowLinks, paymentBrief } from "./flowLinks.ts";
 
 // Short, stable reading guides for interactive pages. Never cache live readings here.
 export const portal = [
@@ -12,7 +12,7 @@ export const portal = [
   },
   {
     path: "/statecharts", title: "Statecharts",
-    body: "[Learn in State Academy](/academy), [search the statechart catalogue](/statecharts/catalogue) or [follow a missing parcel into its Blood test](/docs/catalogue). These seven synthetic examples use in-memory TypeScript checkpoints, seeded WASM sessions or a labelled recorded fallback. The related records illustrate decisions that may use different fixtures. No provider accounts are connected.",
+    body: `Give your AI agents the context to build fault-tolerant systems. [Browse statecharts](/statecharts/catalogue) or [download the payment recovery brief](${paymentBrief}) for the rules and tests that prevent a duplicate debit. [Learn to read a statechart](/academy). These seven synthetic examples use in-memory TypeScript checkpoints, seeded WASM sessions or a labelled recorded fallback. The related records illustrate decisions that may use different fixtures. No provider accounts are connected.`,
     links: [
       ["stock", "Backorders", "One delivery received twice must produce one pick request."],
       ["enrichment", "AI enrichment", "Preserve the approval after a known pre-submission outage."],
@@ -27,12 +27,8 @@ export const portal = [
     }),
   },
   {
-    path: "/reliability", title: "European order flow",
-    body: "Synthetic orders move through Manchester, Rotterdam and Leipzig. GET /api/reliability returns a window of frames. GET /api/history returns aggregate evidence or null when unconfigured. An unavailable feed is missing evidence. Check freshness, reporting services, gaps and mismatches before interpreting counts. [Read the audit procedure](/docs/operations#evidence). Process uptime and regional audit coverage cannot establish user availability.",
-  },
-  {
-    path: "/console", title: "Workflow console",
-    body: "The private WebAssembly sandbox runs in memory. The live console connects to a simulation hub. Inspect the source before using any controls. [Scenario IDs](/docs/workflows#scenarios) and [read-only frame example](/docs/api-reference#http-proxy) explain how to inspect the simulation without operating the interface.",
+    path: "/reliability", title: "Live simulations",
+    body: "The continuous soak test follows [European order flow](/reliability#orders) through simulated outages in Manchester, Rotterdam and Leipzig. Inspect the [service topology](/reliability#deployment) and [test method](/reliability#method). GET /api/reliability returns a window of frames. Elapsed time runs from started_ms to sampled_ms and includes interruptions. The open order trace leaves gaps between missing samples. GET /api/history returns aggregate evidence or null when unconfigured. Check freshness, reporting services, gaps and mismatches before interpreting counts. [Read the audit procedure](/docs/operations#evidence). Process uptime and regional audit coverage cannot establish user availability.",
   },
   {
     path: "/performance", title: "Performance and recovery evidence",
