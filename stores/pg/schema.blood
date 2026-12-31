@@ -1,0 +1,175 @@
+namespace flatline.store.pg
+
+/// Current durable PostgreSQL schema version initialized by `init_schema`.
+pub const SCHEMA_VERSION: u32 = 1
+
+/// Sign-bit flip mask mapping unsigned `u64` `0..=u64.MAX` bijectively and
+/// order-preservingly onto signed PostgreSQL `BIGINT` `i64.MIN..=i64.MAX`.
+priv const U64_SIGN_BIAS: u64 = 0x8000_0000_0000_0000
+
+/// Advisory transaction lock key serializing concurrent `init_schema` calls
+/// across multiple workers connecting to the same PostgreSQL database.
+priv const SCHEMA_LOCK_KEY: i64 = 7_345_291_042_184_930_117
+
+/// Encode an unsigned `u64` into a signed PostgreSQL `BIGINT` while preserving
+/// full-range unsigned ordering (`0 -> i64.MIN`, `u64.MAX -> i64.MAX`).
+pub fn u64_to_sql_i64(v: u64) -> i64 {
+    (v ^ U64_SIGN_BIAS).to_i64()
+}
+
+/// Decode a signed-bias PostgreSQL `BIGINT` produced by `u64_to_sql_i64` back
+/// into the exact original unsigned `u64`.
+pub fn sql_i64_to_u64(v: i64) -> u64 {
+    v.to_u64() ^ U64_SIGN_BIAS
+}
+
+priv const SCHEMA_DDL: str = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflows (
+    workflow_id TEXT COLLATE "C" PRIMARY KEY NOT NULL,
+    workflow_type TEXT COLLATE "C" NOT NULL DEFAULT '',
+    parent_workflow_id TEXT COLLATE "C" NOT NULL DEFAULT '',
+    barrier_id TEXT COLLATE "C" NOT NULL DEFAULT '',
+    dedupe_key TEXT UNIQUE,
+    status_tag TEXT COLLATE "C" NOT NULL DEFAULT '',
+    schema_version BIGINT NOT NULL,
+    revision BIGINT NOT NULL,
+    state_json TEXT NOT NULL,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS intents (
+    idempotency_key TEXT COLLATE "C" PRIMARY KEY NOT NULL,
+    workflow_id TEXT COLLATE "C" NOT NULL,
+    workflow_revision BIGINT NOT NULL,
+    cmd_index BIGINT NOT NULL,
+    queue TEXT COLLATE "C" NOT NULL DEFAULT 'default',
+    priority INTEGER NOT NULL DEFAULT 0,
+    activity_name TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempt BIGINT NOT NULL,
+    retry_attempt BIGINT NOT NULL,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL,
+    next_attempt_at_ns BIGINT NOT NULL,
+    progress_json TEXT NOT NULL DEFAULT '',
+    output_json TEXT NOT NULL DEFAULT '',
+    error_detail TEXT NOT NULL DEFAULT '',
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS timers (
+    timer_id TEXT COLLATE "C" PRIMARY KEY NOT NULL,
+    workflow_id TEXT COLLATE "C" NOT NULL,
+    event_name TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    cron_expr TEXT NOT NULL DEFAULT '',
+    cron_missed_policy TEXT NOT NULL DEFAULT '',
+    fire_at_ns BIGINT NOT NULL,
+    status TEXT NOT NULL,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS signals (
+    signal_id TEXT COLLATE "C" PRIMARY KEY NOT NULL,
+    workflow_id TEXT COLLATE "C" NOT NULL,
+    signal_name TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL,
+    created_at_ns BIGINT NOT NULL,
+    processed_at_ns BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS barriers (
+    barrier_id TEXT COLLATE "C" PRIMARY KEY NOT NULL,
+    parent_workflow_id TEXT COLLATE "C" NOT NULL,
+    completion_event TEXT NOT NULL,
+    total BIGINT NOT NULL,
+    succeeded BIGINT NOT NULL,
+    failed BIGINT NOT NULL,
+    dead_lettered BIGINT NOT NULL,
+    revision BIGINT NOT NULL,
+    completed BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS barrier_children (
+    barrier_id TEXT COLLATE "C" NOT NULL,
+    child_workflow_id TEXT COLLATE "C" NOT NULL,
+    outcome TEXT NOT NULL,
+    updated_at_ns BIGINT NOT NULL,
+    PRIMARY KEY (barrier_id, child_workflow_id)
+);
+
+CREATE TABLE IF NOT EXISTS queues (
+    queue TEXT COLLATE "C" PRIMARY KEY NOT NULL,
+    paused BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at_ns BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    workflow_id TEXT COLLATE "C" NOT NULL,
+    seq BIGINT NOT NULL,
+    revision BIGINT NOT NULL,
+    at_ns BIGINT NOT NULL,
+    kind TEXT NOT NULL,
+    event_name TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT COLLATE "C" NOT NULL DEFAULT '',
+    PRIMARY KEY (workflow_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflows_filter
+    ON workflows (workflow_type, status_tag, parent_workflow_id, workflow_id);
+
+CREATE INDEX IF NOT EXISTS idx_intents_queue_due
+    ON intents (queue, status, priority DESC, next_attempt_at_ns ASC, created_at_ns ASC, idempotency_key ASC);
+
+CREATE INDEX IF NOT EXISTS idx_intents_inflight_lease
+    ON intents (status, lease_expires_at_ns, workflow_id, idempotency_key);
+
+CREATE INDEX IF NOT EXISTS idx_intents_workflow
+    ON intents (workflow_id, workflow_revision, cmd_index, idempotency_key);
+
+CREATE INDEX IF NOT EXISTS idx_intents_dead_letter
+    ON intents (status, queue, updated_at_ns, idempotency_key);
+
+CREATE INDEX IF NOT EXISTS idx_timers_due
+    ON timers (status, fire_at_ns, timer_id);
+
+CREATE INDEX IF NOT EXISTS idx_signals_claim
+    ON signals (status, workflow_id, lease_expires_at_ns, created_at_ns, signal_id);
+"""
+
+/// Idempotently initialize the Flatline PostgreSQL schema (`schema_meta`, all
+/// 8 domain tables, uniqueness constraints, and composite indexes) inside a
+/// transaction serialized by `pg_advisory_xact_lock`.
+pub fn init_schema(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    conn.tx { mut tx =>
+        let _ = tx.query(
+            "SELECT pg_advisory_xact_lock($1)",
+            [param_i64(SCHEMA_LOCK_KEY)],
+            0,
+            pg.PrepareMode.None,
+        )?
+        let _ = tx.simple_query(SCHEMA_DDL)?
+        let _ = tx.exec(
+            "INSERT INTO schema_meta (key, value) VALUES ('schema_version', $1) ON CONFLICT (key) DO NOTHING",
+            [param_text("${SCHEMA_VERSION}")],
+            0,
+            pg.PrepareMode.None,
+        )?
+    }?
+}

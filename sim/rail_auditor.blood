@@ -78,10 +78,15 @@ priv fn sweep(mut book: Book, nodes: Vec<Endpoint>) -> bool needs { http.Client,
     catching_up
 }
 
-priv fn audit_loop(
-    store: flatline.store.sqlite.Store, nodes: Vec<Endpoint>, h: std.sync.Shared<std.sync.Mutex<Published>>,
-    path: str, ceiling: u64,
-) needs { std.sys.Fs, flatline.workflow.Store, std.sys.Clock, std.sys.Stdio, http.Client } {
+// Both stores run the same evidence sweep and checkpoint protocol. SQLite
+// maintains its local files here. PostgreSQL trims inside the insert transaction.
+priv service AuditMaintenance {
+    fn writable() -> bool
+    fn checkpointed(revision: u64)
+}
+
+priv fn audit_loop(nodes: Vec<Endpoint>, h: std.sync.Shared<std.sync.Mutex<Published>>)
+    needs { AuditMaintenance, flatline.workflow.Store, std.sys.Clock, std.sys.Stdio, http.Client } {
     let .Ok(old) = try open_journal("auditor") else { return }
     let revision = old.revision
     let book = Book {}
@@ -97,7 +102,7 @@ priv fn audit_loop(
     std.sys.Stdio.eprintln("Flatline auditor reading private workflow evidence")
     while true {
         if (std.sync.Shared.with_mutex(h) { mut state => state.failed }) { break }
-        if journal_pressure(store, path, ceiling) { break }
+        if !AuditMaintenance.writable() { break }
         if book.cursors.is_empty() {
             let .Some(initial) = bootstrap(nodes) else {
                 std.time.sleep(std.time.millis(1000))
@@ -111,16 +116,14 @@ priv fn audit_loop(
         // Never serve a delta or advance an externally visible cursor before
         // the entire snapshot is durable. Releases survive audit-log pruning.
         std.sync.Shared.with_mutex(h) { mut state => state.book = book.clone() }
-        compact(store, "auditor", revision) catch {
-            _ => std.sys.Stdio.eprintln("Auditor diagnostic retention failed")
-        }
+        AuditMaintenance.checkpointed(revision)
         std.time.sleep(std.time.millis(if catching_up { 25 } else { 800 }))
     }
 }
 
-priv fn run_auditor(store: flatline.store.sqlite.Store, nodes: Vec<Endpoint>, port: u16, path: str, ceiling: u64) -> u8
-    needs { flatline.workflow.Store, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random,
-            std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
+priv fn run_auditor(nodes: Vec<Endpoint>, port: u16) -> u8
+    needs { AuditMaintenance, flatline.workflow.Store, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random,
+            std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
     let h = std.sync.Shared.new_mutex(Published {})
     defer std.sync.Shared.release_mutex(move h)
     provide { AuditRoutes(h.share()), http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
@@ -132,7 +135,7 @@ priv fn run_auditor(store: flatline.store.sqlite.Store, nodes: Vec<Endpoint>, po
                 }
                 std.sync.Shared.with_mutex(h) { mut state => state.failed = true }
             }
-            audit_loop(store, nodes, h, path, ceiling)
+            audit_loop(nodes, h)
             std.tasks.Task.cancel(move server)
         }
     }

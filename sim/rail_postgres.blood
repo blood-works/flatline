@@ -1,0 +1,52 @@
+namespace flatline.sim.rail
+
+priv layer AuditMaintenance.Postgres: AuditMaintenance {
+    fn writable() -> bool { true }
+    fn checkpointed(_revision: u64) {}
+}
+
+// A distinct binary prevents a missing connection string from silently
+// creating a new SQLite audit history. The volume is needed only on import.
+pub fn run_postgres() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll,
+            std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
+    let info = settings()
+    let port = number("PORT", 4336)
+    if info.role != "auditor" || port == 0 || port > 65535 { return 2 }
+    let path = ""
+    if std.sys.Env.var("FLATLINE_AUDIT_IMPORT") == .Some("1") {
+        if info.project.is_empty() {
+            path = std.sys.Env.var("FLATLINE_DB") ?? ""
+        } else {
+            if std.sys.Env.var("RAILWAY_VOLUME_MOUNT_PATH") != .Some("/data") { return 2 }
+            path = "/data/history.sqlite"
+        }
+        if path.is_empty() || (try std.sys.Fs.stat(path)) is .Err(_) {
+            std.sys.Stdio.eprintln("Missing auditor import source")
+            return 2
+        }
+    }
+    let url = std.sys.Env.var("FLATLINE_AUDIT_DATABASE_URL") ?? ""
+    let .Ok(config) = try pg.Config.from_url(url) else {
+        std.sys.Stdio.eprintln("Invalid auditor database configuration")
+        return 2
+    }
+    if !info.project.is_empty() && (!config.host.ends_with(".railway.internal") || config.sslmode != .VerifyFull) {
+        std.sys.Stdio.eprintln("Expected a private database address with certificate verification")
+        return 2
+    }
+    let store = flatline.store.pg.Store.open(sql.pg.PoolConfig {
+        pg: config.clone(), max_size: 3, acquire_timeout_ms: 10000
+    }) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Cannot open PostgreSQL workflow store")
+            return 1
+        }
+    }
+    defer flatline.store.pg.Store.close(move store)
+    if !migrate_auditor(config, path) { return 1 }
+    std.sys.Stdio.eprintln("PostgreSQL auditor checkpoint validated")
+    provide { flatline.store.pg.Store.Postgres(store), AuditMaintenance.Postgres } {
+        run_auditor(endpoints(), port.to_u16())
+    }
+}

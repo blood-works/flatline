@@ -26,7 +26,7 @@ def check(condition, detail):
         raise AssertionError(detail)
 
 
-def exercise(binary, directory, cleanup, previous=None):
+def exercise(binary, directory, cleanup, previous=None, *, migration=None):
     sockets = {}
     ports = {}
     for role in (*ROLES, AUDITOR, "viewer"):
@@ -37,7 +37,7 @@ def exercise(binary, directory, cleanup, previous=None):
     origins = {f"ORIGIN_{r.upper().replace('-', '_')}": f"http://127.0.0.1:{ports[r]}" for r in ROLES}
     processes = {}
 
-    def start(role, sha=A, limit=LIMIT, db=None, **overrides):
+    def start(role, sha=A, limit=LIMIT, db=None, *, executable=None, **overrides):
         sockets[role].close()
         env = dict(origins, PATH=os.environ["PATH"], ERP_ROLE=role, PORT=str(ports[role]),
                    FLATLINE_INTERVAL_MS="80", FLATLINE_LIMIT=str(limit), FLATLINE_RELEASE_SHA=sha,
@@ -47,8 +47,9 @@ def exercise(binary, directory, cleanup, previous=None):
             sockets["viewer"].close()
             env["ERP_VIEWER_PORT"] = str(ports["viewer"])
         with (directory / f"{role}.log").open("ab") as log:
-            processes[role] = subprocess.Popen([binary], cwd=directory, env=env,
+            processes[role] = subprocess.Popen([executable or binary], cwd=directory, env=env,
                                                stdout=log, stderr=subprocess.STDOUT)
+        return processes[role]
 
     def kill(role):
         proc = processes.pop(role)
@@ -161,6 +162,10 @@ def exercise(binary, directory, cleanup, previous=None):
         check(reopened[key] == final[key], (key, reopened))
     kill(AUDITOR)
     print("Cross-release verification and checkpoint replay passed", final["lifetime"], flush=True)
+
+    if migration:
+        migration(start, kill, wait, get, drained)
+        return
 
     # A separate auditor consumes the same journals via a loopback proxy
     # that changes one bank charge by one cent without touching the ledger.
