@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type CSSProperties } from "react";
 import { stackState, type SymbolName } from "../flows/plates";
-import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
+import { AnimatedNumber, AnimatedReading, FittedCount } from "./AnimatedNumber";
 import type { DeploymentInfo, LiveService, ServiceNode } from "./deployment";
 import { duration, utc } from "./metrics";
 import "./servicePreview.css";
@@ -254,15 +254,17 @@ export function ServiceDetails({
   service: LiveService | ServiceNode;
   durable?: boolean;
 }) {
+  const steps = durable ? "Order steps" : "Blood transitions";
+  const attempts = durable ? "Delivery attempts" : "HTTP batches";
   return (
     <dl>
       {"requests" in service && (
         <>
           {service.transitions !== undefined && (
             <div className="railTransitions">
-              <dt>{durable ? "Order steps" : "Blood transitions"}</dt>
+              <dt>{steps}</dt>
               <dd>
-                <AnimatedNumber value={service.transitions} />
+                <FittedCount label={steps} value={service.transitions} />
               </dd>
             </div>
           )}
@@ -271,13 +273,13 @@ export function ServiceDetails({
               <div className="railRecords">
                 <dt>Records received</dt>
                 <dd>
-                  <AnimatedNumber value={service.ingress} />
+                  <FittedCount label="Records received" value={service.ingress} />
                 </dd>
               </div>
               <div className="railRecords">
                 <dt>Records sent</dt>
                 <dd>
-                  <AnimatedNumber value={service.egress} />
+                  <FittedCount label="Records sent" value={service.egress} />
                 </dd>
               </div>
             </>
@@ -289,9 +291,9 @@ export function ServiceDetails({
             </div>
           )}
           <div className="railBatches">
-            <dt>{durable ? "Delivery attempts" : "HTTP batches"}</dt>
+            <dt>{attempts}</dt>
             <dd>
-              <AnimatedNumber value={service.requests} />
+              <FittedCount label={attempts} value={service.requests} />
             </dd>
           </div>
         </>
@@ -424,12 +426,12 @@ export function ServiceMap({
                     "Unavailable"
                   ) : node.transitions !== undefined ? (
                     <>
-                      <AnimatedNumber key={node.id} value={node.transitions} />{" "}
+                      <FittedCount key={node.id} value={node.transitions} label={label} passive />{" "}
                       {durable ? "steps" : node.transitions === 1 ? "transition" : "transitions"}
                     </>
                   ) : (
                     <>
-                      <AnimatedNumber key={node.id} value={node.requests} />{" "}
+                      <FittedCount key={node.id} value={node.requests} label={label} passive />{" "}
                       {node.requests === 1 ? "batch" : "batches"}
                     </>
                   )}

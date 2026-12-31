@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { AnimatedNumber } from "./AnimatedNumber";
+import { AnimatedNumber, AnimatedReading, FittedCount } from "./AnimatedNumber";
 import { auditWarnings, type Audit, type Release, type Totals } from "./history";
 import { digits, utc } from "./metrics";
 import "./history.css";
@@ -95,7 +95,7 @@ function Values({ totals }: { totals: Totals }) {
   return columns.map(([key, label]) => (
     <td key={key} className={key === "mismatches" && totals[key] ? "exception" : undefined}>
       <span className="auditField" aria-hidden="true">{label}</span>
-      <AnimatedNumber value={totals[key]} />
+      <FittedCount label={label} value={totals[key]} />
     </td>
   ));
 }
@@ -115,7 +115,7 @@ export const AuditHistory = memo(function AuditHistory({ durable }: { durable: b
     <section className="size auditHistory" id="history" aria-labelledby="audit-heading">
       <div className="row">
         <h2 id="audit-heading">Independent audit</h2>
-        {data && <p>Last check · {at(data.sampled_ms)}</p>}
+        {data && <p>Last check · {date.format(data.sampled_ms)} · <AnimatedReading value={utc(data.sampled_ms)} instant={offline} /> UTC</p>}
       </div>
       {!data ? (
         <p className="auditIntro" role="status">
@@ -138,19 +138,19 @@ export const AuditHistory = memo(function AuditHistory({ durable }: { durable: b
           <dl className="auditFigures">
             <div>
               <dt>Orders verified</dt>
-              <dd><AnimatedNumber value={data.lifetime.verified} /></dd>
+              <dd><FittedCount label="Orders verified" value={data.lifetime.verified} /></dd>
             </div>
             <div>
               <dt>Awaiting evidence</dt>
-              <dd><AnimatedNumber value={data.pending} /></dd>
+              <dd><FittedCount label="Awaiting evidence" value={data.pending} /></dd>
             </div>
             <div className={data.lifetime.mismatches ? "exception" : undefined}>
               <dt>Audit exceptions</dt>
-              <dd><AnimatedNumber value={data.lifetime.mismatches} /></dd>
+              <dd><FittedCount label="Audit exceptions" value={data.lifetime.mismatches} /></dd>
             </div>
             <div>
               <dt>Services reporting</dt>
-              <dd>{data.reporting} <span>/ 11</span></dd>
+              <dd><AnimatedNumber value={data.reporting} /> <span className="auditDenominator">/ 11</span></dd>
             </div>
           </dl>
           <p className="auditNote">

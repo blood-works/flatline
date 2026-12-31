@@ -1,24 +1,21 @@
 import { memo, useContext, useLayoutEffect, useRef, useState } from "react";
 import { MotionState } from "../site/useAnimation";
-import { rollDirection } from "./counts";
+import { compactCount, rollDirection } from "./counts";
 import "./animatedNumber.css";
 
 const integer = new Intl.NumberFormat("en-GB", { maximumFractionDigits: 0 });
 let observer: IntersectionObserver | undefined;
 const visible = new WeakSet<Element>();
 
-type ReadingProps<T> = { value?: T; instant?: boolean; rollDigits?: boolean };
+type ReadingProps<T> = { value?: T; instant?: boolean };
 
-export function AnimatedNumber({ value, ...motion }: ReadingProps<number>) {
-  return (
-    <AnimatedReading value={value === undefined ? undefined : integer.format(value)} {...motion} />
-  );
+export function AnimatedNumber({ value, instant }: ReadingProps<number>) {
+  return <AnimatedReading value={value === undefined ? undefined : integer.format(value)} instant={instant} />;
 }
 
 // One uninterrupted text node remains available for selection and screen
 // readers. The moving glyphs are drawn in a separate, decorative layer.
 function RollingPlaces({ from, to }: { from: string; to: string }) {
-  // Roll the whole value when a place appears or disappears (999 → 1,000).
   const { aligned, falling } = rollDirection(from, to);
   const places = aligned ? [...to] : [to];
   return (
@@ -31,18 +28,11 @@ function RollingPlaces({ from, to }: { from: string; to: string }) {
   );
 }
 
-// Keep exact readings in the DOM, including when a visitor copies a cell mid-transition.
-// The outgoing layer is decorative generated text.
-export const AnimatedReading = memo(function AnimatedReading({
-  value,
-  instant = false,
-  rollDigits = false,
-}: ReadingProps<string>) {
+export const AnimatedReading = memo(function AnimatedReading({ value, instant }: ReadingProps<string>) {
   const { paused } = useContext(MotionState);
   const target = useRef<HTMLSpanElement>(null);
   const last = useRef(value);
-  const [[before, current], update] = useState([value, value]);
-  if (current !== value) update([current, value]);
+  const [previous, setPrevious] = useState<string>();
 
   useLayoutEffect(() => {
     const node = target.current!;
@@ -64,44 +54,88 @@ export const AnimatedReading = memo(function AnimatedReading({
 
   useLayoutEffect(() => {
     const node = target.current!;
-    const changed = last.current !== value;
+    const before = last.current;
     last.current = value;
-    node.toggleAttribute(
-      "data-roll",
-      changed &&
-        !document.hidden &&
-        visible.has(node) &&
-        !instant &&
-        !paused &&
-        before !== undefined &&
-        value !== undefined &&
-        before !== value,
-    );
-  }, [value, before, paused, instant]);
+    const roll = !instant && !paused && !document.hidden && visible.has(node) &&
+      before !== undefined && value !== undefined && before !== value;
+    node.toggleAttribute("data-roll", roll);
+    // Offscreen tables can have hundreds of values. Only build a moving layer
+    // for a visible change, and never play through missed samples on return.
+    setPrevious(roll ? before : undefined);
+  }, [value, paused, instant]);
 
-  const from = before ?? "";
-  const to = value ?? "—";
-  if (rollDigits) {
-    return (
-      <span className="reading digitRoll" ref={target}>
-        <span>{to}</span>
-        {before !== undefined && value !== undefined && before !== value && (
-          <RollingPlaces key={to} from={before} to={value} />
-        )}
-      </span>
-    );
-  }
-  let common = 0;
-  if (from.length === to.length) {
-    while (common < to.length && from[common] === to[common]) common++;
-  }
   return (
-    <span className="reading" ref={target}>
-      {to.slice(0, common)}
-      <span key={to} className="readingChange">
-        <span aria-hidden="true" data-previous={from.slice(common)} />
-        <span>{to.slice(common)}</span>
+    <span className="reading digitRoll" ref={target}>
+      <span>{value ?? "—"}</span>
+      {previous !== undefined && value !== undefined && (
+        <RollingPlaces key={value} from={previous} to={value} />
+      )}
+    </span>
+  );
+});
+
+const measurements = new WeakMap<Element, () => void>();
+let sizes: ResizeObserver | undefined;
+
+// Use in a sized cell. Measure the exact tabular string in its own font, so
+// column widths, separators, zoom and late font loads all affect the decision.
+export const FittedCount = memo(function FittedCount({
+  value, label, instant, passive = false,
+}: ReadingProps<number> & { label: string; passive?: boolean }) {
+  const probe = useRef<HTMLSpanElement>(null);
+  const [scale, setScale] = useState(1);
+  const exact = value === undefined ? undefined : integer.format(value);
+  const eligible = value !== undefined && value >= 1_000_000;
+  const compact = eligible && scale < 1;
+
+  useLayoutEffect(() => {
+    const sample = probe.current;
+    const cell = sample?.parentElement;
+    if (!sample || !cell) return;
+    const measure = () => {
+      const available = cell.clientWidth;
+      if (available && sample.offsetWidth) setScale(Math.min(1, available / sample.offsetWidth));
+    };
+    sizes ??= new ResizeObserver((entries) => {
+      const changed = new Set(entries.map((entry) => measurements.get(entry.target)));
+      for (const update of changed) update?.();
+    });
+    for (const node of [cell, sample]) {
+      measurements.set(node, measure);
+      sizes.observe(node);
+    }
+    measure();
+    return () => {
+      for (const node of [cell, sample]) {
+        sizes?.unobserve(node);
+        measurements.delete(node);
+      }
+    };
+  }, [eligible, exact?.length]);
+
+  return (
+    <span className="fittedCount" title={compact && passive ? exact : undefined}>
+      {eligible && <span ref={probe} className="countProbe" data-count={exact} aria-hidden="true" />}
+      <span className="countFace" aria-hidden={compact || undefined}>
+        <AnimatedReading key={compact ? "short" : "full"} value={compact ? compactCount(value) : exact} instant={instant} />
       </span>
+      {compact && (passive ? (
+        <span className="countAccessible">{exact}</span>
+      ) : (
+        <button
+          type="button"
+          className="countExact"
+          aria-label={label + ", " + exact}
+          onClick={(event) => event.currentTarget.focus({ preventScroll: true })}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") event.currentTarget.blur();
+          }}
+        >
+          <span style={{ fontSize: scale + "em" }}>
+            <AnimatedReading value={exact} instant={instant} />
+          </span>
+        </button>
+      ))}
     </span>
   );
 });

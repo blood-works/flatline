@@ -1,7 +1,6 @@
-import { createContext, memo, useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
-import { compactCount } from "./counts";
-import { digits, duration } from "./metrics";
+import { createContext, memo, useContext, useRef, type ReactNode } from "react";
+import { AnimatedReading, FittedCount } from "./AnimatedNumber";
+import { duration } from "./metrics";
 import { DeploymentProvider, Observed, RailwayBadge } from "./RailwayBadge";
 import { Throughput } from "./Throughput";
 import { useFeed, type Feed } from "./useFeed";
@@ -52,56 +51,6 @@ const ProjectMarks = memo(function ProjectMarks() {
   );
 });
 
-function DemoCount({ value, label }: { value?: number; label: string }) {
-  const probe = useRef<HTMLSpanElement>(null);
-  const [scale, setScale] = useState(1);
-  const exact = value === undefined ? undefined : digits(value);
-  const eligible = value !== undefined && value >= 1_000_000;
-  const compact = eligible && scale < 1;
-
-  // Measure the full count in the actual typeface, including its separators.
-  // Tabular digits keep the measurement stable between changes in length.
-  useLayoutEffect(() => {
-    const sample = probe.current;
-    const cell = sample?.parentElement;
-    if (!sample || !cell) return;
-    const measure = () => {
-      const available = cell.clientWidth;
-      if (available) setScale(Math.min(1, available / sample.offsetWidth));
-    };
-    const observer = new ResizeObserver(measure);
-    observer.observe(cell);
-    observer.observe(sample);
-    measure();
-    return () => observer.disconnect();
-  }, [eligible, exact?.length]);
-
-  return (
-    <dd className="demoCount">
-      {eligible && <span ref={probe} className="countProbe" data-count={exact} aria-hidden="true" />}
-      <span aria-hidden={compact || undefined}>
-        {/* A resize changes the format without implying a change in the count. */}
-        <AnimatedReading key={compact ? "short" : "full"} rollDigits value={compact ? compactCount(value) : exact} />
-      </span>
-      {compact && (
-        <button
-          type="button"
-          className="countExact"
-          aria-label={label + ", " + exact}
-          onClick={(event) => event.currentTarget.focus({ preventScroll: true })}
-          onKeyDown={(event) => {
-            if (event.key === "Escape") event.currentTarget.blur();
-          }}
-        >
-          <span style={{ transform: `scale(${scale})` }}>
-            <AnimatedNumber value={value} rollDigits />
-          </span>
-        </button>
-      )}
-    </dd>
-  );
-}
-
 function HomeHeadline({ feed }: { feed: Feed }) {
   const { data, stale } = useContext(Observed);
   const frame = feed.live ? feed.frame : undefined;
@@ -124,12 +73,12 @@ function HomeHeadline({ feed }: { feed: Feed }) {
         <dl className="size">
           <div title="Time since the demo ERP process last started">
             <dt>ERP uptime</dt>
-            <dd><AnimatedReading value={uptime} rollDigits /></dd>
+            <dd><AnimatedReading value={uptime} /></dd>
           </div>
           {readings.map(([label, value]) => (
             <div key={label}>
               <dt>{label}</dt>
-              <DemoCount value={value} label={label} />
+              <dd><FittedCount value={value} label={label} /></dd>
             </div>
           ))}
         </dl>

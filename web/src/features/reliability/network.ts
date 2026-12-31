@@ -2,9 +2,7 @@ import { curve, route, type Point, type Route } from "../flows/diagram";
 import { stackState, type SymbolName } from "../flows/plates";
 import { sites, type Frame } from "./types";
 import { location, maxSampleMs, type Summary } from "./metrics";
-
-const integer = new Intl.NumberFormat("en-GB");
-const digits = (n?: number) => (n === undefined ? "—" : integer.format(n));
+import { networkCount } from "./networkCounts";
 
 const ink = "#171a1f",
   grey = "#535a62",
@@ -157,6 +155,7 @@ function moving(c: Pen, line: Line, time: number, rate: number, seed: number, ph
 export function network() {
   const wide = paths(false),
     narrow = paths(true);
+  const readings = new Map<number, ReturnType<typeof networkCount>>();
   let time = 0,
     queueEnd = 0,
     elapsed = 0,
@@ -207,6 +206,7 @@ export function network() {
       prior = undefined;
       latest = data;
       queueEnd = sample;
+      readings.clear();
     } else if (gap > 0) {
       prior = latest;
       latest = data;
@@ -218,33 +218,35 @@ export function network() {
     const mix = before ? 1 - (1 - elapsed / 0.32) ** 3 : 1;
     // Scroll between actual timestamps. A delayed poll must never invent future samples.
     queueEnd = Math.max(sample - maxSampleMs, Math.min(sample, queueEnd + dt * 1000));
-    function text(
-      label: string | ((d: Summary) => string),
-      x: number,
-      y: number,
-      heading = false,
-      color = heading ? ink : grey,
-      align: CanvasTextAlign = "center",
-    ) {
+    function style(heading: boolean, color: string, align: CanvasTextAlign) {
       const font = phone ? (heading ? 15 : 13) : heading ? 20 : 16;
       c.font = (heading ? "580 " : "435 ") + font * scale + 'px "Public Sans", sans-serif';
       c.textAlign = align;
       c.textBaseline = "middle";
       c.letterSpacing = heading ? "-0.55px" : "-0.2px";
       c.fillStyle = color;
-      const s = typeof label === "string" ? label : label(data);
-      if (before && typeof label !== "string") {
-        const old = label(before);
-        if (old !== s) {
-          c.globalAlpha = 1 - mix;
-          c.fillText(old, x, y - mix * 6);
-          c.globalAlpha = mix;
-          c.fillText(s, x, y + (1 - mix) * 6);
-          c.globalAlpha = 1;
-          return;
-        }
+      return font * scale;
+    }
+    function text(
+      label: string, x: number, y: number, heading = false,
+      color = heading ? ink : grey, align: CanvasTextAlign = "center",
+    ) {
+      style(heading, color, align);
+      c.fillText(label, x, y);
+    }
+    function count(
+      value: number | undefined, x: number, y: number, limit: number,
+      prefix = "", suffix = "", color = grey, align: CanvasTextAlign = "center",
+    ) {
+      const size = style(false, color, align);
+      // Labels occupy distinct fixed positions until the next layout sync.
+      const key = y * w + x;
+      let reading = readings.get(key);
+      if (!reading || gap > 0) {
+        reading = networkCount(c, x, y, size * 1.1, limit, value, prefix, suffix, reading?.digits);
+        readings.set(key, reading);
       }
-      c.fillText(s, x, y);
+      reading.paint(elapsed);
     }
     function node(x: number, y: number, symbol: SymbolName, lift: number, zoom = 1) {
       c.save();
@@ -253,12 +255,13 @@ export function network() {
       stackState(c, 0, 0, symbol, live ? lift : 0, live && lift > 0, true);
       c.restore();
     }
-    const per =
-      (f: Count, prefix = "", suffix = "") =>
-      (d: Summary) => {
-        const measured = live ? d.rate(f) : undefined;
-        return prefix + (measured === undefined ? "—" : digits(measured) + "/s") + suffix;
-      };
+    function perSecond(
+      value: number | undefined, x: number, y: number, limit: number,
+      prefix = "", suffix = "", color = grey, align: CanvasTextAlign = "center",
+    ) {
+      const measured = live ? value : undefined;
+      count(measured, x, y, limit, prefix, measured === undefined ? suffix : "/s" + suffix, color, align);
+    }
     // Each column shows one observed queue depth, with one scale across all three services.
     const queue = (x: number, key: "payment" | "stock" | "shipping") => {
       const { backlog, peak } = data;
@@ -273,11 +276,10 @@ export function network() {
         c.fillRect(x + 103 - age * 6, 383 - height, 3, height);
       }
       c.globalAlpha = 1;
-      text(
-        (d) => (d.frame?.durable && key !== "stock" ? "≈ " : "") + digits(d.frame?.[key].queued) + " queued" + (d.frame?.[key].down ? " · Outage" : ""),
-        x,
-        410,
-        false,
+      count(
+        frame?.[key].queued, x, 410, 282,
+        frame?.durable && key !== "stock" ? "≈ " : "",
+        fault ? " queued · Outage" : " queued",
         fault ? red : grey,
       );
     };
@@ -295,36 +297,24 @@ export function network() {
         y = phone ? 49 : row[i];
       node(x, y, symbol, 0, phone ? 0.7 : 0.89);
       text(label, x, y + (phone ? 35 : 45), true);
-      text(
-        per((f) => f[channel]),
-        x,
-        y + (phone ? 54 : 69),
-      );
+      perSecond(rate((f) => f[channel]), x, y + (phone ? 54 : 69), phone ? 115 : 150);
       const ax = phone ? lane[i] : 672,
         ay = phone ? 375 : row[i];
       node(ax, ay, "warehouse", rate((f) => f[site].orders) ? pulse(i + 1) * 0.78 : 0, phone ? 0.73 : 1);
       text(location[site], ax, ay + (phone ? 35 : 45), true);
-      text(
-        per((f) => f[site].orders),
-        ax,
-        ay + (phone ? 54 : 69),
-      );
+      perSecond(rate((f) => f[site].orders), ax, ay + (phone ? 54 : 69), phone ? 115 : 180);
     }
     const x = phone ? 202 : 365,
       y = phone ? 212 : mid;
     node(x, y, "layers", rate((f) => f.transitions) ? 0.55 + pulse(0) * 0.55 : 0, phone ? 1 : 1.19);
     text("Central ERP", x, y + (phone ? 43 : 56), true);
-    text((source) => digits(source.total((d) => d.available)) + " available", x, y + (phone ? 62 : 82));
+    count(data.total((d) => d.available), x, y + (phone ? 62 : 82), 230, "", " available");
     if (!phone) {
       text("Reserve", 536, mid - 29, false, frame?.stock.down ? red : grey);
       queue(390, "stock");
       text("Authorise", 812, mid - 29);
       text("Book delivery", 1140, mid - 29);
-      text(
-        per((f) => f.completed, "Dispatch confirmed  ·  "),
-        1050,
-        480,
-      );
+      perSecond(rate((f) => f.completed), 1050, 480, 470, "Dispatch confirmed  ·  ");
     }
     for (const [i, key] of services.entries()) {
       const x = phone ? 104 : i ? 1295 : 996;
@@ -342,27 +332,21 @@ export function network() {
       );
       node(bx, by, i ? "parcel" : "bank", fault ? 0.9 : 0, phone ? 0.83 : 0.9);
       text(i ? "Dispatch" : "Payments", x, y + (phone ? 41 : 49), true);
-      text((d) => (d.frame?.durable ? "≈ " : "") + digits(d.frame?.[key].waiting) + " waiting", x, y + (phone ? 62 : 75));
+      count(s?.waiting, x, y + (phone ? 62 : 75), phone ? 170 : 245, frame?.durable ? "≈ " : "", " waiting");
       text(i ? "Carrier API" : "Bank API", bx, by + (phone ? 41 : -60), true, fault ? red : ink);
-      const partnerRate = (direction: "incoming" | "outgoing") => (d: Summary) => {
-        const measured = live ? d.partners[key][direction] : undefined;
-        return measured === undefined ? "—" : digits(measured) + "/s";
-      };
-      const sent = partnerRate("incoming"),
-        back = partnerRate("outgoing");
+      const { incoming, outgoing } = data.partners[key];
       if (phone) {
-        text((d) => sent(d) + " →", 199, y - 32);
-        text((d) => "← " + back(d), 199, y + 32, false, red);
-        text(
-          (d) => (d.frame?.[key].down ? "Partial outage" : (d.frame?.durable ? "≈ " : "") + digits(d.frame?.[key].queued) + " queued"),
-          bx,
-          by + 62,
-          false,
-          fault ? red : grey,
-        );
+        perSecond(incoming, 199, y - 32, 108, "", " →");
+        perSecond(outgoing, 199, y + 32, 108, "← ", "", red);
+        if (fault) {
+          readings.delete((by + 62) * w + bx);
+          text("Partial outage", bx, by + 62, false, red);
+        } else {
+          count(s?.queued, bx, by + 62, 170, frame?.durable ? "≈ " : "", " queued");
+        }
       } else {
-        text(sent, x - 28, 135, false, ink, "right");
-        text(back, x + 28, 135, false, red, "left");
+        perSecond(incoming, x - 28, 135, 115, "", "", ink, "right");
+        perSecond(outgoing, x + 28, 135, 115, "", "", red, "left");
         text(data.partners[key].measured ? "received" : "sent", x - 28, 158, false, grey, "right");
         text(frame?.durable ? "receipts" : "replies", x + 28, 158, false, grey, "left");
         queue(x, key);

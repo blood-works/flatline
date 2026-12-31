@@ -3,7 +3,7 @@ import { Observed } from "./RailwayBadge";
 import { ServiceDetails, ServiceMap, ServicePlate } from "./ServiceMap";
 import { Icon } from "../site/Icon";
 import { MotionState } from "../site/useAnimation";
-import { AnimatedNumber } from "./AnimatedNumber";
+import { AnimatedNumber, AnimatedReading, FittedCount } from "./AnimatedNumber";
 import type { DeploymentInfo } from "./deployment";
 import { utc } from "./metrics";
 import "./deployment.css";
@@ -101,17 +101,17 @@ export function DeploymentNumbers({ live, durable }: { live: boolean; durable: b
           <h3>Public feed checks</h3>
           {checks && (
             <p className="railResult">
-              <AnimatedNumber value={checks.successes} /> of{" "}
-              <AnimatedNumber value={checks.successes + checks.failures} /> passed
+              <FittedCount label="Checks passed" value={checks.successes} /> of{" "}
+              <FittedCount label="Checks run" value={checks.successes + checks.failures} /> passed
             </p>
           )}
         </div>
         <div>
           {checks ? (
             <p>
-              At {utc(checks.at)} UTC the public feed {checks.ok ? "responded" : "failed its check"}{" "}
+              At <AnimatedReading value={utc(checks.at)} /> UTC the public feed {checks.ok ? "responded" : "failed its check"}{" "}
               after <AnimatedNumber value={checks.latencyMs} /> ms. The ERP checks the public endpoint
-              every 30 seconds. {checks.skipped > 0 && <>{checks.skipped} checks were missed. </>}Checks
+              every 30 seconds. {checks.skipped > 0 && <><AnimatedNumber value={checks.skipped} /> checks were missed. </>}Checks
               began on {new Date(checks.since).toISOString().slice(0, 10)} at {utc(checks.since)} UTC.
               Restarting the ERP resets this record.
             </p>

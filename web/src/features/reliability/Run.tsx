@@ -7,7 +7,7 @@ import { useFeed, type Feed } from "./useFeed";
 import { digits, drill, duration, location, orderCapacity, service, utc } from "./metrics";
 import { sites, stages, type OrderTrace, type Depot } from "./types";
 import { network } from "./network";
-import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
+import { AnimatedNumber, AnimatedReading, FittedCount } from "./AnimatedNumber";
 import { DeploymentNumbers } from "./DeploymentBadge";
 import { DeploymentProvider, RailwayBadge } from "./RailwayBadge";
 import "./run.css";
@@ -17,7 +17,7 @@ function Figure({ label, value, alert = false }: { label: string; value?: number
     <div className={alert ? "exception" : undefined}>
       <dt>{label}</dt>
       <dd>
-        <AnimatedNumber value={value} />
+        <FittedCount value={value} label={label} />
       </dd>
     </div>
   );
@@ -218,7 +218,7 @@ function History({ feed }: { feed: Feed }) {
             </p>
           )}
         </div>
-        <dl className="runCounts" data-long={(f?.received ?? 0) >= 10000000}>
+        <dl className="runCounts">
           <Figure label="Received" value={f?.received} />
           <Figure label="Completed" value={f?.completed} />
           <Figure label="In progress" value={f?.open} />
@@ -292,7 +292,6 @@ function Stock({ feed }: { feed: Feed }) {
       </div>
       <table
         aria-label="Inventory by warehouse and combined stock"
-        data-long={((f && feed.total((d) => d.inbound)) || 0) >= 10000000}
       >
         <thead>
           <tr>
@@ -307,28 +306,32 @@ function Stock({ feed }: { feed: Feed }) {
         </thead>
         <tbody>
           {[...sites, "all" as const].map((site) => {
-            const n = (key: keyof Depot) => (
-              <AnimatedNumber
-                key={sku}
-                value={
-                  !inventory
-                    ? undefined
-                    : site === "all"
-                      ? sites.reduce((sum, name) => sum + inventory[name][key], 0)
-                      : inventory[site][key]
-                }
-              />
+            const warehouse = site === "all" ? "All warehouses" : location[site];
+            const cell = (key: keyof Depot, field: string) => (
+              <td data-title={field}>
+                <FittedCount
+                  label={warehouse + ", " + field}
+                  key={sku}
+                  value={
+                    !inventory
+                      ? undefined
+                      : site === "all"
+                        ? sites.reduce((sum, name) => sum + inventory[name][key], 0)
+                        : inventory[site][key]
+                  }
+                />
+              </td>
             );
 
             return (
               <tr key={site}>
-                <th scope="row">{site === "all" ? "All warehouses" : location[site]}</th>
-                <td data-title="Allocated">{n("orders")}</td>
-                {!f?.durable && <td data-title="Rerouted in">{n("rerouted")}</td>}
-                <td data-title="Units received">{n("inbound")}</td>
-                <td data-title="Available">{n("available")}</td>
-                <td data-title="Reserved">{n("reserved")}</td>
-                <td data-title="Shipped">{n("shipped")}</td>
+                <th scope="row">{warehouse}</th>
+                {cell("orders", "Allocated")}
+                {!f?.durable && cell("rerouted", "Rerouted in")}
+                {cell("inbound", "Units received")}
+                {cell("available", "Available")}
+                {cell("reserved", "Reserved")}
+                {cell("shipped", "Shipped")}
               </tr>
             );
           })}
@@ -471,14 +474,14 @@ function Method({ feed }: { feed: Feed }) {
               </dt>
               <dd>
                 <span>
-                  <AnimatedNumber value={feed.partners[key].requests} />{" "}
+                  <FittedCount value={feed.partners[key].requests} label={service[key] + " requests"} />{" "}
                   {distributed && key === "stock" ? "accepted" : feed.partners[key].measured ? "received" : "sent"}
                 </span>
                 <span>
-                  <AnimatedNumber value={feed.partners[key].replies} /> {distributed ? "receipts" : "replies"}
+                  <FittedCount value={feed.partners[key].replies} label={service[key] + " replies"} /> {distributed ? "receipts" : "replies"}
                 </span>
                 <span>
-                  <AnimatedNumber value={f?.[key].waiting} /> {distributed ? "waiting (est.)" : "in ERP"}
+                  <FittedCount value={f?.[key].waiting} label={service[key] + " waiting"} /> {distributed ? "waiting (est.)" : "in ERP"}
                 </span>
               </dd>
             </div>

@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type Ref } from "react";
+import { AnimatedReading } from "../reliability/AnimatedNumber";
 import { useAnimation } from "../site/useAnimation";
 import type { ChartKind, loadCharts, Status } from "./controller";
 import "./flows.css";
@@ -165,17 +166,14 @@ function Chart({
       <div className="size flowResult">
         <Explanation status={status} />
         <dl>
-          {counters[family].map((label, j) => {
-            const value = status?.balances[j] ?? "—";
-            return (
-              <div key={label}>
-                <dt>{label}</dt>
-                <dd data-balance="" key={value} className={status?.animate ? "changed" : undefined}>
-                  {value}
-                </dd>
-              </div>
-            );
-          })}
+          {counters[family].map((label, j) => (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd data-balance="">
+                <AnimatedReading value={status?.balances[j]} instant={!status?.animate} />
+              </dd>
+            </div>
+          ))}
         </dl>
       </div>
     </section>
