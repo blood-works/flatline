@@ -50,7 +50,7 @@ function Strip({
         /s
       </>
     );
-  const status = current.gap ? "Missing sample" : current.down ? current.down + " outage" : "No outage";
+  const status = current.gap ? "Missing sample" : current.down ? current.down + (current.test ? " outage test" : " outage") : "No outage";
   const high = Math.max(1, ...samples.map((s) => (s.gap ? 0 : Math.max(s.completed, s.received))));
   const unit = 10 ** Math.max(0, Math.floor(Math.log10(high / 3)));
   const step = Math.ceil(high / 3 / unit) * unit;

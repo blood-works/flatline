@@ -16,6 +16,26 @@ export function flowAlert(frames: Frame[], live: boolean) {
   }
   if (latest.open >= orderCapacity) return "Intake paused";
 }
+// Match rail_model.offline using server sample time. A test window alone
+// never indicates an outage. The matching partner must report a fault and
+// the previous stage must have been healthy before the scheduled window.
+export function drill(frames: Frame[], index = frames.length - 1) {
+  const f = frames[index];
+  if (!f?.durable || f.overdue || f.audit_failures || f.missing || f.duplicates) return;
+  const phase = f.sampled_ms % 20_000;
+  // Identity polling and the ERP sample can be one second apart.
+  if (phase >= 4500) return;
+  const key = stages[Math.floor(f.sampled_ms / 20_000) % 3];
+  if (!f[key].down || stages.some((k) => k !== key && f[k].down)) return;
+  const start = f.sampled_ms - phase;
+  for (let i = index - 1; i >= 0; i--) {
+    const prior = frames[i];
+    if (prior.sampled_ms >= start) continue;
+    if (prior.started_ms !== f.started_ms || prior[key].down || start - prior.sampled_ms > maxSampleMs) return;
+    return key;
+  }
+}
+
 export const location = { manchester: "Manchester", rotterdam: "Rotterdam", leipzig: "Leipzig" };
 export const service = { stock: "Stock", payment: "Payment", shipping: "Carrier" };
 export const digits = (value: number | undefined) =>

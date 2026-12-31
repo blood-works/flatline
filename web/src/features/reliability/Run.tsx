@@ -3,7 +3,7 @@ import { MotionState, useAnimation } from "../site/useAnimation";
 import { Icon } from "../site/Icon";
 import { Throughput } from "./Throughput";
 import { useFeed, type Feed } from "./useFeed";
-import { digits, duration, location, orderCapacity, service, utc } from "./metrics";
+import { digits, drill, duration, location, orderCapacity, service, utc } from "./metrics";
 import { sites, stages, type OrderTrace, type Depot } from "./types";
 import { network } from "./network";
 import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
@@ -74,10 +74,10 @@ function explanation(feed: Feed) {
   const { frame: f, live, status, accounted, fault, unbalanced, recentlyUp, rate } = feed;
   if (!live)
     return f
-      ? "The feed stopped. Figures show the last sample received."
+      ? "Waiting for a fresh reading. Figures show the last sample received."
       : status === "connecting"
         ? "Connecting to the order simulator…"
-        : "The order simulator is offline. The network shows the routes without traffic.";
+        : "The live feed is unavailable. The network shows the routes without traffic.";
   if (!f) return "";
   if (!accounted) return "The order counts disagree. Compare received orders with completed and open orders below.";
   if (unbalanced)
@@ -93,6 +93,13 @@ function explanation(feed: Feed) {
       </>
     );
   if (f.audit_failures) return "A previous stock or order check failed. The current sample balances.";
+  const scheduled = drill(feed.frames);
+  if (scheduled)
+    return {
+      stock: "We pause Manchester reservations for 3.5 seconds. Rotterdam and Leipzig keep taking orders.",
+      payment: "We pause the bank for 3.5 seconds. Payments keeps each request until it can confirm the result.",
+      shipping: "We pause the carrier for 3.5 seconds. Dispatch keeps bookings queued until the carrier replies.",
+    }[scheduled];
   if (fault && f.durable)
     return {
       stock: "A warehouse is unavailable. The ERP keeps its reservations queued for delivery.",
@@ -121,11 +128,21 @@ function explanation(feed: Feed) {
         {diverted === 1 ? " order" : " orders"} to another warehouse in the last second.
       </>
     );
+  if (f.durable)
+    return "Every 20 seconds we interrupt a warehouse, the bank or the carrier. Watch open orders rise and fall as service resumes.";
   return "The ERP closes an order once the carrier has accepted the booking and the warehouse confirms shipment.";
 }
 
 function Topology({ feed }: { feed: Feed }) {
   const { frame: f, rate, live, status, accounted, unbalanced, fault } = feed;
+  const scheduled = drill(feed.frames);
+  const activity = scheduled
+    ? `Live · ${service[scheduled]} outage test`
+    : fault
+      ? `Live · ${service[fault]} delayed`
+      : feed.recentlyUp && f?.open && rate((s) => s.completed)
+        ? "Live · Flow resumed"
+        : "Live ERP simulation";
   const warning = f && (feed.alert || !accounted || unbalanced || f.overdue > 0 || f.audit_failures > 0);
   return (
     <section aria-labelledby="run-heading" className="size">
@@ -135,10 +152,10 @@ function Topology({ feed }: { feed: Feed }) {
           <div className="runOrigin" data-live={live} data-alert={!!feed.alert}>
             <span role="status">
               {live
-                ? (feed.alert ?? "Live ERP simulation")
+                ? (feed.alert ?? activity)
                 : status === "connecting"
-                  ? "Connecting to simulation"
-                  : "Simulation offline"}
+                  ? f ? "Reconnecting to feed" : "Connecting to simulation"
+                  : "Feed unavailable"}
             </span>
             {f && (
               <time dateTime={new Date(f.sampled_ms).toISOString()}>
@@ -467,7 +484,9 @@ function Method({ feed }: { feed: Feed }) {
             <p>
               All 11 services run Blood. Each saves its Flatline workflow, receipts and outgoing work
               together on its own SQLite volume. After a restart it reloads that record and checks
-              pending deliveries. The bank, carrier and outages are simulated.
+              pending deliveries. Every 20 seconds the simulator pauses one service for 3.5 seconds.
+              The test rotates between Manchester reservations, bank authorisations and carrier
+              bookings. A feed interruption means the website has lost fresh readings.
             </p>
             <p>
               Each order contributes one ERP step at intake, one on dispatch confirmation and

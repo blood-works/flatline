@@ -14,6 +14,7 @@ export function useFeed(section?: RefObject<HTMLElement | null>) {
     let active: AbortController | undefined;
     let cursor = 0;
     let lastChange = 0;
+    let failures = 0;
     async function refresh() {
       if (!visible || document.hidden || active) return;
       const current = new AbortController();
@@ -30,6 +31,7 @@ export function useFeed(section?: RefObject<HTMLElement | null>) {
         const next = incoming.at(-1)?.sampled_ms;
         if (current.signal.aborted) return;
         if (!next || (next === cursor && start - lastChange > 5000)) throw Error("Stale sample");
+        failures = 0;
         if (next === cursor) {
           // A request can arrive just before the producer emits its next second.
           // Check once more within the display buffer, without re-rendering the
@@ -43,8 +45,9 @@ export function useFeed(section?: RefObject<HTMLElement | null>) {
         set((prev) => ({ status: "live", frames: mergeFrames(prev.frames, incoming) }));
       } catch {
         if (current.signal.aborted) return;
-        set((prev) => ({ ...prev, status: "offline" }));
-        delay = 5000;
+        failures++;
+        set((prev) => ({ ...prev, status: failures === 1 ? "connecting" : "offline" }));
+        delay = failures === 1 ? 500 : failures === 2 ? 1500 : 5000;
       } finally {
         if (active === current) {
           active = undefined;

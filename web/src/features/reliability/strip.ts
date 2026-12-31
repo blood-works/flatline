@@ -1,4 +1,4 @@
-import { maxSampleMs, service } from "./metrics.ts";
+import { drill, maxSampleMs, service } from "./metrics.ts";
 import { stages, type Frame } from "./types.ts";
 
 export const minute = 60_000;
@@ -29,7 +29,7 @@ export function history(frames: Frame[]) {
       .filter((key) => sample[key].down)
       .map((key) => service[key])
       .join(", ");
-    return [{ left, right, time: sample.sampled_ms, completed, received, recovered, down, gap }];
+    return [{ left, right, time: sample.sampled_ms, completed, received, recovered, down, gap, test: !!drill(frames, i + 1) }];
   });
 }
 
