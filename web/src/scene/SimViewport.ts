@@ -74,7 +74,11 @@ const HUB_POWER_CUT_HOLD_SEC = 2.0;
 const EW_JAM_HOLD_SEC = 2.2;
 
 const DEFAULT_NARRATIVE =
-  "Messages flow Comms → Hub → Relay → Data Centre — click any node to test an attack";
+  "Follow messages from producer to hub, relay and destination. Select a relay to simulate an outage.";
+
+function messageCount(count: number): string {
+  return count === 1 ? "1 message" : `${count} messages`;
+}
 
 const LABEL_BASE_STYLE =
   "position:absolute;left:0;top:0;pointer-events:none;white-space:nowrap;" +
@@ -175,10 +179,10 @@ export class SimViewport {
   private readonly podLabelMetric = new Int16Array(4).fill(-1);
 
   private readonly consumerBaseName: [string, string, string, string] = [
-    "LOGISTICS DC · 800K",
-    "SUPPLY DC · 240",
-    "CAS COMMAND CENTRE",
-    "SECTOR DATA CENTRE",
+    CONSUMERS[0].shortLabel + " · 800K",
+    CONSUMERS[1].shortLabel + " · 240",
+    CONSUMERS[2].shortLabel,
+    CONSUMERS[3].shortLabel,
   ];
   private readonly consumerBaseTone: [string, string, string, string] = [
     "emerald",
@@ -186,12 +190,7 @@ export class SimViewport {
     "violet",
     "amber",
   ];
-  private readonly consumerLabelText: [string, string, string, string] = [
-    "LOGISTICS DC · 800K",
-    "SUPPLY DC · 240",
-    "CAS COMMAND CENTRE",
-    "SECTOR DATA CENTRE",
-  ];
+  private readonly consumerLabelText: [string, string, string, string] = [...this.consumerBaseName];
   private readonly consumerLabelTone: [string, string, string, string] = [
     "emerald",
     "cyan",
@@ -203,7 +202,7 @@ export class SimViewport {
 
   private vaultLabelState = -1;
   private vaultLabelHeld = -1;
-  private vaultLabelText = "COMMS HUB · WAL DATA CENTRE";
+  private vaultLabelText = VAULT_META.shortLabel;
   private vaultLabelTone: NarrativeTone = "cyan";
 
   private lastNarrativeKey = -1;
@@ -395,7 +394,7 @@ export class SimViewport {
     const bankTotal = packet.snapshot.bank_total;
     if (bankTotal !== this.latestBankTotal) {
       this.latestBankTotal = bankTotal;
-      this.consumerBaseName[0] = `LOGISTICS DC · ${Math.round(bankTotal / 1000)}K`;
+      this.consumerBaseName[0] = `${CONSUMERS[0].shortLabel} · ${Math.round(bankTotal / 1000)}K`;
       this.consumerBaseTone[0] = bankTotal === 800_000 ? "emerald" : "crimson";
       this.consumerLabelState[0] = -1;
     }
@@ -403,7 +402,7 @@ export class SimViewport {
       packet.snapshot.stock_available + packet.snapshot.stock_reserved + packet.snapshot.stock_shipped;
     if (stockTotal !== this.latestStockTotal) {
       this.latestStockTotal = stockTotal;
-      this.consumerBaseName[1] = `SUPPLY DC · ${stockTotal}`;
+      this.consumerBaseName[1] = `${CONSUMERS[1].shortLabel} · ${stockTotal}`;
       this.consumerBaseTone[1] = stockTotal === 240 ? "cyan" : "crimson";
       this.consumerLabelState[1] = -1;
     }
@@ -740,8 +739,8 @@ export class SimViewport {
       if (key !== this.lastNarrativeKey) {
         this.lastNarrativeKey = key;
         const msg = this.intermittentPowerEnabled
-          ? `INTERMITTENT POWER CUT — ${totalHeld} packet(s) frozen on pathways in WAL (0 lost)`
-          : `DATA CENTRE OFFLINE — ${totalHeld} packet(s) frozen on pathways in WAL (0 lost)`;
+          ? `Intermittent power outage · ${messageCount(totalHeld)} awaiting recovery`
+          : `Hub offline · ${messageCount(totalHeld)} awaiting recovery`;
         this.emitNarrative(msg, "crimson");
       }
       return;
@@ -756,12 +755,12 @@ export class SimViewport {
           this.lastNarrativeKey = key;
           if (shielded) {
             this.emitNarrative(
-              `RELAY ${i + 1} UNKNOWN OUTCOME — ${held} packet(s) held until verified (0 lost)`,
+              `Relay ${i + 1} · ${messageCount(held)} awaiting verification`,
               "amber",
             );
           } else {
             this.emitNarrative(
-              `ENEMY STRIKE: RELAY ${i + 1} OFFLINE — ${held} packet(s) held on pathway (0 lost)`,
+              `Relay ${i + 1} offline · ${messageCount(held)} queued`,
               "crimson",
             );
           }
@@ -777,7 +776,7 @@ export class SimViewport {
         if (key !== this.lastNarrativeKey) {
           this.lastNarrativeKey = key;
           this.emitNarrative(
-            `ENDPOINT ${i + 1} UNDER ATTACK — ${held} packet(s) held at Relay ${i + 1} (0 lost)`,
+            `Endpoint ${i + 1} offline · ${messageCount(held)} held at relay ${i + 1}`,
             "crimson",
           );
         }
@@ -788,7 +787,7 @@ export class SimViewport {
     if (this.ewJamTimer > 0) {
       if (this.lastNarrativeKey !== 5000) {
         this.lastNarrativeKey = 5000;
-        this.emitNarrative("EW JAM / SPOOF — duplicate frames blocked by dedupe gate (0 double-exec)", "violet");
+        this.emitNarrative("Duplicate webhook detected. Checking for repeated execution.", "violet");
       }
       return;
     }
@@ -796,7 +795,7 @@ export class SimViewport {
     if (this.hubRecoverTimer > 0) {
       if (this.lastNarrativeKey !== 6000) {
         this.lastNarrativeKey = 6000;
-        this.emitNarrative("POWER RESTORED — WAL recovery wave draining held streams with 0 loss", "emerald");
+        this.emitNarrative("Power restored. The hub is resuming queued deliveries.", "emerald");
       }
       return;
     }
@@ -806,7 +805,7 @@ export class SimViewport {
         const key = 7000 + i;
         if (key !== this.lastNarrativeKey) {
           this.lastNarrativeKey = key;
-          this.emitNarrative(`RELAY ${i + 1} FIXED — queued data stream draining cleanly (0 duplicates)`, "emerald");
+          this.emitNarrative(`Relay ${i + 1} restored. Processing queued messages.`, "emerald");
         }
         return;
       }
@@ -814,7 +813,7 @@ export class SimViewport {
         const key = 8000 + i;
         if (key !== this.lastNarrativeKey) {
           this.lastNarrativeKey = key;
-          this.emitNarrative(`ENDPOINT ${i + 1} RESTORED — held deliveries pouring in cleanly (0 loss)`, "emerald");
+          this.emitNarrative(`Endpoint ${i + 1} restored. Deliveries are resuming.`, "emerald");
         }
         return;
       }
@@ -1246,7 +1245,7 @@ export class SimViewport {
     const halfH = this.viewportHeight * 0.5;
     let slotIdx = 0;
 
-    // 4 Frontline Comms Units
+    // Four input services
     for (let i = 0; i < EMITTERS.length; i++) {
       const em = EMITTERS[i];
       this.placeLabel(slotIdx++, em.position.x, em.position.y + 3.0, em.position.z, em.shortLabel, "neutral", halfW, halfH);
@@ -1266,7 +1265,7 @@ export class SimViewport {
         this.vaultLabelText = "WAL RESTORED · STREAM RECOVERING";
         this.vaultLabelTone = "emerald";
       } else if (vState === 3) {
-        this.vaultLabelText = "DEDUPE GATE · BLOCKING SPOOFS";
+        this.vaultLabelText = "CHECKING DUPLICATES";
         this.vaultLabelTone = "violet";
       } else {
         this.vaultLabelText = VAULT_META.shortLabel;
@@ -1291,13 +1290,13 @@ export class SimViewport {
         this.podLabelState[i] = stateCode;
         this.podLabelMetric[i] = metric;
         if (stateCode === 3) {
-          this.podLabelText[i] = `UNKNOWN · ${held} HELD (0 LOST)`;
+          this.podLabelText[i] = `UNKNOWN · ${held} HELD`;
           this.podLabelTone[i] = "amber";
         } else if (stateCode === 2) {
-          this.podLabelText[i] = `${pod.shortName} OFFLINE · ${held} HELD (0 LOST)`;
+          this.podLabelText[i] = `${pod.shortName} OFFLINE · ${held} HELD`;
           this.podLabelTone[i] = "crimson";
         } else if (stateCode === 4) {
-          this.podLabelText[i] = `${pod.shortName} FIXED · RECOVERED`;
+          this.podLabelText[i] = `${pod.shortName} RESTORED`;
           this.podLabelTone[i] = "emerald";
         } else if (stateCode === 1) {
           this.podLabelText[i] = `${pod.name} · ${metric}%`;
@@ -1324,7 +1323,7 @@ export class SimViewport {
           this.consumerLabelText[i] = `ENDPOINT DOWN · ${held} HELD AT RELAY`;
           this.consumerLabelTone[i] = "crimson";
         } else if (rec) {
-          this.consumerLabelText[i] = `${c.shortLabel.split(" ")[0]} RESTORED · 0 LOST`;
+          this.consumerLabelText[i] = `${c.shortLabel} RESTORED`;
           this.consumerLabelTone[i] = "emerald";
         } else {
           this.consumerLabelText[i] = this.consumerBaseName[i];

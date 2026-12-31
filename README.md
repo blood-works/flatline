@@ -6,6 +6,8 @@
   <a href="#why-flatline">Why Flatline</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#try-it-in-60-seconds">Try It in 60s</a> ·
+  <a href="docs/vessel.md">Build the Vessel portal</a> ·
+  <a href="docs/vessel.md#run-the-european-order-simulation">Run the ERP simulation</a> ·
   <a href="#proven-under-fire">VOPR Stress Proof</a> ·
   <a href="#performance-zero-alloc-guards--memory-profile">Performance</a> ·
   <a href="#workspace-packages">Packages</a> ·

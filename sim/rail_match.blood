@@ -1,0 +1,80 @@
+namespace flatline.sim.rail
+
+// Keyed externally by (source, first order). One bit per required effect.
+// A duplicate at a new journal revision is a second effect, even if the
+// amounts match. Re-reading the same revision is handled by the feed cursor.
+@derive(std.Json, Eq, Show)
+priv struct Proof {
+    terms: Option<Batch> = .None
+    observed: u64 = 0
+    failed: bool = false
+}
+
+// The auditor prices the goods independently. Sharing the simulator's
+// pricing or transition code would allow the same defect on both sides.
+priv fn priced_range(b: Batch) -> bool {
+    if b.first == 0 || b.count == 0 || b.count > 85 || b.first > std.u64.MAX - b.count { return false }
+    if b.site != "manchester" && b.site != "rotterdam" && b.site != "leipzig" { return false }
+    let allowed = match b.source {
+        "web-store" | "marketplace" => b.quantity >= 1 && b.quantity <= 3
+        "trade" => b.quantity >= 12 && b.quantity <= 60 && b.quantity % 12 == 0
+        _ => false
+    }
+    if !allowed { return false }
+    let catalogue: [u64; 6] = [1295, 849, 1750, 495, 4599, 7995]
+    b.sku < catalogue.len() && b.cents == catalogue[b.sku] * b.quantity
+}
+
+priv fn effect_bit(f: Fact, b: Batch) -> u64 {
+    if !priced_range(b) || f.orders != b.count { return 0 }
+    // The checks above bound products to 85 orders, 60 units and 7995
+    // cents per unit. Check every delta, including unexpected side effects.
+    let units = if f.op == "reserve" || f.op == "ship" { b.quantity * b.count } else { 0 }
+    let charge = if f.op == "charge" { b.cents * b.count } else { 0 }
+    if f.units != units || f.cents != charge { return 0 }
+    match f.op {
+        "source" if f.role == b.source => 0x001
+        "orders" if f.role == "flatline-erp" => 0x002
+        "reserve" if f.role == b.site => 0x004
+        "pay" if f.role == "payments" => 0x008
+        "charge" if f.role == "bank-api" => 0x010
+        "dispatch" if f.role == "dispatch" => 0x020
+        "book" if f.role == "carrier-api" => 0x040
+        "confirm" if f.role == "flatline-erp" => 0x080
+        "ship" if f.role == b.site => 0x100
+        "complete" if f.role == "flatline-erp" => 0x200
+        _ => 0
+    }
+}
+
+priv fn match_fact(mut proof: Proof, f: Fact) -> bool {
+    let .Some(b) = f.batch else {
+        proof.failed = true
+        return false
+    }
+    let bit = effect_bit(f, b)
+    // Transport recovery can change the affected flag. A new deployment
+    // can also finish earlier work. Neither changes the commercial terms.
+    if bit == 0 || (proof.observed & bit) != 0 {
+        proof.failed = true
+        return false
+    }
+    if proof.terms is .Some(saved) {
+        if saved.first != b.first || saved.source != b.source || saved.count != b.count ||
+            saved.site != b.site || saved.sku != b.sku || saved.quantity != b.quantity ||
+            saved.cents != b.cents || saved.started != b.started {
+            proof.failed = true
+            return false
+        }
+    } else {
+        let terms = b.clone()
+        terms.affected = false
+        proof.terms = .Some(move terms)
+    }
+    proof.observed = proof.observed | bit
+    true
+}
+
+priv fn proven(proof: Proof) -> bool {
+    !proof.failed && proof.terms.is_some() && proof.observed == 0x3ff
+}

@@ -1,0 +1,166 @@
+namespace flatline.sim.rail
+
+// Each ordered lane has exactly one producer and one consumer. A later
+// sequence doubles as the producer's confirmation of the preceding receipt.
+// Keep the complete last packet so key reuse with changed terms fails closed.
+priv fn receipt(l: Ledger, p: Packet) -> str {
+    if p.send.target != l.role || p.seq == 0 || !valid_batch(p.send.batch) { return "conflict" }
+    for prior in l.seen {
+        if prior.origin == p.origin {
+            if p == prior { return "accepted" }
+            if p.seq <= prior.seq || p.seq - prior.seq != 1 { return "conflict" }
+            return "absent"
+        }
+    }
+    if p.seq == 1 { "absent" } else { "conflict" }
+}
+
+priv fn enqueue(mut l: Ledger, move s: Send) {
+    if s.target.is_empty() { return }
+    let seq = 1u64
+    for i in 0..l.lanes.len() {
+        if l.lanes[i].target == s.target {
+            l.lanes[i].last += 1
+            seq = l.lanes[i].last
+            break
+        }
+    }
+    if seq == 1 { l.lanes.push(Lane { target: s.target.clone(), last: seq }) }
+    l.outbox.push(Pending { packet: Packet { origin: l.role.clone(), seq, send: move s } })
+}
+
+priv fn order_source(role: str) -> bool {
+    role == "web-store" || role == "marketplace" || role == "trade"
+}
+
+priv fn produce(mut l: Ledger, now: u64, limit: u64, interval: u64) -> bool {
+    if !order_source(l.role) || !l.outbox.is_empty() || now < l.next_order { return false }
+    let prior = l.d.generated
+    if limit != 0 && prior >= limit { return false }
+    let s = generate(mut l.d, l.role, now, l.started)
+    if limit != 0 && l.d.generated > limit {
+        s.batch.count = limit - prior
+        l.d.transitions -= l.d.generated - limit
+        l.d.generated = limit
+    }
+    l.next_order = now + interval
+    l.ingress += s.batch.count
+    enqueue(mut l, move s)
+    true
+}
+
+priv fn accept_orders(mut l: Ledger, b: Batch) -> bool {
+    if l.role != "flatline-erp" { return false }
+    match b.source {
+        "web-store" => {
+            if b.first != l.web + 1 { return false }
+            l.web += b.count
+        }
+        "marketplace" => {
+            if b.first != l.marketplace + 1 { return false }
+            l.marketplace += b.count
+        }
+        "trade" => {
+            if b.first != l.trade + 1 { return false }
+            l.trade += b.count
+        }
+        _ => return false
+    }
+    l.received += b.count
+    true
+}
+
+// Only publish this candidate together with the workflow commit. In
+// particular a busy receiver never advances the saved sequence number.
+priv fn ingest(mut l: Ledger, p: Packet, now: u64, recovered: bool) -> str {
+    let state = receipt(l, p)
+    if state != "absent" { return state }
+    let b = p.send.batch.clone()
+    if recovered { b.affected = true }
+    let action = p.send.action
+    if offline(l.role, now) && action != "ship" { return "busy" }
+    if action == "orders" {
+        if l.received - l.completed + b.count > 50000 { return "busy" }
+        if !accept_orders(mut l, b) { return "conflict" }
+    }
+    if action == "confirm" {
+        for item in l.outbox {
+            let s = item.packet.send
+            if s.action == "ship" && s.batch.source == b.source && s.batch.first == b.first {
+                return "conflict"
+            }
+        }
+    }
+    let .Some(next) = receive(mut l.d, l.role, p.origin, action, b) else { return "conflict" }
+    if action == "confirm" { l.authorised += b.count }
+    l.ingress += b.count
+    if next.target.is_empty() { l.egress += b.count }
+    enqueue(mut l, move next)
+    for i in 0..l.seen.len() {
+        if l.seen[i].origin == p.origin {
+            l.seen[i] = p.clone()
+            return "committed"
+        }
+    }
+    l.seen.push(p.clone())
+    "committed"
+}
+
+priv fn due(l: Ledger, now: u64) -> Option<Packet> {
+    let blocked: Vec<str> = []
+    for item in l.outbox {
+        if blocked.contains(item.packet.send.target) { continue }
+        if item.due <= now { return .Some(item.packet.clone()) }
+        blocked.push(item.packet.send.target.clone())
+    }
+    .None
+}
+
+priv fn record_delivery(mut l: Ledger, p: Packet, result: str, now: u64) -> bool {
+    // An ingress may have committed during the HTTP call. Apply the reply
+    // to that new revision, only if the exact packet still heads its lane.
+    let rest: Vec<Pending> = []
+    for i in 0..l.outbox.len() {
+        if l.outbox[i].packet.send.target == p.send.target {
+            if l.outbox[i].packet != p { return false }
+            l.requests += p.send.batch.count
+            if result != "accepted" && result != "reconciled" {
+                l.retries += p.send.batch.count
+                l.outbox[i].attempts += 1
+                l.outbox[i].due = now + match l.outbox[i].attempts {
+                    1 => 100
+                    2 => 250
+                    3 => 500
+                    _ => 1000
+                }
+                return true
+            }
+            let s = p.send.clone()
+            if result == "reconciled" { l.reconciled += s.batch.count }
+            if l.outbox[i].attempts > 0 || result == "reconciled" { s.batch.affected = true }
+            let .Some(next) = acknowledged(mut l.d, l.role, s) else { return false }
+            if l.role == "flatline-erp" {
+                if s.action == "ship" {
+                    l.completed += s.batch.count
+                    if s.batch.affected { l.recovered += s.batch.count }
+                    l.latest = .Some(s.batch.clone())
+                    l.latest_at = now
+                } else if s.action == "reserve" {
+                    match s.batch.site {
+                        "manchester" => l.manchester += s.batch.count
+                        "rotterdam" => l.rotterdam += s.batch.count
+                        _ => l.leipzig += s.batch.count
+                    }
+                }
+            }
+            l.egress += s.batch.count
+            // Append the next command after all existing lane heads.
+            for j in (i + 1)..l.outbox.len() { rest.push(l.outbox[j].clone()) }
+            l.outbox = move rest
+            enqueue(mut l, move next)
+            return true
+        }
+        rest.push(l.outbox[i].clone())
+    }
+    false
+}

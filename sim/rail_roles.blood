@@ -1,0 +1,235 @@
+namespace flatline.sim.rail
+
+// Same catalogue, channel mix and carton sizes as the local ERP demo.
+priv fn unit_price(sku: u64) -> u64 {
+    match sku {
+        0 => 1295
+        1 => 849
+        2 => 1750
+        3 => 495
+        4 => 4599
+        5 => 7995
+        _ => 0
+    }
+}
+
+priv fn valid_batch(b: Batch) -> bool {
+    if b.first == 0 || b.count == 0 || b.count > 85 || b.first > std.u64.MAX - b.count { return false }
+    if b.site != "manchester" && b.site != "rotterdam" && b.site != "leipzig" { return false }
+    let valid_units = match b.source {
+        "web-store" | "marketplace" => b.quantity > 0 && b.quantity <= 3
+        "trade" => b.quantity > 0 && b.quantity <= 60 && b.quantity % 12 == 0
+        _ => false
+    }
+    valid_units && b.sku < 6 && b.cents == unit_price(b.sku) * b.quantity
+}
+
+priv fn generate(mut d: Domain, role: str, now: u64, seed: u64) -> Send {
+    let rng = std.rand.seeded(seed ^ d.generated)
+    let (base, range, uk, west): (u64, u64, u64, u64) = match role {
+        "web-store" => (55, 31, 68, 78)
+        "marketplace" => (30, 31, 23, 43)
+        _ => (6, 9, 20, 86)
+    }
+    let count = base + rng.below(range)
+    let market = rng.below(100)
+    let site = if market < uk { "manchester" } else if market < west { "rotterdam" } else { "leipzig" }
+    let demand = rng.below(100)
+    let sku: u64 = if demand < 28 { 0 } else if demand < 52 { 1 } else if demand < 71 {
+        2
+    } else if demand < 85 { 3 } else if demand < 95 { 4 } else { 5 }
+    let quantity = if role == "trade" { 12 * (1 + rng.below(5)) } else { 1 + rng.below(3) }
+    let batch = Batch {
+        source: role.clone(), first: d.generated + 1, count, site, sku, quantity,
+        cents: unit_price(sku) * quantity, started: now
+    }
+    d.generated += count
+    d.transitions += count
+    d.event = "Orders placed"
+    Send { target: "flatline-erp", action: "orders", batch }
+}
+
+// A batch is homogeneous. The core saga acts on the entire range, with
+// aggregate units and value. Reconstruct the deterministic prefix from the
+// immutable reservation rather than retaining another copy of each saga.
+priv fn accepted_saga(b: Batch, phase: flatline.sim.core.OrderPhase) -> bool {
+    let id = "${b.source}/${b.first}/${b.count}"
+    let m = flatline.sim.core.OrderFulfillmentMachine {}
+    let .Accepted(submitted) = m.step(m.initial(), .Submit {
+        order_id: id.clone(), sku_id: b.sku, quantity: b.quantity * b.count, amount_cents: b.cents * b.count
+    }) else { return false }
+    if phase == .Reserving { return submitted.next.phase == phase }
+    let .Accepted(held) = m.step(submitted.next, .StockReserved { reservation_id: "${b.site}/$id" }) else { return false }
+    let .Accepted(paid) = m.step(held.next, .CardAuthorized { auth_id: "bank/$id" }) else { return false }
+    if phase == .Shipping { return paid.next.phase == phase }
+    let .Accepted(sent) = m.step(paid.next, .OrderShipped { tracking_id: "carrier/$id" }) else { return false }
+    sent.next.phase == phase
+}
+
+@derive(Copy, Eq, Show)
+priv enum Operation {
+    OrderReceipt
+    AcceptOrder
+    Reserve
+    RequestCharge
+    Charge
+    Release
+    RequestLabel
+    IssueLabel
+    Confirm
+    Finalise
+    Ship
+    Complete
+}
+
+priv struct Fulfilment {
+    batch: Batch
+}
+
+impl flatline.state.Machine<Bin, Operation, Send> for Fulfilment {
+    fn initial(_m: Fulfilment) -> Bin { Bin {} }
+
+    fn step(m: Fulfilment, s: Bin, op: Operation) -> flatline.state.Transition<Bin, Send> {
+        let b = m.batch
+        if !valid_batch(b) { return flatline.state.reject(s, "invalid order range") }
+        let next = s
+        let units = b.quantity * b.count
+        let (target, action) = match op {
+            .OrderReceipt => {
+                next.orders += b.count
+                ("", "")
+            }
+            .AcceptOrder => {
+                if !accepted_saga(b, .Reserving) { return flatline.state.reject(s, "invalid order") }
+                next.orders += b.count
+                (b.site.clone(), "reserve")
+            }
+            .Reserve => {
+                if next.available < units {
+                    next.inbound += 10000
+                    next.available += 10000
+                }
+                next.available -= units
+                next.reserved += units
+                next.orders += b.count
+                ("payments", "pay")
+            }
+            .RequestCharge => {
+                next.orders += b.count
+                ("bank-api", "charge")
+            }
+            .Charge | .IssueLabel => {
+                next.orders += b.count
+                ("", "")
+            }
+            .Release => ("dispatch", "dispatch")
+            .RequestLabel => {
+                next.orders += b.count
+                ("carrier-api", "book")
+            }
+            .Confirm => ("flatline-erp", "confirm")
+            .Finalise => {
+                if !accepted_saga(b, .Shipping) { return flatline.state.reject(s, "invalid dispatch") }
+                (b.site.clone(), "ship")
+            }
+            .Ship => {
+                if next.reserved < units { return flatline.state.reject(s, "insufficient reservation") }
+                next.reserved -= units
+                next.shipped += units
+                ("", "")
+            }
+            .Complete => {
+                if !accepted_saga(b, .Completed) { return flatline.state.reject(s, "invalid completion") }
+                ("", "")
+            }
+        }
+        flatline.state.accept(next, [Send { target, action, batch: b.clone() }])
+    }
+
+    fn events(_m: Fulfilment, _s: Bin, mut _out: Vec<Operation>) {}
+
+    fn event_name(_m: Fulfilment, op: Operation) -> str {
+        match op {
+            .OrderReceipt => "ERP receipt recorded"
+            .AcceptOrder => "Order accepted"
+            .Reserve => "Stock reserved"
+            .RequestCharge => "Authorisation requested"
+            .Charge => "Funds authorised"
+            .Release => "Released to dispatch"
+            .RequestLabel => "Carrier booking requested"
+            .IssueLabel => "Shipping labels issued"
+            .Confirm => "Carrier booking confirmed"
+            .Finalise => "Dispatch confirmed"
+            .Ship => "Reserved stock shipped"
+            .Complete => "Order completed"
+        }
+    }
+}
+
+// A delayed confirmation must identify the original reservation exactly.
+// Recovery can change the transport's affected flag, never business terms.
+priv fn pending_index(d: Domain, b: Batch) -> Option<u64> {
+    for i in 0..d.open.len() {
+        let saved = d.open[i]
+        if saved.first == b.first && saved.source == b.source {
+            if saved.count == b.count && saved.sku == b.sku && saved.quantity == b.quantity &&
+                saved.cents == b.cents && saved.site == b.site && saved.started == b.started {
+                return .Some(i)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn advance(mut d: Domain, op: Operation, b: Batch) -> Option<Send> {
+    if b.sku >= d.bins.len() { return .None }
+    let machine = Fulfilment { batch: b.clone() }
+    let .Accepted(change) = machine.step(d.bins[b.sku], op) else { return .None }
+    if op == .Reserve || op == .AcceptOrder {
+        d.open.push(b.clone())
+    } else if op == .Finalise {
+        if pending_index(d, b).is_none() { return .None }
+    } else if op == .Ship || op == .Complete {
+        let .Some(i) = pending_index(d, b) else { return .None }
+        let _ = d.open.swap_remove(i) catch { std.NotFound {} => return .None }
+    } else if op == .Charge {
+        d.authorised_cents += b.count * b.cents
+    }
+    d.bins[b.sku] = change.next
+    d.transitions += b.count
+    d.event = machine.event_name(op)
+    change.commands.get_cloned(0)
+}
+
+priv fn receive(mut d: Domain, role: str, origin: str, action: str, b: Batch) -> Option<Send> {
+    let op = match action {
+        "orders" if role == "flatline-erp" && origin == b.source => Operation.AcceptOrder
+        "reserve" if role == b.site && origin == "flatline-erp" => Operation.Reserve
+        "pay" if role == "payments" && origin == b.site => Operation.RequestCharge
+        "charge" if role == "bank-api" && origin == "payments" => Operation.Charge
+        "dispatch" if role == "dispatch" && origin == "payments" => Operation.RequestLabel
+        "book" if role == "carrier-api" && origin == "dispatch" => Operation.IssueLabel
+        "confirm" if role == "flatline-erp" && origin == "dispatch" => Operation.Finalise
+        "ship" if role == b.site && origin == "flatline-erp" => Operation.Ship
+        _ => return .None
+    }
+    advance(mut d, op, b)
+}
+
+// Called only for the exact fenced head of a durable outbound lane. The
+// original send is the persisted state waiting for its partner's receipt.
+priv fn acknowledged(mut d: Domain, role: str, s: Send) -> Option<Send> {
+    if !valid_batch(s.batch) { return .None }
+    match s.action {
+        "charge" if role == "payments" && s.target == "bank-api" => advance(mut d, .Release, s.batch)
+        "book" if role == "dispatch" && s.target == "carrier-api" => advance(mut d, .Confirm, s.batch)
+        "ship" if role == "flatline-erp" && s.target == s.batch.site => advance(mut d, .Complete, s.batch)
+        "orders" if role == s.batch.source && s.target == "flatline-erp" => advance(mut d, .OrderReceipt, s.batch)
+        "reserve" if role == "flatline-erp" && s.target == s.batch.site => .Some(Send { batch: s.batch.clone() })
+        "pay" if role == s.batch.site && s.target == "payments" => .Some(Send { batch: s.batch.clone() })
+        "dispatch" if role == "payments" && s.target == "dispatch" => .Some(Send { batch: s.batch.clone() })
+        "confirm" if role == "dispatch" && s.target == "flatline-erp" => .Some(Send { batch: s.batch.clone() })
+        _ => .None
+    }
+}

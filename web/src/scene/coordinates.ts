@@ -74,10 +74,10 @@ export const PROBE_POOL_CAPACITY = 32;
 
 export const FAMILY_KEYS: readonly FamilyKey[] = ["payment", "order", "doc", "batch"];
 export const FAMILY_COLORS: readonly [number, number, number, number] = [
-  0x10b981, // payment / Armour — emerald
+  0x10b981, // payment / Ledger — emerald
   0x22d3ee, // order / Supply — cyan
-  0xa78bfa, // doc / CAS — violet
-  0xf59e0b, // batch / Sector — gold
+  0xa78bfa, // doc / Index — violet
+  0xf59e0b, // batch / Results — gold
 ];
 
 export const ARENA_WIDTH = 116;
@@ -126,7 +126,7 @@ export function sampleTerrainHeight(x: number, z: number): number {
     Math.cos(x * 0.08 - z * 0.16) * 0.28 +
     Math.sin(x * 0.27 + z * 0.22) * 0.11;
 
-  // Flatten undulations directly underneath the tactical pads so buildings sit level.
+  // Flatten undulations directly underneath the service pads so buildings sit level.
   const flatMask = Math.max(
     1 - smoothstep(4.5, 9.2, distVault),
     smoothstep(20.5, 23.5, absX) * (1 - smoothstep(30.5, 34.0, absX)) * (1 - smoothstep(17.5, 22.5, Math.abs(z))),
@@ -151,8 +151,8 @@ export const EMITTERS: readonly EmitterMeta[] = [
   {
     id: "emitter-0",
     index: 0,
-    label: "Team Alpha Comms",
-    shortLabel: "TEAM ALPHA COMMS",
+    label: "Payments API",
+    shortLabel: "PAYMENTS API",
     family: "payment",
     familyIdx: 0,
     colorHex: FAMILY_COLORS[0],
@@ -161,8 +161,8 @@ export const EMITTERS: readonly EmitterMeta[] = [
   {
     id: "emitter-1",
     index: 1,
-    label: "1st Armour Comms",
-    shortLabel: "1ST ARMOUR COMMS",
+    label: "Order intake",
+    shortLabel: "ORDER INTAKE",
     family: "order",
     familyIdx: 1,
     colorHex: FAMILY_COLORS[1],
@@ -171,8 +171,8 @@ export const EMITTERS: readonly EmitterMeta[] = [
   {
     id: "emitter-2",
     index: 2,
-    label: "Team Bravo Comms",
-    shortLabel: "TEAM BRAVO COMMS",
+    label: "Document intake",
+    shortLabel: "DOCUMENT INTAKE",
     family: "doc",
     familyIdx: 2,
     colorHex: FAMILY_COLORS[2],
@@ -181,8 +181,8 @@ export const EMITTERS: readonly EmitterMeta[] = [
   {
     id: "emitter-3",
     index: 3,
-    label: "Sector HQ Comms",
-    shortLabel: "SECTOR HQ COMMS",
+    label: "Batch scheduler",
+    shortLabel: "BATCH SCHEDULER",
     family: "batch",
     familyIdx: 3,
     colorHex: FAMILY_COLORS[3],
@@ -194,8 +194,8 @@ const VAULT_GROUND_Y = sampleTerrainHeight(0, 0);
 
 export const VAULT_META: VaultMeta = {
   id: "vault",
-  label: "Comms Hub · WAL Data Centre",
-  shortLabel: "COMMS HUB · WAL DATA CENTRE",
+  label: "Workflow hub · WAL",
+  shortLabel: "WORKFLOW HUB · WAL",
   colorHex: PALETTE.cyan,
   position: { x: 0, y: VAULT_GROUND_Y + 0.85, z: 0 },
   deckY: VAULT_GROUND_Y + 4.2,
@@ -216,7 +216,7 @@ export const RELAY_PODS: readonly RelayPodMeta[] = [
   {
     id: "pod-0",
     index: 0,
-    name: "RELAY 1 · LOGISTICS",
+    name: "RELAY 1 · PAYMENTS",
     shortName: "RELAY 1",
     queue: "sim.payments",
     workerAlias: "worker-alpha",
@@ -230,7 +230,7 @@ export const RELAY_PODS: readonly RelayPodMeta[] = [
   {
     id: "pod-1",
     index: 1,
-    name: "RELAY 2 · DEPOTS",
+    name: "RELAY 2 · ORDERS",
     shortName: "RELAY 2",
     queue: "sim.orders",
     workerAlias: "worker-beta",
@@ -244,7 +244,7 @@ export const RELAY_PODS: readonly RelayPodMeta[] = [
   {
     id: "pod-2",
     index: 2,
-    name: "RELAY 3 · CAS",
+    name: "RELAY 3 · DOCS",
     shortName: "RELAY 3",
     queue: "sim.docs",
     workerAlias: "worker-charlie",
@@ -258,7 +258,7 @@ export const RELAY_PODS: readonly RelayPodMeta[] = [
   {
     id: "pod-3",
     index: 3,
-    name: "RELAY 4 · SECTOR",
+    name: "RELAY 4 · BATCH",
     shortName: "RELAY 4",
     queue: "sim.batch.parent",
     workerAlias: "worker-delta",
@@ -275,8 +275,8 @@ export const CONSUMERS: readonly ConsumerMeta[] = [
   {
     id: "consumer-0",
     index: 0,
-    label: "Logistics Data Centre",
-    shortLabel: "LOGISTICS DATA CENTRE",
+    label: "Account ledger",
+    shortLabel: "ACCOUNT LEDGER",
     kind: "logistics",
     colorHex: FAMILY_COLORS[0],
     position: { x: CONSUMER_X, y: sampleTerrainHeight(CONSUMER_X, LANE_Z[0]) + 0.45, z: LANE_Z[0] },
@@ -284,8 +284,8 @@ export const CONSUMERS: readonly ConsumerMeta[] = [
   {
     id: "consumer-1",
     index: 1,
-    label: "Supply Data Centre",
-    shortLabel: "SUPPLY DATA CENTRE",
+    label: "Inventory",
+    shortLabel: "INVENTORY",
     kind: "depots",
     colorHex: FAMILY_COLORS[1],
     position: { x: CONSUMER_X, y: sampleTerrainHeight(CONSUMER_X, LANE_Z[1]) + 0.45, z: LANE_Z[1] },
@@ -293,8 +293,8 @@ export const CONSUMERS: readonly ConsumerMeta[] = [
   {
     id: "consumer-2",
     index: 2,
-    label: "CAS Command Centre",
-    shortLabel: "CAS COMMAND CENTRE",
+    label: "Document index",
+    shortLabel: "DOCUMENT INDEX",
     kind: "airfield",
     colorHex: FAMILY_COLORS[2],
     position: { x: CONSUMER_X, y: sampleTerrainHeight(CONSUMER_X, LANE_Z[2]) + 0.45, z: LANE_Z[2] },
@@ -302,22 +302,22 @@ export const CONSUMERS: readonly ConsumerMeta[] = [
   {
     id: "consumer-3",
     index: 3,
-    label: "Sector Data Centre",
-    shortLabel: "SECTOR DATA CENTRE",
+    label: "Batch results",
+    shortLabel: "BATCH RESULTS",
     kind: "bus",
     colorHex: FAMILY_COLORS[3],
     position: { x: CONSUMER_X, y: sampleTerrainHeight(CONSUMER_X, LANE_Z[3]) + 0.45, z: LANE_Z[3] },
   },
 ];
 
-// 8 Logistics Base columns (live-scaling from snapshot.bank_accounts[0..7]).
+// 8 account columns (live-scaling from snapshot.bank_accounts[0..7]).
 export const LOGISTICS_BASE_POSITIONS: readonly Vec3Like[] = Array.from({ length: 8 }, (_, i) => {
   const x = CONSUMER_X + 0.6;
   const z = LANE_Z[0] - 4.025 + i * 1.15;
   return { x, y: sampleTerrainHeight(CONSUMER_X, LANE_Z[0]) + 0.42, z };
 });
 
-// 6 Ammo & Supply Depot racks (3×2 grid, live-stacked from sku_available/reserved/shipped).
+// 6 inventory racks (3×2 grid, live-stacked from sku_available/reserved/shipped).
 export const DEPOT_RACK_POSITIONS: readonly Vec3Like[] = Array.from({ length: 6 }, (_, i) => {
   const col = i % 3;
   const row = Math.floor(i / 3);

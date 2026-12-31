@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { ARENA_DEPTH, ARENA_WIDTH, PALETTE, buildAzimuthRingPoints, sampleTerrainHeight } from "./coordinates.ts";
+import { ARENA_DEPTH, ARENA_WIDTH, PALETTE, sampleTerrainHeight } from "./coordinates.ts";
 
 export interface TerrainRig {
   update(elapsedSec: number, dipFactor: number, recoveryRadius: number): void;
@@ -19,7 +19,6 @@ const TERRAIN_VERTEX_SHADER = /* glsl */ `
 `;
 
 const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
-  uniform float uTime;
   uniform float uDimFactor;
   uniform float uRecoveryRadius;
   uniform vec3 uBaseColor;
@@ -51,7 +50,7 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     color = mix(color, uContourMinor, minorC * 0.68);
     color = mix(color, uContourMajor, majorC * 0.92);
 
-    // Subtle tactical coordinate grid (2m minor, 10m major)
+    // Coordinate grid (2.5 m minor, 10 m major)
     float gridMinorX = antiAliasedLine(vWorldPos.x, 2.5, 0.45);
     float gridMinorZ = antiAliasedLine(vWorldPos.z, 2.5, 0.45);
     float gridMinor = max(gridMinorX, gridMinorZ);
@@ -60,18 +59,13 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     float gridMajor = max(gridMajorX, gridMajorZ);
     color += uGridColor * (gridMinor * 0.22 + gridMajor * 0.42);
 
-    // Subtle central Command Vault ground ring glow
+    // Workflow hub halo
     float rCenter = length(vWorldPos.xz);
     float vaultHalo = exp(-pow((rCenter - 9.4) * 0.75, 2.0)) * 0.14;
     float vaultInner = exp(-pow((rCenter - 5.9) * 1.4, 2.0)) * 0.24;
     color += uCyanAccent * (vaultHalo + vaultInner);
 
-    // Subtle slow west->east radar scan sweep
-    float sweepX = mod(uTime * 6.5, 96.0) - 48.0;
-    float sweep = exp(-pow((vWorldPos.x - sweepX) * 0.32, 2.0)) * 0.06;
-    color += uCyanAccent * sweep;
-
-    // Dramatic outward emerald WAL recovery shockwave after VaultPowerCut
+    // Mark the recovery of each service as power returns.
     if (uRecoveryRadius > 0.0) {
       float waveDist = abs(rCenter - uRecoveryRadius);
       float wave = exp(-waveDist * waveDist * 0.45);
@@ -126,7 +120,6 @@ export function createTerrain(scene: THREE.Scene): TerrainRig {
     vertexShader: TERRAIN_VERTEX_SHADER,
     fragmentShader: TERRAIN_FRAGMENT_SHADER,
     uniforms: {
-      uTime: { value: 0 },
       uDimFactor: { value: 0 },
       uRecoveryRadius: { value: -1 },
       uBaseColor: { value: new THREE.Color(PALETTE.terrainBase) },
@@ -143,22 +136,8 @@ export function createTerrain(scene: THREE.Scene): TerrainRig {
   terrainMesh.receiveShadow = false;
   scene.add(terrainMesh);
 
-  // Subtle tactical perimeter azimuth ring draped cleanly over terrain contours (1 draw call).
-  const tickSegments = buildAzimuthRingPoints(38.5, 0.72, 96, 0.08);
-  const ringGeo = new THREE.BufferGeometry();
-  ringGeo.setAttribute("position", new THREE.Float32BufferAttribute(tickSegments, 3));
-  const ringMat = new THREE.LineBasicMaterial({
-    color: PALETTE.contourMajor,
-    transparent: true,
-    opacity: 0.42,
-    depthWrite: false,
-  });
-  const azimuthRing = new THREE.LineSegments(ringGeo, ringMat);
-  scene.add(azimuthRing);
-
   return {
-    update(elapsedSec: number, dipFactor: number, recoveryRadius: number): void {
-      terrainMat.uniforms.uTime.value = elapsedSec;
+    update(_elapsedSec: number, dipFactor: number, recoveryRadius: number): void {
       terrainMat.uniforms.uDimFactor.value = dipFactor;
       terrainMat.uniforms.uRecoveryRadius.value = recoveryRadius;
 
@@ -168,15 +147,12 @@ export function createTerrain(scene: THREE.Scene): TerrainRig {
       rimLight.intensity = 0.95 * lightScale;
       vaultLight.intensity = 2.4 * lightScale;
       vaultLight.color.setHex(dipFactor > 0.25 ? PALETTE.crimson : PALETTE.cyan);
-      ringMat.opacity = 0.42 * lightScale;
     },
 
     dispose(): void {
-      scene.remove(hemiLight, keyLight, rimLight, vaultLight, terrainMesh, azimuthRing);
+      scene.remove(hemiLight, keyLight, rimLight, vaultLight, terrainMesh);
       terrainGeo.dispose();
       terrainMat.dispose();
-      ringGeo.dispose();
-      ringMat.dispose();
     },
   };
 }

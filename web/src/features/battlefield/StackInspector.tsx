@@ -1,9 +1,10 @@
 "use client";
 
+import { AnimatedNumber, FittedCount } from "../reliability/AnimatedNumber";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { HudSnapshot, SimAction, StatechartEntry } from "../../engine/contracts.ts";
 import { Badge } from "../../ui/Badge.tsx";
-import { formatCompact, parsePrometheusText } from "./useSimHud.ts";
+import { parsePrometheusText } from "./useSimHud.ts";
 import styles from "./StackInspector.module.css";
 
 type InspectorTab = "envelope" | "statecharts" | "metrics" | "code";
@@ -56,6 +57,7 @@ function prettyJson(raw: string): string {
 export interface StackInspectorProps {
   open: boolean;
   hud: HudSnapshot;
+  counters: HudSnapshot;
   onClose: () => void;
   onSelectWorkflow: (workflowId: string) => void;
   onAction: (action: SimAction) => void;
@@ -64,6 +66,7 @@ export interface StackInspectorProps {
 export function StackInspector({
   open,
   hud,
+  counters,
   onClose,
   onSelectWorkflow,
   onAction,
@@ -148,34 +151,21 @@ export function StackInspector({
   if (!open) return null;
 
   const wfIdForSnippets = detail?.workflow_id ?? missions[0]?.workflow_id ?? "order-live-001";
-  const curlSnippet = `# Submit a workflow event to the live cluster hub
-curl -sS -X POST http://127.0.0.1:3100/api/live/live/events \\
-  -H 'content-type: application/json' \\
-  -d '{"family":"payment","emitter_label":"ops-cli"}'
+  const encodedId = encodeURIComponent(wfIdForSnippets);
+  const curlSnippet = `# Inspect the workflow on the local Vessel server
+curl -sS "http://127.0.0.1:3000/api/live/admin/v1/workflows/${encodedId}"
 
-# Inspect full durable envelope + intents + audit trail
-curl -sS http://127.0.0.1:3100/api/live/admin/v1/workflows/${encodeURIComponent(wfIdForSnippets)}
+# Check the provider record before deciding how to reconcile each intent
+curl -sS "http://127.0.0.1:3000/api/live/admin/v1/intents/unknown-outcomes?workflow_id=${encodedId}"`;
 
-# Reconcile an UnknownOutcome explicitly (never silently retried)
-curl -sS -X POST http://127.0.0.1:3100/api/live/admin/v1/intents/reconcile \\
-  -H 'content-type: application/json' \\
-  -d '{"idempotency_key":"<KEY>","outcome":"ConfirmedNotExecuted"}'`;
+  const tsSnippet = `const res = await fetch(
+  "/api/live/admin/v1/intents/unknown-outcomes?workflow_id=${encodedId}"
+);
+if (!res.ok) throw new Error("Intent lookup failed: " + res.status);
 
-  const tsSnippet = `const res = await fetch("/api/live/admin/v1/workflows/${encodeURIComponent(wfIdForSnippets)}");
-const detail = await res.json();
-
-// Check for crashed in-flight intents parked in UnknownOutcome
-const unknowns = detail.intents.filter((i: { status: string }) => i.status === "UnknownOutcome");
-if (unknowns.length > 0) {
-  await fetch("/api/live/admin/v1/intents/reconcile", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      idempotency_key: unknowns[0].idempotency_key,
-      outcome: { ConfirmedSucceeded: { output_json: '{"verified":true}' } },
-    }),
-  });
-}`;
+// Verify each outcome against the provider before explicit reconciliation.
+const pending: Array<{ idempotency_key: string }> = await res.json();
+console.table(pending.map(intent => intent.idempotency_key));`;
 
   const activePhase = detail?.status_tag ?? "";
 
@@ -231,7 +221,7 @@ if (unknowns.length > 0) {
               </div>
               {missions.length === 0 ? (
                 <p className={styles.emptyNote}>
-                  No active workflow briefs yet. Spawn a mission or wait for the next frame packet.
+                  No active workflows yet. Send a message or wait for the next update.
                 </p>
               ) : (
                 <div className={styles.missionList}>
@@ -252,9 +242,8 @@ if (unknowns.length > 0) {
 
             {!detail ? (
               <p className={styles.emptyNote}>
-                Click any orbiting mission orb in the 3D viewport or choose a workflow chip above to
-                inspect its real Blood snapshot envelope, OCC revision, DispatchTicket leases, and
-                audit trail.
+                Select a message in the network or a workflow above to inspect its Blood
+                snapshot, revision, DispatchTicket leases and audit trail.
               </p>
             ) : (
               <>
@@ -355,7 +344,7 @@ if (unknowns.length > 0) {
                                     kind: "reconcile_intent",
                                     idempotencyKey: intent.idempotency_key,
                                     outcome: "ConfirmedSucceeded",
-                                    outputJson: '{"reconciled":"manual_c2"}',
+                                    outputJson: '{"reconciled":"manual_console"}',
                                   })
                                 }
                               >
@@ -384,7 +373,7 @@ if (unknowns.length > 0) {
                                     kind: "reconcile_intent",
                                     idempotencyKey: intent.idempotency_key,
                                     outcome: "ConfirmedFailed",
-                                    detail: "operator confirmed failed via C2",
+                                    detail: "operator confirmed failure in Stack Inspector",
                                   })
                                 }
                               >
@@ -571,40 +560,38 @@ if (unknowns.length > 0) {
                 <div className={styles.kvCard}>
                   <div className={styles.kvLabel}>bank_total</div>
                   <div className={styles.kvValue}>
-                    {formatCompact(hud.frame?.snapshot.bank_total ?? 800_000)} / 800K
+                    <AnimatedNumber value={hud.frame?.snapshot.bank_total} instant /> / 800,000
                   </div>
                 </div>
                 <div className={styles.kvCard}>
                   <div className={styles.kvLabel}>stock_total</div>
                   <div className={styles.kvValue}>
-                    {formatCompact(
-                      (hud.frame?.snapshot.stock_available ?? 0) +
-                        (hud.frame?.snapshot.stock_reserved ?? 0) +
-                        (hud.frame?.snapshot.stock_shipped ?? 0),
-                    )}{" "}
-                    / 240
+                    <AnimatedNumber instant value={hud.frame ?
+                      hud.frame.snapshot.stock_available +
+                      hud.frame.snapshot.stock_reserved +
+                      hud.frame.snapshot.stock_shipped : undefined} /> / 240
                   </div>
                 </div>
                 <div className={styles.kvCard}>
                   <div className={styles.kvLabel}>unknown_reconciled</div>
                   <div className={styles.kvValue}>
-                    {hud.frame?.snapshot.unknown_outcomes_reconciled ?? 0}
+                    <FittedCount value={counters.frame?.snapshot.unknown_outcomes_reconciled} label="Unknown outcomes reconciled" instant={hud.paused} />
                   </div>
                 </div>
                 <div className={styles.kvCard}>
                   <div className={styles.kvLabel}>power_cuts_survived</div>
                   <div className={styles.kvValue}>
-                    {hud.frame?.snapshot.disk_crashes_survived ?? 0}
+                    <FittedCount value={counters.frame?.snapshot.disk_crashes_survived} label="Disk crashes survived" instant={hud.paused} />
                   </div>
                 </div>
                 <div className={styles.kvCard}>
                   <div className={styles.kvLabel}>dlq_replayed</div>
-                  <div className={styles.kvValue}>{hud.frame?.snapshot.dlq_replayed ?? 0}</div>
+                  <div className={styles.kvValue}><FittedCount value={counters.frame?.snapshot.dlq_replayed} label="DLQ replayed" instant={hud.paused} /></div>
                 </div>
                 <div className={styles.kvCard}>
                   <div className={styles.kvLabel}>double_executions</div>
                   <div className={styles.kvValue}>
-                    {hud.frame?.snapshot.double_executions ?? 0}
+                    <AnimatedNumber value={hud.frame?.snapshot.double_executions} instant />
                   </div>
                 </div>
               </div>
@@ -618,27 +605,27 @@ if (unknowns.length > 0) {
                   <div className={styles.kvCard}>
                     <div className={styles.kvLabel}>activities_succeeded</div>
                     <div className={styles.kvValue}>
-                      {formatCompact(parsedProm.totals.activitiesSucceeded)}
+                      <FittedCount value={parsedProm.totals.activitiesSucceeded} label="Activities succeeded" />
                     </div>
                   </div>
                   <div className={styles.kvCard}>
                     <div className={styles.kvLabel}>activities_failed</div>
                     <div className={styles.kvValue}>
-                      {formatCompact(parsedProm.totals.activitiesFailed)}
+                      <FittedCount value={parsedProm.totals.activitiesFailed} label="Activities failed" />
                     </div>
                   </div>
                   <div className={styles.kvCard}>
                     <div className={styles.kvLabel}>reconciled_total</div>
                     <div className={styles.kvValue}>
-                      {formatCompact(
-                        parsedProm.totals.unknownReconciled ||
-                          (hud.liveStats?.unknown_reconciled ?? 0),
-                      )}
+                      <FittedCount
+                        value={parsedProm.totals.unknownReconciled || hud.liveStats?.unknown_reconciled || 0}
+                        label="Reconciled total"
+                      />
                     </div>
                   </div>
                   <div className={styles.kvCard}>
                     <div className={styles.kvLabel}>summary_series</div>
-                    <div className={styles.kvValue}>{parsedProm.series.length}</div>
+                    <div className={styles.kvValue}><AnimatedNumber value={parsedProm.series.length} /></div>
                   </div>
                 </div>
                 {parsedProm.series.length > 0 && (

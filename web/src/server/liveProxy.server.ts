@@ -1,3 +1,5 @@
+import { hubBase } from "./hub.server.ts";
+
 export const MAX_BODY_BYTES = 64 * 1024;
 export const WRITE_LIMIT_PER_MIN = 20;
 export const WRITE_WINDOW_MS = 60_000;
@@ -5,7 +7,6 @@ export const MAX_RATE_LIMIT_BUCKETS = 4096;
 export const UPSTREAM_TIMEOUT_MS = 5_000;
 export const DEFAULT_QUEUE_AUTO_RESUME_MS = 15_000;
 
-const DEFAULT_BACKEND_URL = "http://127.0.0.1:8081";
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._:@-]{1,128}$/;
 const FORBIDDEN_ENCODED_RE = /%(?:2e|2f|5c|00|25)/i;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f\\]/;
@@ -219,19 +220,6 @@ export function validateProxyTarget(method: string, pathSegments: readonly strin
   return { ok: false, status: 403, reason: "route_not_allowlisted" };
 }
 
-function normalizeUpstreamBase(rawUrl: string): string | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return null;
-  }
-  return parsed.origin + parsed.pathname.replace(/\/+$/, "");
-}
-
 /**
  * Resolve client IP preferring the trusted reverse-proxy `x-forwarded-for` header
  * (leftmost hop; Railway's edge proxy overwrites/prepends the client IP and must sit
@@ -315,8 +303,7 @@ export async function handleLiveProxyRequest(
     return jsonResponse({ error: validation.reason }, validation.status);
   }
 
-  const upstreamRaw = options.upstreamUrl ?? process.env.FLATLINE_BACKEND_URL ?? DEFAULT_BACKEND_URL;
-  const upstreamBase = normalizeUpstreamBase(upstreamRaw);
+  const upstreamBase = hubBase(options.upstreamUrl);
   if (!upstreamBase) {
     return jsonResponse({ backend_available: false, reason: "invalid_upstream_url" }, 503);
   }

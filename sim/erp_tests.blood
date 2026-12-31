@@ -1,0 +1,185 @@
+namespace flatline.sim.erp
+
+test "simulated partner outages leave other orders moving and all accepted IDs drain" {
+    let erp = start_erp(1798676143639)?
+    let during: u64 = 0
+    for tick in 0..260 {
+        let before = erp.sample.completed
+        erp_tick(mut erp, tick * 100, 4)?
+        if erp.sample.payment.down && tick > 100 {
+            during += erp.sample.completed - before
+        }
+    }
+    assert during > 0
+    assert erp.sample.outages > 0
+    for tick in 260..500 {
+        erp_tick(mut erp, tick * 100, 0)?
+    }
+    erp_snapshot(mut erp, 50000, 1798676193639)
+    let s = erp.sample
+    assert s.received == 1040
+    assert s.completed == s.received
+    assert s.authorised == s.completed
+    assert s.audit_failures == 0
+    assert s.received == s.web + s.marketplace + s.trade
+    assert s.open + s.missing + s.overdue + s.duplicates == 0
+    assert erp.orders.is_empty()
+    assert erp.pending.is_empty()
+    assert erp.approvals.is_empty()
+    assert s.reconciled > 0
+    assert s.payment.sent == s.payment.replies + s.reconciled
+    assert s.retries > 0
+    assert s.recovered > 0
+    assert s.transitions == s.completed * 4 + s.reconciled
+    assert s.stock.sent + s.payment.sent + s.shipping.sent == s.completed * 3 + s.retries + s.reconciled
+    assert s.manchester.orders + s.rotterdam.orders + s.leipzig.orders == s.completed
+    for bin in erp.bins {
+        assert bin.reserved == 0
+        assert bin.inbound == bin.available + bin.shipped
+    }
+}
+
+test "central allocations reroute a short bin and only book new deliveries when they arrive" {
+    let erp = start_erp(1)?
+    issue_order(mut erp, 0)
+    let order = erp.orders.pop()?
+    let bin = order.state.sku_id
+    order.depot = 0
+    erp.bins[bin].available = 0
+    erp.bins[bin].shipped = 1800
+    assert allocate_stock(mut erp.bins, mut order, 50)
+    assert order.depot == 1
+    assert order.receipt.warehouse == "Rotterdam"
+    assert erp.bins[bin + 6].reserved == order.state.quantity
+    assert erp.bins[bin + 6].rerouted == 1
+    restock(mut erp.bins, mut erp.rng, 100)
+    assert erp.bins[bin].available == 0
+    restock(mut erp.bins, mut erp.rng, 9000)
+    assert erp.bins[bin].available == 1800
+    assert erp.bins[bin].inbound == 3600
+}
+
+test "missing records, overdue work and duplicate completions are counted independently" {
+    let erp = start_erp(1)?
+    issue_order(mut erp, 0)
+    issue_order(mut erp, 0)
+    let dropped = erp.orders.pop()?
+    erp_snapshot(mut erp, 31000, 31001)
+    assert erp.sample.open == 1
+    assert erp.sample.overdue == 1
+    assert erp.sample.missing == 1
+    finish_order(mut erp, dropped, 31000)
+    finish_order(mut erp, dropped, 31001)
+    erp_snapshot(mut erp, 31002, 31003)
+    assert erp.sample.completed == 1
+    assert erp.sample.missing == 0
+    assert erp.sample.duplicates == 1
+    assert erp.sample.audit_failures == 2
+    erp_snapshot(mut erp, 32000, 32001)
+    assert erp.sample.audit_failures == 2
+}
+
+test "lost payment reply cannot authorise shipment against a mismatched receipt" {
+    let erp = start_erp(1)?
+    issue_order(mut erp, 0)
+    let order = erp.orders.pop()?
+    change_order(mut order, mut erp.sample, .StockReserved { reservation_id: "R-1" })
+    change_order(mut order, mut erp.sample, .CardOutcomeUnknown { idempotency_key: "A-1" })
+    erp.approvals.insert("A-1", order.state.amount_cents + 1)
+    erp.orders.push(move order)
+    erp_tick(mut erp, 1000, 0)?
+    erp_tick(mut erp, 2000, 0)?
+    erp_tick(mut erp, 35000, 0)?
+    erp_snapshot(mut erp, 35000, 35001)
+    assert erp.sample.payment.sent == 1
+    assert erp.sample.retries == 0
+    assert erp.sample.reconciled == 0
+    assert erp.sample.shipping.sent == 0
+    assert erp.sample.authorised == 0
+    assert erp.sample.overdue == 1
+    assert erp.sample.open == 1
+    assert erp.orders[0].state.unknown_intent_key == "A-1"
+}
+
+test "audit failure history survives restored IDs, duplicate pending work and stock repairs" {
+    let erp = start_erp(1)?
+    issue_order(mut erp, 0)
+    let order = erp.orders.pop()?
+    erp_snapshot(mut erp, 100, 101)
+    assert erp.sample.missing == 1
+    assert erp.sample.audit_failures == 1
+    erp.orders.push(order.clone())
+    erp_snapshot(mut erp, 200, 201)
+    assert erp.sample.missing == 0
+    assert erp.sample.audit_failures == 1
+    erp.orders.push(move order)
+    erp_snapshot(mut erp, 300, 301)
+    assert erp.sample.open == 1
+    assert erp.sample.audit_failures == 2
+    let _ = erp.orders.pop()?
+    erp.bins[0].available -= 1
+    erp.bins[1].available += 1
+    erp_snapshot(mut erp, 400, 401)
+    assert erp.sample.audit_failures == 3
+    erp.bins[0].available += 1
+    erp.bins[1].available -= 1
+    erp_snapshot(mut erp, 500, 501)
+    assert erp.sample.audit_failures == 3
+}
+
+test "only a first accepted approval enters shipping and a long trace retains completion" {
+    let erp = start_erp(1)?
+    issue_order(mut erp, 0)
+    let order = erp.orders.pop()?
+    change_order(mut order, mut erp.sample, .StockReserved { reservation_id: "R-1" })
+    change_order(mut order, mut erp.sample, .CardOutcomeUnknown { idempotency_key: "A-1" })
+    assert erp.sample.authorised == 0
+    change_order(mut order, mut erp.sample, .CardAuthorized { auth_id: "A-1" })
+    change_order(mut order, mut erp.sample, .CardAuthorized { auth_id: "A-1" })
+    assert erp.sample.authorised == 1
+    for i in 0..50 {
+        record_event(mut order, i, "Retry")
+    }
+    record_event(mut order, 100, "Label issued · order complete")
+    assert order.receipt.events.len() == 40
+    assert order.receipt.events[39] == "100 ms · Label issued · order complete"
+}
+
+test "all six product rows reconcile with each warehouse even when a single SKU runs short" {
+    let erp = start_erp(1)?
+    erp_snapshot(mut erp, 0, 1)
+    for i in 0..18 {
+        erp.bins[i].reserved = i
+        erp.bins[i].shipped = 2 * i
+        erp.bins[i].available -= 3 * i
+        erp.bins[i].orders = 2 * i
+        erp.bins[i].rerouted = i
+    }
+    erp.bins[0].available = 0
+    erp.bins[0].shipped = 1800
+    erp_snapshot(mut erp, 1, 2)
+    let s = erp.sample
+    assert s.products.len() == 6
+    assert s.products[0].sku == "FLT-100"
+    assert s.products[0].manchester.available == 0
+    assert s.manchester.available > 0
+    assert s.audit_failures == 0
+    let totals = [s.manchester, s.rotterdam, s.leipzig]
+    for depot in 0..3 {
+        let sum = Warehouse {}
+        for product in s.products {
+            let bin = match depot {
+                0 => product.manchester
+                1 => product.rotterdam
+                _ => product.leipzig
+            }
+            sum.available += bin.available
+            sum.reserved += bin.reserved
+            sum.shipped += bin.shipped
+            sum.inbound += bin.inbound
+            sum.orders += bin.orders
+            sum.rerouted += bin.rerouted
+        }
+        assert sum == totals[depot]
+    }
+}

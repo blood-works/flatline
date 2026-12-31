@@ -1,0 +1,288 @@
+namespace flatline.sim.rail
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct Totals {
+    received: u64 = 0
+    completed: u64 = 0
+    recovered: u64 = 0
+    transitions: u64 = 0
+    verified: u64 = 0
+    unverified: u64 = 0
+    mismatches: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Release {
+    @std.Json(rename: "commit") sha: str
+    flatline: str
+    blood: str
+    first_ms: u64
+    last_ms: u64
+    received: u64 = 0
+    completed: u64 = 0
+    recovered: u64 = 0
+    transitions: u64 = 0
+    verified: u64 = 0
+    unverified: u64 = 0
+    mismatches: u64 = 0
+}
+
+// Per-source intervals are half open. Adjacent completed ranges coalesce.
+// This keeps replay protection after retiring the ten individual facts.
+@derive(Copy, std.Json, Eq, Show)
+priv struct Interval {
+    first: u64
+    end: u64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AuditCursor {
+    role: str
+    started: u64 = 0
+    revision: u64 = 0
+    generated: u64 = 0
+    retired: Vec<Interval> = []
+    gap: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Review {
+    source: str
+    first: u64
+    count: u64
+    placed: u64
+    closed_by: str = ""
+    proof: Proof = Proof {}
+}
+
+// The auditor owns an independent SQLite journal. A checkpoint advances the
+// eleven read cursors together with pending evidence and all release deltas.
+@derive(std.Json, Eq, Show)
+priv struct Book {
+    started_ms: u64 = 0
+    audit_started_ms: u64 = 0
+    sampled_ms: u64 = 0
+    reporting: u64 = 0
+    current: str = ""
+    lifetime: Totals = Totals {}
+    releases: Vec<Release> = []
+    cursors: Vec<AuditCursor> = []
+    reviews: Vec<Review> = []
+}
+
+@derive(std.Json)
+priv struct Report {
+    sampled_ms: u64
+    started_ms: u64
+    audit_started_ms: u64
+    reporting: u64
+    gaps: u64 = 0
+    pending: u64 = 0
+    overdue: u64 = 0
+    lifetime: Totals
+    releases: Vec<Release> = []
+    more: bool = false
+}
+
+priv fn report(book: Book, before: u64) -> Report {
+    let page = Report {
+        sampled_ms: book.sampled_ms, started_ms: book.started_ms, audit_started_ms: book.audit_started_ms,
+        reporting: book.reporting, lifetime: book.lifetime
+    }
+    for c in book.cursors {
+        if c.gap { page.gaps += 1 }
+    }
+    for r in book.reviews {
+        page.pending += r.count
+        if std.u64.saturating_sub(book.sampled_ms, r.placed) > 60000 { page.overdue += r.count }
+    }
+    let i = book.releases.len()
+    while i > 0 {
+        i -= 1
+        if book.releases[i].first_ms >= before { continue }
+        if page.releases.len() == 10 {
+            page.more = true
+            break
+        }
+        page.releases.push(book.releases[i].clone())
+    }
+    page
+}
+
+priv fn sha_valid(sha: str) -> bool {
+    if sha.len() != 40 { return false }
+    for i in 0..40 {
+        let c = sha.byte(i)
+        if !std.text.is_ascii_digit(c) && (c < 'a' || c > 'f') { return false }
+    }
+    true
+}
+
+priv fn issue(mut book: Book, sha: str) {
+    book.lifetime.mismatches += 1
+    // During a rolling release a peer may already be on the next build.
+    // Unattributed incidents belong to the active ERP revision.
+    let active = 0u64
+    for i in 0..book.releases.len() {
+        if book.releases[i].sha == book.current { active = i }
+        if book.releases[i].sha == sha {
+            book.releases[i].mismatches += 1
+            return
+        }
+    }
+    if !book.releases.is_empty() { book.releases[active].mismatches += 1 }
+}
+
+// Attribute each ERP transition to the revision executing it. In particular
+// an order received in one version can complete in a later version.
+priv fn record_erp(mut book: Book, f: Fact) -> bool {
+    if f.completed > f.received || f.recovered > f.completed { return false }
+    if book.started_ms == 0 {
+        book.started_ms = f.started
+        if f.received != 0 || f.transitions != 0 {
+            book.releases.push(Release {
+                sha: "baseline", blood: "", flatline: "", first_ms: f.started, last_ms: f.at,
+                received: f.received, completed: f.completed, recovered: f.recovered,
+                transitions: f.transitions, unverified: f.completed
+            })
+            book.lifetime = Totals {
+                received: f.received, completed: f.completed, recovered: f.recovered,
+                transitions: f.transitions, unverified: f.completed
+            }
+        }
+    }
+    if f.received < book.lifetime.received || f.completed < book.lifetime.completed ||
+        f.recovered < book.lifetime.recovered || f.transitions < book.lifetime.transitions { return false }
+    let i = book.releases.len()
+    while i > 0 && book.releases[i - 1].sha != f.sha { i -= 1 }
+    if i == 0 {
+        let n = book.releases.len()
+        let first = if n > 0 { std.num.max(f.at, book.releases[n - 1].first_ms + 1) } else { f.at }
+        book.releases.push(Release {
+            sha: f.sha.clone(), blood: f.blood.clone(), flatline: f.flatline.clone(),
+            first_ms: first, last_ms: first
+        })
+        i = book.releases.len()
+    }
+    i -= 1
+    let received = f.received - book.lifetime.received
+    let completed = f.completed - book.lifetime.completed
+    let recovered = f.recovered - book.lifetime.recovered
+    let steps = f.transitions - book.lifetime.transitions
+    book.current = f.sha.clone()
+    book.releases[i].last_ms = std.num.max(book.releases[i].last_ms, f.at)
+    book.releases[i].received += received
+    book.releases[i].completed += completed
+    book.releases[i].recovered += recovered
+    book.releases[i].transitions += steps
+    book.lifetime.received = f.received
+    book.lifetime.completed = f.completed
+    book.lifetime.recovered = f.recovered
+    book.lifetime.transitions = f.transitions
+    let expected_in = if f.op == "orders" { f.orders } else { 0 }
+    let expected_out = if f.op == "complete" { f.orders } else { 0 }
+    if received != expected_in || completed != expected_out || recovered > completed ||
+        steps != received + completed + (if f.op == "confirm" { f.orders } else { 0 }) {
+        issue(mut book, f.sha)
+    }
+    if completed > 0 {
+        let legacy = match f.batch {
+            .Some(b) => b.started < book.audit_started_ms
+            .None => true
+        }
+        if legacy {
+            book.lifetime.unverified += completed
+            book.releases[i].unverified += completed
+        }
+    }
+    true
+}
+
+priv fn retire(mut c: AuditCursor, first: u64, end: u64) {
+    let merged = Interval { first, end }
+    let i = 0u64
+    while i < c.retired.len() {
+        let span = c.retired[i]
+        if merged.first <= span.end && merged.end >= span.first {
+            merged.first = std.num.min(merged.first, span.first)
+            merged.end = std.num.max(merged.end, span.end)
+            let _ = c.retired.swap_remove(i) catch { std.NotFound {} => return }
+        } else {
+            i += 1
+        }
+    }
+    c.retired.push(move merged)
+}
+
+priv fn review(mut book: Book, f: Fact, b: Batch, src: u64) {
+    if !priced_range(b) {
+        issue(mut book, f.sha)
+        return
+    }
+    for span in book.cursors[src].retired {
+        if span.first < b.first + b.count && b.first < span.end {
+            issue(mut book, f.sha)
+            return
+        }
+    }
+    let i = 0u64
+    while i < book.reviews.len() {
+        if book.reviews[i].source == b.source && book.reviews[i].first == b.first { break }
+        i += 1
+    }
+    if i == book.reviews.len() {
+        book.reviews.push(Review { source: b.source.clone(), first: b.first, count: b.count, placed: b.started })
+    }
+    if !match_fact(mut book.reviews[i].proof, f) {
+        issue(mut book, f.sha)
+        return
+    }
+    if f.op == "complete" { book.reviews[i].closed_by = f.sha.clone() }
+    if !proven(book.reviews[i].proof) { return }
+    for j in 0..book.releases.len() {
+        if book.releases[j].sha == book.reviews[i].closed_by {
+            book.releases[j].verified += b.count
+            book.lifetime.verified += b.count
+            retire(mut book.cursors[src], b.first, b.first + b.count)
+            let _ = book.reviews.swap_remove(i) catch { std.NotFound {} => return }
+            return
+        }
+    }
+    issue(mut book, f.sha)
+}
+
+priv fn consume_fact(mut book: Book, idx: u64, f: Fact) -> bool {
+    if idx >= book.cursors.len() || f.role != book.cursors[idx].role || f.started == 0 ||
+        f.at < f.started || !sha_valid(f.sha) || f.revision == 0 { return false }
+    if book.cursors[idx].revision == 0 {
+        if f.op != "boot" { book.cursors[idx].gap = true }
+        book.cursors[idx].started = f.started
+        book.cursors[idx].generated = f.generated
+    } else {
+        if f.started != book.cursors[idx].started { return false }
+        if f.revision <= book.cursors[idx].revision { return true }
+        if f.revision - book.cursors[idx].revision != 1 { return false }
+    }
+    if f.role == "flatline-erp" && !record_erp(mut book, f) { return false }
+    book.cursors[idx].revision = f.revision
+    if f.op == "boot" || f.op == "delivery" {
+        return f.batch.is_none() && f.generated == book.cursors[idx].generated
+    }
+    let .Some(b) = f.batch else { return false }
+    if f.op == "source" {
+        if f.role != b.source || b.first != book.cursors[idx].generated + 1 ||
+            f.generated < book.cursors[idx].generated || f.generated - book.cursors[idx].generated != b.count {
+            issue(mut book, f.sha)
+            return false
+        }
+        book.cursors[idx].generated = f.generated
+    }
+    if b.started < book.audit_started_ms { return true }
+    for src in 0..book.cursors.len() {
+        if book.cursors[src].role == b.source {
+            review(mut book, f, b, src)
+            return true
+        }
+    }
+    false
+}

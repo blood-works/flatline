@@ -1,0 +1,139 @@
+namespace flatline.sim.rail
+
+test "rail journal failed acknowledgement commit keeps the pending packet for lookup" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { flatline.workflow.Store.Memory(store.handle()), std.sys.Clock.Test } {
+        let pending = r#"{"received":42,"pending":[7]}"#
+        let acknowledged = r#"{"received":42,"pending":[]}"#
+        let _ = open_journal("dispatch")?
+        assert commit("dispatch", 0, pending, "Booking")? == 1
+        store.fail_next("commit_transition")
+        let write = try commit("dispatch", 1, acknowledged, "Booked")
+        assert write == .Err(flatline.workflow.WorkflowError.Store(.FaultInjected { op: "commit_transition" }))
+        assert open_journal("dispatch")? == Journal { revision: 1, payload: pending }
+        assert flatline.workflow.Store.audit_log(journal_id("dispatch"))?.len() == 2
+        assert commit("dispatch", 1, acknowledged, "CarrierConfirmed")? == 2
+        assert open_journal("dispatch")? == Journal { revision: 2, payload: acknowledged }
+    }
+}
+
+test "rail journal restores receipts and pending work together and fences stale decisions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-rail-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rail.db")?
+        let payload = r#"{"received":42,"pending":[{"sequence":7,"order":42}]}"#
+        {
+            let store = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                assert open_journal("erp")? == Journal { revision: 0, payload: "" }
+                assert commit("erp", 0, payload, "Reserved")? == 1
+            }
+        }
+        let store = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move store)
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let expected = Journal { revision: 1, payload }
+            assert open_journal("erp")? == expected
+            assert (try commit("erp", 0, "{}", "Stale")) == .Err(flatline.workflow.WorkflowError.Store(
+                .Conflict { expected_revision: 0, actual_revision: 1 },
+            ))
+            assert open_journal("erp")? == expected
+            assert commit("erp", 1, "{}", "Confirmed")? == 2
+            let audit = flatline.workflow.Store.audit_log(journal_id("erp"))?
+            assert audit.len() == 4
+            assert audit[1].event_name == "Reserved"
+            assert audit[2].kind == .TransitionRejected
+            assert audit[3].event_name == "Confirmed"
+        }
+    }
+}
+
+test "rail compaction preserves the snapshot, sequence high water mark and other roles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let _ = open_journal("payments")?
+            let _ = open_journal("bank")?
+            for i in 0u64..129 {
+                let rev = commit("payments", i, "$i", "Requested")?
+                compact(store, "payments", rev)?
+            }
+            assert open_journal("payments")? == Journal { revision: 129, payload: "128" }
+            let audit = flatline.workflow.Store.audit_log(journal_id("payments"))?
+            assert audit.len() == 129
+            assert audit[0].seq == 2
+            assert audit[128].seq == 130
+            assert flatline.workflow.Store.audit_log(journal_id("bank"))?.len() == 1
+        }
+    }
+}
+
+test "rail pressure fails closed on missing database and pauses at the combined file ceiling" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-rail-pressure-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rail.db")?
+        let store = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move store)
+        let missing = dir.join("missing.db")?
+        assert file_bytes(missing)? == 0
+        assert journal_pressure(store, missing, std.u64.MAX)
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let _ = open_journal("payments")?
+            assert commit("payments", 0, "pending", "Request")? == 1
+            let main_size = std.sys.Fs.stat(path)?.len
+            let wal_size = file_bytes("${path}-wal")?
+            let total = main_size + wal_size + file_bytes("${path}-shm")? + file_bytes("${path}-journal")?
+            assert wal_size > 0
+            assert journal_pressure(store, path, main_size + 1)
+            assert journal_pressure(store, path, total)
+            assert !journal_pressure(store, path, total + 1)
+            assert open_journal("payments")? == Journal { revision: 1, payload: "pending" }
+        }
+    }
+}
+
+test "rail pressure truncates a large live WAL without losing workflow state" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-rail-checkpoint-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rail.db")?
+        {
+            let store = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                let _ = open_journal("dispatch")?
+                assert commit("dispatch", 0, "pending", "Request")? == 1
+            }
+            // Exercise a real checkpoint on the shared store connection.
+            // Disable auto-checkpoint only in this disposable test database.
+            let handle = store.handle()
+            defer std.sync.Shared.release_mutex_with(move handle) { move db =>
+                bsqlite.Database.close(move db)
+            }
+            std.sync.Shared.with_mutex(handle) { mut db =>
+                let _ = db.exec("PRAGMA wal_autocheckpoint=0; CREATE TABLE pressure_data(payload BLOB)")?
+                for _ in 0..8 {
+                    let _ = db.exec("INSERT INTO pressure_data VALUES(zeroblob(4194304))")?
+                }
+            }
+            let wal = "${path}-wal"
+            assert file_bytes(wal)? >= 33554432
+            assert !journal_pressure(store, path, 134217728)
+            assert file_bytes(wal)? == 0
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                assert open_journal("dispatch")? == Journal { revision: 1, payload: "pending" }
+                assert commit("dispatch", 1, "confirmed", "Receipt")? == 2
+            }
+        }
+        let reopened = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move reopened)
+        provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+            assert open_journal("dispatch")? == Journal { revision: 2, payload: "confirmed" }
+        }
+    }
+}

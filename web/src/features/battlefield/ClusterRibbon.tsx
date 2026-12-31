@@ -1,7 +1,8 @@
 "use client";
 
 import type { HudSnapshot } from "../../engine/contracts.ts";
-import { formatCompact, formatUptime } from "./useSimHud.ts";
+import { AnimatedNumber, AnimatedReading, FittedCount } from "../reliability/AnimatedNumber";
+import { formatUptime } from "./useSimHud.ts";
 import styles from "./ClusterRibbon.module.css";
 
 interface TopologyPillDef {
@@ -12,7 +13,7 @@ interface TopologyPillDef {
 }
 
 const TOPOLOGY_PILLS: readonly TopologyPillDef[] = [
-  { id: "producer", label: "frontline-comms", role: "producer" },
+  { id: "producer", label: "producer", role: "producer" },
   { id: "hub", label: "flatline-hub", role: "hub" },
   { id: "worker-alpha", label: "worker-alpha", role: "worker", podIdx: 0 },
   { id: "worker-beta", label: "worker-beta", role: "worker", podIdx: 1 },
@@ -21,6 +22,7 @@ const TOPOLOGY_PILLS: readonly TopologyPillDef[] = [
 
 export interface ClusterRibbonProps {
   hud: HudSnapshot;
+  counters: HudSnapshot;
   onHighlightService: (serviceId: string | null) => void;
 }
 
@@ -53,9 +55,9 @@ function getPillDotClass(pill: TopologyPillDef, hud: HudSnapshot): string {
   return hud.connected ? styles.nodeDot : styles.nodeDotDim;
 }
 
-export function ClusterRibbon({ hud, onHighlightService }: ClusterRibbonProps) {
-  const snap = hud.frame?.snapshot;
-  const stats = hud.liveStats;
+export function ClusterRibbon({ hud, counters, onHighlightService }: ClusterRibbonProps) {
+  const snap = counters.frame?.snapshot;
+  const stats = counters.liveStats;
 
   const isLive = hud.mode === "live";
   const statusClass = !hud.connected
@@ -75,35 +77,21 @@ export function ClusterRibbon({ hud, onHighlightService }: ClusterRibbonProps) {
       : "WASM Sandbox";
 
   const clockLabel = isLive ? "UPTIME" : "TICK";
-  const clockValue = isLive
-    ? formatUptime(stats?.uptime_sec ?? 0)
-    : `${snap?.tick ?? 0}/${snap?.total_ticks ?? 0}`;
-
-  const eventsCount = isLive
-    ? (stats?.events_ingested ?? 0)
-    : (snap?.total_workflows ?? 0);
-
-  const deliveriesCount = isLive
-    ? (stats?.consumer_deliveries ?? 0)
-    : (hud.frame?.consumer_deliveries ?? 0);
-
-  const transitionsCount = isLive
-    ? (stats?.transitions_processed ?? 0)
-    : (snap?.total_transitions ?? 0);
+  const eventsCount = isLive ? stats?.events_ingested : snap?.total_workflows;
+  const deliveriesCount = isLive ? stats?.consumer_deliveries : counters.frame?.consumer_deliveries;
+  const transitionsCount = isLive ? stats?.transitions_processed : snap?.total_transitions;
 
   const evPerSec = isLive
-    ? (stats?.events_per_sec ?? 0)
-    : snap && snap.tick_transitions_history.length > 0
-      ? snap.tick_transitions_history[snap.tick_transitions_history.length - 1]
-      : 0;
+    ? stats?.events_per_sec
+    : snap?.tick_transitions_history.at(-1);
 
   const doubleExec = isLive
-    ? (stats?.double_executions ?? snap?.double_executions ?? 0)
-    : (snap?.double_executions ?? 0);
+    ? (hud.liveStats?.double_executions ?? hud.frame?.snapshot.double_executions ?? 0)
+    : (hud.frame?.snapshot.double_executions ?? 0);
 
   const violations = isLive
-    ? (stats?.invariant_violations ?? snap?.violations.length ?? 0)
-    : (snap?.violations.length ?? 0);
+    ? (hud.liveStats?.invariant_violations ?? hud.frame?.snapshot.violations.length ?? 0)
+    : (hud.frame?.snapshot.violations.length ?? 0);
 
   const healthyInvariant = doubleExec === 0 && violations === 0;
 
@@ -131,7 +119,7 @@ export function ClusterRibbon({ hud, onHighlightService }: ClusterRibbonProps) {
                 onMouseEnter={() => onHighlightService(pill.id)}
                 onFocus={() => onHighlightService(pill.id)}
                 onBlur={() => onHighlightService(null)}
-                aria-label={`Highlight ${pill.label} on 3D battlefield`}
+                aria-label={`Highlight ${pill.label} in the workflow network`}
               >
                 <span className={`${styles.nodeDot} ${getPillDotClass(pill, hud)}`} aria-hidden="true" />
                 <span>{pill.role === "store" && isLive && stats?.store_backend ? stats.store_backend : pill.label}</span>
@@ -144,23 +132,35 @@ export function ClusterRibbon({ hud, onHighlightService }: ClusterRibbonProps) {
       <div className={styles.metricsGroup}>
         <span className={styles.statItem}>
           <span className={styles.statLabel}>{clockLabel}</span>
-          <span className={styles.statValue}>{clockValue}</span>
+          <span className={styles.statValue}>
+            {isLive ? (
+              <AnimatedReading value={stats ? formatUptime(stats.uptime_sec) : undefined} />
+            ) : (
+              <><AnimatedNumber value={snap?.tick} instant={hud.paused} />/{snap?.total_ticks ?? "—"}</>
+            )}
+          </span>
         </span>
         <span className={styles.statItem}>
           <span className={styles.statLabel}>{isLive ? "EVENTS" : "WF"}</span>
-          <span className={styles.statValue}>{formatCompact(eventsCount)}</span>
+          <span className={styles.statCount}>
+            <FittedCount value={eventsCount} label={isLive ? "Events" : "Workflows"} instant={hud.paused} />
+          </span>
         </span>
         <span className={`${styles.statItem} ${styles.statItemOptional}`}>
           <span className={styles.statLabel}>DELIV</span>
-          <span className={styles.statValue}>{formatCompact(deliveriesCount)}</span>
+          <span className={styles.statCount}>
+            <FittedCount value={deliveriesCount} label="Deliveries" instant={hud.paused} />
+          </span>
         </span>
         <span className={`${styles.statItem} ${styles.statItemOptional}`}>
           <span className={styles.statLabel}>TX</span>
-          <span className={styles.statValue}>{formatCompact(transitionsCount)}</span>
+          <span className={styles.statCount}>
+            <FittedCount value={transitionsCount} label="Transitions" instant={hud.paused} />
+          </span>
         </span>
         <span className={styles.statItem}>
           <span className={styles.statLabel}>{isLive ? "EV/S" : "TX/TK"}</span>
-          <span className={styles.statValue}>{evPerSec}</span>
+          <span className={styles.statValue}><AnimatedNumber value={evPerSec} instant={hud.paused} /></span>
         </span>
         <span
           className={`${styles.invariantBadge}${healthyInvariant ? "" : ` ${styles.invariantBadgeFail}`}`}

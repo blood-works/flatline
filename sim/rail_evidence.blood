@@ -1,0 +1,108 @@
+namespace flatline.sim.rail
+
+// Fact JSON is part of the same Flatline transition as the state change.
+// Keep enough history for an offline reader without slowing the writer's
+// SELECT MAX(seq) on audit_log. Neither a reader nor an HTTP reply deletes
+// evidence. The auditor checks continuity using the embedded revision.
+priv shareable service Evidence {
+    fn read(after: u64) -> Option<FeedPage>
+}
+
+priv fn release_feed(move h: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move h) { move db =>
+        bsqlite.Database.close(move db)
+    }
+}
+
+priv fn init_feed(store: flatline.store.sqlite.Store)
+    needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let h = store.handle()
+    defer release_feed(move h)
+    std.sync.Shared.with_mutex(h) { mut db =>
+        let _ = db.exec("""
+CREATE TABLE IF NOT EXISTS rail_evidence (
+    workflow_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    event_name TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    PRIMARY KEY (workflow_id, revision),
+    UNIQUE (workflow_id, slot)
+)
+""") catch {
+            err => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+        }
+    }
+}
+
+priv fn cursor_value(revision: u64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(revision))
+}
+
+// Roll the accepted prefix into the indexed archive before trimming it.
+// Rejections and deduplicated boots may have the same revision as a fact.
+// Legacy strings are diagnostics only and never claim evidence coverage.
+// A per-workflow ring replaces the revision from exactly 65,536 events
+// earlier. The store's sign-biased integer encoding preserves the low bits.
+// A slot index avoids a table scan to delete an expired range on bsqlite.
+priv fn archive_feed(mut db: bsqlite.Database, role: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = journal_id(role)
+    let _ = db.exec_params("""
+INSERT OR REPLACE INTO rail_evidence (workflow_id, revision, event_name, slot)
+SELECT workflow_id, revision, event_name, revision & 65535 FROM audit_log
+WHERE workflow_id=?1 AND kind='TransitionAccepted' AND event_name LIKE '{%' ORDER BY seq
+""", [bsqlite.OwnedVal.text(id)])?
+    trim_audit(mut db, role)?
+}
+
+priv fn compact_feed(store: flatline.store.sqlite.Store, role: str, revision: u64)
+    needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    if revision < 128 || revision % 64 != 0 { return }
+    let h = store.handle()
+    defer release_feed(move h)
+    std.sync.Shared.with_mutex(h) { mut db =>
+        db.transaction_immediate { mut tx =>
+            archive_feed(mut tx, role)?
+        } catch {
+            err => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+        }
+    }
+}
+
+priv fn read_facts(mut db: bsqlite.Database, role: str, after: u64)
+    -> Option<FeedPage> needs { std.sys.Fs } {
+    let page = FeedPage {}
+    let cursor = after
+    let id = journal_id(role)
+    for query in [
+        "SELECT revision,event_name FROM rail_evidence WHERE workflow_id=?1 AND revision>?2 ORDER BY revision LIMIT 128",
+        "SELECT revision,event_name FROM audit_log WHERE workflow_id=?1 AND revision>?2 AND kind='TransitionAccepted' AND event_name LIKE '{%' ORDER BY seq LIMIT 128"
+    ] {
+        let .Ok(rows) = try db.query_params(query, [bsqlite.OwnedVal.text(id), cursor_value(cursor)]) else { return .None }
+        for i in 0..rows.len() {
+            let .Some(seq_cell) = rows.cell(i, 0) else { return .None }
+            let .Some(raw_revision) = seq_cell.as_i64() else { return .None }
+            let .Some(cell) = rows.cell(i, 1) else { return .None }
+            let .Some(text) = cell.as_str() else { return .None }
+            let .Ok(fact) = try std.json.decode<Fact>(text) else { return .None }
+            if fact.role != role || fact.revision != flatline.store.sqlite.sql_i64_to_u64(raw_revision)
+                || fact.revision <= cursor { return .None }
+            cursor = fact.revision
+            page.facts.push(move fact)
+            if page.facts.len() == 128 { return .Some(move page) }
+        }
+    }
+    .Some(move page)
+}
+
+priv layer EvidenceReader(
+    move handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, role: str,
+): Evidence needs { std.sys.Fs } {
+    defer release_feed(move handle)
+
+    fn read(after: u64) -> Option<FeedPage> {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            read_facts(mut db, role, after)
+        }
+    }
+}

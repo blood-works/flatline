@@ -1,0 +1,155 @@
+namespace flatline.example.demo
+
+// Pure catalogue examples. Each instance owns one correlation key. Receipts
+// must be authenticated and uncertain effects explicitly reconciled upstream.
+@derive(Copy, Eq, Show)
+priv enum RefundMachine {
+    Available(u64)
+    Held(u64, u64)
+    Investigating(u64, u64)
+    Settled(u64)
+    Declined(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum RefundInput { Request(u64), Uncertain, Paid, Refused }
+
+priv fn RefundMachine.step(s: RefundMachine, e: RefundInput) -> flatline.state.Transition<RefundMachine, u64> {
+    match s {
+        .Available(balance) => {
+            if e is .Request(amount) {
+                if amount > 0 && amount <= balance {
+                    return flatline.state.accept(RefundMachine.Held(balance - amount, amount), [amount])
+                }
+            }
+            flatline.state.reject(s, "invalid refund request")
+        }
+        .Held(left, held) | .Investigating(left, held) => match e {
+            .Request(_) => flatline.state.ignore(s, "defer until the current request is resolved")
+            .Uncertain => flatline.state.accept_quiet(RefundMachine.Investigating(left, held))
+            .Paid => flatline.state.accept_quiet(RefundMachine.Settled(left))
+            .Refused => flatline.state.accept_quiet(RefundMachine.Declined(left + held))
+        }
+        .Settled(_) | .Declined(_) => flatline.state.ignore(s, "closed")
+    }
+}
+
+test "RefundMachine preserves the reservation until a definitive decision" {
+    let open = RefundMachine.Available(100)
+    assert open.step(.Request(101)).is_rejected()
+    let first = open.step(.Request(60))
+    assert first == flatline.state.accept(RefundMachine.Held(40, 60), [60])
+    let held = first.state_cloned()
+    assert held.step(.Request(50)).is_ignored()
+    assert held.step(.Paid).state_cloned() == RefundMachine.Settled(40)
+    let check = held.step(.Uncertain).state_cloned()
+    assert check.step(.Uncertain) == flatline.state.accept_quiet(RefundMachine.Investigating(40, 60))
+    assert check.step(.Refused).state_cloned() == RefundMachine.Declined(100)
+    assert check.step(.Paid) == flatline.state.accept_quiet(RefundMachine.Settled(40))
+}
+
+@derive(Copy, Eq, Show)
+priv enum PayoutMachine { Empty, BankOnly(u64), ProcessorOnly(u64), Matched, Review }
+
+@derive(Copy, Eq, Show)
+priv enum Observation { Bank(u64), Processor(u64), Cutoff }
+
+priv fn PayoutMachine.step(s: PayoutMachine, e: Observation) -> flatline.state.Transition<PayoutMachine, u64> {
+    match s {
+        .Empty => match e {
+            .Bank(net) => flatline.state.accept_quiet(PayoutMachine.BankOnly(net))
+            .Processor(net) => flatline.state.accept_quiet(PayoutMachine.ProcessorOnly(net))
+            .Cutoff => flatline.state.ignore(s, "no evidence")
+        }
+        .BankOnly(net) | .ProcessorOnly(net) => {
+            if e is .Cutoff { return flatline.state.accept_quiet(PayoutMachine.Review) }
+            let amount = match e { .Bank(n) | .Processor(n) => n, .Cutoff => 0 }
+            if amount != net { return flatline.state.accept_quiet(PayoutMachine.Review) }
+            if (s is .BankOnly(_) && e is .Bank(_)) || (s is .ProcessorOnly(_) && e is .Processor(_)) {
+                return flatline.state.ignore(s, "duplicate observation")
+            }
+            flatline.state.accept(PayoutMachine.Matched, [net])
+        }
+        .Matched | .Review => flatline.state.ignore(s, "closed")
+    }
+}
+
+test "PayoutMachine claims a matched pair once in either order" {
+    let bank = PayoutMachine.Empty.step(.Bank(100)).state_cloned()
+    let processor = PayoutMachine.Empty.step(.Processor(100)).state_cloned()
+    assert processor.step(.Processor(100)).is_ignored()
+    assert processor.step(.Bank(100)) == flatline.state.accept(PayoutMachine.Matched, [100])
+    assert bank.step(.Processor(100)) == processor.step(.Bank(100))
+    assert bank.step(.Processor(99)) == flatline.state.accept_quiet(PayoutMachine.Review)
+    assert processor.step(.Cutoff) == flatline.state.accept_quiet(PayoutMachine.Review)
+    assert PayoutMachine.Matched.step(.Bank(100)).is_ignored()
+}
+
+@derive(Eq, Show)
+priv struct AllocationMachine {
+    receipts: Map<u64, u64>
+    first: u64
+    second: u64
+    spare: u64
+}
+
+priv fn AllocationMachine.receive(s: AllocationMachine, id: u64, units: u64) -> flatline.state.Transition<AllocationMachine, u64> {
+    if s.receipts.lookup(id) is .Some(previous) {
+        if units == previous { return flatline.state.ignore(s.clone(), "duplicate receipt") }
+        return flatline.state.reject(s.clone(), "disputed quantity")
+    }
+    if units == 0 || s.second == 2 { return flatline.state.reject(s.clone(), "invalid or closed") }
+    let next = s.clone()
+    next.receipts.insert(id, units)
+    let first = std.num.min(units, 3 - s.first)
+    let second = std.num.min(units - first, 2 - s.second)
+    next.first += first
+    next.second += second
+    next.spare = units - first - second
+    flatline.state.accept_quiet(move next)
+}
+
+test "AllocationMachine serves older demand first and rejects disputed stock" {
+    let queue = AllocationMachine { receipts: Map.new(), first: 0, second: 0, spare: 0 }
+    let partial = queue.receive(1, 4).state_cloned()
+    assert partial.first == 3 && partial.second == 1 && partial.spare == 0
+    assert partial.receive(1, 4).is_ignored()
+    assert partial.receive(1, 6).is_rejected()
+    let filled = partial.receive(2, 2).state_cloned()
+    assert filled.first == 3 && filled.second == 2 && filled.spare == 1
+}
+
+@derive(Copy, Eq, Show)
+priv enum HandoverMachine { Packed(u64), HandingOver(u64), Checking(u64), Collected, Returned }
+
+@derive(Copy, Eq, Show)
+priv enum CustodyInput { Book, Lost, Scan(u64), VerifiedReturn }
+
+priv fn HandoverMachine.step(s: HandoverMachine, e: CustodyInput) -> flatline.state.Transition<HandoverMachine, u64> {
+    match s {
+        .Packed(parcel) => {
+            if e is .Book { return flatline.state.accept(HandoverMachine.HandingOver(parcel), [parcel]) }
+            flatline.state.reject(s, "no booking")
+        }
+        .HandingOver(parcel) | .Checking(parcel) => match e {
+            .Scan(serial) if serial == parcel => flatline.state.accept_quiet(HandoverMachine.Collected)
+            .Lost => flatline.state.accept_quiet(HandoverMachine.Checking(parcel))
+            .VerifiedReturn if s is .Checking(_) => flatline.state.accept_quiet(HandoverMachine.Returned)
+            _ => flatline.state.reject(s, "keep parcel locked")
+        }
+        .Collected | .Returned => flatline.state.ignore(s, "closed")
+    }
+}
+
+test "HandoverMachine requires a matching scan before closing a missing receipt" {
+    let booking = HandoverMachine.Packed(42).step(.Book)
+    assert booking == flatline.state.accept(HandoverMachine.HandingOver(42), [42])
+    let handover = booking.state_cloned()
+    assert handover.step(.Scan(42)).state_cloned() == HandoverMachine.Collected
+    let checking = handover.step(.Lost).state_cloned()
+    assert checking.step(.Scan(24)).is_rejected()
+    assert checking.step(.Book).is_rejected()
+    assert checking.step(.Lost) == flatline.state.accept_quiet(HandoverMachine.Checking(42))
+    assert checking.step(.Scan(42)) == flatline.state.accept_quiet(HandoverMachine.Collected)
+    assert checking.step(.VerifiedReturn) == flatline.state.accept_quiet(HandoverMachine.Returned)
+}

@@ -1,0 +1,79 @@
+namespace flatline.sim.rail
+
+priv fn display_fixture(name: str) -> Identity {
+    let info = Info { role: name.clone(), replica: "europe-west4", boot: 1000 }
+    let l = Ledger { role: name.clone(), started: 1000, ingress: 4, egress: 4 }
+    identity(info, l, 15000)
+}
+
+test "rail deployment omits internal inventory and reports process uptime" {
+    let erp = display_fixture("flatline-erp")
+    let bank = display_fixture("bank-api")
+    let wire = deployment(erp, [bank.clone()])
+    assert wire.contains(r#""memoryMiB":null"#)
+    assert wire.contains(r#""region":"europe-west4""#)
+    assert wire.contains(r#""service":{"name":"flatline-erp""#)
+    assert wire.contains(r#""checks":null"#)
+    assert !wire.contains("bins")
+    let parsed = std.json.decode<Deployment>(wire)?
+    assert parsed.nodes.len() == 2
+    assert parsed.nodes[1].uptime == 14
+    assert std.json.decode<Identity>(std.json.encode(bank))?.ingress == 4
+}
+
+test "rail snapshots maintain accounting during a failed peer poll and recover on fresh data" {
+    let display = Display {}
+    let erp = Ledger { role: "flatline-erp", started: 1000, received: 6, web: 6 }
+    let b = Batch {
+        source: "web-store", first: 1, count: 6, site: "manchester",
+        sku: 0, quantity: 1, cents: 1295, started: 1000
+    }
+    erp.d.open.push(b.clone())
+    let peers: Vec<Identity> = [
+        display_fixture("bank-api"), display_fixture("payments"), display_fixture("dispatch"),
+        display_fixture("carrier-api"), display_fixture("manchester"), display_fixture("rotterdam"),
+        display_fixture("leipzig")
+    ]
+    sample(mut display, erp, peers, 15000)
+    assert display.frames[0].payment.waiting == 2
+    assert display.frames[0].shipping.waiting == 4
+    assert display.frames[0].audit_failures == 0
+    assert !display.frames[0].payment.down
+    sample(mut display, erp, peers.slice(1, 7), 32000)
+    assert display.frames[1].payment.down
+    assert display.frames[1].payment.received == .Some(4)
+    assert display.frames[1].overdue == 6
+    assert display.frames[1].outages == 1
+    erp.d.open.clear()
+    erp.completed = 6
+    erp.latest = .Some(b.clone())
+    erp.latest_at = 33000
+    sample(mut display, erp, peers, 33000)
+    assert !display.frames[2].payment.down
+    assert display.frames[2].open == 0
+    let wire = snapshot(display, "/snapshot?since=32000")
+    assert wire.contains(r#""partnerReceived":4"#)
+    assert wire.contains(r#""durable":true"#)
+    let w = std.json.decode<Window>(wire)?
+    assert w.frames.len() == 1
+    assert w.frames[0].products.len() == 6
+    assert w.frames[0].trace.is_some()
+}
+
+test "rail snapshot stays within portal time and size bounds and always returns the latest sample" {
+    let d = Display {}
+    let l = Ledger { role: "flatline-erp", started: 1000 }
+    for i in 1u64..70 { sample(mut d, l, [], i * 1000) }
+    let wire = snapshot(d, "/snapshot")
+    assert wire.len() <= 131072
+    assert !wire.contains(r#""products":[]"#)
+    assert !wire.contains(r#""trace":null"#)
+    let w = std.json.decode<Window>(wire)?
+    assert w.frames.len() == 61
+    assert w.frames[0].sampled_ms == 9000
+    let latest = std.json.decode<Window>(snapshot(d, "/snapshot?since=69000"))?
+    assert latest.frames.len() == 1
+    assert latest.frames[0].sampled_ms == 69000
+    sample(mut d, l, [], 140000)
+    assert d.frames.len() == 1
+}

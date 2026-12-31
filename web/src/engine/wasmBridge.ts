@@ -41,6 +41,7 @@ export class WasmBridgeError extends Error {
 
 export interface WasmBridgeOptions {
   wasmUrl?: string;
+  signal?: AbortSignal;
   loadBytes?: () => Promise<ArrayBuffer | Uint8Array>;
 }
 
@@ -80,17 +81,19 @@ function splitSeed(seed: number): [number, number] {
 
 export async function loadWasmBridge(options: WasmBridgeOptions = {}): Promise<WasmBridge> {
   const wasmUrl = options.wasmUrl ?? DEFAULT_WASM_URL;
-  let bytes: ArrayBuffer | Uint8Array;
+  let source: Response | ArrayBuffer | Uint8Array;
 
   try {
     if (options.loadBytes) {
-      bytes = await options.loadBytes();
+      source = await options.loadBytes();
     } else {
-      const res = await fetch(wasmUrl);
+      const res = await fetch(wasmUrl, { signal: options.signal });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status} loading ${wasmUrl}`);
       }
-      bytes = await res.arrayBuffer();
+      // Vessel serves public WASM with the MIME type required by the streaming compiler.
+      source = res.headers.get("content-type") === "application/wasm" &&
+        typeof WebAssembly.instantiateStreaming === "function" ? res : await res.arrayBuffer();
     }
   } catch (err) {
     throw new WasmBridgeError("LOAD_FAILED", `Failed to load ${wasmUrl}`, err);
@@ -98,8 +101,9 @@ export async function loadWasmBridge(options: WasmBridgeOptions = {}): Promise<W
 
   let exportsObj: FlatlineWasmExports;
   try {
-    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    const { instance } = await WebAssembly.instantiate(view as BufferSource, {});
+    const { instance } = source instanceof Response
+      ? await WebAssembly.instantiateStreaming(source, {})
+      : await WebAssembly.instantiate(source as BufferSource, {});
     const raw = instance.exports;
     for (const name of REQUIRED_EXPORTS) {
       if (!(name in raw)) {

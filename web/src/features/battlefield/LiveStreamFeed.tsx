@@ -9,7 +9,7 @@ import {
   type VisualEvent,
 } from "../../engine/contracts.ts";
 import { RELAY_PODS } from "../../scene/coordinates.ts";
-import { formatCompact } from "./useSimHud.ts";
+import { AnimatedNumber, FittedCount } from "../reliability/AnimatedNumber";
 import styles from "./LiveStreamFeed.module.css";
 
 const MAX_DISPLAY_EVENTS = 24;
@@ -30,6 +30,7 @@ interface FormattedEventRow {
 
 export interface LiveStreamFeedProps {
   hud: HudSnapshot;
+  counters: HudSnapshot;
   relayHeldCounts?: readonly [number, number, number, number];
   pausedQueues?: readonly string[];
   onInspectWorkflow: (workflowId: string) => void;
@@ -55,7 +56,7 @@ function formatVisualEvent(event: VisualEvent, fallbackIdx: number): FormattedEv
         tag: "INGEST",
         tone: "cyan",
         workflowId: d.workflow_id,
-        detail: `${d.label || d.family} → hub`,
+        detail: `${d.label === "web-c2" ? "web-console" : d.label || d.family} → hub`,
       };
     }
     case "VaultCommitted": {
@@ -100,7 +101,7 @@ function formatVisualEvent(event: VisualEvent, fallbackIdx: number): FormattedEv
         tag: d.succeeded ? "ROUTED" : "FAIL",
         tone: d.succeeded ? "emerald" : "red",
         workflowId: d.workflow_id,
-        detail: `${d.succeeded ? "delivered" : "failed"} ${d.activity} → ${d.target_label}`,
+        detail: `${d.succeeded ? "delivered" : "failed"} ${d.activity} → ${d.target_label.replace(/^HQ-BASE/, "ACCOUNT")}`,
       };
     }
     case "PodCrashed": {
@@ -222,6 +223,7 @@ function formatVisualEvent(event: VisualEvent, fallbackIdx: number): FormattedEv
 
 export function LiveStreamFeed({
   hud,
+  counters,
   relayHeldCounts = [0, 0, 0, 0],
   pausedQueues = [],
   onInspectWorkflow,
@@ -413,30 +415,32 @@ export function LiveStreamFeed({
     );
   }
 
-  const wasmTopLevelSent = snap
-    ? snap.payments.submitted + snap.orders.submitted + snap.docs.submitted + snap.batches.submitted
+  const latest = counters.liveStats;
+  const sampled = counters.frame?.snapshot;
+  const wasmTopLevelSent = sampled
+    ? sampled.payments.submitted + sampled.orders.submitted + sampled.docs.submitted + sampled.batches.submitted
     : 0;
-  const activeFlows = snap
-    ? snap.payments.active + snap.orders.active + snap.docs.active + snap.batches.active
+  const activeFlows = sampled
+    ? sampled.payments.active + sampled.orders.active + sampled.docs.active + sampled.batches.active
     : 0;
   const heldIntents = snap ? snap.unknown_outcomes_pending + snap.dlq_pending : 0;
-  const terminalDelivered = snap
-    ? snap.payments.completed +
-      snap.payments.compensated +
-      snap.payments.escalated +
-      snap.payments.rejected +
-      snap.orders.completed +
-      snap.orders.compensated +
-      snap.orders.escalated +
-      snap.orders.rejected +
-      snap.docs.completed +
-      snap.docs.compensated +
-      snap.docs.escalated +
-      snap.docs.rejected +
-      snap.batches.completed +
-      snap.batches.compensated +
-      snap.batches.escalated +
-      snap.batches.rejected
+  const terminalDelivered = sampled
+    ? sampled.payments.completed +
+      sampled.payments.compensated +
+      sampled.payments.escalated +
+      sampled.payments.rejected +
+      sampled.orders.completed +
+      sampled.orders.compensated +
+      sampled.orders.escalated +
+      sampled.orders.rejected +
+      sampled.docs.completed +
+      sampled.docs.compensated +
+      sampled.docs.escalated +
+      sampled.docs.rejected +
+      sampled.batches.completed +
+      sampled.batches.compensated +
+      sampled.batches.escalated +
+      sampled.batches.rejected
     : 0;
 
   const stockTotal = snap
@@ -447,7 +451,7 @@ export function LiveStreamFeed({
     snap.bank_total === INITIAL_BANK_TOTAL &&
     stockTotal === INITIAL_TOTAL_STOCK &&
     !hasFault;
-  const basesLabel = snap ? `${Math.round(snap.bank_total / 1000)}K` : "—";
+  const basesLabel = snap ? snap.bank_total.toLocaleString("en-GB") : "—";
   const depotsLabel = stockTotal !== null ? String(stockTotal) : "—";
 
   return (
@@ -493,32 +497,32 @@ export function LiveStreamFeed({
           <>
             <span className={styles.metric}>
               <span className={styles.metricLabel}>ING</span>
-              <span className={styles.metricValue}>
-                {stats ? formatCompact(stats.events_ingested) : "—"}
+              <span className={styles.metricCount}>
+                <FittedCount value={latest?.events_ingested} label="Events ingested" />
               </span>
             </span>
             <span className={styles.metric}>
               <span className={styles.metricLabel}>COMP</span>
-              <span className={styles.metricValue}>
-                {stats ? formatCompact(stats.workflows_completed) : "—"}
+              <span className={styles.metricCount}>
+                <FittedCount value={latest?.workflows_completed} label="Workflows completed" />
               </span>
             </span>
             <span className={styles.metric}>
               <span className={styles.metricLabel}>DELIV</span>
-              <span className={styles.metricValue}>
-                {stats ? formatCompact(stats.consumer_deliveries) : "—"}
+              <span className={styles.metricCount}>
+                <FittedCount value={latest?.consumer_deliveries} label="Consumer deliveries" />
               </span>
             </span>
             <span className={styles.metric}>
               <span className={styles.metricLabel}>SURV</span>
-              <span className={styles.metricValue}>
-                {stats ? formatCompact(stats.crashes_survived) : "—"}
+              <span className={styles.metricCount}>
+                <FittedCount value={latest?.crashes_survived} label="Crashes survived" />
               </span>
             </span>
             <span className={styles.metric}>
-              <span className={styles.metricLabel}>RECON</span>
-              <span className={styles.metricValue}>
-                {stats ? formatCompact(stats.unknown_reconciled) : "—"}
+              <span className={styles.metricLabel}>RESOLVED</span>
+              <span className={styles.metricCount}>
+                <FittedCount value={latest?.unknown_reconciled} label="Unknown reconciled" />
               </span>
             </span>
             <span className={styles.metric}>
@@ -536,8 +540,8 @@ export function LiveStreamFeed({
           <>
             <span className={styles.metric}>
               <span className={styles.metricLabel}>SENT</span>
-              <span className={styles.metricValue}>
-                {snap ? formatCompact(wasmTopLevelSent) : "—"}
+              <span className={styles.metricCount}>
+                <FittedCount value={sampled ? wasmTopLevelSent : undefined} label="Submitted workflows" instant={hud.paused} />
               </span>
             </span>
             <span
@@ -546,13 +550,13 @@ export function LiveStreamFeed({
             >
               <span className={styles.metricLabel}>ACT/HLD</span>
               <span className={heldIntents > 0 ? styles.metricWarn : styles.metricValue}>
-                {snap ? `${activeFlows}/${heldIntents}` : "—"}
+                <AnimatedNumber value={sampled ? activeFlows : undefined} instant={hud.paused} />/<AnimatedNumber value={snap ? heldIntents : undefined} instant />
               </span>
             </span>
             <span className={styles.metric}>
               <span className={styles.metricLabel}>DELIV</span>
-              <span className={styles.metricValue}>
-                {snap ? formatCompact(terminalDelivered) : "—"}
+              <span className={styles.metricCount}>
+                <FittedCount value={sampled ? terminalDelivered : undefined} label="Finished workflows" instant={hud.paused} />
               </span>
             </span>
             <span className={styles.metric}>
@@ -567,9 +571,9 @@ export function LiveStreamFeed({
             </span>
             <span
               className={`${styles.walTag}${walIntact ? "" : ` ${styles.walTagWarn}`}`}
-              title="Continuous conservation oracle over bank accounts and depot stock"
+              title="Continuous conservation oracle over bank accounts and inventory"
             >
-              {snap ? `${walIntact ? "WAL INTACT" : "CHECK"} · BASES ${basesLabel} · DEPOTS ${depotsLabel}` : "WAL INIT"}
+              {snap ? `${walIntact ? "WAL INTACT" : "CHECK"} · FUNDS ${basesLabel} · STOCK ${depotsLabel}` : "WAL INIT"}
             </span>
           </>
         )}

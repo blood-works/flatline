@@ -1,0 +1,114 @@
+namespace flatline.sim.rail
+
+priv fn expect_send(sent: Option<Send>, target: str, action: str, batch: Batch) -> Send {
+    let expected = Send { target: target.clone(), action: action.clone(), batch: batch.clone() }
+    assert sent == .Some(expected.clone())
+    expected
+}
+
+test "each channel hands off a contiguous range to its selected warehouse and settles against receipts" {
+    let erp = Domain {}
+    let payments = Domain {}
+    let dispatch = Domain {}
+    let bank = Domain {}
+    let carrier = Domain {}
+    let charged: u64 = 0
+    let completed: u64 = 0
+    let sites: Set<str> = Set.new()
+    for source in ["web-store", "trade", "marketplace"] {
+        let channel = Domain {}
+        for seed in 0..12 {
+            let previous = channel.generated
+            let order = generate(mut channel, source, 123, seed)
+            let b = order.batch
+            let _ = sites.insert(b.site.clone())
+            assert b.first == previous + 1
+            assert channel.generated == previous + b.count
+            assert valid_batch(b)
+            let reserve = expect_send(receive(mut erp, order.target, source, order.action, b), b.site, "reserve", b)
+            let _ = expect_send(acknowledged(mut channel, source, order), "", "", b)
+            let warehouse = Domain {}
+            let pay = expect_send(receive(mut warehouse, reserve.target, "flatline-erp", reserve.action, b), "payments", "pay", b)
+            let _ = expect_send(acknowledged(mut erp, "flatline-erp", reserve), "", "", b)
+            let charge = expect_send(receive(mut payments, pay.target, b.site, pay.action, b), "bank-api", "charge", b)
+            let _ = expect_send(acknowledged(mut warehouse, b.site, pay), "", "", b)
+            let _ = expect_send(receive(mut bank, charge.target, "payments", charge.action, b), "", "", b)
+            charged += b.count * b.cents
+            assert bank.authorised_cents == charged
+            let release = expect_send(acknowledged(mut payments, "payments", charge), "dispatch", "dispatch", b)
+            let label = expect_send(receive(mut dispatch, release.target, "payments", release.action, b), "carrier-api", "book", b)
+            let _ = expect_send(acknowledged(mut payments, "payments", release), "", "", b)
+            let _ = expect_send(receive(mut carrier, label.target, "dispatch", label.action, b), "", "", b)
+            let confirm = expect_send(acknowledged(mut dispatch, "dispatch", label), "flatline-erp", "confirm", b)
+            let ship = expect_send(receive(mut erp, confirm.target, "dispatch", confirm.action, b), b.site, "ship", b)
+            let _ = expect_send(acknowledged(mut dispatch, "dispatch", confirm), "", "", b)
+            let _ = expect_send(receive(mut warehouse, ship.target, "flatline-erp", ship.action, b), "", "", b)
+            let _ = expect_send(acknowledged(mut erp, "flatline-erp", ship), "", "", b)
+            assert warehouse.bins[b.sku].shipped == b.count * b.quantity
+            assert warehouse.open.is_empty() && erp.open.is_empty()
+            completed += b.count
+        }
+    }
+    assert sites.len() == 3
+    assert erp.transitions == completed * 3
+    assert carrier.transitions == completed
+}
+
+test "warehouse replenishes and accepts only the originally reserved range after recovery" {
+    let d = Domain {}
+    let b = Batch { source: "trade", first: 1, count: 10, site: "rotterdam", sku: 1, quantity: 12, cents: 10188, started: 1 }
+    d.bins[1].available = 20
+    d.bins[1].shipped = 9980
+    assert receive(mut d, b.site, "flatline-erp", "reserve", b).is_some()
+    assert d.bins[1].available == 9900 && d.bins[1].reserved == 120
+    let snapshot = std.json.encode(d)
+    let resumed = std.json.decode<Domain>(snapshot)?
+    let other = b.clone()
+    other.first += 10
+    assert receive(mut resumed, b.site, "flatline-erp", "ship", other).is_none()
+    assert resumed == d
+    let recovered = b.clone()
+    recovered.affected = true
+    assert receive(mut resumed, b.site, "flatline-erp", "ship", recovered).is_some()
+    assert receive(mut resumed, b.site, "flatline-erp", "ship", b).is_none()
+    let bin = resumed.bins[1]
+    assert bin.reserved == 0 && bin.shipped == 10100
+    assert bin.inbound == bin.available + bin.shipped + bin.reserved
+}
+
+test "malformed batches and out-of-route requests fail without changing the ledger" {
+    let d = Domain {}
+    let b = generate(mut d, "web-store", 1, 12).batch
+    let before = d.clone()
+    assert receive(mut d, "payments", "dispatch", "pay", b).is_none()
+    assert receive(mut d, "flatline-erp", "dispatch", "confirm", b).is_none()
+    assert acknowledged(mut d, "payments", Send { target: "carrier-api", action: "charge", batch: b.clone() }).is_none()
+    b.cents += 1
+    assert receive(mut d, "bank-api", "payments", "charge", b).is_none()
+    b.quantity = std.u64.MAX
+    assert receive(mut d, "bank-api", "payments", "charge", b).is_none()
+    b.sku = std.u64.MAX
+    assert receive(mut d, "bank-api", "payments", "charge", b).is_none()
+    assert before == d
+}
+
+test "ERP closes the right range when two channels reuse the same order number" {
+    let d = Domain {}
+    let web = Batch { source: "web-store", first: 1, count: 3, site: "leipzig", sku: 0, quantity: 1, cents: 1295, started: 12 }
+    let market = web.clone()
+    market.source = "marketplace"
+    assert receive(mut d, "flatline-erp", web.source, "orders", web).is_some()
+    assert receive(mut d, "flatline-erp", market.source, "orders", market).is_some()
+    assert d.open.len() == 2
+    market.affected = true
+    let ship = expect_send(receive(mut d, "flatline-erp", "dispatch", "confirm", market), market.site, "ship", market)
+    assert d.open.len() == 2
+    let recovered = std.json.decode<Domain>(std.json.encode(d))?
+    assert acknowledged(mut recovered, "flatline-erp", ship).is_some()
+    assert recovered.open == [web.clone()]
+    assert acknowledged(mut recovered, "flatline-erp", ship).is_none()
+    let changed = web.clone()
+    changed.site = "rotterdam"
+    assert receive(mut recovered, "flatline-erp", "dispatch", "confirm", changed).is_none()
+    assert recovered.open == [web.clone()]
+}

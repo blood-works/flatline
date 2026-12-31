@@ -225,8 +225,8 @@ function ViewportCanvasInner({
             WebGL2 Viewport Unavailable
           </p>
           <p style={{ margin: "0 0 0.75rem", fontSize: "0.95rem", color: "#e6edf7" }}>
-            Your browser or GPU driver could not initialize the 3D battlefield canvas. Live HUD
-            controls, chaos injection, and the Stack Inspector remain fully operational.
+            Your browser could not start the 3D workflow network. You can still use the
+            simulation controls, test faults and inspect the workflow.
           </p>
           <p
             style={{
@@ -246,7 +246,7 @@ function ViewportCanvasInner({
   return (
     <div
       ref={hostRef}
-      aria-label="Interactive 3D Flatline battlefield simulation"
+      aria-label="Interactive 3D Flatline workflow network"
       style={{
         position: "absolute",
         inset: 0,

@@ -1,0 +1,164 @@
+namespace flatline.sim.rail
+
+priv fn sample_terms() -> Batch {
+    Batch {
+        source: "web-store", first: 41, count: 5, sku: 2, site: "leipzig",
+        quantity: 3, cents: 5250, started: 123456
+    }
+}
+
+priv fn sample_facts() -> Vec<Fact> {
+    // A worker restart and a software release between intake and settlement.
+    let observations: Vec<Fact> = [
+        Fact { op: "source", role: "web-store" },
+        Fact { op: "orders", role: "flatline-erp" },
+        Fact { op: "reserve", role: "leipzig", units: 15 },
+        Fact { op: "pay", role: "payments" },
+        Fact { op: "charge", role: "bank-api", cents: 26250 },
+        Fact { op: "dispatch", role: "dispatch" },
+        Fact { op: "book", role: "carrier-api" },
+        Fact { op: "confirm", role: "flatline-erp" },
+        Fact { op: "ship", role: "leipzig", units: 15 },
+        Fact { op: "complete", role: "flatline-erp" },
+    ]
+    for i in 0..observations.len() {
+        let b = sample_terms()
+        b.affected = i >= 5
+        observations[i].orders = 5
+        observations[i].batch = .Some(move b)
+        observations[i].sha = if i < 5 {
+            "1111111111111111111111111111111111111111"
+        } else {
+            "2222222222222222222222222222222222222222"
+        }
+        observations[i].revision = 100 + i
+        observations[i].at = 123456 + i
+    }
+    observations
+}
+
+test "independent matching crosses releases and survives a restart in either observation order" {
+    let facts = sample_facts()
+    let forward = Proof {}
+    let reverse = Proof {}
+    for i in 0..facts.len() {
+        assert !proven(forward) && !proven(reverse)
+        assert match_fact(mut forward, facts[i])
+        assert match_fact(mut reverse, facts[facts.len() - 1 - i])
+        reverse = std.json.decode<Proof>(std.json.encode(reverse))?
+    }
+    assert forward == reverse
+    assert proven(forward) && proven(reverse)
+}
+
+test "each required effect must appear exactly once" {
+    let facts = sample_facts()
+    for missing in 0..facts.len() {
+        let proof = Proof {}
+        for i in 0..facts.len() {
+            if i != missing { assert match_fact(mut proof, facts[i]) }
+        }
+        assert !proven(proof)
+        assert match_fact(mut proof, facts[missing])
+        assert proven(proof)
+        let repeated = facts[missing].clone()
+        repeated.revision += 1
+        assert !match_fact(mut proof, repeated)
+        assert !proven(proof)
+        assert !proven(std.json.decode<Proof>(std.json.encode(proof))?)
+    }
+}
+
+test "auditor rejects wrong inventory movements, charged values and unexpected effects" {
+    let facts = sample_facts()
+    for i in 0..facts.len() {
+        let order_error = facts[i].clone()
+        order_error.orders -= 1
+        let unit_error = facts[i].clone()
+        unit_error.units += 1
+        let charge_error = facts[i].clone()
+        charge_error.cents += 1
+        for bad in [move order_error, move unit_error, move charge_error] {
+            let proof = Proof {}
+            assert !match_fact(mut proof, bad)
+            for correct in facts { assert match_fact(mut proof, correct) }
+            assert !proven(proof)
+        }
+    }
+}
+
+test "matching rejects misrouted or altered terms even if reported totals still agree" {
+    let facts = sample_facts()
+    let bad_role = facts[8].clone()
+    bad_role.role = "manchester"
+    let proof = Proof {}
+    assert !match_fact(mut proof, bad_role)
+    for field in 0..7 {
+        let b = sample_terms()
+        match field {
+            0 => b.source = "marketplace"
+            1 => b.first += 1
+            2 => b.count += 1
+            3 => b.site = "rotterdam"
+            4 => {
+                b.sku = 0
+                b.cents = 3885
+            }
+            5 => {
+                b.quantity = 1
+                b.cents = 1750
+            }
+            _ => b.started += 1
+        }
+        let altered = facts[6].clone()
+        altered.orders = b.count
+        altered.batch = .Some(move b)
+        let other = Proof {}
+        assert match_fact(mut other, facts[0])
+        assert !match_fact(mut other, altered)
+    }
+}
+
+test "matching rejects impossible ranges and prices even when all services agree" {
+    for field in 0..9 {
+        let b = sample_terms()
+        match field {
+            0 => b.first = std.u64.MAX
+            1 => b.count = std.u64.MAX
+            2 => b.sku = std.u64.MAX
+            3 => b.quantity = std.u64.MAX
+            4 => b.cents = std.u64.MAX
+            5 => b.cents += 1
+            6 => b.source = "trade"
+            7 => b.site = "unknown"
+            _ => b.count = 0
+        }
+        let proof = Proof {}
+        let bad = Fact { role: "flatline-erp", op: "orders", orders: b.count, batch: .Some(move b) }
+        assert !match_fact(mut proof, bad)
+    }
+}
+
+test "catalogue totals hold for all six SKUs and all three sales channels" {
+    // Prices for one complete 12-unit carton, independent of captured facts.
+    let cartons: [u64; 6] = [15540, 10188, 21000, 5940, 55188, 95940]
+    for channel in ["trade", "marketplace", "web-store"] {
+        for sku in 0..cartons.len() {
+            let b = sample_terms()
+            b.source = channel.clone()
+            b.sku = sku
+            b.quantity = if channel == "trade" { 60 } else { 2 }
+            b.cents = if channel == "trade" { cartons[sku] * 5 } else { cartons[sku] / 6 }
+            let proof = Proof {}
+            for observation in sample_facts() {
+                let f = observation.clone()
+                f.batch = .Some(b.clone())
+                if f.op == "source" { f.role = channel.clone() }
+                if f.op == "reserve" || f.op == "ship" { f.units = b.quantity * 5 }
+                if f.op == "charge" { f.cents = b.cents * 5 }
+                assert match_fact(mut proof, f)
+            }
+            assert proven(proof)
+        }
+    }
+}

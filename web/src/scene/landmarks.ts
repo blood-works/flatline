@@ -164,7 +164,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
   );
 
   // =========================================================================
-  // 1. 4 Frontline Emitters (Western forward ridge) — 4 draw calls
+  // 1. Four input services — 4 draw calls
   // =========================================================================
   const emPadGeo = track(new THREE.CylinderGeometry(2.0, 2.35, 0.55, 6));
   const emPads = track(new THREE.InstancedMesh(emPadGeo, matObsidian, 4));
@@ -209,7 +209,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
   scene.add(emPads, emCores, emBeacons, emHighlights);
 
   // =========================================================================
-  // 2. Central Hardened Command Vault + WAL Commit Ring — 5 draw calls
+  // 2. Workflow hub + WAL Commit Ring — 5 draw calls
   // =========================================================================
   const vaultGroundY = sampleTerrainHeight(0, 0);
   const vaultBaseGeo = track(new THREE.CylinderGeometry(5.5, 6.25, 0.85, 8));
@@ -319,7 +319,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
   scene.add(podHulls, podCaps, podHls);
 
   // =========================================================================
-  // 4. Rear Consumer Centres — 13 draw calls total
+  // 4. Destination services — 12 draw calls total
   // =========================================================================
   const conPadGeo = track(new THREE.BoxGeometry(7.2, 0.55, 8.2));
   const conPads = track(new THREE.InstancedMesh(conPadGeo, matObsidian, 4));
@@ -348,7 +348,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
   conHighlights.instanceMatrix.needsUpdate = true;
   scene.add(conPads, conHighlights);
 
-  // 4a. 8 Logistics Base Columns + Conservation Beam (3 draw calls)
+  // 4a. Eight account columns and balance indicator (3 draw calls)
   const baseColGeo = track(new THREE.BoxGeometry(0.82, 1.0, 0.82));
   const baseCols = track(new THREE.InstancedMesh(baseColGeo, matSteel, 8));
   baseCols.frustumCulled = false;
@@ -375,7 +375,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
   conservationBeam.position.set(CONSUMERS[0].position.x + 0.6, logGroundY + 3.15, CONSUMERS[0].position.z);
   scene.add(baseCols, baseCaps, conservationBeam);
 
-  // 4b. 6 Ammo & Supply Depot Racks + 240 stacked colored cubes (2 draw calls)
+  // 4b. Six inventory racks and 240 stacked coloured cubes (2 draw calls)
   const rackGeo = track(new THREE.BoxGeometry(1.45, 0.18, 1.45));
   const rackMesh = track(new THREE.InstancedMesh(rackGeo, matSteel, 6));
   for (let i = 0; i < 6; i++) {
@@ -394,37 +394,23 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
   supplyCubes.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   scene.add(rackMesh, supplyCubes);
 
-  // 4c. CAS Airfield & Tactical HQ with rotating radar dish (3 draw calls)
-  const airGroundY = sampleTerrainHeight(CONSUMERS[2].position.x, CONSUMERS[2].position.z);
-  const runwayGeo = track(new THREE.BoxGeometry(5.6, 0.14, 2.2));
-  const runwayMat = track(
-    new THREE.MeshBasicMaterial({
-      color: 0x3b2d6b,
-      transparent: true,
-      opacity: 0.72,
-    }),
-  );
-  const runway = new THREE.Mesh(runwayGeo, runwayMat);
-  runway.position.set(CONSUMERS[2].position.x - 0.1, airGroundY + 0.54, CONSUMERS[2].position.z + 1.5);
+  // 4c. Stacked index pages with a moving scan line.
+  const index = CONSUMERS[2].position;
+  const indexGroundY = sampleTerrainHeight(index.x, index.z);
+  const pageGeo = track(new THREE.BoxGeometry(4.6, 0.32, 5.8));
+  const pages = track(new THREE.InstancedMesh(pageGeo, matSteel, 5));
+  for (let i = 0; i < pages.count; i++) {
+    _mat.makeTranslation(index.x, indexGroundY + 0.7 + i * 0.5, index.z);
+    pages.setMatrixAt(i, _mat);
+  }
+  pages.instanceMatrix.needsUpdate = true;
+  const scanGeo = track(new THREE.BoxGeometry(4.8, 0.12, 0.24));
+  const scanMat = track(new THREE.MeshBasicMaterial({ color: PALETTE.violet, toneMapped: false }));
+  const scanLine = new THREE.Mesh(scanGeo, scanMat);
+  scanLine.position.set(index.x, indexGroundY + 2.96, index.z);
+  scene.add(pages, scanLine);
 
-  const radarMastGeo = track(new THREE.CylinderGeometry(0.28, 0.48, 2.8, 6));
-  const radarMast = new THREE.Mesh(radarMastGeo, matSteel);
-  radarMast.position.set(CONSUMERS[2].position.x + 1.1, airGroundY + 1.85, CONSUMERS[2].position.z - 1.5);
-
-  const radarDishGeo = track(new THREE.BoxGeometry(2.6, 0.55, 0.18));
-  const radarDishMat = track(
-    new THREE.MeshBasicMaterial({
-      color: PALETTE.violet,
-      transparent: true,
-      opacity: 0.92,
-      toneMapped: false,
-    }),
-  );
-  const radarDish = new THREE.Mesh(radarDishGeo, radarDishMat);
-  radarDish.position.set(CONSUMERS[2].position.x + 1.1, airGroundY + 3.45, CONSUMERS[2].position.z - 1.5);
-  scene.add(runway, radarMast, radarDish);
-
-  // 4d. Joint Sector Command Bus glowing spire + 2 pulsing convergence rings (3 draw calls)
+  // 4d. Batch results and two convergence rings (3 draw calls)
   const busGroundY = sampleTerrainHeight(CONSUMERS[3].position.x, CONSUMERS[3].position.z);
   const spireGeo = track(new THREE.CylinderGeometry(0.18, 0.78, 5.2, 6));
   const spireMat = track(
@@ -603,7 +589,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
       const clampedDt = Math.min(dt, 0.05);
       const powerScale = 1 - dipFactor * 0.72;
 
-      // Update Frontline Emitters highlights/pulses
+      // Update input service highlights
       for (let i = 0; i < 4; i++) {
         emitterPulse[i] = Math.max(0, emitterPulse[i] - clampedDt * 1.6);
         const hl = isEmitterHighlighted(i) ? 1 : 0;
@@ -621,7 +607,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
       emHighlights.instanceMatrix.needsUpdate = true;
       if (emHighlights.instanceColor) emHighlights.instanceColor.needsUpdate = true;
 
-      // Update Command Vault WAL Commit Ring
+      // Update the WAL commit ring
       if (vaultCommitWave > 0) {
         vaultCommitWave += clampedDt * 1.45;
         if (vaultCommitWave >= 1.0) {
@@ -747,7 +733,7 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
       conHighlights.instanceMatrix.needsUpdate = true;
       if (conHighlights.instanceColor) conHighlights.instanceColor.needsUpdate = true;
 
-      // Smoothly interpolate 8 Logistics Base columns from live bank_accounts
+      // Smoothly interpolate 8 account columns from live bank_accounts
       const lerpAlpha = Math.min(1, clampedDt * 5.2);
       for (let i = 0; i < 8; i++) {
         bankCurrent[i] += (bankTarget[i] - bankCurrent[i]) * lerpAlpha;
@@ -776,10 +762,10 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
 
       if (supplyDirty) rebuildSupplyCubes();
 
-      // Rotate CAS Airfield radar dish continuously
-      radarDish.rotation.y = elapsedSec * 1.4;
+      scanLine.position.z = index.z + 2.75 * Math.sin(elapsedSec * 1.6);
+      scanMat.color.setHex(PALETTE.violet).multiplyScalar(powerScale);
 
-      // Pulse Joint Sector Command Bus convergence rings
+      // Pulse batch results convergence rings
       const phaseA = (elapsedSec * 0.65) % 1;
       const phaseB = (elapsedSec * 0.65 + 0.5) % 1;
       convRingA.position.y = busGroundY + 1.0 + phaseA * 4.4;
@@ -825,9 +811,8 @@ export function createLandmarks(scene: THREE.Scene): LandmarksRig {
         conservationBeam,
         rackMesh,
         supplyCubes,
-        runway,
-        radarMast,
-        radarDish,
+        pages,
+        scanLine,
         busSpire,
         convRingA,
         convRingB,

@@ -43,13 +43,6 @@ export function formatUptime(totalSec: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-export function formatCompact(value: number): string {
-  if (!Number.isFinite(value)) return "0";
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
-  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}K`;
-  return Math.round(value).toLocaleString("en-US");
-}
-
 export interface ParsedPrometheusSeries {
   name: string;
   labels: string;

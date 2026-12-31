@@ -1,11 +1,11 @@
 ---
 name: blood-engineering
-description: Use when writing, verifying, testing, fuzzing, profiling, or reviewing Blood 0.0.28 code involving pkg/verify, pkg/schedule, linear types, services/layers, crypto/tls capability injection, deterministic VM concurrency, std.sim, or blood test and lint diagnostics
+description: Use alongside the repository Blood skill to implement, test, verify, profile or review Flatline Blood 0.0.28 code. Covers state machines, durable workflows, stores, runners, simulation, pkg/verify, pkg/schedule, linear types, service layers, crypto/TLS wiring and VM versus native execution.
 ---
 
 # Blood 0.0.28 Engineering Playbook
 
-Companion to the official `blood` skill (`.agents/skills/blood/`). Focuses on the non-obvious `0.0.28` traps, exact `pkg/verify` and `pkg/schedule` APIs, `linear` + `service`/`layer` patterns, `crypto.Crypto`/`tls.Tls` capability injection, VM-vs-native concurrency and `std.sim` rules, and review/tooling workflows that agents miss without guidance.
+Read the [repository Blood skill](../blood/SKILL.md) alongside this playbook. Use [Flatline’s project instructions](../../../AGENTS.md) for package boundaries, workflow safety invariants and frozen build and test commands.
 
 **Authority rule:** Never guess Blood APIs from memory or other versions. When this guide and the installed `0.0.28` compiler disagree, the compiler, `.agents/skills/blood/{std,pkg}.sig`, `blood map --sig`, `blood show --docs`, and `blood guide <topic>` win.
 

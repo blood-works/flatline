@@ -48,9 +48,6 @@ export interface EffectsRig {
 }
 
 const PULSE_RING_CAPACITY = 16;
-const STRIKE_BEAM_CAPACITY = 8; // 0..3 Relays, 4..7 Endpoints / Data Centres
-const STRIKE_DURATION_SEC = 0.68;
-const EMP_DOME_DURATION_SEC = 1.15;
 const EW_JAM_DURATION_SEC = 2.15;
 const RECOVERY_WAVE_SEC = 1.65;
 const DEFAULT_POWER_CUT_HOLD_SEC = 2.0;
@@ -75,37 +72,7 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
   const _color = new THREE.Color();
 
   // =========================================================================
-  // 1. Attack 1: Descending Crimson Kinetic Strike Beams onto Relays (1 dc)
-  // =========================================================================
-  const beamGeo = track(new THREE.CylinderGeometry(0.18, 0.52, 1.0, 8, 1, true));
-  const beamMat = track(
-    new THREE.MeshBasicMaterial({
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.9,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    }),
-  );
-  const strikeBeamMesh = track(new THREE.InstancedMesh(beamGeo, beamMat, STRIKE_BEAM_CAPACITY));
-  strikeBeamMesh.count = 0;
-  strikeBeamMesh.frustumCulled = false;
-  strikeBeamMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  strikeBeamMesh.setColorAt(0, _color.setHex(PALETTE.crimson));
-  if (strikeBeamMesh.instanceColor) strikeBeamMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
-  scene.add(strikeBeamMesh);
-
-  const strikeActive = new Uint8Array(STRIKE_BEAM_CAPACITY);
-  const strikeAge = new Float32Array(STRIKE_BEAM_CAPACITY);
-  const strikeX = new Float32Array(STRIKE_BEAM_CAPACITY);
-  const strikeY = new Float32Array(STRIKE_BEAM_CAPACITY);
-  const strikeZ = new Float32Array(STRIKE_BEAM_CAPACITY);
-  const strikeImpacted = new Uint8Array(STRIKE_BEAM_CAPACITY);
-
-  // =========================================================================
-  // 2. Clean Circuit-Breaker Outage / Impact / Repair Pulse Rings (1 dc)
+  // Outage and recovery rings (1 dc)
   // =========================================================================
   const ringGeo = track(new THREE.RingGeometry(0.82, 1.0, 36));
   ringGeo.rotateX(-Math.PI / 2);
@@ -140,7 +107,7 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
   const rColor = new Uint32Array(PULSE_RING_CAPACITY);
 
   // =========================================================================
-  // 3. Persistent Rotating Crimson Break-Rings on Offline Relays (1 dc)
+  // Offline relay indicators (1 dc)
   // =========================================================================
   const downRingGeo = track(new THREE.TorusGeometry(1.95, 0.095, 6, 12));
   downRingGeo.rotateX(Math.PI / 2);
@@ -165,41 +132,7 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
   const consumerOfflineArr = new Uint8Array(4);
 
   // =========================================================================
-  // 4. Attack 2: Translucent Violet/Crimson EMP Shockwave Dome (2 dc when active)
-  // =========================================================================
-  const empDomeGeo = track(new THREE.SphereGeometry(1.0, 24, 14, 0, Math.PI * 2, 0, Math.PI * 0.52));
-  const empDomeShellMat = track(
-    new THREE.MeshBasicMaterial({
-      color: 0x9333ea,
-      transparent: true,
-      opacity: 0.24,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    }),
-  );
-  const empDomeWireMat = track(
-    new THREE.MeshBasicMaterial({
-      color: PALETTE.crimson,
-      wireframe: true,
-      transparent: true,
-      opacity: 0.65,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    }),
-  );
-  const empDomeShell = new THREE.Mesh(empDomeGeo, empDomeShellMat);
-  const empDomeWire = new THREE.Mesh(empDomeGeo, empDomeWireMat);
-  empDomeShell.position.set(0, 1.4, 0);
-  empDomeWire.position.set(0, 1.4, 0);
-  empDomeShell.visible = false;
-  empDomeWire.visible = false;
-  scene.add(empDomeShell, empDomeWire);
-
-  // =========================================================================
-  // 5. Attack 3: Pulsing Magenta/Violet EW Jamming Interference Ring (1 dc when active)
+  // Duplicate webhook indicator (1 dc when active)
   // =========================================================================
   const ewRingGeo = track(new THREE.TorusGeometry(1.0, 0.032, 8, 64));
   ewRingGeo.rotateX(Math.PI / 2);
@@ -219,7 +152,7 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
   scene.add(ewRingMesh);
 
   // =========================================================================
-  // 6. Pulsing Amber Hexagonal UnknownOutcome Lockout Shields (2 draw calls)
+  // UnknownOutcome indicators (2 draw calls)
   // =========================================================================
   const shieldWireGeo = track(new THREE.CylinderGeometry(1.72, 1.72, 2.15, 6, 1, true));
   const shieldWireMat = track(
@@ -270,7 +203,7 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
   const shDissolve = new Float32Array(SHIELD_POOL_CAPACITY);
 
   // =========================================================================
-  // 7. Reconciler Truth Probe beams (1 draw call)
+  // Reconciliation probes (1 draw call)
   // =========================================================================
   const probeGeo = track(new THREE.CylinderGeometry(0.085, 0.085, 1.0, 6));
   const probeMat = track(
@@ -307,7 +240,6 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
 
   let powerCutElapsed = -1;
   let powerCutHoldSec = DEFAULT_POWER_CUT_HOLD_SEC;
-  let empDomeElapsed = -1;
   let ewJamElapsed = -1;
   let recoveryElapsed = -1;
   let dipFactor = 0;
@@ -356,26 +288,11 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
       return 0;
     },
 
-    triggerRelayStrike(podIdx: number, pos: Vec3Like): void {
-      const i = ((podIdx | 0) % 4 + 4) % 4;
-      strikeActive[i] = 1;
-      strikeAge[i] = 0;
-      strikeImpacted[i] = 0;
-      strikeX[i] = pos.x;
-      strikeY[i] = pos.y;
-      strikeZ[i] = pos.z;
+    triggerRelayStrike(_podIdx: number, pos: Vec3Like): void {
       spawnRing(pos, PALETTE.crimson, 4.6, 0.72);
     },
 
-    triggerConsumerStrike(consumerIdx: number, pos: Vec3Like): void {
-      const c = ((consumerIdx | 0) % 4 + 4) % 4;
-      const i = 4 + c;
-      strikeActive[i] = 1;
-      strikeAge[i] = 0;
-      strikeImpacted[i] = 0;
-      strikeX[i] = pos.x;
-      strikeY[i] = pos.y + 1.1;
-      strikeZ[i] = pos.z;
+    triggerConsumerStrike(_consumerIdx: number, pos: Vec3Like): void {
       spawnRing(pos, PALETTE.crimson, 6.4, 0.8);
     },
 
@@ -391,7 +308,7 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
     triggerEwJam(): void {
       ewJamElapsed = 0;
       ewRingMesh.visible = true;
-      // Distinct violet/amber dedupe-gate deflection ring on Comms Hub.
+      // Mark duplicate detection at the hub.
       spawnRing(_vaultCenter, 0xe879f9, 8.8, 0.95);
       spawnRing(_vaultCenter, PALETTE.amber, 6.2, 0.72);
     },
@@ -453,12 +370,9 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
     triggerPowerCut(holdSec = DEFAULT_POWER_CUT_HOLD_SEC): void {
       powerCutHoldSec = Math.max(0.8, holdSec);
       powerCutElapsed = 0;
-      empDomeElapsed = 0;
       recoveryElapsed = -1;
       recoveryRadius = -1;
       dipFactor = 0.85;
-      empDomeShell.visible = true;
-      empDomeWire.visible = true;
       spawnRing(_vaultCenter, PALETTE.crimson, 9.5, 0.9);
     },
 
@@ -536,7 +450,7 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
     ): void {
       const clampedDt = Math.min(dt, 0.05);
 
-      // Update EMP outage hold -> triggers emerald WAL recovery wave cleanly upon restoration.
+      // Resume the WAL recovery animation when hub power returns.
       if (powerCutElapsed >= 0) {
         powerCutElapsed += clampedDt;
         if (powerCutElapsed >= powerCutHoldSec) {
@@ -551,26 +465,7 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
         }
       }
 
-      // Expanding violet/crimson EMP shockwave dome centered on Comms Hub.
-      if (empDomeElapsed >= 0) {
-        empDomeElapsed += clampedDt;
-        if (empDomeElapsed >= EMP_DOME_DURATION_SEC) {
-          empDomeElapsed = -1;
-          empDomeShell.visible = false;
-          empDomeWire.visible = false;
-        } else {
-          const p = empDomeElapsed / EMP_DOME_DURATION_SEC;
-          const rad = 2.0 + Math.pow(p, 0.65) * 32.0;
-          empDomeShell.scale.set(rad, rad * 0.52, rad);
-          empDomeWire.scale.set(rad, rad * 0.52, rad);
-          const fade = 1 - p;
-          empDomeShellMat.opacity = fade * 0.28;
-          empDomeWireMat.opacity = fade * 0.68;
-          empDomeWire.rotation.y = elapsedSec * 0.6;
-        }
-      }
-
-      // Expanding magenta/violet EW jamming interference ring.
+      // Animate duplicate detection at the hub.
       if (ewJamElapsed >= 0) {
         ewJamElapsed += clampedDt;
         if (ewJamElapsed >= EW_JAM_DURATION_SEC) {
@@ -595,42 +490,6 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
           recoveryRadius = (recoveryElapsed / RECOVERY_WAVE_SEC) * 48.0;
         }
       }
-
-      // Update descending crimson kinetic strike beams on Relays (0..3) and Endpoints (4..7).
-      let strikeCount = 0;
-      for (let i = 0; i < STRIKE_BEAM_CAPACITY; i++) {
-        if (strikeActive[i] === 0) continue;
-        strikeAge[i] += clampedDt;
-        if (strikeAge[i] >= STRIKE_DURATION_SEC) {
-          strikeActive[i] = 0;
-          continue;
-        }
-        const p = strikeAge[i] / STRIKE_DURATION_SEC;
-        const targetPos = i < 4 ? podPositions[i] : consumerPositions[i - 4];
-        const targetY = targetPos.y + 0.3;
-        if (p >= 0.32 && strikeImpacted[i] === 0) {
-          strikeImpacted[i] = 1;
-          spawnRing(targetPos, PALETTE.crimson, i < 4 ? 6.2 : 8.2, 0.82);
-        }
-        const headFrac = Math.min(1, p / 0.32);
-        const topY = 30.0;
-        const bottomY = topY + (targetY - topY) * headFrac;
-        const height = Math.max(0.5, topY - bottomY);
-        const fade = p < 0.32 ? 1.0 : 1 - (p - 0.32) / 0.68;
-        const width = (i < 4 ? 0.65 : 0.95) + fade * 0.95;
-
-        _pos.set(targetPos.x, bottomY + height * 0.5, targetPos.z);
-        _quat.identity();
-        _scale.set(width, height, width);
-        _mat.compose(_pos, _quat, _scale);
-        strikeBeamMesh.setMatrixAt(strikeCount, _mat);
-        _color.setHex(p < 0.4 ? 0xfda4af : PALETTE.crimson).multiplyScalar(0.5 + fade * 1.1);
-        strikeBeamMesh.setColorAt(strikeCount, _color);
-        strikeCount++;
-      }
-      strikeBeamMesh.count = strikeCount;
-      strikeBeamMesh.instanceMatrix.needsUpdate = true;
-      if (strikeBeamMesh.instanceColor) strikeBeamMesh.instanceColor.needsUpdate = true;
 
       // Update expanding circuit-breaker pulse rings.
       let rCount = 0;
@@ -773,8 +632,6 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
       resetRingPool(ringPool);
       resetRingPool(shieldPool);
       resetRingPool(probePool);
-      strikeActive.fill(0);
-      strikeImpacted.fill(0);
       rActive.fill(0);
       relayOfflineArr.fill(0);
       consumerOfflineArr.fill(0);
@@ -783,15 +640,11 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
       shWf.fill("");
       prActive.fill(0);
       powerCutElapsed = -1;
-      empDomeElapsed = -1;
       ewJamElapsed = -1;
       recoveryElapsed = -1;
       dipFactor = 0;
       recoveryRadius = -1;
-      empDomeShell.visible = false;
-      empDomeWire.visible = false;
       ewRingMesh.visible = false;
-      strikeBeamMesh.count = 0;
       pulseRingMesh.count = 0;
       relayDownMarkerMesh.count = 0;
       shieldWireMesh.count = 0;
@@ -801,11 +654,8 @@ export function createEffects(scene: THREE.Scene): EffectsRig {
 
     dispose(): void {
       scene.remove(
-        strikeBeamMesh,
         pulseRingMesh,
         relayDownMarkerMesh,
-        empDomeShell,
-        empDomeWire,
         ewRingMesh,
         shieldWireMesh,
         shieldShellMesh,

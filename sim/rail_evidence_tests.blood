@@ -1,0 +1,90 @@
+namespace flatline.sim.rail
+
+priv fn test_fact(revision: u64) -> str {
+    std.json.encode(Fact { role: "payments", op: "pay", revision })
+}
+
+test "rail evidence pages cross archived facts and the hot tail without duplicating revisions" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        init_feed(store)?
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()), EvidenceReader(store.handle(), "payments") } {
+            let _ = open_journal("payments")?
+            assert Evidence.read(0) == .Some(FeedPage {})
+            assert commit("payments", 0, "{}", "Started")? == 1
+            assert commit("payments", 1, "{}", "Received/pay")? == 2
+            assert Evidence.read(0) == .Some(FeedPage {})
+            for i in 2u64..200 {
+                assert commit("payments", i, "{}", test_fact(i + 1))? == i + 1
+                compact_feed(store, "payments", i + 1)?
+            }
+            let .Some(first) = Evidence.read(0) else { fail std.NotFound {} }
+            assert first.facts.len() == 128
+            assert first.facts[0].revision == 3
+            assert first.facts[127].revision == 130
+            let .Some(second) = Evidence.read(130) else { fail std.NotFound {} }
+            assert second.facts.len() == 70
+            for i in 0..second.facts.len() {
+                assert second.facts[i].revision == 131 + i
+            }
+            assert Evidence.read(200) == .Some(FeedPage {})
+            assert Evidence.read(std.u64.MAX) == .Some(FeedPage {})
+            assert flatline.workflow.Store.audit_log(journal_id("payments"))?.len() == 136
+        }
+    }
+}
+
+test "rail evidence survives reopen and excludes rejected commits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-evidence-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rail.db")?
+        {
+            let store = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            init_feed(store)?
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                let _ = open_journal("payments")?
+                assert commit("payments", 0, "{}", test_fact(1))? == 1
+                assert (try commit("payments", 0, "{}", test_fact(2))).is_err()
+                compact_feed(store, "payments", 128)?
+            }
+        }
+        let store = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move store)
+        init_feed(store)?
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()), EvidenceReader(store.handle(), "payments") } {
+            assert open_journal("payments")?.revision == 1
+            assert Evidence.read(1) == .Some(FeedPage {})
+            assert commit("payments", 1, "{}", test_fact(2))? == 2
+            let .Some(page) = Evidence.read(0) else { fail std.NotFound {} }
+            assert page.facts.len() == 2
+            assert page.facts[0].revision == 1 && page.facts[1].revision == 2
+            assert commit("payments", 2, "{}", test_fact(4))? == 3
+            assert Evidence.read(2).is_none()
+        }
+    }
+}
+
+test "rail evidence exposes a retention gap when the revision wraps a ring slot" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        init_feed(store)?
+        let handle = store.handle()
+        defer release_feed(move handle)
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            for seq in 1u64..=2 {
+                let revision = if seq == 1 { 1u64 } else { 65537u64 }
+                let _ = db.exec_params("""
+INSERT INTO audit_log(workflow_id, seq, revision, at_ns, kind, event_name)
+VALUES ('rail/payments',?1,?2,0,'TransitionAccepted',?3)
+""", [cursor_value(seq), cursor_value(revision), bsqlite.OwnedVal.text(test_fact(revision))])?
+                archive_feed(mut db, "payments")?
+                let .Some(page) = read_facts(mut db, "payments", 0) else { fail std.NotFound {} }
+                assert page.facts.len() == 1 && page.facts[0].revision == revision
+            }
+        }
+    }
+}

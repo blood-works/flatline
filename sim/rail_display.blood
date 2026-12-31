@@ -1,0 +1,346 @@
+namespace flatline.sim.rail
+
+@derive(std.Json)
+priv struct Identity {
+    name: str
+    project: str
+    environment: str
+    id: str
+    @std.Json(rename: "region") replica: str
+    uptime: u64
+    @std.Json(rename: "memoryMiB") memory: Option<u64> = .None
+    requests: u64
+    ingress: u64
+    egress: u64
+    transitions: u64
+    event: str
+    bins: Vec<Bin>
+    retries: u64
+    queued: u64
+    reconciled: u64
+    received: u64
+    completed: u64
+    down: bool
+}
+
+priv fn identity(info: Info, ledger: Ledger, now: u64) -> Identity {
+    let queued: u64 = 0
+    for p in ledger.outbox { queued += p.packet.send.batch.count }
+    Identity {
+        name: info.role.clone(), project: info.project.clone(), environment: info.environment.clone(),
+        id: info.id.clone(), replica: info.replica.clone(), uptime: std.u64.saturating_sub(now, info.boot) / 1000,
+        requests: ledger.requests, ingress: ledger.ingress, egress: ledger.egress,
+        transitions: ledger.d.transitions, event: ledger.d.event.clone(), bins: ledger.d.bins.clone(),
+        retries: ledger.retries, queued, reconciled: ledger.reconciled, received: ledger.received,
+        completed: ledger.completed, down: offline(info.role, now)
+    }
+}
+
+// Only publish the deployment allowlist. Internal inventory and ledger
+// details stay on the private identity endpoint.
+@derive(std.Json)
+priv struct ServiceReading {
+    name: str
+    project: str
+    environment: str
+    id: str
+    @std.Json(rename: "region") replica: str
+    uptime: u64
+    @std.Json(rename: "memoryMiB") memory: Option<u64>
+    requests: u64
+    ingress: u64
+    egress: u64
+    transitions: u64
+    event: str
+}
+
+priv fn reading(s: Identity) -> ServiceReading {
+    ServiceReading {
+        name: s.name.clone(), project: s.project.clone(), environment: s.environment.clone(),
+        id: s.id.clone(), replica: s.replica.clone(), uptime: s.uptime, memory: s.memory,
+        requests: s.requests, ingress: s.ingress, egress: s.egress, transitions: s.transitions,
+        event: s.event.clone()
+    }
+}
+
+@derive(std.Json)
+priv struct Deployment {
+    @std.Json(rename: "service") relay: ServiceReading
+    nodes: Vec<ServiceReading>
+    checks: Option<bool> = .None
+}
+
+priv fn deployment(me: Identity, peers: Vec<Identity>) -> str {
+    let nodes: Vec<ServiceReading> = [reading(me)]
+    for peer in peers {
+        if peer.name != me.name { nodes.push(reading(peer)) }
+    }
+    std.json.encode(Deployment { relay: reading(me), nodes })
+}
+
+@derive(std.Json)
+priv struct Stage {
+    sent: u64 = 0
+    replies: u64 = 0
+    @std.Json(rename: "partnerReceived", omit_empty: true) received: Option<u64> = .None
+    @std.Json(rename: "partnerReplied", omit_empty: true) replied: Option<u64> = .None
+    waiting: u64 = 0
+    queued: u64 = 0
+    down: bool = false
+}
+
+@derive(std.Json)
+priv struct Product {
+    sku: str
+    manchester: Bin
+    rotterdam: Bin
+    leipzig: Bin
+}
+
+@derive(std.Json)
+priv struct OrderTrace {
+    id: u64
+    channel: str
+    warehouse: str
+    sku: str
+    quantity: u64
+    cents: u64
+    events: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Frame {
+    durable: bool = true
+    started_ms: u64
+    sampled_ms: u64
+    received: u64
+    completed: u64
+    authorised: u64
+    audit_failures: u64
+    open: u64
+    missing: u64
+    duplicates: u64
+    overdue: u64
+    retries: u64
+    reconciled: u64
+    recovered: u64
+    outages: u64
+    transitions: u64
+    web: u64
+    marketplace: u64
+    trade: u64
+    stock: Stage
+    payment: Stage
+    shipping: Stage
+    manchester: Bin
+    rotterdam: Bin
+    leipzig: Bin
+    @std.Json(omit_empty: true) products: Vec<Product> = []
+    @std.Json(omit_empty: true) trace: Option<OrderTrace> = .None
+}
+
+@derive(std.Json)
+priv struct Window {
+    frames: Vec<Frame>
+}
+
+priv struct Display {
+    frames: Vec<Frame> = []
+    last: Vec<Identity> = []
+    outages: u64 = 0
+    failures: u64 = 0
+}
+
+priv fn sku_label(index: u64) -> str {
+    match index {
+        0 => "FLT-100"
+        1 => "BRG-620"
+        2 => "BLT-250"
+        3 => "GSK-081"
+        4 => "KIT-120"
+        _ => "PMP-430"
+    }
+}
+
+priv fn order_trace(ledger: Ledger) -> Option<OrderTrace> {
+    let .Some(b) = ledger.latest else { return .None }
+    let elapsed = std.u64.saturating_sub(ledger.latest_at, b.started)
+    let events: Vec<str> = ["0 ms · Order placed"]
+    if b.affected { events.push("Recovery · Affected by a service interruption") }
+    events.push("${elapsed} ms · Dispatch and stock movement confirmed")
+    .Some(OrderTrace {
+        id: b.first, channel: b.source.clone(), warehouse: b.site.clone(),
+        sku: sku_label(b.sku), quantity: b.quantity, cents: b.cents, events
+    })
+}
+
+priv fn inventory(peers: Vec<Identity>, site: str, index: u64) -> Bin {
+    let total = Bin { available: 0, inbound: 0 }
+    for p in peers {
+        if p.name != site { continue }
+        if index < p.bins.len() { return p.bins[index] }
+        for b in p.bins {
+            total.inbound += b.inbound
+            total.available += b.available
+            total.shipped += b.shipped
+            total.orders += b.orders
+            total.reserved += b.reserved
+            total.rerouted += b.rerouted
+        }
+    }
+    total
+}
+
+priv fn partner(peers: Vec<Identity>, name: str) -> Stage {
+    for p in peers {
+        if p.name == name {
+            return Stage {
+                sent: p.ingress, replies: p.egress, received: .Some(p.ingress),
+                replied: .Some(p.egress), down: p.down
+            }
+        }
+    }
+    Stage { down: true }
+}
+
+priv fn observe(mut display: Display, peers: Vec<Identity>) {
+    // A failed poll must not reset a service's cumulative counters. Mark
+    // its last reading offline until a fresh sample arrives.
+    for i in 0..display.last.len() {
+        display.last[i].down = true
+    }
+    for p in peers {
+        if p.name == "flatline-erp" { continue }
+        let found = for i in 0..display.last.len() {
+            if display.last[i].name == p.name {
+                display.last[i] = p.clone()
+                break true
+            }
+        } else { false }
+        if !found { display.last.push(p.clone()) }
+    }
+}
+
+priv fn sample(mut display: Display, ledger: Ledger, peers: Vec<Identity>, now: u64) {
+    if now < ledger.started || ledger.started == 0 { return }
+    if !display.frames.is_empty() {
+        let last = display.frames.len() - 1
+        if display.frames[last].started_ms != ledger.started {
+            display = Display {}
+        } else if now <= display.frames[last].sampled_ms {
+            return
+        }
+    }
+    observe(mut display, peers)
+    let open: u64 = 0
+    let overdue: u64 = 0
+    for b in ledger.d.open {
+        open += b.count
+        if now > b.started && now - b.started > 30000 { overdue += b.count }
+    }
+    let accounted = open + ledger.completed
+    let missing = std.u64.saturating_sub(ledger.received, accounted)
+    let duplicates = std.u64.saturating_sub(accounted, ledger.received)
+    let stock = Stage { sent: ledger.received }
+    let payment = partner(display.last, "bank-api")
+    let shipping = partner(display.last, "carrier-api")
+    let retries = ledger.retries
+    let reconciled = ledger.reconciled
+    let warehouses: u64 = 0
+    let balanced = true
+    let payments_up = false
+    let dispatch_up = false
+    for p in display.last {
+        retries += p.retries
+        reconciled += p.reconciled
+        match p.name {
+            "manchester" | "rotterdam" | "leipzig" => {
+                if !p.down { warehouses += 1 }
+                for b in p.bins {
+                    if b.inbound != b.available + b.reserved + b.shipped { balanced = false }
+                    stock.replies += b.orders
+                }
+            }
+            "payments" => {
+                payments_up = !p.down
+                payment.queued = p.queued
+            }
+            "dispatch" => {
+                dispatch_up = !p.down
+                shipping.queued = p.queued
+            }
+            _ => {}
+        }
+    }
+    stock.down = warehouses < 3
+    payment.down = payment.down || !payments_up
+    shipping.down = shipping.down || !dispatch_up
+    // The ERP knows exact open order ranges. Peers sample independently.
+    // Allocate that total to approximate stages, accounting first for the
+    // ERP's own pending reservations and final stock confirmations.
+    let confirming: u64 = 0
+    for pending in ledger.outbox {
+        let send = pending.packet.send
+        if send.action == "reserve" { stock.queued += send.batch.count }
+        if send.action == "ship" { confirming += send.batch.count }
+    }
+    stock.queued = std.num.min(stock.queued, open)
+    let active = open - stock.queued
+    let released = std.u64.saturating_sub(payment.sent, ledger.completed)
+    let shipping_total = std.num.min(active, std.num.max(released, confirming))
+    let payment_total = active - shipping_total
+    shipping.queued = std.num.min(shipping_total, shipping.queued + confirming)
+    shipping.waiting = shipping_total - shipping.queued
+    payment.queued = std.num.min(payment_total, payment.queued)
+    payment.waiting = payment_total - payment.queued
+    if missing != 0 || duplicates != 0 || !balanced || ledger.received != ledger.web + ledger.marketplace + ledger.trade {
+        display.failures += 1
+    }
+    if !display.frames.is_empty() {
+        let i = display.frames.len() - 1
+        if stock.down && !display.frames[i].stock.down { display.outages += 1 }
+        if payment.down && !display.frames[i].payment.down { display.outages += 1 }
+        if shipping.down && !display.frames[i].shipping.down { display.outages += 1 }
+        // Only the newest sample needs a catalogue and receipt. Keep the
+        // one-minute window below the Vessel proxy's 128 KiB response cap.
+        display.frames[i].products.clear()
+        display.frames[i].trace = .None
+    }
+    let expired = std.u64.saturating_sub(display.frames.len(), 60)
+    while expired < display.frames.len() && now - display.frames[expired].sampled_ms > 61000 {
+        expired += 1
+    }
+    if expired > 0 { display.frames.drop_front(expired) }
+    let products: Vec<Product> = []
+    for i in 0u64..6 {
+        products.push(Product {
+            sku: sku_label(i),
+            manchester: inventory(display.last, "manchester", i),
+            rotterdam: inventory(display.last, "rotterdam", i),
+            leipzig: inventory(display.last, "leipzig", i)
+        })
+    }
+    display.frames.push(Frame {
+        started_ms: ledger.started, sampled_ms: now, received: ledger.received,
+        completed: ledger.completed, authorised: ledger.authorised, open, overdue, missing,
+        duplicates, audit_failures: display.failures, recovered: ledger.recovered, retries,
+        reconciled, outages: display.outages, transitions: ledger.d.transitions, web: ledger.web,
+        marketplace: ledger.marketplace, trade: ledger.trade, stock, payment, shipping,
+        manchester: inventory(display.last, "manchester", 6),
+        rotterdam: inventory(display.last, "rotterdam", 6),
+        leipzig: inventory(display.last, "leipzig", 6),
+        products, trace: order_trace(ledger)
+    })
+}
+
+priv fn snapshot(display: Display, path: str) -> str {
+    let prefix = "/snapshot?since="
+    let since: u64 = if path.starts_with(prefix) {
+        std.num.parse_u64(path[prefix.len()..path.len()]) ?? 0
+    } else { 0 }
+    let start: u64 = 0
+    while start + 1 < display.frames.len() && display.frames[start].sampled_ms <= since {
+        start += 1
+    }
+    std.json.encode(Window { frames: display.frames.slice(start, display.frames.len()) })
+}

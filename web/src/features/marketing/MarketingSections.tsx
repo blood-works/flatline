@@ -71,16 +71,16 @@ blood --frozen run flatline.sim.main -- run --profile combined --seeds 0:5 --sto
 # Export all 4 @derive(verify.Statechart) Mermaid state machines
 blood --frozen run flatline.sim.main -- statecharts --json`;
 
-const HTTP_SNIPPET = `# Submit a deduplicated live workflow event through the hardened proxy
-curl -sS -X POST http://127.0.0.1:3100/api/live/live/events \\
+const HTTP_SNIPPET = `# With the Vessel portal running on port 3000, submit a local demo event
+curl -sS -X POST http://127.0.0.1:3000/api/live/live/events \\
   -H 'content-type: application/json' \\
   -d '{"family":"payment","emitter_label":"quickstart"}'
 
 # Inspect live cluster stats, workers, and zero-double-exec oracle
-curl -sS http://127.0.0.1:3100/api/live/live/stats
+curl -sS http://127.0.0.1:3000/api/live/live/stats
 
 # Scrape real Prometheus 0.0.4 histograms and counters
-curl -sS http://127.0.0.1:3100/api/live/metrics | head -n 20`;
+curl -sS http://127.0.0.1:3000/api/live/metrics | head -n 20`;
 
 export function MarketingSections() {
   return (
@@ -92,7 +92,7 @@ export function MarketingSections() {
             <Badge tone="ok">Flatline v0.1.0</Badge>
             <Badge tone="violet">15 Workspace Packages</Badge>
           </div>
-          <h1 className={styles.h1}>Durable state machines proven under fire.</h1>
+          <h1 className={styles.h1}>Durable workflows tested through outages.</h1>
           <p className={styles.lead}>
             Flatline is a native Blood state machine and crash-resilient workflow kernel. Every
             transition is guarded by optimistic concurrency, every worker lease is tracked as a
@@ -235,11 +235,11 @@ export function MarketingSections() {
               </marker>
             </defs>
 
-            {/* Browser / C2 */}
+            {/* Browser console */}
             <rect x="24" y="42" width="176" height="84" rx="10" fill="#0d1524" stroke="#22d3ee" strokeOpacity="0.55" />
             <text x="112" y="72" textAnchor="middle" fill="#67e8f9" fontSize="11" fontFamily="monospace" fontWeight="700">BROWSER · WEBGL2</text>
-            <text x="112" y="94" textAnchor="middle" fill="#e6edf7" fontSize="13" fontWeight="700">3D Tactical C2</text>
-            <text x="112" y="112" textAnchor="middle" fill="#94a3b8" fontSize="10" fontFamily="monospace">120Hz Three.js + HUD</text>
+            <text x="112" y="94" textAnchor="middle" fill="#e6edf7" fontSize="13" fontWeight="700">Workflow console</text>
+            <text x="112" y="112" textAnchor="middle" fill="#94a3b8" fontSize="10" fontFamily="monospace">Three.js + telemetry</text>
 
             {/* WASM Sandbox */}
             <rect x="24" y="160" width="176" height="72" rx="10" fill="#0a1222" stroke="#a78bfa" strokeOpacity="0.55" />
@@ -267,7 +267,7 @@ export function MarketingSections() {
 
             {/* Producer */}
             <rect x="498" y="160" width="176" height="72" rx="10" fill="#0d1524" stroke="#f59e0b" strokeOpacity="0.48" />
-            <text x="586" y="186" textAnchor="middle" fill="#fcd34d" fontSize="10" fontFamily="monospace" fontWeight="700">FRONTLINE EMITTER</text>
+            <text x="586" y="186" textAnchor="middle" fill="#fcd34d" fontSize="10" fontFamily="monospace" fontWeight="700">EVENT PRODUCER</text>
             <text x="586" y="206" textAnchor="middle" fill="#e6edf7" fontSize="12" fontWeight="700">flatline-sim producer</text>
             <text x="586" y="222" textAnchor="middle" fill="#94a3b8" fontSize="9.5" fontFamily="monospace">POST /live/events</text>
 

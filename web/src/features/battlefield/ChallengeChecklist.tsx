@@ -1,5 +1,6 @@
 "use client";
 
+import { AnimatedNumber } from "../reliability/AnimatedNumber";
 import styles from "./ChallengeChecklist.module.css";
 
 export interface ChecklistSteps {
@@ -17,9 +18,9 @@ export interface ChallengeChecklistProps {
 }
 
 const ITEMS: readonly { key: keyof ChecklistSteps; label: string }[] = [
-  { key: "killRelay", label: "Strike a relay & hold packets" },
-  { key: "empCut", label: "Power cut the Data Centre" },
-  { key: "jamComms", label: "EW jam / duplicate comms" },
+  { key: "killRelay", label: "Stop a relay and watch the queue" },
+  { key: "empCut", label: "Cut power to the hub" },
+  { key: "jamComms", label: "Send a duplicate webhook" },
   { key: "inspectEnvelope", label: "Inspect a Blood JSON envelope" },
 ];
 
@@ -38,10 +39,10 @@ export function ChallengeChecklist({
         type="button"
         className={styles.reopenBtn}
         onClick={onReopen}
-        aria-label="Open Try to Break Flatline checklist"
+        aria-label="Open Recovery checks checklist"
       >
-        <span>Challenges</span>
-        <span className={allDone ? styles.counterComplete : styles.counter}>{doneCount}/4</span>
+        <span>Recovery checks</span>
+        <span className={allDone ? styles.counterComplete : styles.counter}><AnimatedNumber value={doneCount} />/{ITEMS.length}</span>
       </button>
     );
   }
@@ -49,13 +50,13 @@ export function ChallengeChecklist({
   return (
     <aside
       className={`${styles.card}${allDone ? ` ${styles.cardComplete}` : ""}`}
-      aria-label="Try to Break Flatline checklist"
+      aria-label="Recovery checks checklist"
     >
       <div className={styles.header}>
-        <h3 className={styles.title}>Try to Break Flatline</h3>
+        <h3 className={styles.title}>Recovery checks</h3>
         <div className={styles.headerRight}>
           <span className={`${styles.counter}${allDone ? ` ${styles.counterComplete}` : ""}`}>
-            {allDone ? "VERIFIED" : `${doneCount}/4`}
+            {allDone ? "VERIFIED" : <><AnimatedNumber value={doneCount} />/{ITEMS.length}</>}
           </span>
           <button
             type="button"

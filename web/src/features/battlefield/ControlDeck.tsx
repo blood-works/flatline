@@ -1,5 +1,6 @@
 "use client";
 
+import { AnimatedNumber, AnimatedReading } from "../reliability/AnimatedNumber";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   SCENARIO_ORDER,
@@ -12,10 +13,10 @@ import type { QualityMode } from "../../scene/SimViewport.ts";
 import styles from "./ControlDeck.module.css";
 
 const SCENARIO_LABELS: Readonly<Record<ScenarioId, string>> = {
-  GreenGrid: "Green Grid",
-  CommsBlackout: "Comms Blackout",
-  EwStorm: "EW Storm",
-  EmpPowerCut: "EMP Grid",
+  GreenGrid: "Normal load",
+  CommsBlackout: "Lost replies",
+  EwStorm: "Mixed faults",
+  EmpPowerCut: "Power failure",
   Sandbox: "Sandbox",
 };
 
@@ -82,7 +83,7 @@ export function ControlDeck({
   };
 
   return (
-    <div className={styles.deck} role="toolbar" aria-label="Simulation controls and sabotage deck">
+    <div className={styles.deck} role="toolbar" aria-label="Simulation and fault controls">
       {/* Mode Switch */}
       <div className={styles.group}>
         <div className={styles.modeSwitch} role="group" aria-label="Execution mode">
@@ -112,7 +113,7 @@ export function ControlDeck({
         <>
           <span className={styles.divider} aria-hidden="true" />
           <div className={styles.group}>
-            <div className={styles.pillStrip} role="group" aria-label="Tactical scenario">
+            <div className={styles.pillStrip} role="group" aria-label="Simulation scenario">
               {SCENARIO_ORDER.map((sc) => (
                 <button
                   key={sc}
@@ -173,7 +174,7 @@ export function ControlDeck({
         </>
       )}
 
-      {/* Disruption & Enemy Attack Scenarios */}
+      {/* Fault injection */}
       <span className={styles.divider} aria-hidden="true" />
       <div className={styles.group}>
         <button
@@ -181,30 +182,30 @@ export function ControlDeck({
           className={`${styles.actionBtn} ${styles.actionDanger}`}
           onClick={onStrikeRelay}
           disabled={busyAction !== null}
-          title="Kinetic strike on a Relay node — messages stop & queue in WAL until fixed"
+          title="Stop one relay. Messages queue until the relay recovers."
         >
-          <span aria-hidden="true">🎯</span>
-          <span>Strike Relay</span>
+          <span aria-hidden="true">■</span>
+          <span>Stop relay</span>
         </button>
         <button
           type="button"
           className={`${styles.actionBtn} ${styles.actionDanger}`}
           onClick={onAttackEndpoint}
           disabled={busyAction !== null}
-          title="Attack a Destination Data Centre — messages hold at its Relay in backoff"
+          title="Pause an endpoint to hold deliveries at its relay."
         >
-          <span aria-hidden="true">🛡</span>
-          <span>Attack Endpoint</span>
+          <span aria-hidden="true">Ⅱ</span>
+          <span>Pause endpoint</span>
         </button>
         <button
           type="button"
           className={`${styles.actionBtn} ${styles.actionWarn}`}
           onClick={onEmpCut}
           disabled={busyAction !== null}
-          title="Power cut / EMP the central WAL Data Centre — all pathways freeze, then resume"
+          title="Interrupt power to the hub and watch delivery resume after recovery."
         >
           <span aria-hidden="true">⚡</span>
-          <span>Power Cut</span>
+          <span>Cut power</span>
         </button>
         <button
           type="button"
@@ -221,10 +222,10 @@ export function ControlDeck({
           className={`${styles.actionBtn} ${styles.actionWarn}`}
           onClick={onJamComms}
           disabled={busyAction !== null}
-          title="EW jamming / spoofed duplicate frames blocked by the dedupe gate"
+          title="Deliver a duplicate webhook to test deduplication."
         >
-          <span aria-hidden="true">📡</span>
-          <span>EW Jam / Dups</span>
+          <span aria-hidden="true">⧉</span>
+          <span>Duplicate webhook</span>
         </button>
         <button
           type="button"
@@ -263,10 +264,10 @@ export function ControlDeck({
           {quality === "ultra" ? "Ultra" : "Balanced"}
         </button>
         <span className={styles.telemetryReadout} title="WebGL2 renderer telemetry">
-          <span className={styles.telemetryFps}>{fps > 0 ? `${fps} FPS` : "-- FPS"}</span>
-          <span>{drawCalls} dc</span>
+          <span className={styles.telemetryFps}><AnimatedNumber value={fps > 0 ? fps : undefined} /> FPS</span>
+          <span><AnimatedNumber value={drawCalls} /> dc</span>
           {isWasm && lastStepMs !== null && (
-            <span className={styles.telemetryLat}>{lastStepMs.toFixed(1)} ms</span>
+            <span className={styles.telemetryLat}><AnimatedReading value={lastStepMs.toFixed(1)} instant={hud.paused} /> ms</span>
           )}
         </span>
       </div>

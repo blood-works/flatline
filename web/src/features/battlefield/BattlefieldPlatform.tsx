@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useHydrated } from "vessel-react";
 import {
   getVisualEventKind,
@@ -20,13 +20,13 @@ import { ControlDeck } from "./ControlDeck.tsx";
 import { LiveStreamFeed } from "./LiveStreamFeed.tsx";
 import { StackInspector } from "./StackInspector.tsx";
 import { useSimHud } from "./useSimHud.ts";
-import { ViewportCanvas, type ViewportCanvasHandle } from "./ViewportCanvas.tsx";
+import type { ViewportCanvasHandle } from "./ViewportCanvas.tsx";
 import styles from "./BattlefieldPlatform.module.css";
 
-export interface BattlefieldPlatformProps {
-  initialClusterOnline: boolean;
-  initialStoreBackend: string | null;
-}
+// The HUD and the data source can start while the browser loads Three.js.
+const ViewportCanvas = lazy(async () => ({
+  default: (await import("./ViewportCanvas.tsx")).ViewportCanvas,
+}));
 
 function BattlefieldInteractive({
   initialClusterOnline,
@@ -47,7 +47,7 @@ function BattlefieldInteractive({
   const [checklistDismissed, setChecklistDismissed] = useState(false);
   const [intermittentPower, setIntermittentPower] = useState(false);
   const [narrative, setNarrative] = useState<{ text: string; tone: NarrativeTone }>({
-    text: "Messages flow Comms → Hub → Relay → Data Centre — click any node to test an attack",
+    text: "Follow messages from producer to hub, relay and destination. Select a relay to simulate an outage.",
     tone: "neutral",
   });
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -104,6 +104,19 @@ function BattlefieldInteractive({
   }, [initialClusterOnline]);
 
   const hud = useSimHud(controller);
+
+  // Frames arrive as often as every 83 ms. Sample all the rolling counters
+  // together, leaving alarms, actions and event records on the immediate HUD.
+  const readings = useMemo(() => ({ hud, fps, drawCalls, lastStepMs }), [hud, fps, drawCalls, lastStepMs]);
+  const [sample, setSample] = useState(readings);
+  const counters = hud.paused || !hud.connected || hud.mode !== sample.hud.mode ||
+    hud.scenario !== sample.hud.scenario || hud.seed !== sample.hud.seed ? hud : sample.hud;
+  const refreshCounters = useEffectEvent(() => setSample(readings));
+  useEffect(() => {
+    refreshCounters();
+    const timer = window.setInterval(refreshCounters, 600);
+    return () => window.clearInterval(timer);
+  }, [hud.mode, hud.scenario, hud.seed, hud.connected, hud.paused]);
 
   useEffect(() => {
     void controller.start();
@@ -413,29 +426,33 @@ function BattlefieldInteractive({
   );
 
   return (
-    <section className={styles.stage} aria-label="Flatline 3D Tactical C2 Battlefield">
-      <ViewportCanvas
-        controller={controller}
-        viewportRef={viewportRef}
-        initialQuality={quality}
-        onClickPod={handleClickPod}
-        onClickResumePod={handleResumeQueueAt}
-        onClickVault={handleClickVault}
-        onClickConsumer={handleClickConsumer}
-        onClickResumeConsumer={handleResumeQueueAt}
-        onSelectMission={handleSelectMission}
-        onTelemetry={handleTelemetry}
-        onHeldCounts={handleHeldCounts}
-        onNarrative={handleNarrative}
-      />
+    <section className={styles.stage} aria-label="Flatline workflow network">
+      <ErrorBoundary fallbackTitle="3D viewport unavailable">
+        <Suspense fallback={<div className={styles.ssrBackdrop} role="status">Loading 3D view…</div>}>
+          <ViewportCanvas
+            controller={controller}
+            viewportRef={viewportRef}
+            initialQuality={quality}
+            onClickPod={handleClickPod}
+            onClickResumePod={handleResumeQueueAt}
+            onClickVault={handleClickVault}
+            onClickConsumer={handleClickConsumer}
+            onClickResumeConsumer={handleResumeQueueAt}
+            onSelectMission={handleSelectMission}
+            onTelemetry={handleTelemetry}
+            onHeldCounts={handleHeldCounts}
+            onNarrative={handleNarrative}
+          />
+        </Suspense>
+      </ErrorBoundary>
 
-      <ClusterRibbon hud={hud} onHighlightService={handleHighlightService} />
+      <ClusterRibbon hud={hud} counters={counters} onHighlightService={handleHighlightService} />
 
       <div className={styles.leftOverlayStack}>
         <div className={styles.cornerBrand} aria-live="polite">
           <div className={styles.cornerHeader}>
-            <p className={styles.cornerTitle}>FLATLINE C2</p>
-            <p className={styles.cornerHint}>Click node: attack/repair</p>
+            <p className={styles.cornerTitle}>FLATLINE</p>
+            <p className={styles.cornerHint}>Select a node to test</p>
           </div>
           <div className={styles.legendRow} aria-label="Pathway visual legend">
             <span className={styles.legendItem}>
@@ -452,7 +469,7 @@ function BattlefieldInteractive({
             </span>
             <span className={styles.legendItem}>
               <span className={styles.legendRecovered} aria-hidden="true">━━</span>
-              <span>Recovered (0 Loss)</span>
+              <span>Recovered</span>
             </span>
           </div>
           <p className={`${styles.narrativeBanner} ${styles[`narrative_${narrative.tone}`]}`}>
@@ -489,6 +506,7 @@ function BattlefieldInteractive({
 
       <LiveStreamFeed
         hud={hud}
+        counters={counters}
         relayHeldCounts={relayHeldCounts}
         pausedQueues={hud.frame?.paused_queues ?? []}
         onInspectWorkflow={handleSelectMission}
@@ -497,9 +515,9 @@ function BattlefieldInteractive({
       <ControlDeck
         hud={hud}
         quality={quality}
-        fps={fps}
-        drawCalls={drawCalls}
-        lastStepMs={lastStepMs}
+        fps={sample.fps}
+        drawCalls={sample.drawCalls}
+        lastStepMs={sample.lastStepMs}
         busyAction={busyAction}
         intermittentPower={intermittentPower}
         onModeChange={handleModeChange}
@@ -519,6 +537,7 @@ function BattlefieldInteractive({
 
       <StackInspector
         open={inspectorOpen}
+        counters={counters}
         hud={hud}
         onClose={() => setInspectorOpen(false)}
         onSelectWorkflow={handleSelectMission}
@@ -528,35 +547,30 @@ function BattlefieldInteractive({
   );
 }
 
-export function BattlefieldPlatform({
-  initialClusterOnline,
-  initialStoreBackend,
-}: BattlefieldPlatformProps) {
-  const hydrated = useHydrated();
-
-  if (!hydrated) {
-    return (
-      <section className={styles.stage} aria-label="Flatline 3D Tactical C2 Battlefield">
-        <div className={styles.ssrBackdrop}>
-          <div className={styles.ssrCard}>
-            <div className={styles.ssrEyebrow}>
-              {initialClusterOnline
-                ? `Live Cluster Online · ${initialStoreBackend ?? "durable store"}`
-                : "Private WASM Sandbox Ready"}
-            </div>
-            <h1 className={styles.ssrTitle}>Crash-resilient durable workflows, visualized.</h1>
-            <p className={styles.ssrSub}>
-              Initializing WebGL2 topographic battlefield and freestanding Blood 0.0.28 simulation
-              runtime…
-            </p>
-          </div>
+export function BattlefieldLoading({ online }: { online?: boolean }) {
+  const status = online === undefined
+    ? "Checking live cluster…"
+    : online ? "Live Cluster Online" : "Private WASM Sandbox Ready";
+  return (
+    <section className={styles.stage} aria-label="Flatline workflow network">
+      <div className={styles.ssrBackdrop}>
+        <div className={styles.ssrCard}>
+          <div className={styles.ssrEyebrow}>{status}</div>
+          <p className={styles.ssrTitle}>Crash-resilient durable workflows, visualized.</p>
+          <p className={styles.ssrSub}>Loading the interactive simulation…</p>
+          <noscript>Enable JavaScript for the simulation or <a href="/docs">read the documentation</a>.</noscript>
         </div>
-      </section>
-    );
-  }
+      </div>
+    </section>
+  );
+}
+
+export function BattlefieldPlatform({ initialClusterOnline }: { initialClusterOnline: boolean }) {
+  const hydrated = useHydrated();
+  if (!hydrated) return <BattlefieldLoading online={initialClusterOnline} />;
 
   return (
-    <ErrorBoundary fallbackTitle="3D Battlefield temporarily unavailable">
+    <ErrorBoundary fallbackTitle="Workflow network temporarily unavailable">
       <BattlefieldInteractive initialClusterOnline={initialClusterOnline} />
     </ErrorBoundary>
   );

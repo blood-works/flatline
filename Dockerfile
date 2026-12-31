@@ -10,7 +10,7 @@ ARG BLOOD_LINUX_X86_64_SHA256=6722f48ec0407017595c0539682077132385607710f1657e37
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl clang lld tar gzip \
+    && apt-get install -y --no-install-recommends ca-certificates curl git clang lld tar gzip \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eu; \

@@ -1,9 +1,9 @@
 import { buildLlmsTxt } from "../../src/content/docs";
 
-export const prerender = true;
+const index = buildLlmsTxt();
 
 export function GET() {
-  return new Response(buildLlmsTxt(), {
+  return new Response(index, {
     status: 200,
     headers: {
       "content-type": "text/plain; charset=utf-8",

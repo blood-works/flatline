@@ -1,0 +1,139 @@
+namespace flatline.sim.rail
+
+priv fn test_order_packet(seq: u64, first: u64, count: u64, site: str) -> Packet {
+    let b = Batch {
+        source: "web-store", first, count, site: site.clone(), sku: 0, quantity: 1,
+        cents: 1295, started: 1000
+    }
+    Packet {
+        origin: "web-store", seq,
+        send: Send { target: "flatline-erp", action: "orders", batch: move b }
+    }
+}
+
+test "rail bank commit with a lost response reconciles once after both endpoints restart" {
+    let payments = Ledger { role: "payments", started: 1000 }
+    let bank = Ledger { role: "bank-api", started: 1000 }
+    let b = test_order_packet(1, 1, 3, "manchester").send.batch
+    let pay = Packet {
+        origin: "manchester", seq: 1,
+        send: Send { target: "payments", action: "pay", batch: b.clone() }
+    }
+    assert ingest(mut payments, pay, 5000, false) == "committed"
+    let charge = payments.outbox[0].packet.clone()
+    assert receipt(bank, charge) == "absent"
+    assert ingest(mut bank, charge, 5001, true) == "committed"
+    assert record_delivery(mut payments, charge, "unknown", 5002)
+    let sender_state = std.json.decode<Ledger>(std.json.encode(payments))?
+    let receiver_state = std.json.decode<Ledger>(std.json.encode(bank))?
+    assert due(sender_state, 5101).is_none()
+    assert due(sender_state, 5102) == .Some(charge.clone())
+    assert receipt(receiver_state, charge) == "accepted"
+    assert ingest(mut receiver_state, charge, 5102, false) == "accepted"
+    assert receiver_state == bank
+    assert receiver_state.d.authorised_cents == b.count * b.cents
+    assert record_delivery(mut sender_state, charge, "reconciled", 5103)
+    assert !record_delivery(mut sender_state, charge, "reconciled", 5104)
+    assert sender_state.reconciled == 3 && sender_state.retries == 3
+    assert sender_state.outbox.len() == 1
+    assert sender_state.outbox[0].packet.send.action == "dispatch"
+    assert sender_state.outbox[0].packet.send.batch.affected
+}
+
+test "rail ingress rejects gaps, stale sequences and reused keys with changed business terms" {
+    let erp = Ledger { role: "flatline-erp", started: 1000 }
+    let p = test_order_packet(1, 1, 3, "manchester")
+    let second = test_order_packet(2, 4, 4, "leipzig")
+    assert ingest(mut erp, second, 5000, false) == "conflict"
+    assert ingest(mut erp, p, 5000, false) == "committed"
+    let before = erp.clone()
+    let mismatch = test_order_packet(1, 1, 3, "rotterdam")
+    let gap = test_order_packet(3, 4, 1, "leipzig")
+    let zero = test_order_packet(0, 4, 1, "leipzig")
+    for packet in [mismatch, gap, zero] {
+        assert receipt(erp, packet) == "conflict"
+        assert ingest(mut erp, packet, 5000, false) == "conflict"
+        assert erp == before
+    }
+    assert ingest(mut erp, second, 5000, false) == "committed"
+    assert ingest(mut erp, p, 5001, false) == "conflict"
+    assert erp.seen.len() == 1 && erp.seen[0] == second
+    assert erp.received == 7 && erp.outbox.len() == 2
+}
+
+test "rail delivery skips a blocked peer without letting its next reservation overtake the head" {
+    let erp = Ledger { role: "flatline-erp", started: 1000 }
+    assert ingest(mut erp, test_order_packet(1, 1, 2, "manchester"), 5000, false) == "committed"
+    assert ingest(mut erp, test_order_packet(2, 3, 2, "manchester"), 5000, false) == "committed"
+    assert ingest(mut erp, test_order_packet(3, 5, 4, "leipzig"), 5000, false) == "committed"
+    let first = erp.outbox[0].packet.clone()
+    let second = erp.outbox[1].packet.clone()
+    let other = erp.outbox[2].packet.clone()
+    assert first.seq == 1 && second.seq == 2 && other.seq == 1
+    assert record_delivery(mut erp, first, "pending", 5000)
+    assert !record_delivery(mut erp, second, "accepted", 5001)
+    assert due(erp, 5001) == .Some(other.clone())
+    assert record_delivery(mut erp, other, "accepted", 5001)
+    assert due(erp, 5099).is_none()
+    assert due(erp, 5100) == .Some(first.clone())
+    assert record_delivery(mut erp, first, "accepted", 5100)
+    assert !record_delivery(mut erp, first, "accepted", 5101)
+    assert due(erp, 5101) == .Some(second.clone())
+    assert erp.manchester == 2 && erp.leipzig == 4
+}
+
+test "rail producer enforces its exact limit and keeps one unconfirmed order range" {
+    let channel = Ledger { role: "web-store", started: 1000 }
+    assert produce(mut channel, 1000, 86, 100)
+    let first = channel.outbox[0].packet.clone()
+    assert !produce(mut channel, 1200, 86, 100)
+    assert record_delivery(mut channel, first, "accepted", 1001)
+    assert !produce(mut channel, 1099, 86, 100)
+    assert produce(mut channel, 1100, 86, 100)
+    let second = channel.outbox[0].packet.clone()
+    assert second.send.batch.first == first.send.batch.count + 1
+    assert second.send.batch.count + first.send.batch.count == 86
+    assert record_delivery(mut channel, second, "accepted", 1101)
+    assert !produce(mut channel, 1200, 86, 100)
+    assert channel.d.generated == 86 && channel.ingress == 86 && channel.egress == 86
+}
+
+test "rail ERP retains the next sender sequence while 50000 orders remain open" {
+    let erp = Ledger { role: "flatline-erp", started: 1000, received: 50999, completed: 1000, marketplace: 50999 }
+    let final = test_order_packet(1, 1, 1, "manchester")
+    let overflow = test_order_packet(2, 2, 1, "manchester")
+    assert ingest(mut erp, final, 5000, false) == "committed"
+    let full = erp.clone()
+    assert ingest(mut erp, final, 5001, false) == "accepted"
+    assert ingest(mut erp, overflow, 5002, false) == "busy"
+    assert erp == full
+    assert receipt(erp, overflow) == "absent"
+    erp.completed += 1
+    assert ingest(mut erp, overflow, 5003, true) == "committed"
+    assert erp.received - erp.completed == 50000 && erp.web == 2
+}
+
+test "rail ERP duplicate dispatch confirmation schedules one stock movement and one completion" {
+    let erp = Ledger { role: "flatline-erp", started: 1000 }
+    let order = test_order_packet(1, 1, 3, "manchester")
+    assert ingest(mut erp, order, 5000, false) == "committed"
+    let reserve = erp.outbox[0].packet.clone()
+    assert record_delivery(mut erp, reserve, "accepted", 5001)
+    let confirmation = Packet {
+        origin: "dispatch", seq: 1,
+        send: Send { target: "flatline-erp", action: "confirm", batch: order.send.batch.clone() }
+    }
+    assert ingest(mut erp, confirmation, 5100, false) == "committed"
+    assert ingest(mut erp, confirmation, 5101, false) == "accepted"
+    let repeated = confirmation.clone()
+    repeated.seq = 2
+    assert ingest(mut erp, repeated, 5101, false) == "conflict"
+    assert erp.authorised == 3 && erp.outbox.len() == 1
+    let ship = erp.outbox[0].packet.clone()
+    assert ship.send.action == "ship"
+    assert record_delivery(mut erp, ship, "accepted", 5102)
+    assert ingest(mut erp, confirmation, 5103, false) == "accepted"
+    assert erp.completed == 3 && erp.outbox.is_empty() && erp.d.open.is_empty()
+    let candidate = erp.clone()
+    assert ingest(mut candidate, repeated, 5104, false) == "conflict"
+}

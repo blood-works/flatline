@@ -338,7 +338,7 @@ export function createLiveClusterSource(options: LiveSourceOptions = {}): SimDat
       switch (action.kind) {
         case "spawn_mission": {
           const family = LIVE_FAMILIES[Math.abs(action.familyIdx) % LIVE_FAMILIES.length];
-          res = await postJson("/live/events", { family, emitter_label: "web-c2" });
+          res = await postJson("/live/events", { family, emitter_label: "web-console" });
           break;
         }
         case "crash_pod": {
@@ -378,7 +378,7 @@ export function createLiveClusterSource(options: LiveSourceOptions = {}): SimDat
         case "replay_dlq":
           res = await postJson("/admin/v1/intents/replay", {
             idempotency_key: action.idempotencyKey,
-            reason: action.reason ?? "operator replay via web C2",
+            reason: action.reason ?? "operator replay via web console",
           });
           break;
       }

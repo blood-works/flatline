@@ -1,0 +1,180 @@
+namespace flatline.sim.rail
+
+// SQLite and PostgreSQL v1 store the same signed-bias BIGINTs, including
+// timestamps and audit sequence numbers. Copy those columns verbatim.
+// Only the independent migration receipt uses ordinary positive counts.
+priv const AUDITOR_SNAPSHOT: str = """
+SELECT workflow_id,workflow_type,parent_workflow_id,barrier_id,dedupe_key,status_tag,
+       schema_version,revision,state_json,created_at_ns,updated_at_ns
+FROM workflows WHERE workflow_id='rail/auditor'
+"""
+priv const AUDITOR_TRAIL: str = """
+SELECT workflow_id,seq,revision,at_ns,kind,event_name,detail,idempotency_key
+FROM audit_log WHERE workflow_id='rail/auditor' ORDER BY seq
+"""
+
+priv struct AuditArchive {
+    workflow: Vec<str>
+    trail: Vec<Vec<str>>
+}
+
+priv fn archive_row(rows: bsqlite.RowSet, i: u64, width: u64) -> Vec<str> fails { pg.Error } {
+    let row: Vec<str> = []
+    for j in 0..width {
+        let .Some(value) = rows.cell(i, j) else { fail pg.Error.Codec("missing auditor field") }
+        if value.as_i64() is .Some(n) {
+            row.push("$n")
+        } else {
+            let .Some(text) = value.as_str() else { fail pg.Error.Codec("invalid auditor field") }
+            row.push(move text)
+        }
+    }
+    row
+}
+
+priv fn read_archive(path: str) -> AuditArchive needs { std.sys.Fs } fails { pg.Error } {
+    if path.is_empty() { fail pg.Error.Codec("no import authorised") }
+    let db = bsqlite.Database.open(path) catch { _ => fail pg.Error.Codec("cannot open SQLite checkpoint") }
+    defer bsqlite.Database.close(move db)
+    db.transaction { mut tx =>
+        let source = tx.query(AUDITOR_SNAPSHOT)?
+        let entries = tx.query(AUDITOR_TRAIL)?
+        if source.len() != 1 || entries.is_empty() { fail pg.Error.Codec("missing auditor journal") }
+        let archive = AuditArchive { workflow: archive_row(source, 0, 11)?, trail: [] }
+        for i in 0..entries.len() {
+            archive.trail.push(archive_row(entries, i, 8)?)
+        }
+        archive
+    } catch {
+        _ => fail pg.Error.Codec("cannot read SQLite snapshot")
+    }
+}
+
+// Verify the destination byte-for-byte in the import transaction. Comparing
+// the full serialized journal includes pending proofs and retired ranges.
+priv fn verify_archive_row(result: pg.QueryResult, i: u64, source: Vec<str>) fails { pg.Error } {
+    let .Some(row) = result.rows.get_view(i) else { fail pg.Error.Codec("missing imported row") }
+    if row.len() != source.len() { fail pg.Error.Codec("unexpected row width") }
+    for j in 0..source.len() {
+        let .Some(bytes) = row[j] else { fail pg.Error.Codec("unexpected null") }
+        if bytes != std.bytes.of_str(source[j]) { fail pg.Error.Codec("imported field mismatch") }
+    }
+}
+
+priv fn copy_archive(mut tx: pg.Conn, source: AuditArchive)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let .Ok(journal) = try std.json.decode<Journal>(source.workflow[8]) else {
+        fail pg.Error.Codec("invalid source journal")
+    }
+    let .Ok(book) = try std.json.decode<Book>(journal.payload) else { fail pg.Error.Codec("invalid audit book") }
+    if journal.revision == 0 || book.started_ms == 0 || book.audit_started_ms == 0 || book.cursors.len() != 11 {
+        fail pg.Error.Codec("incomplete source checkpoint")
+    }
+    for c in book.cursors {
+        if c.revision == 0 || c.started == 0 { fail pg.Error.Codec("uninitialised service cursor") }
+    }
+    let params: Vec<pg.Param> = []
+    for field in source.workflow { params.push(pg.Param.text(field)) }
+    let _ = tx.exec("""
+INSERT INTO workflows(workflow_id,workflow_type,parent_workflow_id,barrier_id,dedupe_key,
+    status_tag,schema_version,revision,state_json,created_at_ns,updated_at_ns)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+""", params, 0, .None)?
+    for entry in source.trail {
+        params.clear()
+        for field in entry { params.push(pg.Param.text(field)) }
+        let _ = tx.exec("""
+INSERT INTO audit_log(workflow_id,seq,revision,at_ns,kind,event_name,detail,idempotency_key)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+""", params, 0, .None)?
+    }
+    let workflow = tx.query(AUDITOR_SNAPSHOT, [], 0, .None)?
+    let trail = tx.query(AUDITOR_TRAIL, [], 0, .None)?
+    verify_archive_row(workflow, 0, source.workflow)?
+    if trail.rows.len() != source.trail.len() { fail pg.Error.Codec("audit length mismatch") }
+    for i in 0..source.trail.len() {
+        verify_archive_row(trail, i, source.trail[i])?
+    }
+    // Freeze the original journal plus all diagnostics still present at
+    // cutover. Subsequent retention only touches the live audit_log.
+    let _ = tx.simple_query("""
+INSERT INTO rail_auditor_import(workflow_id, revision, last_seq, state_json, diagnostics)
+SELECT w.workflow_id, w.revision + 9223372036854775808, max(a.seq) + 9223372036854775808,
+       w.state_json, jsonb_agg(a ORDER BY a.seq)
+FROM workflows w JOIN audit_log a USING(workflow_id)
+WHERE w.workflow_id='rail/auditor' GROUP BY w.workflow_id;
+CREATE FUNCTION rail_trim_auditor() RETURNS trigger LANGUAGE plpgsql AS '
+BEGIN
+    DELETE FROM audit_log WHERE workflow_id=NEW.workflow_id AND seq < (
+        SELECT seq FROM audit_log WHERE workflow_id=NEW.workflow_id ORDER BY seq DESC LIMIT 1 OFFSET 127
+    );
+    RETURN NEW;
+END;';
+CREATE TRIGGER rail_auditor_retention AFTER INSERT ON audit_log
+FOR EACH ROW WHEN (NEW.workflow_id='rail/auditor' AND (NEW.revision & 63)=0)
+EXECUTE FUNCTION rail_trim_auditor();
+""")?
+}
+
+priv fn ensure_archive(mut tx: pg.Conn, path: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    // Serialize concurrent boots before inspecting or creating the receipt.
+    let _ = tx.simple_query("""
+LOCK TABLE workflows, audit_log IN SHARE ROW EXCLUSIVE MODE;
+CREATE TABLE IF NOT EXISTS rail_auditor_import(
+    workflow_id TEXT PRIMARY KEY,
+    imported_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    revision BIGINT NOT NULL,
+    last_seq BIGINT NOT NULL,
+    state_json TEXT NOT NULL,
+    diagnostics JSONB NOT NULL
+);
+""")?
+    let marker = tx.query("SELECT 1 FROM rail_auditor_import WHERE workflow_id='rail/auditor'", [], 0, .None)?
+    if marker.rows.is_empty() {
+        let archive = read_archive(path)?
+        copy_archive(mut tx, archive)?
+    }
+    // A missing workflow must never fall through to init_workflow_deduped.
+    let restored = tx.query("""
+SELECT 1 FROM rail_auditor_import m JOIN workflows w USING(workflow_id)
+JOIN LATERAL (SELECT seq,revision FROM audit_log WHERE workflow_id=w.workflow_id ORDER BY seq DESC LIMIT 1) a ON true
+WHERE m.workflow_id='rail/auditor' AND w.dedupe_key=w.workflow_id AND w.workflow_type='rail'
+  AND w.schema_version=1 AND w.revision=a.revision AND m.revision>0 AND m.last_seq>0
+  AND w.revision + 9223372036854775808 >= m.revision AND a.seq + 9223372036854775808 >= m.last_seq
+  AND w.revision + 9223372036854775808 = (w.state_json::jsonb->>'revision')::numeric
+  AND m.revision = (m.state_json::jsonb->>'revision')::numeric
+  AND ((w.state_json::jsonb->>'payload')::jsonb->>'audit_started_ms') =
+      ((m.state_json::jsonb->>'payload')::jsonb->>'audit_started_ms')
+""", [], 0, .None)?
+    if restored.rows.len() != 1 { fail pg.Error.Codec("checkpoint lineage mismatch") }
+}
+
+priv fn migrate_auditor(config: pg.Config, path: str) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+            crypto.Crypto, tls.Tls, std.sys.Fs, std.sys.Stdio } {
+    let conn = pg.connect(config) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Auditor migration connection failed")
+            return false
+        }
+    }
+    defer pg.Conn.close(move conn)
+    conn.tx { mut tx =>
+        ensure_archive(mut tx, path)?
+    } catch {
+        pg.Error.Codec(_) => {
+            std.sys.Stdio.eprintln("Auditor migration check failed")
+            return false
+        }
+        pg.Error.Server(se) => {
+            std.sys.Stdio.eprintln("Auditor migration SQL failed (${se.code})")
+            return false
+        }
+        _ => {
+            std.sys.Stdio.eprintln("Auditor migration transaction failed")
+            return false
+        }
+    }
+    true
+}
