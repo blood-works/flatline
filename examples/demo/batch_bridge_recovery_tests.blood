@@ -1,0 +1,88 @@
+namespace flatline.example.demo
+
+// Only the local review projection consumes these notices. No remote writes.
+priv fn bridge_decode(_schema: u32, data: str) -> str { data.clone() }
+
+priv fn bridge_encode(n: BridgeNotice) -> flatline.workflow.CommandSpec {
+    flatline.workflow.CommandSpec {
+        queue: "batch-review", activity_name: "batch-changed", payload_json: std.json.encode(n),
+    }
+}
+
+priv fn bridge_store(m: BatchBridge, id: str, e: BridgeInput)
+    -> flatline.workflow.AppliedTransition<BridgeJournal, BridgeNotice>
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.apply_event<BatchBridge, BridgeJournal, BridgeInput, BridgeNotice>(
+        m, id, 1, e, flatline.workflow.ApplyEventOptions {}, bridge_decode, bridge_encode,
+    )?
+}
+
+test "BatchRecovery keeps a withdrawn multi-currency run on hold across SQLite reopens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("batch-reconciliation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (m, e) = verify_bridge_inputs()
+        let id = "batch/4/71/3"
+        let proposed = flatline.workflow.new_idempotency_key(id, 3, 0, "batch-changed")?
+        let confirmed = flatline.workflow.new_idempotency_key(id, 6, 0, "batch-changed")?
+        let held = flatline.workflow.new_idempotency_key(id, 7, 0, "batch-changed")?
+        // Independent histories for a failed payout, deleted batch and bank dispute.
+        for cause in 7..10 {
+            let path = temp.join("withdraw-$cause.db")?
+            {
+                let db = flatline.store.sqlite.Store.open(path)?
+                defer flatline.store.sqlite.Store.close(move db)
+                provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                    let _ = flatline.workflow.init_workflow<BatchBridge, BridgeJournal, BridgeInput, BridgeNotice>(m, id, 1)?
+                    let bank = bridge_store(m, id, e[2])?
+                    let books = bridge_store(m, id, e[1])?
+                    assert bank.scheduled_keys.is_empty() && books.scheduled_keys.is_empty()
+                    assert bridge_store(m, id, e[0])?.scheduled_keys == [proposed.clone()]
+                    assert bridge_store(m, id, e[3])?.transition.is_ignored()
+                }
+            }
+            {
+                let db = flatline.store.sqlite.Store.open(path)?
+                defer flatline.store.sqlite.Store.close(move db)
+                provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                    let (revision, pending) = flatline.workflow.load_state<BridgeJournal>(id, 1, bridge_decode)?
+                    let candidate = flatline.workflow.Store.load_intent(proposed)?
+                    assert revision == 3 && pending.binding == m && !pending.confirmed
+                    assert bridge_current(pending, std.json.decode<BridgeNotice>(candidate.payload_json)?)
+                    assert bridge_store(m, id, e[0])?.transition.is_ignored()
+                    assert bridge_store(m, id, e[5])?.scheduled_keys.is_empty()
+                    assert bridge_store(m, id, e[6])?.transition.is_rejected()
+                    assert bridge_store(m, id, e[4])?.scheduled_keys.is_empty()
+                    let done = bridge_store(m, id, e[6])?
+                    assert done.revision == 6 && done.scheduled_keys == [confirmed.clone()]
+                }
+            }
+            {
+                let db = flatline.store.sqlite.Store.open(path)?
+                defer flatline.store.sqlite.Store.close(move db)
+                provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                    let (revision, matched) = flatline.workflow.load_state<BridgeJournal>(id, 1, bridge_decode)?
+                    assert revision == 6 && matched.confirmed && matched.batch_matched && matched.fee_matched
+                    let hold = bridge_store(m, id, e[cause])?
+                    assert hold.scheduled_keys == [held.clone()] && hold.revision == 7
+                }
+            }
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                for stale in e {
+                    let result = bridge_store(m, id, stale)?
+                    assert result.transition.is_ignored() && result.scheduled_keys.is_empty()
+                }
+                let (revision, frozen) = flatline.workflow.load_state<BridgeJournal>(id, 1, bridge_decode)?
+                assert revision == 7 && frozen.hold == .Some(e[cause].clone())
+                let current = flatline.workflow.Store.load_intent(held)?
+                assert bridge_current(frozen, std.json.decode<BridgeNotice>(current.payload_json)?)
+                for key in [confirmed.clone(), proposed.clone()] {
+                    let late = flatline.workflow.Store.load_intent(key)?
+                    assert !bridge_current(frozen, std.json.decode<BridgeNotice>(late.payload_json)?)
+                }
+            }
+        }
+    }
+}

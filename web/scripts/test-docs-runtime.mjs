@@ -86,6 +86,11 @@ assert.deepEqual(CLI_SNIPPET.split("\n").filter((s) => s && !s.startsWith("#")),
   commands.get("Print the native statecharts as JSON"),
 ]);
 const cli = resolve(bin, "flatline");
+const financeCommand = take("Read the full integration offline");
+assert.equal(financeCommand, "flatline catalogue show finance.supplier-settlement --format bundle");
+const supplier = JSON.parse(run(cli, financeCommand.split(" ").slice(1)));
+assert.equal(supplier.root, "finance.supplier-settlement");
+assert.equal(supplier.records.filter(r => r.level === "Workflow").length, 4);
 const catalogueCommands = take("Find the order design and its source").split("\n");
 assert.equal(catalogueCommands.length, 2);
 const [orders, design] = catalogueCommands.map(command => {

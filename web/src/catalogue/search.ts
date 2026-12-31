@@ -43,7 +43,9 @@ export function search({ q, industry = "", pattern = "", evidence = "", level = 
     if (query.includes("_") && d.keywords.includes(query)) rank += 24;
     if (terms.length && d.evidence !== "api contract" && d.evidence !== "pagination") rank += 16;
     for (const term of terms) {
-      if (d.title.includes(term)) rank += 8;
+      // A named catalogue family outranks incidental substrings such as "erp" in "interpret".
+      if (d.id.startsWith(term + ".")) rank += 10;
+      else if (d.title.includes(term)) rank += 8;
       else if (d.id.includes(term)) rank += 4;
       else if (d.summary.includes(term)) rank += 3;
       else if (d.industry.includes(term) || d.pattern.includes(term)) rank += 2;

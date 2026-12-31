@@ -2,12 +2,13 @@ import { course, units } from "../../src/content/academy.ts";
 import { guides } from "../../src/content/docs.ts";
 import { linksFor } from "../../src/catalogue/brief.ts";
 import { markdownPath, portal } from "../../src/content/portal.ts";
-import { version } from "../../src/content/model.ts";
+import { compatibility, version } from "../../src/content/model.ts";
 
 // Obligations are attached to their guides. Executable examples stay in Markdown.
 const index = JSON.stringify({
   schema: 1,
   version,
+  compatibility,
   handbook: "/llms-full.txt",
   start: { task: "/docs#assignment", context: "/docs#context", inspect: "/docs/agents#inspect", verify: "/docs/verification#model" },
   verification: {

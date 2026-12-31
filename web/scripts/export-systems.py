@@ -41,6 +41,22 @@ def export(binary, destination):
     ], cwd=root))
     contents["lifecycles.json"] = json.dumps(lifecycle_index, ensure_ascii=False, indent=2).encode()
     files.update(["web/scripts/extract-lifecycles.py", "web/src/catalogue/lifecycleTables.ts"])
+    finance_index = json.loads(subprocess.check_output([
+        "node", "--input-type=module", "-e",
+        "import {financeIndex} from './web/src/catalogue/finance.ts';"
+        "process.stdout.write(JSON.stringify(financeIndex))"
+    ], cwd=root))
+    files.add("web/scripts/test-tigerbeetle.py")
+    contents["finance.json"] = json.dumps(finance_index, ensure_ascii=False, indent=2).encode()
+    database_index = json.loads(subprocess.check_output([
+        "node", "--input-type=module", "-e",
+        "import {databaseIndex} from './web/src/catalogue/dbCatalogue.ts';"
+        "process.stdout.write(JSON.stringify(databaseIndex))"
+    ], cwd=root))
+    contents["databases.json"] = json.dumps(database_index, ensure_ascii=False, indent=2).encode()
+    files.update(p["file"] for p in database_index["probes"])
+    files.update(str(p.relative_to(root)) for p in (root / "web/src/catalogue").glob("db*.ts"))
+    files.add("web/scripts/build-database-tests.mjs")
     manifest = []
     overview = [
         "# Flatline system catalogue", "",
@@ -52,6 +68,22 @@ def export(binary, destination):
         "Run the complete status check with `" + status["reference"]["command"] + "`. "
         "Check rule eligibility with `" + rules["reference"]["command"] + "`. "
         "These cases take predicate results from the adapter and do not invoke any services.", "",
+        "Use [finance.json](finance.json) to trace a supplier payment across its banking, FX, payout and accounting records. "
+        "Trace a [multi-currency payment run](finance.batch-reconciliation/system.md) from [Airwallex partner payouts](airwallex.batch-payments/system.md) "
+        "to an existing [Xero batch](xero.batch-register/system.md) and TrueLayer debit. "
+        "Use [Xero contact sync](xero.contact-sync/system.md) for competing ERP and provider edits. "
+        "Check [post-funded conversion settlement](fx.postfunded-settlement/system.md) against both wallet legs. "
+        "Start with [a late payout failure](finance.supplier-settlement/system.md) and read its SQLite restart test. "
+        "Compare the [Wise transfer return](wise.multi-currency-transfer/system.md), [Stripe bank reconciliation](banking.stripe-reconciliation/system.md), "
+        "[Business Central invoice sync](erp.business-central-sync/system.md) and [ERPNext split receipt](erpnext.receivable-sync/system.md).", "",
+        "Start the TigerBeetle examples with [transfer recovery](tigerbeetle.transfer-recovery/system.md). "
+        "Compare [card capture](tigerbeetle.card-authorisation/system.md), [linked FX settlement](tigerbeetle.fx-settlement/system.md) "
+        "and a [liquidity sweep](tigerbeetle.liquidity-sweep/system.md). "
+        "For an independent ledger check run `python3 web/scripts/test-tigerbeetle.py /path/to/tigerbeetle` "
+        "with TigerBeetle 0.18.2. The test starts a temporary local replica with synthetic balances.", "",
+        "[databases.json](databases.json) maps engine editions to database operation examples. "
+        "Read support.code for the shared Blood journal and retain the original evidence for every receipt. "
+        "The optional engine tests cover selected observations and require the prerequisites in each script.", "",
         "[lifecycles.json](lifecycles.json) maps the pinned Sylius, Plone, Apache Helix and ROS 2 definitions "
         "to catalogue IDs. Compare named actions, source states, target states and permissions against the "
         "matching version before adapting the Blood tests.", "",
@@ -66,6 +98,11 @@ def export(binary, destination):
         bundle = json.loads(contents[key + "/bundle.json"])
         if key != bundle["root"] or key in records:
             raise ValueError("Duplicate or mismatched system " + key)
+        if key.startswith("db."):
+            support = bundle["support"]
+            if support["code"] != (root / support["file"]).read_text().rstrip():
+                raise ValueError("Rebuild CLI for the database journal")
+            files.add(support["file"])
         for item in bundle["records"]:
             ref = item["reference"]
             if item.get("lifecycle"):
@@ -98,6 +135,16 @@ def export(binary, destination):
     missing = lifecycle_index["mappings"].keys() - records.keys()
     if missing:
         raise ValueError("Lifecycle outside all system bundles: " + str(sorted(missing)))
+    for system in finance_index["systems"]:
+        expected = {key for workflow in system["workflows"]
+                    for key in [workflow["id"], *(row["id"] for row in workflow["machines"])]}
+        actual = json.loads(contents[system["id"] + "/bundle.json"])
+        if expected != {row["id"] for row in actual["records"] if row["id"] != system["id"]}:
+            raise ValueError("Finance bundle mismatch for " + system["id"])
+    db_entries = {r["id"] for s in database_index["systems"] for w in s["workflows"]
+                  for r in (s, w, *w["machines"])}
+    if db_entries != {key for key in records if key.startswith("db.")}:
+        raise ValueError("Database index and system bundles disagree")
     metadata = {name: bundle[name] for name in ("schema", "flatline", "blood")}
     contents["index.json"] = json.dumps(dict(metadata, systems=manifest), indent=2, ensure_ascii=False).encode()
     contents["README.md"] = ("\n".join(overview) + "\n").encode()

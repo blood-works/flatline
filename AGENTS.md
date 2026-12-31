@@ -20,6 +20,15 @@ Use the skills in this checkout’s `.agents/skills/` directory. Codex may list 
 - **Release & pinned toolchain:** **Flatline `v0.1.0`** (`version: "0.1.0"` across all workspace `package.blood` manifests; see `CHANGELOG.md`) targeting **Blood 0.0.28** (`workspace.blood`, `package.lock`, Clang 16+).
 - **Ecosystem first:** Lean directly into Blood's standard library (`std.json`, `std.sync`, `std.sys.Clock`, `std.tasks`, `std.sim`, `std.time`, `std.Log`, `cli`, `linear` types, `service`/`layer`) and first-party packages (`pkg/verify` including `verify.Model` and `@derive(verify.Statechart)`, `pkg/schedule` including `Schedule`, `Driver`, and `RetryBudget`, `pkg/bsqlite`, `pkg/pg`, `pkg/sql`/`pkg/sql.pg`, `pkg/crypto`/`pkg/crypto.awslc`, `pkg/tls`/`pkg/tls.awslc`, `pkg/ratelimit`, `pkg/metrics`, `pkg/otel`, `pkg/http`, `pkg/tui`, and `pkg/terminal`). Do not reimplement primitives that `std` or `pkg/*` already provide.
 
+## Release compatibility
+
+- Keep Flatline releases aligned with [Blood releases](https://github.com/anomalyco/blood/releases) for compatibility. Report both versions together. The package manifests give Flatline's version and `workspace.blood` pins the supported compiler. A higher Flatline number says nothing about support for a newer Blood compiler.
+- Flatline `0.1.0` is a development version. Under [Semantic Versioning](https://semver.org/), `0.x` APIs can change. Target **Flatline 1.0.0 alongside Blood 1.0.0**. Wait for Blood's official stable release and Flatline's own readiness checks before promising a stable public API. A compiler release alone cannot certify Flatline.
+- When Blood ships, verify the official tag and archive checksum. Test the candidate separately. Update the workspace pin, locked dependencies, CI, Docker builds, repository Blood skill and signatures, and the versions shown in the CLI, catalogue and portal together. Keep the last tested pair in use until the candidate passes. Retain the actual versions on historical measurements.
+- Verify frozen checks and lint, native and VM tests, release guards, SQLite and live PostgreSQL conformance, simulation, WASM and portal checks. For 1.0 also document the public API and upgrade path. Prove that previous journals reopen, in-flight work resumes safely, and interrupted orders reconcile without loss or duplication. Keep `UnknownOutcome` parked until explicit reconciliation. Report gaps and failures.
+- Plan a compatibility release for each supported Blood update. When proposing matching numbers, allow for Flatline fixes on the same compiler. For example, `0.0.28-flatline.1` and `0.0.28-flatline.2` are ordered prereleases below `0.0.28`. These examples would also sort below the current `0.1.0`. Preserve the existing version until a numbering change is agreed. Record each verified pair and breaking changes in the changelog.
+- A compatibility check does not authorise a tag, publication or deployment.
+
 ## Workspace layout
 
 [workspace.blood](workspace.blood) lists 15 Blood packages at version `0.1.0`. The web portal has its own npm manifest.

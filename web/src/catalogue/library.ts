@@ -122,6 +122,7 @@ export const index = records.map(w => {
       (w.composition ? " coordination orchestration" : "") : "",
     w.industry.startsWith("Defence") ? "defense" : "",
     w.industry === "E-commerce" ? "ecommerce" : "",
+    w.industry === "Banking" ? "banking patterns" : "",
     ...(w.composition?.components.map(c=>c.id + " " + c.role) ?? []),
     ...(w.contract ? w.contract.required : w.edges.flatMap(e => [e[1],e[2]])),
     ...w.scenarios.map(s => s.name)].join(" ").toLowerCase().split(/[^a-z0-9_]+/);
@@ -166,6 +167,7 @@ export function entry(id: string) {
   const design = item.evidence === "Design";
   return {
     ...version, ...item,
+    ...(id.startsWith("db.") ? {support:{file:"examples/demo/database_journal_tests.blood",code:excerpts.DatabaseJournal}} : {}),
     ...(id === "ofbiz.status-change" ? {ofbiz:ofbizReference} : {}),
     usedBy: parents.get(id) ?? [],
     ...(item.composition ? {architecture:architecture(item)} : {}),
@@ -173,7 +175,32 @@ export function entry(id: string) {
       const child = entries.get(part.id)!;
       return {...part,title:child.title, machines: child.composition?.components.map(({id})=>({id,title:entries.get(id)!.title})) ?? []};
     }) ?? [],
-    ...(id === "sync.google-drive-catchup" ? { durability: {
+    ...(id === "tigerbeetle.transfer-recovery" ? { durability: {
+      file: "examples/demo/tiger_journal_tests.blood",
+      command: "BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/tiger_journal_tests.blood -k TigerRecovery",
+      excerpt: excerpts.TigerRecovery,
+      scope: "Three SQLite reopens cover an expired worker, an empty lookup and a second interruption after explicit reconciliation. Synthetic ledger evidence resolves one original intent. The test performs no external writes.",
+    }} : id === "finance.batch-reconciliation" ? { durability: {
+      file: "examples/demo/batch_bridge_recovery_tests.blood",
+      command: "BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/batch_bridge_recovery_tests.blood -k BatchRecovery",
+      excerpt: excerpts.BatchRecovery,
+      scope: "Three independent SQLite histories cover a payout failure, a deleted Xero batch and a disputed debit. Delayed notices cannot clear a hold. Only local audit messages are produced.",
+    }} : id === "erpnext.receivable-sync" ? { durability: {
+      file: "examples/demo/erp_receipt_recovery_tests.blood",
+      command: "BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/erp_receipt_recovery_tests.blood -k ReceiptRecovery",
+      excerpt: excerpts.ReceiptRecovery,
+      scope: "Three SQLite reopens preserve a synthetic two-invoice allocation, bank match and subsequent ERP cancellation. The old notice cannot publish over the hold. No external calls.",
+    }} : id === "finance.supplier-settlement" ? { durability: {
+      file: "examples/demo/supplier_recovery_tests.blood",
+      command: "BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/supplier_recovery_tests.blood -k SupplierRecovery",
+      excerpt: excerpts.SupplierRecovery,
+      scope: "Real SQLite reopens around synthetic financial observations. A delayed match cannot override a later payout failure. No external payment, reversal or accounting entry is issued.",
+    }} : id === "db.pg-write-verdict" ? { durability: {
+      file: "examples/demo/database_recovery_tests.blood",
+      command: "BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/database_recovery_tests.blood -k DbCommitRecovery",
+      excerpt: excerpts.DbCommitRecovery,
+      scope: "A synthetic PostgreSQL COMMIT loses its reply. Across two real SQLite reopens, the closed verdict stays uncertain, duplicate dispatch remains blocked and explicit business-key reconciliation resolves the separate application intent.",
+    }} : id === "sync.google-drive-catchup" ? { durability: {
       file: "examples/demo/drive_sync_tests.blood",
       command: "blood --frozen test examples/demo/drive_sync_tests.blood -k DriveChangeMachine",
       excerpt: excerpts.DriveChangeMachine,
@@ -223,7 +250,7 @@ export function bundle(id: string) {
       ...(item.lifecycle ? {lifecycle:item.lifecycle} : {}),
       ...(item.durability ? {durability:item.durability} : {})};
   });
-  return {...version,root:id,architecture:root.architecture,edgeFields:root.edgeFields,guidance,records,sources};
+  return {...version,root:id,architecture:root.architecture,edgeFields:root.edgeFields,guidance,records,sources,...(root.support ? {support:root.support} : {})};
 }
 
 export function markdown(id: string) {
@@ -263,6 +290,7 @@ export function markdown(id: string) {
     "", "## Implementation", "", ...guidance.map(s => "- " + s),
     "", `Source · \`${reference.file}\` · ${reference.symbol}`, "",
     reference.scope, "", "```sh", reference.command, "```",
+    ...(item.support ? ["", "Shared receipt journal in `"+item.support.file+"`", "", "```blood", item.support.code, "```"] : []),
     ...(item.excerpt ? ["", "Source excerpt", "", "```blood", item.excerpt, "```"] : []),
     ...(item.durability ? ["", "## Restart test", "", item.durability.scope, "", "```sh",item.durability.command,"```",
       "", "```blood",item.durability.excerpt,"```"] : []),

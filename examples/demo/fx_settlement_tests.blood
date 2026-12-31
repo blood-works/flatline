@@ -1,0 +1,606 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum FutureMandate { Verify, OtherMode, Amended, Bound }
+
+@derive(Copy, Eq, Show)
+priv enum ForwardUnit { Gbp, Usd, Eur }
+
+// Synthetic tokens bind immutable account and transaction identities. A
+// time-zone aware adapter resolves the provider's local opening to UTC.
+// Each unit in this profile has two decimal places.
+@derive(Copy, Eq, Show)
+priv struct ForwardPlan {
+    account: u32, conversion: u32, generation: u32, booked: u32, maturity: u32
+    sell: ForwardUnit, buy: ForwardUnit, sold: u64, bought: u64, included_fee: u64
+}
+
+priv fn forward_plan() -> ForwardPlan {
+    ForwardPlan { account: 15, conversion: 332, generation: 6, booked: 1000, maturity: 87400,
+        sell: .Gbp, buy: .Eur, sold: 80000, bought: 93000, included_fee: 125 }
+}
+
+priv fn ForwardPlan.valid(p: ForwardPlan) -> bool {
+    p.account != 0 && p.conversion != 0 && p.generation != 0 &&
+        p.booked != 0 && p.maturity > p.booked && p.sell != p.buy &&
+        p.sold > 0 && p.bought > 0 && p.sold <= std.u64.MAX - p.included_fee
+}
+
+priv fn ForwardPlan.same_key(p: ForwardPlan, other: ForwardPlan) -> bool {
+    p.account == other.account && p.conversion == other.conversion && p.generation == other.generation
+}
+
+priv fn FutureMandate.bind(s: FutureMandate, p: ForwardPlan, found: ForwardPlan,
+    post_funded: bool, future_date: bool) -> flatline.state.Transition<FutureMandate, ForwardPlan> {
+    if s != .Verify { return flatline.state.ignore(s, "mandate assessed") }
+    if !p.valid() || !p.same_key(found) { return flatline.state.reject(s, "unrelated or invalid conversion") }
+    if !post_funded || !future_date { return flatline.state.accept_quiet(FutureMandate.OtherMode) }
+    if p != found { return flatline.state.accept_quiet(FutureMandate.Amended) }
+    flatline.state.accept(FutureMandate.Bound, [found])
+}
+
+test "FutureMandate isolates one future post-funded booking with exact approved terms" {
+    let p = forward_plan()
+    let s = FutureMandate.Verify
+    assert s.bind(p, p, true, true) == flatline.state.accept(FutureMandate.Bound, [p])
+    assert s.bind(p, p, false, true).state_cloned() == .OtherMode
+    assert s.bind(p, p, true, false).state_cloned() == .OtherMode
+    let q = p
+    q.maturity += 1
+    assert s.bind(p, q, true, true).state_cloned() == .Amended
+    q = p
+    q.buy = .Usd
+    assert s.bind(p, q, true, true).state_cloned() == .Amended
+    q = p
+    q.conversion += 1
+    assert s.bind(p, q, true, true).is_rejected()
+    q = p
+    q.sold = std.u64.MAX
+    assert s.bind(q, q, true, true).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum MaturityCheck { Scheduled, Due, Ahead }
+
+@derive(Copy, Eq, Show)
+priv enum ForwardStatus { Scheduled, Overdue, Settled, Cancelled }
+
+priv fn MaturityCheck.step(s: MaturityCheck, p: ForwardPlan, observed: u32, status: ForwardStatus)
+    -> flatline.state.Transition<MaturityCheck, ForwardPlan> {
+    if !p.valid() || observed < p.booked { return flatline.state.reject(s, "unbound clock") }
+    if s != .Scheduled { return flatline.state.ignore(s, "clock already evaluated") }
+    if observed >= p.maturity { return flatline.state.accept(MaturityCheck.Due, [p]) }
+    if status == .Settled || status == .Overdue { return flatline.state.accept_quiet(MaturityCheck.Ahead) }
+    flatline.state.accept_quiet(MaturityCheck.Scheduled)
+}
+
+test "MaturityCheck aligns the exact provider opening and detects an early outcome" {
+    let p = forward_plan()
+    let s = MaturityCheck.Scheduled
+    assert s.step(p, p.booked - 1, .Scheduled).is_rejected()
+    assert s.step(p, p.maturity - 1, .Scheduled) == flatline.state.accept_quiet<MaturityCheck, ForwardPlan>(s)
+    assert s.step(p, p.maturity, .Scheduled) == flatline.state.accept(MaturityCheck.Due, [p])
+    assert s.step(p, p.maturity + 1, .Overdue).state_cloned() == .Due
+    assert s.step(p, p.maturity - 1, .Overdue).state_cloned() == .Ahead
+    assert s.step(p, p.maturity - 1, .Settled).state_cloned() == .Ahead
+}
+
+@derive(Copy, Eq, Show)
+priv enum ForwardCapacity { Read, Short, Covered, ReservedElsewhere }
+
+@derive(Copy, Eq, Show)
+priv struct ForwardBalance { account: u32, unit: ForwardUnit, available: u64, prior: u64 }
+
+priv fn ForwardCapacity.step(s: ForwardCapacity, p: ForwardPlan, b: ForwardBalance)
+    -> flatline.state.Transition<ForwardCapacity, u64> {
+    if !p.valid() || p.account != b.account || p.sell != b.unit {
+        return flatline.state.reject(s, "different wallet balance")
+    }
+    if s != .Read { return flatline.state.ignore(s, "balance assessed") }
+    // Prior is an independently approved, still-unreflected local reservation.
+    // It must never include money already deducted from available.
+    if b.prior > b.available { return flatline.state.accept_quiet(ForwardCapacity.ReservedElsewhere) }
+    let free = b.available - b.prior
+    let debit = p.sold + p.included_fee
+    if free < debit { return flatline.state.accept(ForwardCapacity.Short, [debit - free]) }
+    flatline.state.accept_quiet(ForwardCapacity.Covered)
+}
+
+test "ForwardCapacity reserves earlier obligations before assessing a new debit" {
+    let p = forward_plan()
+    let b = ForwardBalance { account: 15, unit: .Gbp, available: 90000, prior: 9875 }
+    let s = ForwardCapacity.Read
+    assert s.step(p, b).state_cloned() == .Covered
+    b.prior += 1
+    assert s.step(p, b) == flatline.state.accept(ForwardCapacity.Short, [1])
+    b.prior = 91000
+    assert s.step(p, b).state_cloned() == .ReservedElsewhere
+    b.prior = 0
+    b.unit = .Eur
+    assert s.step(p, b).is_rejected()
+    b.unit = .Gbp
+    b.account += 1
+    assert s.step(p, b).is_rejected()
+}
+
+@derive(Eq, Show)
+priv struct ForwardWatch {
+    plan: ForwardPlan
+    last: Option<ForwardRead> = .None
+    held: bool = false
+}
+
+@derive(Eq, Show)
+priv struct ForwardRead {
+    plan: ForwardPlan, serial: u64, observed: u32, status: ForwardStatus, balance: ForwardBalance
+    post_funded: bool, future_date: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum FundingMark { Short(ForwardPlan, u64), Settled(ForwardPlan), Hold(ForwardPlan) }
+
+priv fn ForwardWatch.observe(s: ForwardWatch, r: ForwardRead)
+    -> flatline.state.Transition<ForwardWatch, FundingMark> {
+    let p = s.plan
+    let .Accepted(bound) = FutureMandate.Verify.bind(p, r.plan, r.post_funded, r.future_date) else {
+        return flatline.state.reject(s.clone(), "unrelated readback")
+    }
+    if r.serial == 0 { return flatline.state.reject(s.clone(), "missing read serial") }
+    if s.held { return flatline.state.ignore(s.clone(), "watch closed") }
+    let n = s.clone()
+    n.held = true
+    let was_settled = false
+    if s.last is .Some(last) {
+        if r.serial < last.serial { return flatline.state.reject(s.clone(), "stale readback") }
+        if last == r { return flatline.state.ignore(s.clone(), "same observation") }
+        was_settled = last.status == .Settled
+        if r.serial == last.serial || r.observed < last.observed || (was_settled && r.status != .Settled) ||
+            (last.status == .Overdue && r.status == .Scheduled) {
+            return flatline.state.accept(move n, [FundingMark.Hold(p)])
+        }
+    }
+    let .Accepted(clock) = MaturityCheck.Scheduled.step(p, r.observed, r.status) else {
+        return flatline.state.reject(s.clone(), "invalid observation time")
+    }
+    if bound.commands != [p] || clock.next == .Ahead || r.status == .Cancelled {
+        return flatline.state.accept(move n, [FundingMark.Hold(p)])
+    }
+    n.last = .Some(r.clone())
+    n.held = false
+    if r.status == .Settled {
+        if was_settled { return flatline.state.accept_quiet(move n) }
+        return flatline.state.accept(move n, [FundingMark.Settled(p)])
+    }
+    let .Accepted(free) = ForwardCapacity.Read.step(p, r.balance) else {
+        return flatline.state.reject(s.clone(), "wrong sell balance")
+    }
+    if free.next == .ReservedElsewhere {
+        n.held = true
+        return flatline.state.accept(move n, [FundingMark.Hold(p)])
+    }
+    if free.commands.get_cloned(0) is .Some(gap) {
+        return flatline.state.accept(move n, [FundingMark.Short(p, gap)])
+    }
+    flatline.state.accept_quiet(move n)
+}
+
+priv fn forward_read() -> ForwardRead {
+    let p = forward_plan()
+    ForwardRead { plan: p, post_funded: true, future_date: true, serial: 1, observed: p.maturity, status: .Overdue,
+        balance: ForwardBalance { account: p.account, unit: .Gbp, available: 70000, prior: 0 } }
+}
+
+priv fn verify_forward_watch() -> (FundingMark, FundingMark) needs { std.test.Asserts } {
+    let r = forward_read()
+    let s = ForwardWatch { plan: r.plan }
+    let .Accepted(first) = s.observe(r) else {
+        assert false
+        return (.Hold(s.plan), .Hold(s.plan))
+    }
+    assert first.commands == [FundingMark.Short(s.plan, 10125)]
+    assert first.next.observe(r).is_ignored()
+    r.balance.available += 10125
+    assert first.next.observe(r).state_cloned().held
+    r.serial += 1
+    let .Accepted(funded) = first.next.observe(r) else {
+        assert false
+        return (.Hold(s.plan), .Hold(s.plan))
+    }
+    assert funded.commands.is_empty()
+    assert funded.next.observe(forward_read()).is_rejected()
+    r.serial += 1
+    r.status = .Settled
+    let .Accepted(done) = funded.next.observe(r) else {
+        assert false
+        return (.Hold(s.plan), .Hold(s.plan))
+    }
+    assert done.commands == [FundingMark.Settled(s.plan)]
+    r.serial += 1
+    let .Accepted(again) = done.next.observe(r) else {
+        assert false
+        return (.Hold(s.plan), .Hold(s.plan))
+    }
+    assert again.commands.is_empty()
+    r.serial += 1
+    r.plan.bought += 1
+    let .Accepted(change) = again.next.observe(r) else {
+        assert false
+        return (.Hold(s.plan), .Hold(s.plan))
+    }
+    assert change.next.held && change.commands == [FundingMark.Hold(s.plan)]
+    (done.commands[0], change.commands[0])
+}
+
+test "ForwardWatch distinguishes a funded wallet from a settled conversion" {
+    let (settled, held) = verify_forward_watch()
+    let r = forward_read()
+    let s = ForwardWatch { plan: r.plan }
+    assert settled == .Settled(r.plan) && held == .Hold(r.plan)
+    r.post_funded = false
+    assert s.observe(r).state_cloned().held
+    r.post_funded = true
+    r.status = .Scheduled
+    r.observed -= 1
+    r.balance.available = 80125
+    let .Accepted(early) = s.observe(r) else {
+        assert false
+        return
+    }
+    assert early.commands.is_empty()
+    r.serial += 1
+    r.status = .Settled
+    assert early.next.observe(r).state_cloned().held
+    r.status = .Cancelled
+    assert early.next.observe(r).state_cloned().held
+    r.status = .Scheduled
+    r.balance.prior = 80126
+    assert early.next.observe(r).state_cloned().held
+    r.plan.account += 1
+    assert early.next.observe(r).is_rejected()
+}
+
+
+@derive(Copy, Eq, Show)
+priv enum ForwardPosting { Check, Pending, Debit, Credit, Withdrawn, Difference }
+
+@derive(Copy, Eq, Show)
+priv enum ForwardSide { Sell, Buy, Reversal }
+
+@derive(Copy, Eq, Show)
+priv enum ForwardState { Pending, Settled, Cancelled }
+
+// The adapter joins wallet financial transaction IDs to balance activity
+// rows before ingestion. Net values are unsigned in the specified direction.
+@derive(Copy, Eq, Show)
+priv struct ForwardRow {
+    id: u32, account: u32, source: u32, generation: u32, maturity: u32
+    side: ForwardSide, status: ForwardState, unit: ForwardUnit, credit: bool
+    amount: u64, fee: u64, net: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum ForwardEffect { Debit(ForwardPlan, u32), Credit(ForwardPlan, u32), Stop(ForwardPlan) }
+
+priv fn ForwardPosting.check(s: ForwardPosting, p: ForwardPlan, r: ForwardRow)
+    -> flatline.state.Transition<ForwardPosting, ForwardEffect> {
+    if s != .Check { return flatline.state.ignore(s, "row classified") }
+    if !p.valid() || r.account != p.account || r.source != p.conversion || r.id == 0 || r.generation != p.generation {
+        return flatline.state.reject(s, "different source conversion or generation")
+    }
+    if r.side == .Reversal || r.status == .Cancelled {
+        return flatline.state.accept(ForwardPosting.Withdrawn, [ForwardEffect.Stop(p)])
+    }
+    if r.status == .Pending { return flatline.state.accept_quiet(ForwardPosting.Pending) }
+    if r.maturity == p.maturity {
+        if r.side == .Sell && !r.credit && r.amount == p.sold && r.unit == p.sell &&
+            r.fee == p.included_fee && r.net == p.sold + p.included_fee {
+            return flatline.state.accept(ForwardPosting.Debit, [ForwardEffect.Debit(p, r.id)])
+        }
+        if r.side == .Buy && r.credit && r.amount == p.bought && r.unit == p.buy && r.fee == 0 && r.net == p.bought {
+            return flatline.state.accept(ForwardPosting.Credit, [ForwardEffect.Credit(p, r.id)])
+        }
+    }
+    flatline.state.accept(ForwardPosting.Difference, [ForwardEffect.Stop(p)])
+}
+
+priv fn forward_rows() -> (ForwardRow, ForwardRow) {
+    let d = ForwardRow { id: 91, account: 15, source: 332, generation: 6, maturity: 87400,
+        side: .Sell, status: .Settled, unit: .Gbp, credit: false, amount: 80000, fee: 125, net: 80125 }
+    let c = ForwardRow { id: 92, account: 15, source: 332, generation: 6, maturity: 87400,
+        side: .Buy, status: .Settled, unit: .Eur, credit: true, amount: 93000, fee: 0, net: 93000 }
+    (d, c)
+}
+
+test "ForwardPosting checks settled amounts and never counts a fee twice" {
+    let p = forward_plan()
+    let (d, c) = forward_rows()
+    let s = ForwardPosting.Check
+    assert s.check(p, d) == flatline.state.accept(ForwardPosting.Debit, [ForwardEffect.Debit(p, 91)])
+    assert s.check(p, c) == flatline.state.accept(ForwardPosting.Credit, [ForwardEffect.Credit(p, 92)])
+    let row = c
+    row.generation += 1
+    assert s.check(p, row).is_rejected()
+    row = c
+    row.source += 1
+    assert s.check(p, row).is_rejected()
+    row = c
+    row.account += 1
+    assert s.check(p, row).is_rejected()
+    row = c
+    row.credit = false
+    assert s.check(p, row).state_cloned() == .Difference
+    row = d
+    row.unit = .Usd
+    assert s.check(p, row).state_cloned() == .Difference
+    row = d
+    row.net += row.fee
+    assert s.check(p, row) == flatline.state.accept(ForwardPosting.Difference, [ForwardEffect.Stop(p)])
+    row = c
+    row.maturity -= 1
+    assert s.check(p, row).state_cloned() == .Difference
+    row = d
+    row.status = .Pending
+    assert s.check(p, row) == flatline.state.accept_quiet<ForwardPosting, ForwardEffect>(.Pending)
+    row.status = .Cancelled
+    assert s.check(p, row).state_cloned() == .Withdrawn
+    row = d
+    row.side = .Reversal
+    assert s.check(p, row).state_cloned() == .Withdrawn
+}
+
+@derive(Copy, Eq, Show)
+priv struct ForwardPair {
+    plan: ForwardPlan
+    debit: u32 = 0, credit: u32 = 0
+    held: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum PairMark { Both(ForwardPlan, u32, u32), Dispute(ForwardPlan) }
+
+priv fn ForwardPair.add(s: ForwardPair, e: ForwardEffect)
+    -> flatline.state.Transition<ForwardPair, PairMark> {
+    if s.held { return flatline.state.ignore(s, "pair held") }
+    let zero: u32 = 0
+    let (p, row, slot, reverse) = match e {
+        .Debit(plan, id) => (plan, id, s.debit, s.credit)
+        .Credit(plan, id) => (plan, id, s.credit, s.debit)
+        .Stop(plan) => (plan, zero, zero, zero)
+    }
+    if p != s.plan || !p.valid() { return flatline.state.reject(s, "different posting mandate") }
+    let n = s
+    if row != 0 && slot == row { return flatline.state.ignore(s, "duplicate row") }
+    if row == 0 || slot != 0 || row == reverse {
+        n.held = true
+        return flatline.state.accept(n, [PairMark.Dispute(p)])
+    }
+    if e is .Debit(_, _) { n.debit = row } else { n.credit = row }
+    if n.debit != 0 && n.credit != 0 {
+        let mark = PairMark.Both(p, n.debit, n.credit)
+        return flatline.state.accept(n, [mark])
+    }
+    flatline.state.accept_quiet(n)
+}
+
+test "ForwardPair requires distinct row IDs and a unique row for each direction" {
+    let p = forward_plan()
+    let s = ForwardPair { plan: p }
+    let debit = ForwardEffect.Debit(p, 91)
+    let credit = ForwardEffect.Credit(p, 92)
+    assert s.add(.Stop(p)).state_cloned().held
+    let q = p
+    q.sold -= 1
+    assert s.add(.Credit(q, 92)).is_rejected()
+    for i in 0..2 {
+        let events = [debit, credit]
+        let .Accepted(half) = s.add(events[i]) else {
+            assert false
+            return
+        }
+        assert half.commands.is_empty()
+        assert half.next.add(events[i]).is_ignored()
+        assert half.next.add(.Stop(p)).state_cloned().held
+        let .Accepted(both) = half.next.add(events[1 - i]) else {
+            assert false
+            return
+        }
+        assert both.commands == [PairMark.Both(p, 91, 92)]
+        assert both.next.add(debit).is_ignored() && both.next.add(credit).is_ignored()
+        let held = both.next.add(.Debit(p, 101)).state_cloned()
+        assert held.held && held.debit == 91 && held.credit == 92 && held.add(credit).is_ignored()
+    }
+    let d = s.add(debit).state_cloned()
+    assert d.add(.Credit(p, 91)).state_cloned().held
+    assert d.add(.Debit(p, 93)).state_cloned().held
+    let c = s.add(credit).state_cloned()
+    assert c.add(.Debit(p, 92)).state_cloned().held
+    assert c.add(.Credit(p, 93)).state_cloned().held
+}
+
+@derive(Eq, Show)
+priv struct ForwardJournal {
+    pair: ForwardPair
+    published: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum JournalFact { Row(ForwardRow), Closed(ForwardPlan, u64) }
+
+priv fn ForwardJournal.step(s: ForwardJournal, e: JournalFact)
+    -> flatline.state.Transition<ForwardJournal, PairMark> {
+    if s.pair.held { return flatline.state.ignore(s.clone(), "journal held") }
+    let p = s.pair.plan
+    let next = s.clone()
+    match e {
+        .Row(row) => {
+            let .Accepted(line) = ForwardPosting.Check.check(p, row) else {
+                return flatline.state.reject(s.clone(), "wrong financial transaction")
+            }
+            let .Some(post) = line.commands.get_cloned(0) else {
+                return flatline.state.ignore(s.clone(), "pending row contributes no proof")
+            }
+            let .Accepted(pair) = s.pair.add(post) else {
+                return flatline.state.ignore(s.clone(), "same financial transaction")
+            }
+            next.pair = pair.next
+            if next.pair.held { return flatline.state.accept(move next, [PairMark.Dispute(p)]) }
+            flatline.state.accept_quiet(move next)
+        }
+        .Closed(plan, count) => {
+            let .Accepted(bound) = FutureMandate.Verify.bind(p, plan, true, true) else {
+                return flatline.state.reject(s.clone(), "foreign report")
+            }
+            if bound.commands != [p] || count != 2 || s.pair.debit == 0 || s.pair.credit == 0 {
+                next.pair.held = true
+                return flatline.state.accept(move next, [PairMark.Dispute(p)])
+            }
+            if s.published { return flatline.state.ignore(s.clone(), "report already published") }
+            next.published = true
+            flatline.state.accept(move next, [PairMark.Both(p, s.pair.debit, s.pair.credit)])
+        }
+    }
+}
+
+priv fn verify_forward_journal(reverse: bool) -> (PairMark, PairMark) needs { std.test.Asserts } {
+    let p = forward_plan()
+    let s = ForwardJournal { pair: ForwardPair { plan: p } }
+    let (d, c) = forward_rows()
+    let rows = if reverse { [c, d] } else { [d, c] }
+    let pending = d
+    pending.status = .Pending
+    assert s.step(.Row(pending)).is_ignored()
+    let half = s.step(.Row(rows[0])).state_cloned()
+    assert half.step(.Closed(p, 1)).state_cloned().pair.held
+    assert half.step(.Row(rows[0])).is_ignored()
+    let .Accepted(ready) = half.step(.Row(rows[1])) else {
+        assert false
+        return (.Dispute(p), .Dispute(p))
+    }
+    assert ready.commands.is_empty()
+    assert ready.next.step(.Closed(p, 3)).state_cloned().pair.held
+    let .Accepted(done) = ready.next.step(.Closed(p, 2)) else {
+        assert false
+        return (.Dispute(p), .Dispute(p))
+    }
+    assert done.commands == [PairMark.Both(p, d.id, c.id)]
+    assert done.next.step(.Closed(p, 2)).is_ignored()
+    let reversal = d
+    reversal.id = 99
+    reversal.side = .Reversal
+    let .Accepted(held) = done.next.step(.Row(reversal)) else {
+        assert false
+        return (.Dispute(p), .Dispute(p))
+    }
+    assert held.next.pair.held && held.next.published && held.next.step(.Row(c)).is_ignored()
+    (done.commands[0], held.commands[0])
+}
+
+test "ForwardJournal waits for a complete conversion report before publishing two posted legs" {
+    let p = forward_plan()
+    for reverse in [true, false] {
+        let (both, held) = verify_forward_journal(reverse)
+        assert both == .Both(p, 91, 92) && held == .Dispute(p)
+    }
+    let s = ForwardJournal { pair: ForwardPair { plan: p } }
+    assert s.step(.Closed(p, 0)).state_cloned().pair.held
+    let changed = p
+    changed.bought += 1
+    assert s.step(.Closed(changed, 2)).state_cloned().pair.held
+    changed.account += 1
+    assert s.step(.Closed(changed, 2)).is_rejected()
+}
+
+
+@derive(Copy, Eq, Show)
+priv struct ForwardClose {
+    plan: ForwardPlan
+    settled: bool = false
+    links: Option<(u32, u32)> = .None
+    held: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum ForwardObservation { Provider(FundingMark), Wallet(PairMark) }
+
+@derive(Copy, Eq, Show)
+priv enum ForwardAudit { Matched(ForwardPlan, u32, u32), Review(ForwardPlan) }
+
+priv fn ForwardClose.step(s: ForwardClose, e: ForwardObservation)
+    -> flatline.state.Transition<ForwardClose, ForwardAudit> {
+    if s.held { return flatline.state.ignore(s, "review remains open") }
+    let p = s.plan
+    let other = match e {
+        .Provider(.Settled(k)) | .Provider(.Short(k, _)) | .Provider(.Hold(k)) |
+        .Wallet(.Both(k, _, _)) | .Wallet(.Dispute(k)) => k
+    }
+    if !p.valid() || !p.same_key(other) { return flatline.state.reject(s, "different settlement") }
+    let n = s
+    if other != p { n.held = true }
+    else {
+        match e {
+            .Provider(.Short(_, _)) => return flatline.state.ignore(s, "treasury advisory only")
+            .Provider(.Settled(_)) => {
+                if s.settled { return flatline.state.ignore(s, "repeat status") }
+                n.settled = true
+            }
+            .Wallet(.Both(_, debit, credit)) => {
+                if s.links == .Some((debit, credit)) { return flatline.state.ignore(s, "repeat pair") }
+                if s.links.is_some() || debit == credit || debit == 0 || credit == 0 { n.held = true }
+                else { n.links = .Some((debit, credit)) }
+            }
+            .Provider(.Hold(_)) | .Wallet(.Dispute(_)) => n.held = true
+        }
+    }
+    if n.held { return flatline.state.accept(n, [ForwardAudit.Review(p)]) }
+    if n.settled && n.links is .Some(pair) {
+        let (debit, credit) = pair
+        return flatline.state.accept(n, [ForwardAudit.Matched(p, debit, credit)])
+    }
+    flatline.state.accept_quiet(n)
+}
+
+test "ForwardClose integration reconciles a post-funded conversion and retains the pair after reversal" {
+    let p = forward_plan()
+    let s = ForwardClose { plan: p }
+    let (settled, amended) = verify_forward_watch()
+    let q = p
+    q.generation += 1
+    assert s.step(.Provider(.Settled(q))).is_rejected()
+    assert s.step(.Wallet(.Both(q, 91, 92))).is_rejected()
+    q = p
+    q.included_fee += 1
+    assert s.step(.Provider(.Settled(q))).state_cloned().held
+    assert s.step(.Wallet(.Both(p, 91, 91))).state_cloned().held
+    for reverse in [true, false] {
+        let (pair, reversal) = verify_forward_journal(reverse)
+        let proofs = [ForwardObservation.Provider(settled), ForwardObservation.Wallet(pair)]
+        let holds = [ForwardObservation.Provider(amended), ForwardObservation.Wallet(reversal)]
+        for i in 0..2 {
+            let .Accepted(first) = s.step(proofs[i]) else {
+                assert false
+                return
+            }
+            assert first.commands.is_empty()
+            assert first.next.step(proofs[i]).is_ignored()
+            let .Accepted(done) = first.next.step(proofs[1 - i]) else {
+                assert false
+                return
+            }
+            assert done.commands == [ForwardAudit.Matched(p, 91, 92)]
+            assert done.next.step(.Wallet(.Both(p, 91, 93))).state_cloned().held
+            for state in [s, first.next, done.next] {
+                assert state.step(.Provider(.Short(p, 10125))).is_ignored()
+                for hold in holds {
+                    let .Accepted(result) = state.step(hold) else {
+                        assert false
+                        return
+                    }
+                    assert result.commands == [ForwardAudit.Review(p)]
+                    assert result.next.links == state.links && result.next.settled == state.settled
+                    assert result.next.step(proofs[0]).is_ignored() && result.next.step(proofs[1]).is_ignored()
+                    assert result.next.step(hold).is_ignored()
+                }
+            }
+        }
+    }
+}

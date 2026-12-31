@@ -2,7 +2,7 @@ import { highlight } from "./highlight.ts";
 import { linksFor, caseStudy } from "../catalogue/brief.ts";
 import { catalogue } from "./catalogue.ts";
 import type { DocPage } from "./model.ts";
-import { shell, test, version } from "./model.ts";
+import { releaseGuidance, shell, test, version } from "./model.ts";
 import { start } from "./start.ts";
 import { payment, machines, durable, routing } from "./guides.ts";
 import { packages, packageIndex, tools, verification, storage, cookbook } from "./handbook.ts";
@@ -171,6 +171,7 @@ Report paths, symbols, commands and the assertion that would fail.
 Leave files unchanged. Use local fixtures only. Stop if the
 toolchain differs from workspace.blood or a live service is needed.` }],
         paragraphs: [
+          releaseGuidance,
           "With Blood 0.0.28 installed and dependencies fetched, the agent can ask the toolchain for its own language guide, the function signature and its direct callers. The JSON output includes the source files and line numbers for each caller.",
         ],
         code: {
@@ -646,6 +647,7 @@ export function buildLlmsTxt() {
     "> Native state machines and durable workflows for Blood 0.0.28. Give a coding agent one business rule, a catalogue pattern and a counterexample to test.",
     "",
     "## Agent verification",
+    "- " + releaseGuidance,
     "- Read verification and guides[].sections[].guarantee in [docs.json](/docs.json). Each gives expected behaviour, forbidden effects and limits. Follow cases[].brief for the catalogue scenario and match commands to the Markdown examples.",
     "- Keep test results with the change. Tell the owner what changes for users, whether the agreed deadline and cost targets hold, and which decisions remain open. Avoid treating missing measurements as successes.",
     "- [Bun checkout](/markdown/docs/quickstart) uses an optional HTTP client. Start a fresh local fixture from [the demo section](/markdown/docs/payment-recovery), then evaluate the JS example as a module with Bun. Keep all requests on loopback.",
@@ -672,6 +674,12 @@ export function buildLlmsTxt() {
     "- [System designs](/statecharts/catalogue?level=System) compose [workflows](/statecharts/catalogue?level=Workflow) from [machines](/statecharts/catalogue?level=Machine). Follow components[].id down and usedBy up. Run `flatline --json catalogue search \"\" --level System` offline.",
     "- [Publication index](/catalogue/v1/publications.json) links cited sections to record IDs and parent workflows and systems. [OFBiz source index](/statecharts/catalogue/ofbiz) and [JSON](/catalogue/v1/ofbiz.json) cover the framework and optional plugin release. Use ofbiz.status-change to check a reported move, ofbiz.rule-match for eligibility using supplied condition results, and eca.requirement-report for six selected commit rules. Static declarations alone do not prove execution.",
     "- [ERP sales completion](/catalogue/v1/ofbiz.sales-close.bundle.json) joins order and delivery audits. Read the SQLite recovery test in the root record’s durability field for early delivery, version checks, lease expiry and atomic acknowledgement.",
+    "- [Payment runs](/docs/catalogue#payment-runs) connects an [Airwallex batch](/catalogue/v1/airwallex.batch-payments.bundle.json), a posted bank debit and [Xero readback](/catalogue/v1/finance.batch-reconciliation.bundle.json). Check the fee separately and preserve a late return across restart.",
+    "- [Two-way ERP sync](/catalogue/v1/xero.contact-sync.bundle.json) covers contact edits, conflicts and webhook replay. [Post-funded FX](/catalogue/v1/fx.postfunded-settlement.bundle.json) checks both wallet legs.",
+    "- [Multi-currency receipts and ERP sync](/docs/catalogue#receipts) covers Wise transfer returns, Stripe bank reconciliation, Business Central invoice sync and the [ERPNext split receipt](/catalogue/v1/erpnext.receivable-sync.bundle.json).",
+    "- [TigerBeetle banking patterns](/catalogue/v1/search?q=TigerBeetle&level=System) cover card holds, linked FX settlement, liquidity sweeps and [transfer recovery](/catalogue/v1/tigerbeetle.transfer-recovery.bundle.json). Follow the [lost reply](/docs/catalogue#ledger) through three SQLite reopens.",
+    "- [FX settlement, banking and accounting](/catalogue/v1/finance.json) links published rules, workflows and Blood tests. Trace [one supplier payment](/catalogue/v1/finance.supplier-settlement.bundle.json). Inspect the [late payout failure](/catalogue/v1/finance.supplier-settlement.brief.json?scenario=Late%20payout%20failure) and the root durability test before proposing a correction.",
+    "- [Database operations](/catalogue/v1/databases.json) maps engines and editions to systems, workflows and individual decisions. Start with [a serializable command](/catalogue/v1/db.pg-write-service.bundle.json). Read support.code for receipt fencing and sources for the reducers. A lost commit reply requires authoritative reconciliation.",
     "- [Published lifecycles](/catalogue/v1/lifecycles.json) maps pinned Sylius, Plone, Apache Helix and ROS 2 definitions to named actions, guards and Blood machines. Begin with sylius.checkout-register, plone.release-register, helix.read-inventory or ros.cancel-register. Check plone.publication for SQLite recovery across two actions with the same destination.",
     "- [API sync and integration](/catalogue/v1/sync.md) covers initial imports, change feeds, webhook repair, conflicting writes, retry and SQLite restart behaviour.",
     "- [Polling machines](/statecharts/catalogue?evidence=Waiter) run ordered service-specific conditions through WaitRule. Polling must never repeat the initiating mutation.",

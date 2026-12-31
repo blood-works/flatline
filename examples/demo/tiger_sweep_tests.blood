@@ -1,0 +1,326 @@
+namespace flatline.example.demo
+
+// Synthetic GBP deposit (credit normal) to loan (debit normal) repayment.
+// One immutable transfer ID per approved cap. Bounded u64 subset of TigerBeetle.
+@derive(Copy, Eq, Show)
+priv enum SweepInstruction { Inspect, BadRoute, NoAuthority, Bound }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct SweepKey {
+    transfer: u64, debit: u64, credit: u64, ledger: u32, code: u16, approval: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct SweepPlan { key: SweepKey, cap: u64 }
+
+priv fn sweep_plan() -> SweepPlan {
+    SweepPlan { key: SweepKey { transfer: 9001, debit: 22, credit: 33, ledger: 826, code: 11, approval: 401 }, cap: 500 }
+}
+
+priv fn SweepInstruction.check(s: SweepInstruction, p: SweepPlan) -> flatline.state.Transition<SweepInstruction, SweepPlan> {
+    if s != .Inspect { return flatline.state.ignore(s, "already bound") }
+    let k = p.key
+    if k.debit == k.credit || k.debit == 0 || k.credit == 0 || k.transfer == 0 || k.ledger == 0 || k.code == 0 {
+        return flatline.state.accept_quiet(SweepInstruction.BadRoute)
+    }
+    if p.cap == 0 || k.approval == 0 { return flatline.state.accept_quiet(SweepInstruction.NoAuthority) }
+    flatline.state.accept(SweepInstruction.Bound, [p])
+}
+
+test "SweepInstruction validates identity and requires a positive approved cap" {
+    let p = sweep_plan()
+    let s = SweepInstruction.Inspect
+    assert s.check(p) == flatline.state.accept(SweepInstruction.Bound, [p])
+    p.cap = 0
+    assert s.check(p).state_cloned() == .NoAuthority
+    p.key.credit = p.key.debit
+    assert s.check(p).state_cloned() == .BadRoute
+}
+
+@derive(Copy, Eq, Show)
+priv enum SweepDebit { Inspect, Invalid, Reserved, Available }
+
+@derive(Copy, Eq, Show)
+priv struct DepositView {
+    account: u64, ledger: u32, open: bool, debit_limit: bool
+    debits_posted: u64, debits_pending: u64, credits_posted: u64, credits_pending: u64
+}
+
+priv fn sweep_deposit() -> DepositView {
+    DepositView { account: 22, ledger: 826, open: true, debit_limit: true,
+        debits_posted: 600, debits_pending: 100, credits_posted: 1000, credits_pending: 900 }
+}
+
+priv fn SweepDebit.check(s: SweepDebit, id: u64, ledger: u32, a: DepositView) -> flatline.state.Transition<SweepDebit, u64> {
+    if s != .Inspect { return flatline.state.ignore(s, "deposit measured") }
+    if id != a.account || ledger != a.ledger || !a.open || !a.debit_limit {
+        return flatline.state.accept_quiet(SweepDebit.Invalid)
+    }
+    let .Ok(used) = (try a.debits_posted.checked_add(a.debits_pending)) else {
+        return flatline.state.accept_quiet(SweepDebit.Invalid)
+    }
+    if used > a.credits_posted { return flatline.state.accept_quiet(SweepDebit.Invalid) }
+    if used == a.credits_posted { return flatline.state.accept_quiet(SweepDebit.Reserved) }
+    flatline.state.accept(SweepDebit.Available, [a.credits_posted - used])
+}
+
+test "SweepDebit excludes incoming reservations and protects prior authorisations" {
+    let a = sweep_deposit()
+    let s = SweepDebit.Inspect
+    assert s.check(22, 826, a) == flatline.state.accept(SweepDebit.Available, [300u64])
+    assert s.check(23, 826, a).state_cloned() == .Invalid
+    a.open = false
+    assert s.check(22, 826, a).state_cloned() == .Invalid
+    a.open = true
+    a.debit_limit = false
+    assert s.check(22, 826, a).state_cloned() == .Invalid
+    a = sweep_deposit()
+    a.debits_pending = 400
+    assert s.check(22, 826, a).state_cloned() == .Reserved
+    for pending in [401u64, std.u64.MAX] {
+        a.debits_pending = pending
+        assert s.check(22, 826, a).state_cloned() == .Invalid
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SweepCredit { Inspect, Invalid, Covered, Outstanding }
+
+@derive(Copy, Eq, Show)
+priv struct LoanView {
+    account: u64, ledger: u32, open: bool, credit_limit: bool
+    credits_posted: u64, credits_pending: u64, debits_posted: u64, debits_pending: u64
+}
+
+priv fn sweep_loan() -> LoanView {
+    LoanView { account: 33, ledger: 826, open: true, credit_limit: true,
+        credits_posted: 200, credits_pending: 150, debits_posted: 600, debits_pending: 750 }
+}
+
+priv fn SweepCredit.check(s: SweepCredit, id: u64, ledger: u32, a: LoanView) -> flatline.state.Transition<SweepCredit, u64> {
+    if s != .Inspect { return flatline.state.ignore(s, "loan measured") }
+    if id != a.account || ledger != a.ledger || !a.open || !a.credit_limit {
+        return flatline.state.accept_quiet(SweepCredit.Invalid)
+    }
+    let .Ok(used) = (try a.credits_posted.checked_add(a.credits_pending)) else {
+        return flatline.state.accept_quiet(SweepCredit.Invalid)
+    }
+    if used > a.debits_posted { return flatline.state.accept_quiet(SweepCredit.Invalid) }
+    if used == a.debits_posted { return flatline.state.accept_quiet(SweepCredit.Covered) }
+    flatline.state.accept(SweepCredit.Outstanding, [a.debits_posted - used])
+}
+
+test "SweepCredit accounts for pending repayments without collecting pending draws" {
+    let a = sweep_loan()
+    let s = SweepCredit.Inspect
+    assert s.check(33, 826, a) == flatline.state.accept(SweepCredit.Outstanding, [250u64])
+    assert s.check(33, 840, a).state_cloned() == .Invalid
+    a.open = false
+    assert s.check(33, 826, a).state_cloned() == .Invalid
+    a.open = true
+    a.credit_limit = false
+    assert s.check(33, 826, a).state_cloned() == .Invalid
+    a = sweep_loan()
+    a.credits_pending = 400
+    assert s.check(33, 826, a).state_cloned() == .Covered
+    for pending in [401u64, std.u64.MAX] {
+        a.credits_pending = pending
+        assert s.check(33, 826, a).state_cloned() == .Invalid
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SweepResult { Inspect, Missing, Conflict, Matched }
+
+@derive(Copy, Eq, Show)
+priv struct SweepRecord {
+    key: SweepKey, amount: u64, timestamp: u64, only_both_balancing_flags: bool
+}
+
+priv fn sweep_record(amount: u64) -> SweepRecord {
+    SweepRecord { key: sweep_plan().key, timestamp: 27, amount: amount, only_both_balancing_flags: true }
+}
+
+priv fn SweepResult.check(s: SweepResult, key: SweepKey, record: Option<SweepRecord>) -> flatline.state.Transition<SweepResult, u64> {
+    if s != .Inspect { return flatline.state.ignore(s, "read classified") }
+    let .Some(row) = record else { return flatline.state.accept_quiet(SweepResult.Missing) }
+    if row.key != key || !row.only_both_balancing_flags || row.timestamp == 0 {
+        return flatline.state.accept_quiet(SweepResult.Conflict)
+    }
+    flatline.state.accept(SweepResult.Matched, [row.amount])
+}
+
+test "SweepResult distinguishes a missing transfer from an actual zero and refuses a pending row" {
+    let key = sweep_plan().key
+    let s = SweepResult.Inspect
+    let row = sweep_record(0)
+    assert s.check(key, .None).state_cloned() == .Missing
+    assert s.check(key, .Some(row)) == flatline.state.accept(SweepResult.Matched, [0u64])
+    row.only_both_balancing_flags = false
+    assert s.check(key, .Some(row)).state_cloned() == .Conflict
+    row = sweep_record(0)
+    row.timestamp = 0
+    assert s.check(key, .Some(row)).state_cloned() == .Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv enum SweepAllocation { Compare, Excess, Zero, Partial, Full }
+
+@derive(Copy, Eq, Show)
+priv struct SweepSplit { paid: u64, unused: u64 }
+
+priv fn SweepAllocation.compare(s: SweepAllocation, cap: u64, actual: u64) -> flatline.state.Transition<SweepAllocation, SweepSplit> {
+    if s != .Compare { return flatline.state.ignore(s, "allocation complete") }
+    if cap == 0 || actual > cap { return flatline.state.accept_quiet(SweepAllocation.Excess) }
+    let phase = if actual == 0 { SweepAllocation.Zero } else if actual == cap { SweepAllocation.Full } else { SweepAllocation.Partial }
+    flatline.state.accept(phase, [SweepSplit { paid: actual, unused: cap - actual }])
+}
+
+test "SweepAllocation conserves the original cap even at the profile limit" {
+    let s = SweepAllocation.Compare
+    assert s.compare(500, 501).state_cloned() == .Excess
+    assert s.compare(500, 0).state_cloned() == .Zero
+    assert s.compare(500, 500).state_cloned() == .Full
+    assert s.compare(std.u64.MAX, 1) == flatline.state.accept(SweepAllocation.Partial, [SweepSplit { paid: 1, unused: std.u64.MAX - 1 }])
+}
+
+@derive(Copy, Eq, Show)
+priv enum SweepPreflight { Requested, Review, NoFunds, NoDebt, Proposed }
+
+@derive(Copy, Eq, Show)
+priv struct SweepProposal { plan: SweepPlan, estimate: u64 }
+
+priv fn SweepPreflight.step(s: SweepPreflight, p: SweepPlan, deposit: DepositView, loan: LoanView)
+    -> flatline.state.Transition<SweepPreflight, SweepProposal> {
+    if s != .Requested { return flatline.state.ignore(s, "snapshot consumed") }
+    if SweepInstruction.Inspect.check(p).state_cloned() != .Bound { return flatline.state.accept_quiet(SweepPreflight.Review) }
+    let .Accepted(d) = SweepDebit.Inspect.check(p.key.debit, p.key.ledger, deposit) else { return flatline.state.reject(s, "deposit unavailable") }
+    let .Accepted(c) = SweepCredit.Inspect.check(p.key.credit, p.key.ledger, loan) else { return flatline.state.reject(s, "loan unavailable") }
+    if d.next == .Invalid || c.next == .Invalid { return flatline.state.accept_quiet(SweepPreflight.Review) }
+    if d.next == .Reserved { return flatline.state.accept_quiet(SweepPreflight.NoFunds) }
+    if c.next == .Covered { return flatline.state.accept_quiet(SweepPreflight.NoDebt) }
+    let estimate = p.cap
+    if estimate > d.commands[0] { estimate = d.commands[0] }
+    if estimate > c.commands[0] { estimate = c.commands[0] }
+    flatline.state.accept(SweepPreflight.Proposed, [SweepProposal { plan: p, estimate: estimate }])
+}
+
+test "SweepPreflight sizes a forecast without rewriting the approved maximum" {
+    let p = sweep_plan()
+    let s = SweepPreflight.Requested
+    let d = sweep_deposit()
+    let c = sweep_loan()
+    assert s.step(p, d, c) == flatline.state.accept(SweepPreflight.Proposed, [SweepProposal { plan: p, estimate: 250 }])
+    d.debits_pending = 350
+    assert s.step(p, d, c) == flatline.state.accept(SweepPreflight.Proposed, [SweepProposal { plan: p, estimate: 50 }])
+    p.cap = 10
+    assert s.step(p, d, c) == flatline.state.accept(SweepPreflight.Proposed, [SweepProposal { plan: p, estimate: 10 }])
+    c.credits_pending = 400
+    assert s.step(p, d, c).state_cloned() == .NoDebt
+    d.debits_pending = 400
+    assert s.step(p, d, c).state_cloned() == .NoFunds
+    c.open = false
+    assert s.step(p, d, c).state_cloned() == .Review
+}
+
+@derive(Copy, Eq, Show)
+priv enum SweepReadback { Reconciling, Unresolved, Disputed, Verified }
+
+priv fn SweepReadback.step(s: SweepReadback, original: SweepPlan, observed_plan: SweepPlan, row: Option<SweepRecord>)
+    -> flatline.state.Transition<SweepReadback, SweepSplit> {
+    if s != .Reconciling { return flatline.state.ignore(s, "observation consumed") }
+    if SweepInstruction.Inspect.check(original).state_cloned() != .Bound || observed_plan != original {
+        return flatline.state.accept_quiet(SweepReadback.Disputed)
+    }
+    let .Accepted(result) = SweepResult.Inspect.check(original.key, row) else { return flatline.state.reject(s, "malformed read") }
+    if result.next == .Missing { return flatline.state.accept_quiet(SweepReadback.Unresolved) }
+    if result.next != .Matched { return flatline.state.accept_quiet(SweepReadback.Disputed) }
+    let .Accepted(split) = SweepAllocation.Compare.compare(original.cap, result.commands[0]) else {
+        return flatline.state.reject(s, "invalid allocation")
+    }
+    if split.next == .Excess { return flatline.state.accept_quiet(SweepReadback.Disputed) }
+    flatline.state.accept(SweepReadback.Verified, [split.commands[0]])
+}
+
+test "SweepReadback detects a changed retry cap even when both caps cover the posted amount" {
+    let p = sweep_plan()
+    let s = SweepReadback.Reconciling
+    let row = sweep_record(180)
+    assert s.step(p, p, .None).state_cloned() == .Unresolved
+    let retry = p
+    retry.cap = 600
+    assert s.step(p, retry, .Some(row)).state_cloned() == .Disputed
+    assert s.step(p, p, .Some(sweep_record(501))).state_cloned() == .Disputed
+    assert s.step(p, p, .Some(row)) == flatline.state.accept(SweepReadback.Verified, [SweepSplit { paid: 180, unused: 320 }])
+    row.key.approval += 1
+    assert s.step(p, p, .Some(row)).state_cloned() == .Disputed
+}
+
+@derive(Eq, Show)
+priv struct LiquiditySweep { plan: SweepPlan, phase: SweepStage = .Assess, forecast: u64 = 0, paid: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+priv enum SweepStage { Assess, Skipped, AwaitProof, Parked, Review, Closed }
+
+@derive(Copy, Eq, Show)
+priv enum SweepNotice { Prepare(SweepPlan), Record(SweepSplit) }
+
+priv fn LiquiditySweep.assess(s: LiquiditySweep, deposit: DepositView, loan: LoanView)
+    -> flatline.state.Transition<LiquiditySweep, SweepNotice> {
+    if s.phase != .Assess { return flatline.state.ignore(s.clone(), "cannot issue a second proposal") }
+    let .Accepted(d) = SweepPreflight.Requested.step(s.plan, deposit, loan) else { return flatline.state.reject(s.clone(), "bad preflight") }
+    let n = s.clone()
+    if d.next != .Proposed {
+        n.phase = if d.next == .Review { SweepStage.Review } else { SweepStage.Skipped }
+        return flatline.state.accept_quiet(move n)
+    }
+    n.phase = .AwaitProof
+    n.forecast = d.commands[0].estimate
+    flatline.state.accept(move n, [SweepNotice.Prepare(d.commands[0].plan)])
+}
+
+priv fn LiquiditySweep.observe(s: LiquiditySweep, binding: SweepPlan, row: Option<SweepRecord>)
+    -> flatline.state.Transition<LiquiditySweep, SweepNotice> {
+    if s.phase != .AwaitProof && s.phase != .Parked { return flatline.state.ignore(s.clone(), "no open proposal") }
+    let .Accepted(d) = SweepReadback.Reconciling.step(s.plan, binding, row) else { return flatline.state.reject(s.clone(), "bad observation") }
+    let n = s.clone()
+    if d.next != .Verified {
+        n.phase = if d.next == .Disputed { SweepStage.Review } else { SweepStage.Parked }
+        return flatline.state.accept_quiet(move n)
+    }
+    n.phase = .Closed
+    n.paid = d.commands[0].paid
+    flatline.state.accept(move n, [SweepNotice.Record(d.commands[0])])
+}
+
+test "LiquiditySweep integration reconciles changed liquidity without reposting the unused cap" {
+    let p = sweep_plan()
+    let s = LiquiditySweep { plan: p }
+    let d = sweep_deposit()
+    let c = sweep_loan()
+    let wait = s.assess(d, c).state_cloned()
+    assert wait.phase == .AwaitProof && wait.forecast == 250
+    assert s.assess(d, c) == flatline.state.accept(wait.clone(), [SweepNotice.Prepare(p)])
+    let parked = wait.observe(p, .None).state_cloned()
+    assert parked.phase == .Parked && parked.assess(d, c).is_ignored()
+    assert parked.observe(p, .None) == flatline.state.accept_quiet(parked.clone())
+    let foreign = sweep_record(200)
+    foreign.key.transfer += 1
+    let wrong_mode = sweep_record(200)
+    wrong_mode.only_both_balancing_flags = false
+    for active in [wait, parked] {
+        assert active.observe(p, .Some(foreign)).state_cloned().phase == .Review
+        assert active.observe(p, .Some(wrong_mode)).state_cloned().phase == .Review
+        for actual in [0u64, 130u64, 400u64, 500u64] {
+            let row = sweep_record(actual)
+            let done = active.observe(p, .Some(row)).state_cloned()
+            assert done.phase == .Closed && done.paid == actual
+            assert active.observe(p, .Some(row)) == flatline.state.accept(done.clone(), [SweepNotice.Record(SweepSplit { paid: actual, unused: 500 - actual })])
+            assert done.observe(p, .Some(row)).is_ignored() && done.assess(d, c).is_ignored()
+        }
+    }
+    d.debits_pending = 400
+    assert s.assess(d, c).state_cloned().phase == .Skipped
+    d.debit_limit = false
+    assert s.assess(d, c).state_cloned().phase == .Review
+}

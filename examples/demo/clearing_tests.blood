@@ -1,0 +1,516 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv struct StripeBatch { scope: u64, payout: u64, account: u64, unit: StripeUnit, minor: i64 }
+
+@derive(Copy, Eq, Show)
+priv enum StripeUnit { GBP, EUR, USD }
+
+// Scope binds merchant, mode, local tenant and extraction generation.
+// These numeric identifiers stand for immutable opaque reference tokens.
+@derive(Copy, Eq, Show)
+priv enum StripeBinding { Incomplete, Foreign, Changed, Bound }
+
+priv fn StripeBatch.bind(b: StripeBatch, observed: StripeBatch) -> flatline.state.Transition<StripeBinding, StripeBatch> {
+    if !b.valid() || !observed.valid() { return flatline.state.accept_quiet(StripeBinding.Incomplete) }
+    if b.scope != observed.scope || b.payout != observed.payout {
+        return flatline.state.accept_quiet(StripeBinding.Foreign)
+    }
+    if b != observed { return flatline.state.accept_quiet(StripeBinding.Changed) }
+    flatline.state.accept(StripeBinding.Bound, [b])
+}
+
+priv fn StripeBatch.valid(b: StripeBatch) -> bool {
+    b.scope > 0 && b.payout > 0 && b.account > 0 && b.minor > 0
+}
+
+priv fn stripe_example() -> StripeBatch {
+    StripeBatch { scope: 17, payout: 41, account: 5, unit: .GBP, minor: 9440 }
+}
+
+test "StripeBatch verifies identity and payout terms before either reader can use them" {
+    let b = stripe_example()
+    assert b.bind(b) == flatline.state.accept(StripeBinding.Bound, [b])
+    let other = b
+    other.scope += 1
+    assert b.bind(other).state_cloned() == .Foreign
+    other = b
+    other.payout += 1
+    assert b.bind(other).state_cloned() == .Foreign
+    other = b
+    other.account = 0
+    assert b.bind(other).state_cloned() == .Incomplete
+    other = b
+    other.minor = -1
+    assert b.bind(other).state_cloned() == .Incomplete
+    other = b
+    other.account += 1
+    assert b.bind(other).state_cloned() == .Changed
+    other = b
+    other.minor -= 1
+    assert b.bind(other).state_cloned() == .Changed
+    other = b
+    other.unit = .EUR
+    assert b.bind(other).state_cloned() == .Changed
+}
+
+@derive(Copy, Eq, Show)
+priv enum StripeMembership { Waiting, Open, Excluded }
+
+@derive(Copy, Eq, Show)
+priv enum StripeListing { InProgress, Completed, NotApplicable }
+
+priv fn StripeMembership.step(s: StripeMembership, batch: StripeBatch, observed: StripeBatch,
+    standard_auto_bank: bool, listing: StripeListing) -> flatline.state.Transition<StripeMembership, StripeBatch> {
+    if batch.bind(observed).state_cloned() != .Bound { return flatline.state.reject(s, "payout changed") }
+    if s != .Waiting { return flatline.state.ignore(s, "eligibility decided") }
+    if !standard_auto_bank || listing == .NotApplicable { return flatline.state.accept_quiet(StripeMembership.Excluded) }
+    if listing == .InProgress { return flatline.state.accept_quiet(s) }
+    flatline.state.accept(StripeMembership.Open, [batch])
+}
+
+test "StripeMembership releases one eligible payout to the list reader" {
+    let b = stripe_example()
+    let other = b
+    other.scope += 1
+    let s = StripeMembership.Waiting
+    assert s.step(b, other, true, .Completed).is_rejected()
+    assert s.step(b, b, false, .Completed).state_cloned() == .Excluded
+    assert s.step(b, b, true, .NotApplicable).state_cloned() == .Excluded
+    assert s.step(b, b, true, .InProgress) == flatline.state.accept_quiet(s)
+    assert s.step(b, b, true, .Completed) == flatline.state.accept(StripeMembership.Open, [b])
+    assert StripeMembership.Open.step(b, b, true, .Completed).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum StripeNet { Unchecked, Balanced, Held }
+
+@derive(Copy, Eq, Show)
+priv enum StripeLineKind { Charge, Refund, Other }
+
+@derive(Copy, Eq, Show)
+priv struct StripeLine {
+    scope: u64, payout: u64, id: u64, unit: StripeUnit, kind: StripeLineKind
+    amount: i64, fee: i64, net: i64
+}
+
+@derive(Copy, Eq, Show)
+priv struct StripeTotals { gross: i64 = 0, fees: i64 = 0, net: i64 = 0 }
+
+// Compare a complete payout-filtered API list against the complete itemised
+// report for this payout. Convert report decimals to exact minor units at
+// ingestion. Reject fractions of a penny and unsupported categories there.
+// A small bounded fixture uses a linear scan to avoid untrusted hash keys.
+priv fn stripe_sum(b: StripeBatch, rows: Vec<StripeLine>, report: Vec<StripeLine>) -> Option<StripeTotals> {
+    if !b.valid() || rows.len() == 0 || rows.len() != report.len() || rows.len() > 128 { return .None }
+    let seen: Vec<u64> = []
+    let totals = StripeTotals {}
+    for r in rows {
+        if r.scope != b.scope || r.payout != b.payout || r.unit != b.unit || r.id == 0 ||
+            seen.contains(r.id) || !report.contains(r) || r.fee < 0 { return .None }
+        if !((r.kind == .Charge && r.amount > 0) || (r.kind == .Refund && r.amount < 0)) { return .None }
+        let .Ok(expected) = try r.amount.checked_sub(r.fee) else { return .None }
+        if expected != r.net { return .None }
+        let .Ok(gross) = try totals.gross.checked_add(r.amount) else { return .None }
+        let .Ok(fees) = try totals.fees.checked_add(r.fee) else { return .None }
+        let .Ok(net) = try totals.net.checked_add(r.net) else { return .None }
+        totals = StripeTotals { gross, fees, net }
+        seen.push(r.id)
+    }
+    if totals.net != b.minor { return .None }
+    .Some(totals)
+}
+
+priv fn StripeNet.step(s: StripeNet, b: StripeBatch, rows: Vec<StripeLine>, report: Vec<StripeLine>,
+    complete: bool) -> flatline.state.Transition<StripeNet, StripeTotals> {
+    if s != .Unchecked { return flatline.state.ignore(s, "closed snapshot") }
+    if !complete { return flatline.state.accept_quiet(s) }
+    let .Some(totals) = stripe_sum(b, rows, report) else { return flatline.state.accept_quiet(StripeNet.Held) }
+    flatline.state.accept(StripeNet.Balanced, [totals])
+}
+
+priv fn stripe_rows() -> Vec<StripeLine> {
+    [
+        StripeLine { scope: 17, payout: 41, id: 1, unit: .GBP, kind: .Charge, amount: 10000, fee: 310, net: 9690 },
+        StripeLine { scope: 17, payout: 41, id: 2, unit: .GBP, kind: .Refund, amount: -250, fee: 0, net: -250 },
+    ]
+}
+
+test "StripeNet matches an unordered itemised report and rejects unsafe arithmetic or duplicate lines" {
+    let b = stripe_example()
+    let rows = stripe_rows()
+    let report: Vec<StripeLine> = [rows[1], rows[0]]
+    let s = StripeNet.Unchecked
+    assert s.step(b, rows, report, false) == flatline.state.accept_quiet(s)
+    assert s.step(b, rows, report, true) == flatline.state.accept(StripeNet.Balanced, [StripeTotals { gross: 9750, fees: 310, net: 9440 }])
+    assert StripeNet.Balanced.step(b, rows, report, true).is_ignored()
+    assert s.step(b, rows, [rows[0]], true) == flatline.state.accept_quiet(StripeNet.Held)
+    assert stripe_sum(b, rows, [rows[0], rows[0]]).is_none()
+    let wrong = b
+    wrong.minor += 1
+    assert stripe_sum(wrong, rows, rows).is_none()
+    let bad = rows[1]
+    bad.id = 1
+    assert stripe_sum(b, [rows[0], bad], [rows[0], bad]).is_none()
+    bad = rows[1]
+    bad.kind = .Other
+    assert stripe_sum(b, [rows[0], bad], [rows[0], bad]).is_none()
+    bad.kind = .Charge
+    assert stripe_sum(b, [rows[0], bad], [rows[0], bad]).is_none()
+    bad = rows[1]
+    bad.unit = .EUR
+    assert stripe_sum(b, [rows[0], bad], [rows[0], bad]).is_none()
+    bad = rows[1]
+    bad.payout += 1
+    assert stripe_sum(b, [rows[0], bad], [rows[0], bad]).is_none()
+    bad = rows[1]
+    bad.fee = 1
+    assert stripe_sum(b, [rows[0], bad], [rows[0], bad]).is_none()
+    bad.amount = std.i64.MIN
+    assert stripe_sum(b, [rows[0], bad], [rows[0], bad]).is_none()
+    bad = rows[0]
+    bad.id = 3
+    bad.amount = std.i64.MAX
+    bad.fee = 0
+    bad.net = std.i64.MAX
+    assert stripe_sum(b, [rows[0], bad], [rows[0], bad]).is_none()
+}
+
+@derive(Copy, Eq, Show)
+priv enum StripeControl { Waiting(StripeBatch), Comparing(StripeBatch), Reported, Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum StripeProof { Totals(StripeBatch, StripeTotals), Block(StripeBatch) }
+
+priv fn StripeControl.admit(s: StripeControl, observed: StripeBatch, supported: bool, listing: StripeListing)
+    -> flatline.state.Transition<StripeControl, StripeProof> {
+    let .Waiting(b) = s else { return flatline.state.reject(s, "already decided") }
+    let .Accepted(out) = StripeMembership.Waiting.step(b, observed, supported, listing) else {
+        return flatline.state.reject(s, "unrelated payout")
+    }
+    if out.next == .Waiting { return flatline.state.accept_quiet(s) }
+    let .Some(key) = out.commands.get_cloned(0) else {
+        return flatline.state.accept(StripeControl.Blocked, [StripeProof.Block(b)])
+    }
+    flatline.state.accept_quiet(StripeControl.Comparing(key))
+}
+
+priv fn StripeControl.compare(s: StripeControl, rows: Vec<StripeLine>, report: Vec<StripeLine>, complete: bool)
+    -> flatline.state.Transition<StripeControl, StripeProof> {
+    let .Comparing(b) = s else { return flatline.state.reject(s, "listing not active") }
+    let .Accepted(out) = StripeNet.Unchecked.step(b, rows, report, complete) else {
+        return flatline.state.reject(s, "net not evaluated")
+    }
+    if out.next == .Unchecked { return flatline.state.accept_quiet(s) }
+    let .Some(totals) = out.commands.get_cloned(0) else {
+        return flatline.state.accept(StripeControl.Blocked, [StripeProof.Block(b)])
+    }
+    flatline.state.accept(StripeControl.Reported, [StripeProof.Totals(b, totals)])
+}
+
+test "StripeControl does not release an incomplete or unbalanced payout" {
+    let b = stripe_example()
+    let s = StripeControl.Waiting(b)
+    let rows = stripe_rows()
+    assert s.compare(rows, rows, true).is_rejected()
+    assert s.admit(b, false, .Completed) == flatline.state.accept(StripeControl.Blocked, [StripeProof.Block(b)])
+    assert s.admit(b, true, .InProgress).state_cloned() == s
+    let read = s.admit(b, true, .Completed).state_cloned()
+    assert read == .Comparing(b)
+    assert read.compare(rows, rows, false).state_cloned() == read
+    assert read.compare(rows, [], true) == flatline.state.accept(StripeControl.Blocked, [StripeProof.Block(b)])
+    assert read.compare(rows, rows, true) == flatline.state.accept(StripeControl.Reported, [
+        StripeProof.Totals(b, StripeTotals { gross: 9750, fees: 310, net: 9440 }),
+    ])
+}
+
+@derive(Copy, Eq, Show)
+priv enum StripeStatus { Waiting, Transit, Paid, Failed }
+
+@derive(Copy, Eq, Show)
+priv enum StripeProgress { Pending, InTransit, Paid, Failed, Canceled }
+
+@derive(Copy, Eq, Show)
+priv enum StripeUpdate { Locate(StripeBatch), Freeze(StripeBatch) }
+
+priv fn StripeStatus.step(s: StripeStatus, b: StripeBatch, observed: StripeBatch, e: StripeProgress)
+    -> flatline.state.Transition<StripeStatus, StripeUpdate> {
+    if b.bind(observed).state_cloned() != .Bound { return flatline.state.reject(s, "other bank destination or payout") }
+    if s == .Failed { return flatline.state.ignore(s, "failure already reported") }
+    match e {
+        .Failed | .Canceled => flatline.state.accept(StripeStatus.Failed, [StripeUpdate.Freeze(b)])
+        .Paid if s != .Paid => flatline.state.accept(StripeStatus.Paid, [StripeUpdate.Locate(b)])
+        .InTransit if s == .Waiting => flatline.state.accept_quiet(StripeStatus.Transit)
+        .Pending if s == .Waiting => flatline.state.accept_quiet(s)
+        _ => flatline.state.ignore(s, "duplicate or earlier status")
+    }
+}
+
+test "StripeStatus keeps a failed payout closed after a delayed paid notice" {
+    let b = stripe_example()
+    let s = StripeStatus.Waiting
+    let bad = b
+    bad.account += 1
+    assert s.step(b, bad, .Paid).is_rejected()
+    assert s.step(b, b, .Pending).state_cloned() == s
+    assert s.step(b, b, .Canceled).state_cloned() == .Failed
+    assert s.step(b, b, .Paid).state_cloned() == .Paid
+    let transit = s.step(b, b, .InTransit).state_cloned()
+    assert transit == .Transit
+    assert transit.step(b, b, .Failed).state_cloned() == .Failed
+    assert transit.step(b, b, .Paid) == flatline.state.accept(StripeStatus.Paid, [StripeUpdate.Locate(b)])
+    assert StripeStatus.Paid.step(b, b, .InTransit).is_ignored()
+    assert StripeStatus.Paid.step(b, b, .Failed) == flatline.state.accept(StripeStatus.Failed, [StripeUpdate.Freeze(b)])
+    assert StripeStatus.Failed.step(b, b, .Paid).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum StripeTrace { Seeking, Tracking(u64), Credited(u64, u64), Disputed }
+
+@derive(Copy, Eq, Show)
+priv struct StripeCredit {
+    scope: u64, account: u64, trace: u64, line: u64
+    unit: StripeUnit, minor: i64, booked: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum StripeLookup { Pending, Unsupported, Available(u64), Credit(StripeCredit), Returned(u64, u64) }
+
+@derive(Copy, Eq, Show)
+priv enum StripeReceipt { Credit(StripeBatch, u64, u64), Investigate(StripeBatch) }
+
+// The caller supplies an independent signed bank observation, scoped by the
+// statement adapter to the same revision. A trace alone is not settlement.
+priv fn StripeTrace.step(s: StripeTrace, b: StripeBatch, observed: StripeBatch, e: StripeLookup)
+    -> flatline.state.Transition<StripeTrace, StripeReceipt> {
+    if b.bind(observed).state_cloned() != .Bound { return flatline.state.reject(s, "another payout") }
+    match (s, e) {
+        (.Seeking, .Pending) => flatline.state.accept_quiet(s)
+        (.Seeking, .Available(t)) if t > 0 => flatline.state.accept_quiet(StripeTrace.Tracking(t))
+        (.Seeking, .Unsupported) | (.Seeking, .Available(_)) =>
+            flatline.state.accept(StripeTrace.Disputed, [StripeReceipt.Investigate(b)])
+        (.Tracking(t), .Credit(c)) if c.scope == b.scope && c.account == b.account && c.trace == t && c.line > 0 => {
+            if !c.booked { return flatline.state.accept_quiet(s) }
+            if c.unit != b.unit || c.minor != b.minor {
+                return flatline.state.accept(StripeTrace.Disputed, [StripeReceipt.Investigate(b)])
+            }
+            flatline.state.accept(StripeTrace.Credited(t, c.line), [StripeReceipt.Credit(b, t, c.line)])
+        }
+        (.Credited(t, row), .Returned(reference, line)) if t == reference && row == line =>
+            flatline.state.accept(StripeTrace.Disputed, [StripeReceipt.Investigate(b)])
+        (.Tracking(t), .Returned(reference, line)) if t == reference && line > 0 =>
+            flatline.state.accept(StripeTrace.Disputed, [StripeReceipt.Investigate(b)])
+        (.Disputed, _) => flatline.state.ignore(s, "manual review")
+        _ => flatline.state.reject(s, "unrelated or premature bank evidence")
+    }
+}
+
+priv fn stripe_credit() -> StripeCredit {
+    StripeCredit { scope: 17, account: 5, trace: 81, line: 66, unit: .GBP, minor: 9440, booked: true }
+}
+
+test "StripeTrace requires booked credit and monitors the exact line for return" {
+    let b = stripe_example()
+    let s = StripeTrace.Seeking
+    assert s.step(b, b, .Pending).state_cloned() == s
+    assert s.step(b, b, .Unsupported).state_cloned() == .Disputed
+    assert s.step(b, b, .Available(0)).state_cloned() == .Disputed
+    let t = s.step(b, b, .Available(81)).state_cloned()
+    let c = stripe_credit()
+    assert s.step(b, b, .Credit(c)).is_rejected()
+    let bad = c
+    bad.booked = false
+    assert t.step(b, b, .Credit(bad)) == flatline.state.accept_quiet(t)
+    bad = c
+    bad.account += 1
+    assert t.step(b, b, .Credit(bad)).is_rejected()
+    bad = c
+    bad.trace += 1
+    assert t.step(b, b, .Credit(bad)).is_rejected()
+    bad = c
+    bad.minor *= -1
+    assert t.step(b, b, .Credit(bad)).state_cloned() == .Disputed
+    bad = c
+    bad.unit = .USD
+    assert t.step(b, b, .Credit(bad)).state_cloned() == .Disputed
+    assert t.step(b, b, .Returned(81, 66)).state_cloned() == .Disputed
+    let result = t.step(b, b, .Credit(c))
+    assert result == flatline.state.accept(StripeTrace.Credited(81, 66), [StripeReceipt.Credit(b, 81, 66)])
+    assert result.state_cloned().step(b, b, .Returned(81, 65)).is_rejected()
+    assert result.state_cloned().step(b, b, .Returned(81, 66)) == flatline.state.accept(StripeTrace.Disputed, [StripeReceipt.Investigate(b)])
+}
+
+@derive(Eq, Show)
+priv struct StripeDeposit {
+    batch: StripeBatch
+    progress: StripeStatus = .Waiting
+    trace: StripeTrace = .Seeking
+    held: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum StripeBankSignal { Progress(StripeProgress), Lookup(StripeLookup) }
+
+priv fn StripeDeposit.step(s: StripeDeposit, observed: StripeBatch, e: StripeBankSignal)
+    -> flatline.state.Transition<StripeDeposit, StripeReceipt> {
+    if s.held { return flatline.state.ignore(s.clone(), "review already raised") }
+    let next = s.clone()
+    match e {
+        .Progress(p) => {
+            let change = s.progress.step(s.batch, observed, p)
+            if change.is_rejected() { return flatline.state.reject(s.clone(), "wrong payout") }
+            let .Accepted(out) = change else { return flatline.state.ignore(s.clone(), "old status") }
+            next.progress = out.next
+            if out.commands.get_cloned(0) is .Some(.Freeze(b)) {
+                next.held = true
+                return flatline.state.accept(move next, [StripeReceipt.Investigate(b)])
+            }
+            flatline.state.accept_quiet(move next)
+        }
+        .Lookup(input) if s.progress == .Paid => {
+            let .Accepted(out) = s.trace.step(s.batch, observed, input) else {
+                return flatline.state.reject(s.clone(), "no matching trace")
+            }
+            next.trace = out.next
+            next.held = out.next == .Disputed
+            flatline.state.accept(move next, out.commands.clone())
+        }
+        _ => flatline.state.reject(s.clone(), "wait for paid status before matching bank evidence")
+    }
+}
+
+test "StripeDeposit emits a single bank credit then withdraws it on a return or provider failure" {
+    let b = stripe_example()
+    let start = StripeDeposit { batch: b }
+    let probe = StripeBankSignal.Lookup(.Credit(stripe_credit()))
+    assert start.step(b, probe).is_rejected()
+    let failed = StripeBankSignal.Progress(.Failed)
+    assert start.step(b, failed).state_cloned().held
+    let transit = start.step(b, .Progress(.InTransit)).state_cloned()
+    assert transit.step(b, probe).is_rejected()
+    let paid = transit.step(b, .Progress(.Paid)).state_cloned()
+    assert paid.step(b, .Lookup(.Unsupported)).state_cloned().held
+    assert paid.step(b, failed).state_cloned().held
+    let tracked = paid.step(b, .Lookup(.Available(81))).state_cloned()
+    let .Accepted(matched) = tracked.step(b, probe) else {
+        assert false
+        return
+    }
+    assert matched.commands == [StripeReceipt.Credit(b, 81, 66)]
+    assert matched.next.step(b, .Progress(.Paid)).is_ignored()
+    assert matched.next.step(b, probe).is_rejected()
+    for e in [failed, StripeBankSignal.Lookup(.Returned(81, 66))] {
+        let .Accepted(stop) = matched.next.step(b, e) else {
+            assert false
+            return
+        }
+        assert stop.commands == [StripeReceipt.Investigate(b)] && stop.next.held
+        assert stop.next.step(b, failed).is_ignored()
+    }
+}
+
+@derive(Eq, Show)
+priv struct StripeReconciliation {
+    batch: StripeBatch
+    totals: Option<StripeTotals> = .None
+    trace: u64 = 0
+    line: u64 = 0
+    held: bool = false
+}
+
+@derive(Eq, Show)
+priv enum StripeFinding { Report(StripeProof), Bank(StripeReceipt) }
+
+@derive(Copy, Eq, Show)
+priv enum StripeAction { Link(StripeBatch, u64, u64), Review(StripeBatch) }
+
+priv fn StripeReconciliation.step(s: StripeReconciliation, event: StripeFinding)
+    -> flatline.state.Transition<StripeReconciliation, StripeAction> {
+    if s.held { return flatline.state.ignore(s.clone(), "payout held") }
+    let b = s.batch
+    let next = s.clone()
+    match event {
+        .Report(.Totals(key, values)) if b.valid() && key == b => {
+            if s.totals == .Some(values) { return flatline.state.ignore(s.clone(), "same report") }
+            let expected = try values.gross.checked_sub(values.fees)
+            if s.totals.is_some() || values.net != b.minor || values.fees < 0 || expected != .Ok(b.minor) {
+                next.held = true
+            } else { next.totals = .Some(values) }
+        }
+        .Bank(.Credit(key, trace, line)) if b.valid() && key == b && trace > 0 && line > 0 => {
+            if s.line == line && s.trace == trace { return flatline.state.ignore(s.clone(), "same credit") }
+            if s.line != 0 { next.held = true } else {
+                next.trace = trace
+                next.line = line
+            }
+        }
+        .Report(.Block(key)) | .Bank(.Investigate(key)) if key == b => next.held = true
+        _ => return flatline.state.reject(s.clone(), "different reconciliation case")
+    }
+    if next.held { return flatline.state.accept(move next, [StripeAction.Review(b)]) }
+    if next.totals.is_some() && next.line > 0 {
+        let link = StripeAction.Link(b, next.trace, next.line)
+        return flatline.state.accept(move next, [link])
+    }
+    flatline.state.accept_quiet(move next)
+}
+
+test "StripeReconciliation integration joins both arrival orders and fences disputed evidence" {
+    let b = stripe_example()
+    let start = StripeReconciliation { batch: b }
+    let control = StripeControl.Waiting(b).admit(b, true, .Completed).state_cloned()
+    let rows = stripe_rows()
+    let .Accepted(report) = control.compare(rows, [rows[1], rows[0]], true) else {
+        assert false
+        return
+    }
+    let deposit = StripeDeposit { batch: b }
+    let paid = deposit.step(b, .Progress(.Paid)).state_cloned()
+    let located = paid.step(b, .Lookup(.Available(81))).state_cloned()
+    let .Accepted(bank) = located.step(b, .Lookup(.Credit(stripe_credit()))) else {
+        assert false
+        return
+    }
+    let .Accepted(stop) = bank.next.step(b, .Progress(.Failed)) else {
+        assert false
+        return
+    }
+    assert report.commands.len() == 1 && bank.commands.len() == 1 && stop.commands.len() == 1
+    let a = StripeFinding.Report(report.commands[0])
+    let c = StripeFinding.Bank(bank.commands[0])
+    let revoke = StripeFinding.Bank(stop.commands[0])
+    let other = b
+    other.scope += 1
+    assert start.step(.Bank(.Credit(other, 81, 66))).is_rejected()
+    other = b
+    other.unit = .USD
+    assert start.step(.Report(.Block(other))).is_rejected()
+    assert start.step(.Report(.Block(b))).state_cloned().held
+    assert start.step(.Report(.Totals(b, StripeTotals { gross: 9750, fees: 309, net: 9440 }))).state_cloned().held
+    assert start.step(revoke).state_cloned().step(c).is_ignored()
+    for bank_first in [true, false] {
+        let first = if bank_first { c.clone() } else { a.clone() }
+        let second = if bank_first { a.clone() } else { c.clone() }
+        let .Accepted(one) = start.step(first) else {
+            assert false
+            return
+        }
+        assert one.commands.is_empty() && one.next.step(first).is_ignored()
+        let early = one.next.step(revoke).state_cloned()
+        assert early.held && early.step(second).is_ignored()
+        let .Accepted(both) = one.next.step(second) else {
+            assert false
+            return
+        }
+        assert both.commands == [StripeAction.Link(b, 81, 66)]
+        assert both.next.step(a).is_ignored() && both.next.step(c).is_ignored()
+        assert both.next.step(.Bank(.Credit(b, 81, 67))).state_cloned().held
+        let .Accepted(late) = both.next.step(revoke) else {
+            assert false
+            return
+        }
+        assert late.commands == [StripeAction.Review(b)] && late.next.held
+        assert late.next.totals == both.next.totals && late.next.line == 66
+        assert late.next.step(revoke).is_ignored() && late.next.step(c).is_ignored()
+    }
+}

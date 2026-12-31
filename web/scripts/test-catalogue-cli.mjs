@@ -52,6 +52,12 @@ try {
   const textSamples = new Set([
     "sylius.order", "sylius.promotion", "plone.publication", "helix.role", "ros.goal",
     "lending.recovery-desk", "cloud.workload-continuity", "imaging.ups-archive",
+    "finance.supplier-settlement", "fx.correspondent-settlement", "banking.feed-reconciliation",
+    "accounting.payment-register", "fx.wallet-exchange", "fx.payout-terms",
+    "airwallex.batch-payments", "xero.batch-register", "xero.contact-sync", "finance.batch-reconciliation", "fx.postfunded-settlement",
+    "wise.multi-currency-transfer", "banking.stripe-reconciliation", "erp.business-central-sync", "erpnext.receivable-sync",
+    "tigerbeetle.card-authorisation", "tigerbeetle.fx-settlement", "tigerbeetle.liquidity-sweep", "tigerbeetle.transfer-recovery",
+    "db.pg-write-verdict", "db.pg-write-service", "db.pg-commit-reply",
     "freight.archive", "repository.withdrawal-register", "printing.delivery-desk",
   ]);
   const patterns = new Set();
@@ -95,6 +101,10 @@ try {
   for (const q of ["stock arrives twice", "duplicate payment", "reconcile_intent",
     "worker died after debit", "WHEN the worker", "pledge", "out-of-order", "payment.timeout",
     "checkout", "Shopify", "capture", "Stripe", "API", "WebDAV", "DynamoDB", "missed payment",
+    "Airwallex FX settlement", "Xero bank reconciliation", "multi currency batch payments", "bidirectional ERP sync", "TrueLayer",
+    "TigerBeetle", "tiger beetle patterns", "banking patterns", "balancing_debit", "double entry ledger",
+    "treasury", "multi currency payments", "bank reconciliation", "ERP sync", "ERPNext", "Stripe payout", "Business Central", "Wise", "accounting integrations", "FX settlement", "Xero", "Plaid", "Airwallex",
+    "ERP workflows", "40001", "database operations", "postgresql", "sqlite", "redis", "SKIP LOCKED",
     "banking", "defense", "OPC", "FHIR", "pagination", "claim dossier",
     "sylius_order_order", "simple_publication_workflow", "LeaderStandby", "ros.goal",
     "Fineract", "Ironic", "DICOM", "DCSA", "Dataverse", "printing.queue-desk",

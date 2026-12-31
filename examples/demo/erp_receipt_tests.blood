@@ -1,0 +1,692 @@
+namespace flatline.example.demo
+
+// One approved Receive Payment Entry. Opaque local IDs resolve to immutable
+// source objects within a site and company. EUR and USD are integer cents.
+// Carrying amounts are approved USD values for the allocated slices only.
+@derive(Eq, Show, std.Json)
+priv struct SplitReceipt {
+    key: ReceiptKey, customer: u64, receivable: u64, bank: u64, reference: u64
+    first: ErpInvoice, second: ErpInvoice, value: ReceiptValue
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct ErpInvoice {
+    customer: u64, receivable: u64, invoice: u64, revision: u64, due_eur: u64, applied_eur: u64, basis_usd: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct ReceiptKey { site: u64, company: u64, payment: u64, generation: u64 }
+
+priv fn ReceiptKey.valid(k: ReceiptKey) -> bool {
+    k.site > 0 && k.company > 0 && k.payment > 0 && k.generation > 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct ReceiptValue {
+    eur: u64, gross_usd: u64, bank_usd: u64, fee_usd: u64
+    gain_usd: u64, loss_usd: u64
+}
+
+priv fn split_example() -> SplitReceipt {
+    SplitReceipt {
+        key: ReceiptKey { site: 1, company: 2, payment: 3, generation: 4 },
+        customer: 12, receivable: 13, bank: 14, reference: 15,
+        first: ErpInvoice { customer: 12, receivable: 13, invoice: 6, revision: 10, due_eur: 7000, applied_eur: 7000, basis_usd: 7700 },
+        second: ErpInvoice { customer: 12, receivable: 13, invoice: 7, revision: 11, due_eur: 5000, applied_eur: 3000, basis_usd: 3300 },
+        value: ReceiptValue { eur: 10000, gross_usd: 11200, bank_usd: 11050, fee_usd: 150, gain_usd: 200, loss_usd: 0 },
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptScope { Inspect, WrongDirection, WrongCurrency, DifferentLedger, Bound }
+
+priv fn SplitReceipt.bind(p: SplitReceipt, s: ReceiptScope, k: ReceiptKey, receive: bool, customer: u64,
+    from: u64, source_currency: str, bank: u64, bank_currency: str)
+    -> flatline.state.Transition<ReceiptScope, ReceiptKey> {
+    if s != .Inspect { return flatline.state.ignore(s, "binding already evaluated") }
+    if !k.valid() || p.key != k { return flatline.state.reject(s, "foreign site, company or generation") }
+    if !receive { return flatline.state.accept_quiet(ReceiptScope.WrongDirection) }
+    if source_currency != "EUR" || bank_currency != "USD" {
+        return flatline.state.accept_quiet(ReceiptScope.WrongCurrency)
+    }
+    if customer == 0 || from == 0 || bank == 0 || from == bank || customer != p.customer ||
+        from != p.receivable || bank != p.bank || p.reference == 0 {
+        return flatline.state.accept_quiet(ReceiptScope.DifferentLedger)
+    }
+    flatline.state.accept(ReceiptScope.Bound, [k])
+}
+
+test "SplitReceipt binds the two account currencies and customer to one company" {
+    let p = split_example()
+    let k = p.key
+    assert p.bind(.Inspect, k, true, 12, 13, "EUR", 14, "USD") == flatline.state.accept(ReceiptScope.Bound, [k])
+    assert p.bind(.Inspect, k, false, 12, 13, "EUR", 14, "USD").state_cloned() == .WrongDirection
+    assert p.bind(.Inspect, k, true, 12, 13, "USD", 14, "EUR").state_cloned() == .WrongCurrency
+    assert p.bind(.Inspect, k, true, 12, 13, "EUR", 15, "USD").state_cloned() == .DifferentLedger
+    k.site += 1
+    assert p.bind(.Inspect, k, true, 12, 13, "EUR", 14, "USD").is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum InvoiceSlice { Check, Exhausted, Partial, Ineligible, Excess }
+
+@derive(Copy, Eq, Show)
+priv struct InvoiceProof { line: ErpInvoice, remaining: u64 }
+
+priv fn ErpInvoice.assess(l: ErpInvoice, s: InvoiceSlice, current: ErpInvoice,
+    same_party_ledger: bool, submitted: bool, currency: str)
+    -> flatline.state.Transition<InvoiceSlice, InvoiceProof> {
+    if s != .Check { return flatline.state.ignore(s, "already assessed") }
+    if l.customer == 0 || l.receivable == 0 || l.invoice == 0 || l.revision == 0 || l != current {
+        return flatline.state.reject(s, "obsolete sales invoice slice")
+    }
+    if !same_party_ledger || !submitted || currency != "EUR" || l.due_eur == 0 ||
+        l.applied_eur == 0 || l.basis_usd == 0 {
+        return flatline.state.accept_quiet(InvoiceSlice.Ineligible)
+    }
+    if l.applied_eur > l.due_eur { return flatline.state.accept_quiet(InvoiceSlice.Excess) }
+    let left = l.due_eur - l.applied_eur
+    let next = if left == 0 { InvoiceSlice.Exhausted } else { InvoiceSlice.Partial }
+    flatline.state.accept(next, [InvoiceProof { line: l, remaining: left }])
+}
+
+test "InvoiceSlice checks the quoted outstanding revision before subtracting a payment" {
+    let a = ErpInvoice { customer: 12, receivable: 13, invoice: 7, revision: 11, due_eur: 5000, applied_eur: 3000, basis_usd: 3300 }
+    assert a.assess(.Check, a, true, true, "EUR") == flatline.state.accept(InvoiceSlice.Partial, [InvoiceProof { line: a, remaining: 2000 }])
+    assert a.assess(.Partial, a, true, true, "EUR").is_ignored()
+    assert a.assess(.Check, a, true, false, "EUR").state_cloned() == .Ineligible
+    assert a.assess(.Check, a, false, true, "EUR").state_cloned() == .Ineligible
+    assert a.assess(.Check, a, true, true, "USD").state_cloned() == .Ineligible
+    let changed = a
+    changed.revision += 1
+    assert a.assess(.Check, changed, true, true, "EUR").is_rejected()
+    changed.applied_eur = 5000
+    assert changed.assess(.Check, changed, true, true, "EUR").state_cloned() == .Exhausted
+    changed.applied_eur += 1
+    assert changed.assess(.Check, changed, true, true, "EUR").state_cloned() == .Excess
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptFoot { Inspect, FeeDifference, FxDifference, Gain, Loss, AtPar }
+
+priv fn ReceiptValue.balance(v: ReceiptValue, s: ReceiptFoot, basis_usd: u64)
+    -> flatline.state.Transition<ReceiptFoot, ReceiptValue> {
+    if s != .Inspect { return flatline.state.ignore(s, "footing closed") }
+    if v.eur == 0 || v.bank_usd == 0 || basis_usd == 0 { return flatline.state.reject(s, "missing amount") }
+    let .Ok(gross) = (try std.u64.checked_add(v.bank_usd, v.fee_usd)) else {
+        return flatline.state.reject(s, "USD amount out of range")
+    }
+    if gross != v.gross_usd { return flatline.state.accept_quiet(ReceiptFoot.FeeDifference) }
+    let gain = if gross > basis_usd { gross - basis_usd } else { 0 }
+    let loss = if gross < basis_usd { basis_usd - gross } else { 0 }
+    if v.gain_usd != gain || v.loss_usd != loss {
+        return flatline.state.accept_quiet(ReceiptFoot.FxDifference)
+    }
+    let next = if gain > 0 { ReceiptFoot.Gain } else if loss > 0 { ReceiptFoot.Loss } else { ReceiptFoot.AtPar }
+    flatline.state.accept(next, [v])
+}
+
+test "ReceiptFoot distinguishes net bank proceeds from exchange gain and handles amount bounds" {
+    let v = ReceiptValue { eur: 10000, gross_usd: 11200, bank_usd: 11050, fee_usd: 150, gain_usd: 200, loss_usd: 0 }
+    assert v.balance(.Inspect, 11000) == flatline.state.accept(ReceiptFoot.Gain, [v])
+    v.gain_usd = 50
+    assert v.balance(.Inspect, 11000).state_cloned() == .FxDifference
+    v.gain_usd = 0
+    assert v.balance(.Inspect, 11200).state_cloned() == .AtPar
+    v.loss_usd = 75
+    assert v.balance(.Inspect, 11275).state_cloned() == .Loss
+    v.gain_usd = 1
+    v.loss_usd += 1
+    assert v.balance(.Inspect, 11275).state_cloned() == .FxDifference
+    v.fee_usd = 100
+    assert v.balance(.Inspect, 11275).state_cloned() == .FeeDifference
+    v.bank_usd = std.u64.MAX
+    assert v.balance(.Inspect, 11275).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum SplitState { Ready, DuplicateInvoice, Unallocated, Unbalanced, Explained }
+
+priv fn SplitReceipt.allocate(p: SplitReceipt, s: SplitState, first: InvoiceProof, second: InvoiceProof)
+    -> flatline.state.Transition<SplitState, SplitReceipt> {
+    if s != .Ready { return flatline.state.ignore(s, "allocation closed") }
+    if p.bind(.Inspect, p.key, true, p.customer, p.receivable, "EUR", p.bank, "USD").state_cloned() != .Bound ||
+        first.line != p.first || second.line != p.second {
+        return flatline.state.reject(s, "wrong receipt or slices")
+    }
+    if first.line.invoice == second.line.invoice { return flatline.state.accept_quiet(SplitState.DuplicateInvoice) }
+    for item in [first, second] {
+        let l = item.line
+        if l.customer != p.customer || l.receivable != p.receivable {
+            return flatline.state.reject(s, "invoice outside the approved customer ledger")
+        }
+        let .Accepted(d) = l.assess(.Check, l, true, true, "EUR") else { return flatline.state.reject(s, "bad invoice") }
+        if d.commands != [item] { return flatline.state.reject(s, "bad outstanding amount") }
+    }
+    let .Ok(paid) = (try std.u64.checked_add(p.first.applied_eur, p.second.applied_eur)) else {
+        return flatline.state.reject(s, "EUR total out of range")
+    }
+    if paid != p.value.eur { return flatline.state.accept_quiet(SplitState.Unallocated) }
+    let .Ok(basis) = (try std.u64.checked_add(p.first.basis_usd, p.second.basis_usd)) else {
+        return flatline.state.reject(s, "carrying amount out of range")
+    }
+    let .Accepted(foot) = p.value.balance(.Inspect, basis) else { return flatline.state.reject(s, "invalid values") }
+    if foot.commands != [p.value] { return flatline.state.accept_quiet(SplitState.Unbalanced) }
+    flatline.state.accept(SplitState.Explained, [p.clone()])
+}
+
+priv fn verify_split(p: SplitReceipt) -> SplitReceipt needs { std.test.Asserts } {
+    let .Accepted(a) = p.first.assess(.Check, p.first, true, true, "EUR") else {
+        assert false
+        return p.clone()
+    }
+    let .Accepted(b) = p.second.assess(.Check, p.second, true, true, "EUR") else {
+        assert false
+        return p.clone()
+    }
+    let .Accepted(split) = p.allocate(.Ready, a.commands[0], b.commands[0]) else {
+        assert false
+        return p.clone()
+    }
+    assert split.commands == [p.clone()]
+    split.commands[0].clone()
+}
+
+test "SplitState accepts two distinct invoices once with no unapplied cents" {
+    let p = split_example()
+    assert verify_split(p) == p
+    let a = InvoiceProof { line: p.first, remaining: 0 }
+    let b = InvoiceProof { line: p.second, remaining: 2000 }
+    assert p.allocate(.Ready, b, a).is_rejected()
+    p.customer += 1
+    assert p.allocate(.Ready, a, b).is_rejected()
+    p.customer -= 1
+    p.second.invoice = p.first.invoice
+    b.line = p.second
+    assert p.allocate(.Ready, a, b).state_cloned() == .DuplicateInvoice
+    p = split_example()
+    b.line = p.second
+    p.value.eur += 1
+    assert p.allocate(.Ready, a, b).state_cloned() == .Unallocated
+    p.value.eur -= 1
+    p.value.loss_usd += 1
+    assert p.allocate(.Ready, a, b).state_cloned() == .Unbalanced
+    p.second.basis_usd = std.u64.MAX
+    b.line = p.second
+    assert p.allocate(.Ready, a, b).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptStatus { Reading, Draft, Posted, Cancelled, Drift }
+
+@derive(Eq, Show)
+priv enum ReceiptRead { Booked(SplitReceipt), Withdrawn(ReceiptKey) }
+
+priv fn ReceiptStatus.step(s: ReceiptStatus, expected: SplitReceipt, actual: SplitReceipt, docstatus: u64)
+    -> flatline.state.Transition<ReceiptStatus, ReceiptRead> {
+    if !expected.key.valid() || expected.key != actual.key || docstatus > 2 {
+        return flatline.state.reject(s, "wrong Payment Entry or status")
+    }
+    if s == .Cancelled || s == .Drift { return flatline.state.ignore(s, "entry withdrawn") }
+    if docstatus == 2 {
+        return flatline.state.accept(ReceiptStatus.Cancelled, [ReceiptRead.Withdrawn(expected.key)])
+    }
+    if docstatus == 0 {
+        if s == .Posted { return flatline.state.reject(s, "obsolete draft") }
+        return flatline.state.accept_quiet(ReceiptStatus.Draft)
+    }
+    if expected.bind(.Inspect, actual.key, true, actual.customer, actual.receivable, "EUR", actual.bank, "USD").state_cloned() != .Bound ||
+        expected != actual {
+        return flatline.state.accept(ReceiptStatus.Drift, [ReceiptRead.Withdrawn(expected.key)])
+    }
+    if s == .Posted { return flatline.state.ignore(s, "same submission") }
+    flatline.state.accept(ReceiptStatus.Posted, [ReceiptRead.Booked(actual.clone())])
+}
+
+test "ReceiptStatus a Frappe draft cannot post and a cancellation cannot resurrect" {
+    let p = split_example()
+    let s = ReceiptStatus.Reading
+    let draft = s.step(p, p, 0).state_cloned()
+    assert draft == .Draft && draft.step(p, p, 0).state_cloned() == .Draft
+    assert draft.step(p, p, 1) == flatline.state.accept(ReceiptStatus.Posted, [ReceiptRead.Booked(p.clone())])
+    let posted = s.step(p, p, 1).state_cloned()
+    assert posted.step(p, p, 0).is_rejected() && posted.step(p, p, 1).is_ignored()
+    for state in [s, draft, posted] {
+        let cancelled = state.step(p, p, 2)
+        assert cancelled == flatline.state.accept(ReceiptStatus.Cancelled, [ReceiptRead.Withdrawn(p.key)])
+        assert cancelled.state_cloned().step(p, p, 1).is_ignored()
+        let other = p.clone()
+        other.value.fee_usd += 1
+        assert state.step(p, other, 1).state_cloned() == .Drift
+        other.key.company += 1
+        assert state.step(p, other, 2).is_rejected()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum RemainingDue { Awaiting, StillOpen, FullyApplied, Unexpected }
+
+@derive(Copy, Eq, Show)
+priv struct InvoiceBalance { key: ReceiptKey, invoice: u64, due_eur: u64 }
+
+priv fn RemainingDue.read(s: RemainingDue, key: ReceiptKey, line: ErpInvoice, b: InvoiceBalance)
+    -> flatline.state.Transition<RemainingDue, InvoiceBalance> {
+    if s != .Awaiting { return flatline.state.ignore(s, "read closed") }
+    if !key.valid() || key != b.key || line.invoice == 0 || b.invoice != line.invoice ||
+        line.applied_eur == 0 || line.due_eur < line.applied_eur {
+        return flatline.state.reject(s, "unrelated or invalid allocation")
+    }
+    if line.due_eur - line.applied_eur != b.due_eur {
+        return flatline.state.accept_quiet(RemainingDue.Unexpected)
+    }
+    let next = if b.due_eur == 0 { RemainingDue.FullyApplied } else { RemainingDue.StillOpen }
+    flatline.state.accept(next, [b])
+}
+
+test "RemainingDue checks each updated invoice instead of a net customer balance" {
+    let p = split_example()
+    let s = RemainingDue.Awaiting
+    let b = InvoiceBalance { key: p.key, invoice: 7, due_eur: 2000 }
+    assert s.read(p.key, p.second, b) == flatline.state.accept(RemainingDue.StillOpen, [b])
+    assert s.read(p.key, p.first, b).is_rejected()
+    b.due_eur = 0
+    assert s.read(p.key, p.second, b).state_cloned() == .Unexpected
+    b.invoice = 6
+    assert s.read(p.key, p.first, b).state_cloned() == .FullyApplied
+    b.key.generation += 1
+    assert s.read(p.key, p.first, b).is_rejected()
+}
+
+@derive(Eq, Show)
+priv enum ReceiptMirror { Waiting, Checking(SplitReceipt), Current(SplitReceipt), Hold }
+
+@derive(Eq, Show)
+priv enum LedgerEvent { Entry(ReceiptRead), Balances(InvoiceBalance, InvoiceBalance) }
+
+@derive(Eq, Show, std.Json)
+priv enum LedgerResult { Applied(SplitReceipt), Recheck(ReceiptKey) }
+
+priv fn ReceiptMirror.step(s: ReceiptMirror, p: SplitReceipt, e: LedgerEvent)
+    -> flatline.state.Transition<ReceiptMirror, LedgerResult> {
+    if !p.key.valid() { return flatline.state.reject(s.clone(), "invalid key") }
+    match s {
+        .Checking(old) | .Current(old) if old != p => return flatline.state.reject(s.clone(), "changed mandate")
+        .Hold => return flatline.state.ignore(s.clone(), "investigate ledger")
+        _ => ()
+    }
+    match e {
+        .Entry(.Withdrawn(key)) if key == p.key =>
+            flatline.state.accept(ReceiptMirror.Hold, [LedgerResult.Recheck(key)])
+        .Entry(.Booked(book)) if p == book => {
+            if s != .Waiting { return flatline.state.ignore(s.clone(), "already booked") }
+            flatline.state.accept_quiet(ReceiptMirror.Checking(book.clone()))
+        }
+        .Balances(a, b) if s is .Checking(_) || s is .Current(_) => {
+            let .Accepted(x) = RemainingDue.Awaiting.read(p.key, p.first, a) else {
+                return flatline.state.reject(s.clone(), "wrong first invoice")
+            }
+            let .Accepted(y) = RemainingDue.Awaiting.read(p.key, p.second, b) else {
+                return flatline.state.reject(s.clone(), "wrong second invoice")
+            }
+            if x.commands != [a] || y.commands != [b] {
+                return flatline.state.accept(ReceiptMirror.Hold, [LedgerResult.Recheck(p.key)])
+            }
+            if s is .Current(_) { return flatline.state.ignore(s.clone(), "same ledger") }
+            flatline.state.accept(ReceiptMirror.Current(p.clone()), [LedgerResult.Applied(p.clone())])
+        }
+        _ => flatline.state.reject(s.clone(), "no matching submitted entry")
+    }
+}
+
+priv fn verify_ledger(p: SplitReceipt) -> (LedgerResult, LedgerResult) needs { std.test.Asserts } {
+    let .Accepted(posting) = ReceiptStatus.Reading.step(p, p, 1) else {
+        assert false
+        return (.Recheck(p.key), .Recheck(p.key))
+    }
+    let waiting = ReceiptMirror.Waiting
+    let a = InvoiceBalance { key: p.key, invoice: 6, due_eur: 0 }
+    let b = InvoiceBalance { key: p.key, invoice: 7, due_eur: 2000 }
+    assert waiting.step(p, .Balances(a, b)).is_rejected()
+    let checking = waiting.step(p, .Entry(posting.commands[0].clone())).state_cloned()
+    assert checking.step(p, .Balances(b, a)).is_rejected()
+    let .Accepted(good) = checking.step(p, .Balances(a, b)) else {
+        assert false
+        return (.Recheck(p.key), .Recheck(p.key))
+    }
+    assert good.next.step(p, .Balances(a, b)).is_ignored()
+    let .Accepted(cancel) = posting.next.step(p, p, 2) else {
+        assert false
+        return (.Recheck(p.key), .Recheck(p.key))
+    }
+    let .Accepted(hold) = good.next.step(p, .Entry(cancel.commands[0].clone())) else {
+        assert false
+        return (.Recheck(p.key), .Recheck(p.key))
+    }
+    b.due_eur -= 1
+    for state in [checking.clone(), good.next.clone()] {
+        assert state.step(p, .Balances(a, b)).state_cloned() == .Hold
+    }
+    for state in [waiting.clone(), checking.clone(), good.next.clone()] {
+        assert state.step(p, .Entry(.Withdrawn(p.key))).state_cloned() == .Hold
+    }
+    (good.commands[0].clone(), hold.commands[0].clone())
+}
+
+test "ReceiptMirror reconciles both balances and revokes the projection on cancellation" {
+    let p = split_example()
+    let (ok, revoked) = verify_ledger(p)
+    assert ok == .Applied(p.clone()) && revoked == .Recheck(p.key)
+}
+
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct ReceiptDeposit { key: ReceiptKey, bank: u64, reference: u64, line: u64, cents: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum DepositFit { Open, CurrencyConflict, NoReference, NetDifference, Candidate }
+
+priv fn ReceiptDeposit.compare(d: ReceiptDeposit, s: DepositFit, p: SplitReceipt, currency: str, credit: bool)
+    -> flatline.state.Transition<DepositFit, ReceiptDeposit> {
+    if s != .Open { return flatline.state.ignore(s, "statement row reviewed") }
+    if !p.key.valid() || d.key != p.key || d.bank != p.bank || d.bank == 0 || d.line == 0 {
+        return flatline.state.reject(s, "wrong statement scope")
+    }
+    if p.bind(.Inspect, d.key, true, p.customer, p.receivable, "EUR", d.bank, currency).state_cloned() != .Bound {
+        return flatline.state.accept_quiet(DepositFit.CurrencyConflict)
+    }
+    if d.reference == 0 || d.reference != p.reference { return flatline.state.accept_quiet(DepositFit.NoReference) }
+    if !credit || d.cents == 0 || d.cents != p.value.bank_usd {
+        return flatline.state.accept_quiet(DepositFit.NetDifference)
+    }
+    flatline.state.accept(DepositFit.Candidate, [d])
+}
+
+priv fn receipt_deposit() -> ReceiptDeposit {
+    ReceiptDeposit { key: ReceiptKey { site: 1, company: 2, payment: 3, generation: 4 },
+        bank: 14, reference: 15, line: 85, cents: 11050 }
+}
+
+test "ReceiptDeposit requires a referenced net credit to the designated USD bank" {
+    let p = split_example()
+    let d = receipt_deposit()
+    assert d.compare(.Open, p, "USD", true) == flatline.state.accept(DepositFit.Candidate, [d])
+    assert d.compare(.Open, p, "EUR", true).state_cloned() == .CurrencyConflict
+    assert d.compare(.Open, p, "USD", false).state_cloned() == .NetDifference
+    d.cents = p.value.gross_usd
+    assert d.compare(.Open, p, "USD", true).state_cloned() == .NetDifference
+    d = receipt_deposit()
+    d.reference = 0
+    assert d.compare(.Open, p, "USD", true).state_cloned() == .NoReference
+    d.bank += 1
+    assert d.compare(.Open, p, "USD", true).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum VoucherClear { Waiting, Residue, Cleared, Removed }
+
+@derive(Copy, Eq, Show)
+priv enum VoucherLink { Applied(ReceiptDeposit, u64), Unlinked(ReceiptDeposit) }
+
+priv fn VoucherClear.step(s: VoucherClear, d: ReceiptDeposit, observed: ReceiptDeposit,
+    linked: bool, remaining: u64, clearance_day: u64)
+    -> flatline.state.Transition<VoucherClear, VoucherLink> {
+    if !d.key.valid() || d != observed || d.line == 0 || d.cents == 0 || remaining > d.cents {
+        return flatline.state.reject(s, "invalid voucher linkage")
+    }
+    if s == .Removed { return flatline.state.ignore(s, "clearance withdrawn") }
+    if !linked || remaining != 0 || clearance_day == 0 {
+        if s == .Cleared {
+            return flatline.state.accept(VoucherClear.Removed, [VoucherLink.Unlinked(d)])
+        }
+        return flatline.state.accept_quiet(VoucherClear.Residue)
+    }
+    if s == .Cleared { return flatline.state.ignore(s, "already cleared") }
+    flatline.state.accept(VoucherClear.Cleared, [VoucherLink.Applied(d, clearance_day)])
+}
+
+test "VoucherClear prevents premature clearance and withdraws a broken link" {
+    let d = receipt_deposit()
+    let s = VoucherClear.Waiting
+    let partial = s.step(d, d, true, 1, 33).state_cloned()
+    assert partial == .Residue && partial.step(d, d, true, 0, 0).state_cloned() == .Residue
+    for candidate in [s, partial] {
+        assert candidate.step(d, d, true, 0, 33) == flatline.state.accept(VoucherClear.Cleared, [VoucherLink.Applied(d, 33)])
+    }
+    let cleared = VoucherClear.Cleared
+    let removed = cleared.step(d, d, false, d.cents, 0)
+    assert removed == flatline.state.accept(VoucherClear.Removed, [VoucherLink.Unlinked(d)])
+    assert removed.state_cloned().step(d, d, true, 0, 33).is_ignored()
+    let other = d
+    other.line += 1
+    assert s.step(d, other, true, 0, 33).is_rejected()
+}
+
+@derive(Eq, Show)
+priv enum ReceiptStatement { Scanning, Candidate(ReceiptDeposit), Linked(ReceiptDeposit, u64), Investigate }
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptLineEvent { Deposit(ReceiptDeposit), Link(VoucherLink) }
+
+@derive(Eq, Show, std.Json)
+priv enum BankResult { Matched(ReceiptDeposit, u64), Review(ReceiptKey) }
+
+priv fn ReceiptStatement.step(s: ReceiptStatement, e: ReceiptLineEvent)
+    -> flatline.state.Transition<ReceiptStatement, BankResult> {
+    if s == .Investigate { return flatline.state.ignore(s.clone(), "manual allocation") }
+    match (s.clone(), e) {
+        (.Scanning, .Deposit(d)) if d.key.valid() && d.line > 0 =>
+            flatline.state.accept_quiet(ReceiptStatement.Candidate(d))
+        (.Candidate(d), .Deposit(other)) | (.Linked(d, _), .Deposit(other)) if d.key == other.key => {
+            if d == other { return flatline.state.ignore(s.clone(), "same deposit") }
+            flatline.state.accept(ReceiptStatement.Investigate, [BankResult.Review(d.key)])
+        }
+        (.Candidate(d), .Link(.Applied(found, day))) if d == found && day > 0 =>
+            flatline.state.accept(ReceiptStatement.Linked(d, day), [BankResult.Matched(d, day)])
+        (.Linked(d, _), .Link(.Unlinked(found))) if d == found =>
+            flatline.state.accept(ReceiptStatement.Investigate, [BankResult.Review(d.key)])
+        _ => flatline.state.reject(s.clone(), "unrelated bank evidence")
+    }
+}
+
+priv fn verify_statement(p: SplitReceipt) -> (BankResult, BankResult) needs { std.test.Asserts } {
+    let d = receipt_deposit()
+    let .Accepted(probe) = d.compare(.Open, p, "USD", true) else {
+        assert false
+        return (.Review(d.key), .Review(d.key))
+    }
+    let candidate = ReceiptStatement.Scanning.step(.Deposit(probe.commands[0])).state_cloned()
+    let .Accepted(link) = VoucherClear.Waiting.step(d, d, true, 0, 33) else {
+        assert false
+        return (.Review(d.key), .Review(d.key))
+    }
+    let .Accepted(ok) = candidate.step(.Link(link.commands[0])) else {
+        assert false
+        return (.Review(d.key), .Review(d.key))
+    }
+    let other = d
+    other.line += 1
+    for s in [candidate.clone(), ok.next.clone()] {
+        assert s.step(.Deposit(d)).is_ignored()
+        assert s.step(.Deposit(other)).state_cloned() == .Investigate
+    }
+    assert candidate.step(.Link(.Applied(other, 33))).is_rejected()
+    let .Accepted(gone) = link.next.step(d, d, false, d.cents, 0) else {
+        assert false
+        return (.Review(d.key), .Review(d.key))
+    }
+    let .Accepted(hold) = ok.next.step(.Link(gone.commands[0])) else {
+        assert false
+        return (.Review(d.key), .Review(d.key))
+    }
+    (ok.commands[0].clone(), hold.commands[0].clone())
+}
+
+test "ReceiptStatement accepts exactly one cleared line and routes competing rows to review" {
+    let (ok, gone) = verify_statement(split_example())
+    let d = receipt_deposit()
+    assert ok == .Matched(d, 33) && gone == .Review(d.key)
+}
+
+
+@derive(Eq, Show)
+priv struct ReceiptClose { plan: SplitReceipt }
+
+@derive(Eq, Show, std.Json)
+priv enum ReceiptEvidence { Allocated(SplitReceipt), Ledger(LedgerResult), Bank(BankResult) }
+
+@derive(Eq, Show, std.Json)
+priv struct ReceiptJournal {
+    plan: SplitReceipt
+    allocated: bool = false
+    ledger: bool = false
+    deposit: Option<ReceiptDeposit> = .None
+    day: u64 = 0
+    exception: Option<ReceiptEvidence> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum ReceiptNotice { Reconciled(ReceiptKey, u64, u64), Investigate(ReceiptKey) }
+
+priv fn receipt_current(s: ReceiptJournal, n: ReceiptNotice) -> bool {
+    match n {
+        .Investigate(key) => key == s.plan.key && s.exception.is_some()
+        .Reconciled(key, line, day) => {
+            let .Some(d) = s.deposit else { return false }
+            s.allocated && s.ledger && s.exception.is_none() && d.key == key && key == s.plan.key &&
+                d.line == line && s.day == day && day > 0
+        }
+    }
+}
+
+impl flatline.state.Machine<ReceiptJournal, ReceiptEvidence, ReceiptNotice> for ReceiptClose {
+    fn initial(m: ReceiptClose) -> ReceiptJournal { ReceiptJournal { plan: m.plan.clone() } }
+
+    fn step(m: ReceiptClose, s: ReceiptJournal, e: ReceiptEvidence)
+        -> flatline.state.Transition<ReceiptJournal, ReceiptNotice> {
+        let key = m.plan.key
+        if !key.valid() || m.plan != s.plan { return flatline.state.reject(s.clone(), "changed generation") }
+        if s.exception.is_some() { return flatline.state.ignore(s.clone(), "await authorised correction") }
+        let next = s.clone()
+        match e {
+            .Allocated(p) if p == m.plan => {
+                if s.allocated { return flatline.state.ignore(s.clone(), "same split") }
+                let .Accepted(a) = p.first.assess(.Check, p.first, true, true, "EUR") else {
+                    return flatline.state.reject(s.clone(), "invalid first slice")
+                }
+                let .Accepted(b) = p.second.assess(.Check, p.second, true, true, "EUR") else {
+                    return flatline.state.reject(s.clone(), "invalid second slice")
+                }
+                let .Some(first) = a.commands.get_cloned(0) else { return flatline.state.reject(s.clone(), "first slice refused") }
+                let .Some(second) = b.commands.get_cloned(0) else { return flatline.state.reject(s.clone(), "second slice refused") }
+                let .Accepted(proof) = p.allocate(.Ready, first, second) else {
+                    return flatline.state.reject(s.clone(), "bad allocation")
+                }
+                if proof.next != .Explained { return flatline.state.reject(s.clone(), "unexplained split") }
+                next.allocated = true
+            }
+            .Ledger(.Recheck(k)) | .Bank(.Review(k)) if k == key => next.exception = .Some(e.clone())
+            .Ledger(.Applied(p)) if s.allocated && p.key == key => {
+                if p != m.plan { next.exception = .Some(e.clone()) }
+                else if s.ledger { return flatline.state.ignore(s.clone(), "same ledger") }
+                else { next.ledger = true }
+            }
+            .Bank(.Matched(d, day)) if s.allocated && d.key == key && day > 0 => {
+                if d.compare(.Open, m.plan, "USD", true).state_cloned() != .Candidate {
+                    next.exception = .Some(e.clone())
+                } else if s.deposit.is_some() {
+                    if s.deposit == .Some(d) && s.day == day { return flatline.state.ignore(s.clone(), "same link") }
+                    next.exception = .Some(e.clone())
+                } else {
+                    next.deposit = .Some(d)
+                    next.day = day
+                }
+            }
+            _ => return flatline.state.reject(s.clone(), "wrong receipt or allocation not yet checked")
+        }
+        if next.exception.is_some() {
+            return flatline.state.accept(move next, [ReceiptNotice.Investigate(key)])
+        }
+        if next.ledger && next.deposit is .Some(d) {
+            let notice = ReceiptNotice.Reconciled(key, d.line, next.day)
+            return flatline.state.accept(move next, [notice])
+        }
+        flatline.state.accept_quiet(move next)
+    }
+
+    fn event_name(m: ReceiptClose, e: ReceiptEvidence) -> str {
+        match e {
+            .Allocated(_) => "SplitChecked"
+            .Ledger(.Applied(_)) => "LedgerRead"
+            .Bank(.Matched(_, _)) => "BankCleared"
+            .Ledger(.Recheck(_)) | .Bank(.Review(_)) => "Withdrawn"
+        }
+    }
+
+    fn events(m: ReceiptClose, s: ReceiptJournal, mut out: Vec<ReceiptEvidence>) {
+        if s.exception.is_some() { return }
+        out.push(.Ledger(.Recheck(m.plan.key)))
+        out.push(.Bank(.Review(m.plan.key)))
+        if !s.allocated { out.push(.Allocated(m.plan.clone())) }
+        else {
+            if !s.ledger { out.push(.Ledger(.Applied(m.plan.clone()))) }
+            if s.deposit.is_none() {
+                out.push(.Bank(.Matched(ReceiptDeposit { key: m.plan.key, bank: m.plan.bank,
+                    reference: m.plan.reference, line: 85, cents: m.plan.value.bank_usd }, 33)))
+            }
+        }
+    }
+}
+
+priv fn verify_receipt_trace() -> (ReceiptClose, Vec<ReceiptEvidence>) needs { std.test.Asserts } {
+    let p = verify_split(split_example())
+    let (book, cancelled) = verify_ledger(p)
+    let (cash, removed) = verify_statement(p)
+    let steps: Vec<ReceiptEvidence> = [
+        .Allocated(p.clone()), .Ledger(move book), .Bank(move cash), .Ledger(move cancelled), .Bank(move removed),
+    ]
+    (ReceiptClose { plan: move p }, move steps)
+}
+
+test "ReceiptClose integration joins a split EUR receipt with the USD bank and ERP readbacks in either order" {
+    let (m, steps) = verify_receipt_trace()
+    let key = m.plan.key
+    let fresh = m.initial()
+    assert m.step(fresh, steps[1]).is_rejected() && m.step(fresh, steps[2]).is_rejected()
+    let ready = m.step(fresh, steps[0]).state_cloned()
+    assert ready.allocated
+    let drift = m.plan.clone()
+    drift.value.gain_usd += 1
+    let invalid = ReceiptClose { plan: drift.clone() }
+    assert invalid.step(invalid.initial(), .Allocated(drift.clone())).is_rejected()
+    assert m.step(ready, .Ledger(.Applied(drift.clone()))).state_cloned().exception.is_some()
+    drift.key.generation += 1
+    assert m.step(ready, .Ledger(.Recheck(drift.key))).is_rejected()
+    for i in 1..3 {
+        let .Accepted(half) = m.step(ready, steps[i]) else {
+            assert false
+            return
+        }
+        assert half.commands.is_empty()
+        let .Accepted(done) = m.step(half.next, steps[3 - i]) else {
+            assert false
+            return
+        }
+        assert done.commands == [ReceiptNotice.Reconciled(key, 85, 33)]
+        assert receipt_current(done.next, done.commands[0])
+        for j in 0..3 { assert m.step(done.next, steps[j]).is_ignored() }
+        let other = receipt_deposit()
+        other.line += 1
+        assert m.step(done.next, .Bank(.Matched(other, 33))).state_cloned().exception.is_some()
+        for s in [fresh.clone(), ready.clone(), half.next.clone(), done.next.clone()] {
+            for j in 3..5 {
+                let .Accepted(held) = m.step(s, steps[j]) else {
+                    assert false
+                    return
+                }
+                assert held.commands == [ReceiptNotice.Investigate(key)]
+                assert receipt_current(held.next, held.commands[0]) && !receipt_current(held.next, done.commands[0])
+                for e in steps { assert m.step(held.next, e).is_ignored() }
+            }
+        }
+    }
+}

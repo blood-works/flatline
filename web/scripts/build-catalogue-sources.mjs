@@ -7,6 +7,12 @@ import { specified, compositions } from "../src/catalogue/specified.ts";
 
 const read = file => readFileSync(new URL("../../" + file, import.meta.url), "utf8");
 const excerpts = {OperationRule: read("patterns/operation.blood").trimEnd(),
+  BatchRecovery: read("examples/demo/batch_bridge_recovery_tests.blood").trimEnd(),
+  ReceiptRecovery: read("examples/demo/erp_receipt_recovery_tests.blood").trimEnd(),
+  TigerRecovery: read("examples/demo/tiger_journal_tests.blood").trimEnd(),
+  SupplierRecovery: read("examples/demo/supplier_recovery_tests.blood").trimEnd(),
+  DbCommitRecovery: read("examples/demo/database_recovery_tests.blood").trimEnd(),
+  DatabaseJournal: read("examples/demo/database_journal_tests.blood").trimEnd(),
   PageRule: read("patterns/page.blood").trimEnd(),
   SalesCut: read("examples/demo/ofbiz_recovery_tests.blood").trimEnd(),
   EditionNotice: read("examples/demo/publication_recovery_tests.blood").trimEnd(),

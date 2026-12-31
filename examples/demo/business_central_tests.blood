@@ -1,0 +1,494 @@
+namespace flatline.example.demo
+
+// Numeric tokens stand for complete immutable bindings, including tenant,
+// environment, company and approved operation generation. All amounts are EUR cents.
+@derive(Copy, Eq, Show)
+priv enum BcFooting { Inspect, Incomplete, Mismatch, Balanced }
+
+@derive(Copy, Eq, Show)
+priv enum BcStatus { Draft, InReview, Open, Paid, Canceled, Corrective, Unknown }
+@derive(Copy, Eq, Show)
+priv struct BcKey { company: u64, invoice: u64, revision: u64, customer: u64, gross: u64 }
+
+priv fn BcKey.valid(k: BcKey) -> bool {
+    k.company > 0 && k.invoice > 0 && k.revision > 0 && k.customer > 0 && k.gross > 0
+}
+
+@derive(Copy, Eq, Show)
+priv struct BcRow { line: u64, document: u64, sequence: u64, item: u64, quantity: u64, net: u64, tax: u64, gross: u64 }
+@derive(Eq, Show)
+priv struct BcPlan { key: BcKey, tag: u64, first: BcRow, second: BcRow }
+
+@derive(Copy, Eq, Show)
+priv enum BcSnapshot { Draft, Posted }
+@derive(Eq, Show)
+priv struct BcVerified { plan: BcPlan, stage: BcSnapshot }
+
+// A draft PATCH targets a physical line ID. The posted view may have new
+// line IDs. Retain the approved sequence, document, item and monetary terms.
+priv fn BcRow.matches(r: BcRow, expected: BcRow, stage: BcSnapshot) -> bool {
+    if r.line == 0 { return false }
+    let comparable = r
+    if stage == .Posted { comparable.line = expected.line }
+    comparable == expected
+}
+
+priv fn BcRow.balances(r: BcRow, invoice: u64) -> bool {
+    r.line > 0 && r.document == invoice && r.sequence > 0 && r.item > 0 && r.quantity > 0 &&
+        r.net > 0 && r.gross >= r.net && r.gross - r.net == r.tax
+}
+
+priv fn BcFooting.step(s: BcFooting, p: BcPlan, stage: BcSnapshot, header: BcKey, currency: str,
+    complete: bool, rows: Vec<BcRow>) -> flatline.state.Transition<BcFooting, BcVerified> {
+    if s == .Mismatch || s == .Balanced { return flatline.state.ignore(s, "snapshot decided") }
+    if !p.key.valid() || header.invoice != p.key.invoice || header.company != p.key.company ||
+        header.revision != p.key.revision { return flatline.state.reject(s, "wrong invoice generation") }
+    if !complete { return flatline.state.accept_quiet(BcFooting.Incomplete) }
+    if currency != "EUR" || header != p.key || rows.len() != 2 || p.first.sequence >= p.second.sequence ||
+        p.first.line == p.second.line || p.tag == 0 || rows[0].line == rows[1].line ||
+        !rows[0].matches(p.first, stage) || !rows[1].matches(p.second, stage) || !p.first.balances(header.invoice) ||
+        !p.second.balances(header.invoice) || header.gross < p.first.gross ||
+        header.gross - p.first.gross != p.second.gross {
+        return flatline.state.accept_quiet(BcFooting.Mismatch)
+    }
+    flatline.state.accept(BcFooting.Balanced, [BcVerified { plan: p.clone(), stage }])
+}
+
+priv fn bc_plan() -> BcPlan {
+    BcPlan {
+        key: BcKey { company: 3, invoice: 91, revision: 4, customer: 51, gross: 3600 },
+        tag: 6,
+        first: BcRow { line: 71, document: 91, sequence: 10000, item: 21, quantity: 2, net: 2000, tax: 400, gross: 2400 },
+        second: BcRow { line: 72, document: 91, sequence: 20000, item: 31, quantity: 1, net: 1000, tax: 200, gross: 1200 },
+    }
+}
+
+test "BcFooting compares two exact item rows, tax and header without unsigned overflow" {
+    let p = bc_plan()
+    let pending = BcFooting.Inspect.step(p, .Draft, p.key, "EUR", false, [p.first]).state_cloned()
+    assert pending == .Incomplete
+    assert pending.step(p, .Draft, p.key, "EUR", false, []).state_cloned() == .Incomplete
+    assert pending.step(p, .Draft, p.key, "EUR", true, [p.first, p.second]) == flatline.state.accept(BcFooting.Balanced, [BcVerified { plan: p.clone(), stage: .Draft }])
+    assert BcFooting.Inspect.step(p, .Draft, p.key, "EUR", true, [p.first, p.second]).is_accepted()
+    let wrong = p.key
+    wrong.company += 1
+    assert pending.step(p, .Draft, wrong, "EUR", true, []).is_rejected()
+    wrong = p.key
+    wrong.customer += 1
+    assert pending.step(p, .Draft, wrong, "EUR", true, [p.first, p.second]).state_cloned() == .Mismatch
+    assert pending.step(p, .Draft, p.key, "USD", true, [p.first, p.second]).state_cloned() == .Mismatch
+    assert BcFooting.Inspect.step(p, .Draft, p.key, "EUR", true, []).state_cloned() == .Mismatch
+    assert pending.step(p, .Draft, p.key, "EUR", true, [p.first, p.first]).state_cloned() == .Mismatch
+    let changed = p.second
+    changed.item += 1
+    assert pending.step(p, .Draft, p.key, "EUR", true, [p.first, changed]).state_cloned() == .Mismatch
+    let moved = p.first
+    moved.line = 98
+    assert pending.step(p, .Draft, p.key, "EUR", true, [moved, p.second]).state_cloned() == .Mismatch
+    assert pending.step(p, .Posted, p.key, "EUR", true, [moved, p.second]).state_cloned() == .Balanced
+    p.first.net = std.u64.MAX
+    assert pending.step(p, .Draft, p.key, "EUR", true, [p.first, p.second]).state_cloned() == .Mismatch
+    p.first.net = 2000
+    p.key.gross = 1200
+    assert pending.step(p, .Draft, p.key, "EUR", true, [p.first, p.second]).state_cloned() == .Mismatch
+}
+
+@derive(Copy, Eq, Show)
+priv enum BcConditional { Sent, Investigating, Applied, Conflict }
+@derive(Copy, Eq, Show)
+priv struct BcPatch { key: BcKey, line: u64, tag: u64, quantity: u64 }
+@derive(Copy, Eq, Show)
+priv enum BcReply { Updated(u64, u64), TagMismatch, Timeout, Inconclusive, AuditedUpdate(u64, u64) }
+
+priv fn BcConditional.step(s: BcConditional, intent: BcPatch, bound: BcPatch, reply: BcReply)
+    -> flatline.state.Transition<BcConditional, BcPatch> {
+    if s == .Conflict || s == .Applied { return flatline.state.ignore(s, "amendment closed") }
+    if !intent.key.valid() || intent.line == 0 || intent.tag == 0 || intent.quantity == 0 || bound != intent {
+        return flatline.state.reject(s, "wrong operation or missing If-Match")
+    }
+    match (s, reply) {
+        (.Sent, .TagMismatch) => flatline.state.accept_quiet(BcConditional.Conflict)
+        (.Sent, .Timeout) | (.Investigating, .Inconclusive) => flatline.state.accept_quiet(BcConditional.Investigating)
+        (.Sent, .Updated(line, qty)) | (.Investigating, .AuditedUpdate(line, qty)) => {
+            if line != intent.line || qty != intent.quantity { return flatline.state.accept_quiet(BcConditional.Conflict) }
+            flatline.state.accept(BcConditional.Applied, [intent])
+        }
+        _ => flatline.state.reject(s, "explicit reconciliation required")
+    }
+}
+
+test "BcConditional rejects stale line claims and never repeats an uncertain PATCH" {
+    let a = BcPatch { key: bc_plan().key, line: 71, tag: 6, quantity: 2 }
+    let stale = a
+    stale.tag = 5
+    let s = BcConditional.Sent
+    assert s.step(a, stale, .Updated(71, 2)).is_rejected()
+    assert s.step(a, a, .TagMismatch).state_cloned() == .Conflict
+    assert s.step(a, a, .Updated(71, 3)).state_cloned() == .Conflict
+    assert s.step(a, a, .Updated(71, 2)) == flatline.state.accept(BcConditional.Applied, [a])
+    let held = s.step(a, a, .Timeout).state_cloned()
+    assert held == .Investigating
+    assert held.step(a, a, .Inconclusive) == flatline.state.accept_quiet(held)
+    assert held.step(a, a, .Updated(71, 2)).is_rejected()
+    assert held.step(a, a, .AuditedUpdate(72, 2)).state_cloned() == .Conflict
+    assert held.step(a, a, .AuditedUpdate(71, 2)) == flatline.state.accept(BcConditional.Applied, [a])
+}
+
+@derive(Eq, Show)
+priv enum BcAmendment { AwaitChange(BcPlan), AwaitDraft(BcPlan), Sealed, Stopped }
+@derive(Eq, Show)
+priv enum BcAmendmentInput { Change(BcPatch), Draft(BcVerified, BcStatus), Halt(BcKey) }
+
+priv fn BcPlan.patch(p: BcPlan) -> BcPatch {
+    BcPatch { key: p.key, line: p.first.line, tag: p.tag, quantity: p.first.quantity }
+}
+
+priv fn BcAmendment.step(s: BcAmendment, e: BcAmendmentInput) -> flatline.state.Transition<BcAmendment, BcPlan> {
+    match s {
+        .AwaitChange(p) | .AwaitDraft(p) if e == .Halt(p.key) => flatline.state.accept_quiet(BcAmendment.Stopped)
+        .AwaitChange(p) if e == .Change(p.patch()) && p.key.valid() && p.tag > 0 &&
+            p.first.line > 0 && p.first.quantity > 0 =>
+            flatline.state.accept_quiet(BcAmendment.AwaitDraft(p.clone()))
+        .AwaitDraft(p) if e == .Draft(BcVerified { plan: p.clone(), stage: .Draft }, .Draft) =>
+            flatline.state.accept(BcAmendment.Sealed, [p.clone()])
+        .Sealed | .Stopped => flatline.state.ignore(s.clone(), "draft decided")
+        _ => flatline.state.reject(s.clone(), "unmatched change or stale draft")
+    }
+}
+
+priv fn verify_bc_amendment(p: BcPlan) -> BcPlan needs { std.test.Asserts } {
+    let a = p.patch()
+    let uncertain = BcConditional.Sent.step(a, a, .Timeout).state_cloned()
+    let .Accepted(patch) = uncertain.step(a, a, .AuditedUpdate(71, 2)) else {
+        assert false
+        return p.clone()
+    }
+    assert patch.commands == [a]
+    let next = BcAmendment.AwaitChange(p.clone()).step(.Change(patch.commands[0])).state_cloned()
+    let .Accepted(draft) = BcFooting.Inspect.step(p, .Draft, p.key, "EUR", true, [p.first, p.second]) else {
+        assert false
+        return p.clone()
+    }
+    assert draft.commands.len() == 1
+    let .Accepted(seal) = next.step(.Draft(draft.commands[0].clone(), .Draft)) else {
+        assert false
+        return p.clone()
+    }
+    assert seal.next == .Sealed && seal.commands.len() == 1
+    seal.commands[0].clone()
+}
+
+test "BcAmendment binds a successful patch to a subsequent draft observation" {
+    let p = bc_plan()
+    let a = p.patch()
+    let draft = BcVerified { plan: p.clone(), stage: .Draft }
+    let s = BcAmendment.AwaitChange(p.clone())
+    assert s.step(.Draft(draft.clone(), .Draft)).is_rejected()
+    assert s.step(.Halt(p.key)).state_cloned() == .Stopped
+    let other = a
+    other.line = p.second.line
+    assert s.step(.Change(other)).is_rejected()
+    other = a
+    other.quantity += 1
+    assert s.step(.Change(other)).is_rejected()
+    let next = s.step(.Change(a)).state_cloned()
+    assert next.step(.Halt(p.key)).state_cloned() == .Stopped
+    assert next.step(.Draft(draft.clone(), .Open)).is_rejected()
+    assert next.step(.Draft(BcVerified { plan: p.clone(), stage: .Posted }, .Draft)).is_rejected()
+    let changed = p.clone()
+    changed.first.item += 1
+    let .Accepted(substitute) = BcFooting.Inspect.step(changed, .Draft, p.key, "EUR", true, [changed.first, changed.second]) else {
+        assert false
+        return
+    }
+    assert substitute.commands.len() == 1
+    assert next.step(.Draft(substitute.commands[0].clone(), .Draft)).is_rejected()
+    draft.plan.key.revision -= 1
+    assert next.step(.Draft(move draft, .Draft)).is_rejected()
+    assert verify_bc_amendment(p) == p
+}
+
+@derive(Copy, Eq, Show)
+priv enum BcPost { Waiting, Uncertain, CheckRecord, Refused }
+@derive(Copy, Eq, Show)
+priv enum BcPostReply { NoContent, Lost, Inconclusive, ConfirmedPosted, ConfirmedFailure }
+
+priv fn BcPost.step(s: BcPost, key: BcKey, observed: BcKey, e: BcPostReply)
+    -> flatline.state.Transition<BcPost, BcKey> {
+    if key != observed || !key.valid() { return flatline.state.reject(s, "foreign post attempt") }
+    match (s, e) {
+        (.Waiting, .NoContent) | (.Uncertain, .ConfirmedPosted) => flatline.state.accept(BcPost.CheckRecord, [key])
+        (.Waiting, .Lost) | (.Uncertain, .Inconclusive) => flatline.state.accept_quiet(BcPost.Uncertain)
+        (.Uncertain, .ConfirmedFailure) => flatline.state.accept_quiet(BcPost.Refused)
+        (.CheckRecord, _) | (.Refused, _) => flatline.state.ignore(s, "post decision closed")
+        _ => flatline.state.reject(s, "unresolved post needs audit")
+    }
+}
+
+test "BcPost uses HTTP 204 or audited confirmation only to start readback" {
+    let k = bc_plan().key
+    let s = BcPost.Waiting
+    assert s.step(k, k, .NoContent) == flatline.state.accept(BcPost.CheckRecord, [k])
+    let hold = s.step(k, k, .Lost).state_cloned()
+    assert hold == .Uncertain
+    assert hold.step(k, k, .Inconclusive) == flatline.state.accept_quiet(hold)
+    assert hold.step(k, k, .NoContent).is_rejected()
+    let old = k
+    old.revision -= 1
+    assert hold.step(k, old, .ConfirmedPosted).is_rejected()
+    assert hold.step(k, k, .ConfirmedFailure) == flatline.state.accept_quiet(BcPost.Refused)
+    assert hold.step(k, k, .ConfirmedPosted) == flatline.state.accept(BcPost.CheckRecord, [k])
+}
+
+@derive(Copy, Eq, Show)
+priv enum BcPostedLink { Lookup, Missing, Linked, Collision }
+@derive(Copy, Eq, Show)
+priv struct BcLink { key: BcKey, record: u64 }
+
+priv fn BcPostedLink.step(s: BcPostedLink, expected: BcLink, lookup: BcLink, api_id: Option<u64>)
+    -> flatline.state.Transition<BcPostedLink, BcLink> {
+    if s == .Linked || s == .Collision { return flatline.state.ignore(s, "lookup closed") }
+    if !expected.key.valid() || expected.record == 0 || lookup != expected {
+        return flatline.state.reject(s, "wrong record lookup")
+    }
+    let .Some(id) = api_id else { return flatline.state.accept_quiet(BcPostedLink.Missing) }
+    if id != expected.key.invoice { return flatline.state.accept_quiet(BcPostedLink.Collision) }
+    flatline.state.accept(BcPostedLink.Linked, [expected])
+}
+
+test "BcPostedLink resolves a posted record ID through the Automate apiId field" {
+    let link = BcLink { key: bc_plan().key, record: 83 }
+    let s = BcPostedLink.Lookup
+    let other = link
+    other.record += 1
+    assert s.step(link, other, .Some(91)).is_rejected()
+    assert s.step(link, link, .Some(83)).state_cloned() == .Collision
+    assert s.step(link, link, .Some(91)) == flatline.state.accept(BcPostedLink.Linked, [link])
+    let wait = s.step(link, link, .None).state_cloned()
+    assert wait == .Missing
+    assert wait.step(link, link, .None).state_cloned() == .Missing
+    assert wait.step(link, link, .Some(92)).state_cloned() == .Collision
+    assert wait.step(link, link, .Some(91)) == flatline.state.accept(BcPostedLink.Linked, [link])
+}
+
+@derive(Copy, Eq, Show)
+priv enum BcReceivable { Inspect, Pending, Outstanding, Settled, Review }
+@derive(Copy, Eq, Show)
+priv enum BcBalance { Open(BcKey, u64), Paid(BcKey), Hold(BcKey) }
+
+priv fn BcReceivable.step(s: BcReceivable, k: BcKey, status: BcStatus, remaining: u64)
+    -> flatline.state.Transition<BcReceivable, BcBalance> {
+    if !k.valid() { return flatline.state.reject(s, "invalid receivable") }
+    if s == .Review { return flatline.state.ignore(s, "finance hold") }
+    match status {
+        .Open if s != .Settled && remaining > 0 && remaining <= k.gross =>
+            flatline.state.accept(BcReceivable.Outstanding, [BcBalance.Open(k, remaining)])
+        .Paid if remaining == 0 => flatline.state.accept(BcReceivable.Settled, [BcBalance.Paid(k)])
+        .Draft | .InReview if s == .Inspect || s == .Pending => flatline.state.accept_quiet(BcReceivable.Pending)
+        _ => flatline.state.accept(BcReceivable.Review, [BcBalance.Hold(k)])
+    }
+}
+
+test "BcReceivable isolates late cancellations and inconsistent remaining amounts" {
+    let k = bc_plan().key
+    let s = BcReceivable.Inspect
+    assert s.step(k, .Draft, 0).state_cloned() == .Pending
+    for phase in [s, BcReceivable.Pending, BcReceivable.Outstanding, BcReceivable.Settled] {
+        for status in [BcStatus.Canceled, BcStatus.Corrective, BcStatus.Unknown] {
+            assert phase.step(k, status, 0) == flatline.state.accept(BcReceivable.Review, [BcBalance.Hold(k)])
+        }
+        assert phase.step(k, .Paid, 0) == flatline.state.accept(BcReceivable.Settled, [BcBalance.Paid(k)])
+        assert phase.step(k, .Paid, 1).state_cloned() == .Review
+        assert phase.step(k, .Open, 3601).state_cloned() == .Review
+        assert phase.step(k, .Open, 0).state_cloned() == .Review
+        if phase == .Settled {
+            assert phase.step(k, .Open, 3600).state_cloned() == .Review
+        } else {
+            assert phase.step(k, .Open, 1200) == flatline.state.accept(BcReceivable.Outstanding, [BcBalance.Open(k, 1200)])
+        }
+    }
+    assert BcReceivable.Pending.step(k, .InReview, 0).state_cloned() == .Pending
+    assert BcReceivable.Outstanding.step(k, .Draft, 0).state_cloned() == .Review
+    assert BcReceivable.Review.step(k, .Paid, 0).is_ignored()
+}
+
+@derive(Eq, Show)
+priv enum BcReadback { Posting(BcPlan), Mapping(BcPlan), Reading(BcPlan, u64, u64, BcReceivable), Blocked }
+@derive(Eq, Show)
+priv struct BcNotice { plan: BcPlan, record: u64, serial: u64, balance: BcBalance }
+
+priv fn BcReadback.posted(s: BcReadback, k: BcKey) -> flatline.state.Transition<BcReadback, BcNotice> {
+    let .Posting(p) = s else { return flatline.state.reject(s.clone(), "post already handled") }
+    if !k.valid() || p.key != k { return flatline.state.reject(s.clone(), "wrong posting") }
+    flatline.state.accept_quiet(BcReadback.Mapping(p.clone()))
+}
+
+priv fn BcReadback.link(s: BcReadback, mapping: BcLink) -> flatline.state.Transition<BcReadback, BcNotice> {
+    let .Mapping(p) = s else { return flatline.state.reject(s.clone(), "not awaiting a link") }
+    if mapping.record == 0 || p.key != mapping.key { return flatline.state.reject(s.clone(), "wrong invoice link") }
+    flatline.state.accept_quiet(BcReadback.Reading(p.clone(), mapping.record, 0, .Inspect))
+}
+
+priv fn BcReadback.observe(s: BcReadback, serial: u64, header: BcKey, currency: str,
+    complete: bool, rows: Vec<BcRow>, status: BcStatus, remaining: u64) -> flatline.state.Transition<BcReadback, BcNotice> {
+    let .Reading(p, record, prior, phase) = s else { return flatline.state.reject(s.clone(), "no active link") }
+    if serial <= prior { return flatline.state.reject(s.clone(), "stale read") }
+    let .Accepted(check) = BcFooting.Inspect.step(p, .Posted, header, currency, complete, rows) else {
+        return flatline.state.reject(s.clone(), "foreign header")
+    }
+    let hold = BcNotice { plan: p.clone(), record, serial, balance: .Hold(p.key) }
+    if check.next == .Incomplete {
+        return flatline.state.accept_quiet(BcReadback.Reading(p.clone(), record, serial, phase))
+    }
+    if check.next != .Balanced || check.commands != [BcVerified { plan: p.clone(), stage: .Posted }] {
+        return flatline.state.accept(BcReadback.Blocked, [move hold])
+    }
+    let .Accepted(row) = phase.step(check.commands[0].plan.key, status, remaining) else {
+        return flatline.state.reject(s.clone(), "unusable header")
+    }
+    if row.next == .Review { return flatline.state.accept(BcReadback.Blocked, [move hold]) }
+    let next = BcReadback.Reading(p.clone(), record, serial, row.next)
+    if row.commands.is_empty() { return flatline.state.accept_quiet(move next) }
+    flatline.state.accept(move next, [BcNotice { plan: p.clone(), record, serial, balance: row.commands[0] }])
+}
+
+priv fn verify_bc_readback(p: BcPlan) -> BcReadback needs { std.test.Asserts } {
+    let k = p.key
+    let wait = BcPost.Waiting.step(k, k, .Lost).state_cloned()
+    let .Accepted(post) = wait.step(k, k, .ConfirmedPosted) else {
+        assert false
+        return .Blocked
+    }
+    assert post.commands == [k]
+    let state = BcReadback.Posting(p.clone()).posted(post.commands[0]).state_cloned()
+    let link = BcLink { key: k, record: 83 }
+    let .Accepted(join) = BcPostedLink.Lookup.step(link, link, .Some(91)) else {
+        assert false
+        return .Blocked
+    }
+    assert join.commands == [link]
+    state.link(join.commands[0]).state_cloned()
+}
+
+test "BcReadback joins an audited posting and mapped record before checking the expanded invoice" {
+    let p = bc_plan()
+    let k = p.key
+    let rows: Vec<BcRow> = [p.first, p.second]
+    let foreign = k
+    foreign.company += 1
+    assert BcReadback.Posting(p.clone()).posted(foreign).is_rejected()
+    assert BcReadback.Mapping(p.clone()).link(BcLink { key: foreign, record: 83 }).is_rejected()
+    let read = verify_bc_readback(p)
+    assert read.observe(1, foreign, "EUR", true, rows, .Paid, 0).is_rejected()
+    let changed = p.first
+    changed.item += 1
+    let mismatch = read.observe(1, k, "EUR", true, [changed, p.second], .Paid, 0)
+    assert mismatch == flatline.state.accept(BcReadback.Blocked, [BcNotice {
+        plan: p.clone(), record: 83, serial: 1, balance: .Hold(k),
+    }])
+    let partial = read.observe(1, k, "EUR", false, [p.first], .Paid, 0)
+    assert partial == flatline.state.accept_quiet(BcReadback.Reading(p.clone(), 83, 1, .Inspect))
+    assert partial.state_cloned().observe(1, k, "EUR", true, rows, .Paid, 0).is_rejected()
+    assert read.observe(2, k, "EUR", true, rows, .Draft, 0).state_cloned() == .Reading(p.clone(), 83, 2, .Pending)
+    assert read.observe(2, k, "USD", true, rows, .Paid, 0).state_cloned() == .Blocked
+    assert read.observe(2, k, "EUR", true, [p.first, p.first], .Paid, 0).state_cloned() == .Blocked
+    assert read.observe(2, k, "EUR", true, rows, .Paid, 1).state_cloned() == .Blocked
+}
+
+@derive(Eq, Show)
+priv enum BcSalesSync { Amending(BcPlan), Watching(BcPlan), Open(BcPlan, u64, u64, u64), Paid(BcPlan, u64, u64), Review }
+@derive(Eq, Show)
+priv enum BcSyncEvent { Draft(BcPlan), Receipt(BcNotice), Escalate(BcKey) }
+
+priv fn BcSalesSync.step(s: BcSalesSync, e: BcSyncEvent) -> flatline.state.Transition<BcSalesSync, BcNotice> {
+    if s == .Review { return flatline.state.ignore(s.clone(), "resolution requires a separate review") }
+    if s is .Amending(p) {
+        if p.key.valid() && e == .Draft(p.clone()) { return flatline.state.accept_quiet(BcSalesSync.Watching(p.clone())) }
+        if e == .Escalate(p.key) { return flatline.state.accept_quiet(BcSalesSync.Review) }
+        return flatline.state.reject(s.clone(), "amendment incomplete")
+    }
+    let zero: u64 = 0
+    let (plan, record, serial) = match s {
+        .Watching(p) => (p.clone(), zero, zero)
+        .Open(p, id, n, _) | .Paid(p, id, n) => (p.clone(), id, n)
+        _ => return flatline.state.reject(s.clone(), "inactive invoice")
+    }
+    let key = plan.key
+    if e == .Escalate(key) { return flatline.state.accept_quiet(BcSalesSync.Review) }
+    let .Receipt(r) = e else { return flatline.state.reject(s.clone(), "expected readback") }
+    if r.plan != plan || r.serial <= serial || r.record == 0 || (record > 0 && record != r.record) {
+        return flatline.state.reject(s.clone(), "old or unrelated record")
+    }
+    match r.balance {
+        .Open(k, n) if k == key && n > 0 && n <= key.gross => {
+            if s is .Paid(_, _, _) { return flatline.state.accept(BcSalesSync.Review, [BcNotice {
+                plan: move plan, record: r.record, serial: r.serial, balance: .Hold(key),
+            }]) }
+            flatline.state.accept(BcSalesSync.Open(move plan, r.record, r.serial, n), [r.clone()])
+        }
+        .Paid(k) if k == key => flatline.state.accept(BcSalesSync.Paid(move plan, r.record, r.serial), [r.clone()])
+        .Hold(k) if k == key => flatline.state.accept(BcSalesSync.Review, [r.clone()])
+        _ => flatline.state.reject(s.clone(), "foreign terms")
+    }
+}
+
+test "BcSalesSync integration keeps corrections ahead of delayed paid observations" {
+    let p = bc_plan()
+    let draft = verify_bc_amendment(p)
+    let start = BcSalesSync.Amending(p.clone())
+    let alternative = p.clone()
+    alternative.first.item += 1
+    assert start.step(.Draft(alternative.clone())).is_rejected()
+    let watch = start.step(.Draft(draft.clone())).state_cloned()
+    assert watch == .Watching(p.clone())
+    let read = verify_bc_readback(draft)
+    let rows: Vec<BcRow> = [p.first, p.second]
+    let .Accepted(open) = read.observe(1, draft.key, "EUR", true, rows, .Open, 1300) else {
+        assert false
+        return
+    }
+    let .Accepted(paid) = open.next.observe(2, draft.key, "EUR", true, rows, .Paid, 0) else {
+        assert false
+        return
+    }
+    let .Accepted(cancel) = paid.next.observe(3, draft.key, "EUR", true, rows, .Canceled, 0) else {
+        assert false
+        return
+    }
+    assert open.commands.len() == 1 && paid.commands.len() == 1 && cancel.commands.len() == 1
+    let first = BcSyncEvent.Receipt(open.commands[0].clone())
+    let second = BcSyncEvent.Receipt(paid.commands[0].clone())
+    let third = BcSyncEvent.Receipt(cancel.commands[0].clone())
+    assert start.step(first).is_rejected()
+    let outstanding = watch.step(first).state_cloned()
+    assert outstanding == .Open(p.clone(), 83, 1, 1300)
+    assert outstanding.step(first).is_rejected()
+    let paid_phase = outstanding.step(second).state_cloned()
+    assert paid_phase == .Paid(p.clone(), 83, 2)
+    assert paid_phase.step(first).is_rejected()
+    assert watch.step(second).state_cloned() == paid_phase
+    let wrong = paid.commands[0].clone()
+    wrong.record = 84
+    assert outstanding.step(.Receipt(wrong.clone())).is_rejected()
+    wrong = paid.commands[0].clone()
+    wrong.plan = alternative.clone()
+    assert outstanding.step(.Receipt(wrong.clone())).is_rejected()
+    wrong = paid.commands[0].clone()
+    let stale = draft.key
+    stale.revision -= 1
+    wrong.balance = .Paid(stale)
+    assert outstanding.step(.Receipt(wrong.clone())).is_rejected()
+    for s in [watch.clone(), outstanding.clone(), paid_phase.clone()] {
+        assert s.step(third) == flatline.state.accept(BcSalesSync.Review, [cancel.commands[0].clone()])
+        assert s.step(.Escalate(draft.key)).state_cloned() == .Review
+    }
+    assert start.step(.Escalate(draft.key)).state_cloned() == .Review
+    assert paid_phase.step(third).state_cloned().step(second).is_ignored()
+    let fresh = open.commands[0].clone()
+    fresh.serial = 3
+    assert paid_phase.step(.Receipt(fresh.clone())).state_cloned() == .Review
+    assert outstanding.step(.Receipt(fresh.clone())).state_cloned() == .Open(p.clone(), 83, 3, 1300)
+    let repeated = paid.commands[0].clone()
+    repeated.serial = 4
+    assert paid_phase.step(.Receipt(move repeated)).state_cloned() == .Paid(p.clone(), 83, 4)
+}

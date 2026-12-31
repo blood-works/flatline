@@ -1,0 +1,576 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum XsBinding { Inspect, Eligible, Archive, Remap, Withhold }
+
+// Local tokens resolve to immutable IDs. This example synchronises only
+// EmailAddress on one existing ERP party and one existing Xero contact.
+@derive(Copy, Eq, Show)
+priv struct XsKey { tenant: u64, contact: u64, party: u64, generation: u64, subscription: u64 }
+@derive(Copy, Eq, Show)
+priv enum XsStatus { Active, Archived, Privacy }
+@derive(Eq, Show)
+priv struct XsRow { key: XsKey, email: str, status: XsStatus, merged_to: u64, serial: u64 }
+@derive(Eq, Show)
+priv struct XsBase {
+    key: XsKey, common: str, local: str, revision: u64, serial: u64, cursor: u64
+}
+@derive(Eq, Show)
+priv struct XsDelta { base: XsBase, row: XsRow, through: u64 }
+
+priv fn xs_base() -> XsBase {
+    XsBase {
+        key: XsKey { tenant: 1, contact: 2, party: 3, generation: 4, subscription: 5 },
+        common: "office@example.invalid", local: "office@example.invalid", revision: 7, serial: 30, cursor: 20,
+    }
+}
+
+priv fn xs_read(b: XsBase, email: str, serial: u64) -> XsRow {
+    XsRow { key: b.key, email: email.clone(), status: .Active, merged_to: 0, serial }
+}
+
+priv fn XsBinding.step(s: XsBinding, b: XsBase, row: XsRow)
+    -> flatline.state.Transition<XsBinding, XsRow> {
+    if s != .Inspect { return flatline.state.ignore(s, "observation closed") }
+    let k = b.key
+    if k.tenant == 0 || k.contact == 0 || k.party == 0 || k.generation == 0 || k.subscription == 0 ||
+        b.revision == 0 || k != row.key || row.serial <= b.serial {
+        return flatline.state.reject(s, "foreign identity or stale serialised read")
+    }
+    if row.status == .Privacy { return flatline.state.accept_quiet(XsBinding.Withhold) }
+    if row.merged_to != 0 { return flatline.state.accept_quiet(XsBinding.Remap) }
+    if row.status == .Archived { return flatline.state.accept_quiet(XsBinding.Archive) }
+    if row.email.is_empty() || b.common.is_empty() || b.local.is_empty() {
+        return flatline.state.accept_quiet(XsBinding.Withhold)
+    }
+    flatline.state.accept(XsBinding.Eligible, [row.clone()])
+}
+
+test "XsBinding separates archive, merge, stale reads and restricted contact records" {
+    let b = xs_base()
+    let r = xs_read(b, b.common, 31)
+    let s = XsBinding.Inspect
+    assert s.step(b, r) == flatline.state.accept(XsBinding.Eligible, [r.clone()])
+    r.status = .Archived
+    assert s.step(b, r).state_cloned() == .Archive
+    r.merged_to = 9
+    assert s.step(b, r).state_cloned() == .Remap
+    r.status = .Privacy
+    assert s.step(b, r).state_cloned() == .Withhold
+    r = xs_read(b, "", 31)
+    assert s.step(b, r).state_cloned() == .Withhold
+    r.key.tenant += 1
+    assert s.step(b, r).is_rejected()
+    assert s.step(b, xs_read(b, b.common, 30)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum XsWindow { Inspect, Duplicate, Gap, Overlap, Staged }
+
+// An authenticated complete envelope is examined before tenant filtering.
+// The durable app inbox checks payload identity, not just sequence numbers.
+priv fn XsWindow.step(s: XsWindow, subscription: u64, cursor: u64, r: XsRange)
+    -> flatline.state.Transition<XsWindow, u64> {
+    if s != .Inspect { return flatline.state.ignore(s, "range already classified") }
+    if r.subscription != subscription || subscription == 0 || r.count == 0 || r.first == 0 ||
+        r.first > r.last || r.last - r.first != r.count - 1 {
+        return flatline.state.reject(s, "wrong subscription or malformed event range")
+    }
+    if r.last <= cursor && r.known_payload { return flatline.state.accept_quiet(XsWindow.Duplicate) }
+    if r.first <= cursor { return flatline.state.accept_quiet(XsWindow.Overlap) }
+    if r.first - cursor > 1 { return flatline.state.accept_quiet(XsWindow.Gap) }
+    flatline.state.accept(XsWindow.Staged, [r.last])
+}
+
+priv fn xs_range() -> XsRange {
+    XsRange { subscription: 5, first: 21, last: 23, count: 3, known_payload: false }
+}
+
+test "XsWindow stages contiguous application deliveries before routing to a tenant" {
+    let r = xs_range()
+    let s = XsWindow.Inspect
+    assert s.step(5, 20, r) == flatline.state.accept(XsWindow.Staged, [23])
+    assert s.step(5, 19, r).state_cloned() == .Gap
+    assert s.step(5, 21, r).state_cloned() == .Overlap
+    assert s.step(5, 23, r).state_cloned() == .Overlap
+    r.known_payload = true
+    assert s.step(5, 23, r).state_cloned() == .Duplicate
+    assert s.step(6, 20, r).is_rejected()
+    r.count = 0
+    assert s.step(5, 20, r).is_rejected()
+    r.count = 1
+    r.first = std.u64.MAX
+    assert s.step(5, 20, r).is_rejected()
+    r.last = std.u64.MAX
+    assert s.step(5, std.u64.MAX, r).state_cloned() == .Duplicate
+}
+
+@derive(Copy, Eq, Show)
+priv enum XsMerge { Compare, Equal, Import, Export, Conflict }
+
+@derive(Copy, Eq, Show)
+priv struct XsRange { subscription: u64, first: u64, last: u64, count: u64, known_payload: bool }
+
+@derive(Eq, Show)
+priv enum XsPlan { Advance(XsBase, XsRange), Align(XsDelta), Adopt(XsDelta), Send(XsDelta), Stop(XsBase) }
+
+priv fn XsMerge.step(s: XsMerge, d: XsDelta) -> flatline.state.Transition<XsMerge, XsPlan> {
+    if s != .Compare { return flatline.state.ignore(s, "comparison closed") }
+    if d.through < d.base.cursor || XsBinding.Inspect.step(d.base, d.row).state_cloned() != .Eligible {
+        return flatline.state.reject(s, "unusable contact evidence")
+    }
+    if d.row.email == d.base.local { return flatline.state.accept(XsMerge.Equal, [XsPlan.Align(d.clone())]) }
+    if d.base.local == d.base.common { return flatline.state.accept(XsMerge.Import, [XsPlan.Adopt(d.clone())]) }
+    if d.row.email == d.base.common { return flatline.state.accept(XsMerge.Export, [XsPlan.Send(d.clone())]) }
+    flatline.state.accept(XsMerge.Conflict, [XsPlan.Stop(d.base.clone())])
+}
+
+priv fn xs_change() -> XsDelta {
+    let b = xs_base()
+    b.local = "erp@example.invalid"
+    b.revision += 1
+    let row = xs_read(b, b.common, 31)
+    XsDelta { base: move b, row: move row, through: 20 }
+}
+
+test "XsMerge covers every pair of unchanged, matching and divergent email edits" {
+    let s = XsMerge.Compare
+    for local in ["office@example.invalid", "erp@example.invalid", "xero@example.invalid"] {
+        for remote in ["office@example.invalid", "erp@example.invalid", "xero@example.invalid"] {
+            let d = xs_change()
+            d.base.local = local.clone()
+            d.row.email = remote.clone()
+            let next = s.step(d).state_cloned()
+            if local == remote { assert next == .Equal }
+            else if local == d.base.common { assert next == .Import }
+            else if remote == d.base.common { assert next == .Export }
+            else { assert next == .Conflict }
+        }
+    }
+}
+
+@derive(Eq, Show)
+priv enum XsIntent { Empty(XsDelta), Claimed(XsRequest), Collision }
+
+@derive(Eq, Show)
+priv struct XsRequest { delta: XsDelta, idempotency: u64, attempt: u64 }
+
+priv fn xs_request() -> XsRequest { XsRequest { delta: xs_change(), idempotency: 71, attempt: 1 } }
+
+priv fn XsIntent.step(s: XsIntent, request: XsRequest) -> flatline.state.Transition<XsIntent, XsRequest> {
+    if request.idempotency == 0 || request.attempt == 0 { return flatline.state.reject(s.clone(), "missing claim") }
+    match s {
+        .Empty(d) => {
+            if d != request.delta || XsMerge.Compare.step(d).state_cloned() != .Export {
+                return flatline.state.reject(s.clone(), "unapproved payload")
+            }
+            flatline.state.accept(XsIntent.Claimed(request.clone()), [request.clone()])
+        }
+        .Claimed(old) if old == request => flatline.state.ignore(s.clone(), "claim already recorded")
+        .Claimed(old) if old.delta.base.key == request.delta.base.key =>
+            flatline.state.accept_quiet(XsIntent.Collision)
+        _ => flatline.state.reject(s.clone(), "foreign or closed claim")
+    }
+}
+
+test "XsIntent ties the idempotency key to the exact party, revision and email" {
+    let r = xs_request()
+    let ready = XsIntent.Empty(r.delta.clone())
+    let claimed = ready.step(r).state_cloned()
+    assert claimed == .Claimed(r.clone()) && claimed.step(r).is_ignored()
+    let changed = r.clone()
+    changed.delta.base.local = "other@example.invalid"
+    assert ready.step(changed).is_rejected()
+    assert claimed.step(changed).state_cloned() == .Collision
+    changed = r.clone()
+    changed.idempotency += 1
+    assert claimed.step(changed).state_cloned() == .Collision
+    changed = r.clone()
+    changed.attempt = 0
+    assert ready.step(changed).is_rejected()
+    changed = r.clone()
+    changed.delta.base.key.contact += 1
+    assert claimed.step(changed).is_rejected()
+}
+
+@derive(Eq, Show)
+priv enum XsConfirmation { Sent(XsRequest, u64), Uncertain(XsRequest, u64), Verify(XsRequest, u64), Complete, Held }
+
+@derive(Eq, Show)
+priv enum XsReply { Lost, Accepted, ValidationFailed, Inconclusive, AuditedSuccess, AuditedFailure, Read(XsRow) }
+@derive(Eq, Show)
+priv enum XsReceipt { Applied(XsRequest, XsRow), Failed(XsRequest) }
+
+priv fn XsConfirmation.step(s: XsConfirmation, r: XsRequest, e: XsReply)
+    -> flatline.state.Transition<XsConfirmation, XsReceipt> {
+    match s {
+        .Sent(pin, _) | .Uncertain(pin, _) | .Verify(pin, _) if pin != r =>
+            return flatline.state.reject(s.clone(), "other write or attempt")
+        .Complete | .Held => return flatline.state.ignore(s.clone(), "claim closed")
+        _ => ()
+    }
+    match (s.clone(), e.clone()) {
+        (.Sent(_, bound), .Lost) => flatline.state.accept_quiet(XsConfirmation.Uncertain(r.clone(), bound))
+        (.Sent(_, bound), .Accepted) | (.Uncertain(_, bound), .AuditedSuccess) =>
+            flatline.state.accept_quiet(XsConfirmation.Verify(r.clone(), bound))
+        (.Sent(_, _), .ValidationFailed) | (.Uncertain(_, _), .AuditedFailure) =>
+            flatline.state.accept(XsConfirmation.Held, [XsReceipt.Failed(r.clone())])
+        (.Uncertain(_, _), .Inconclusive) => flatline.state.accept_quiet(s.clone())
+        (.Verify(_, bound), .Read(row)) => {
+            if row.key != r.delta.base.key || row.serial <= bound {
+                return flatline.state.reject(s.clone(), "stale or foreign read")
+            }
+            if XsBinding.Inspect.step(r.delta.base, row).state_cloned() != .Eligible ||
+                row.email != r.delta.base.local {
+                return flatline.state.accept(XsConfirmation.Held, [XsReceipt.Failed(r.clone())])
+            }
+            flatline.state.accept(XsConfirmation.Complete, [XsReceipt.Applied(r.clone(), row.clone())])
+        }
+        _ => flatline.state.reject(s.clone(), "missing authoritative write outcome")
+    }
+}
+
+test "XsConfirmation never treats a matching read alone as resolution of an ambiguous write" {
+    let r = xs_request()
+    let row = xs_read(r.delta.base, r.delta.base.local, 32)
+    let sent = XsConfirmation.Sent(r.clone(), 31)
+    let lost = sent.step(r, .Lost).state_cloned()
+    assert lost.step(r, .Inconclusive).state_cloned() == lost
+    assert lost.step(r, .Read(row.clone())).is_rejected()
+    assert lost.step(r, .Accepted).is_rejected()
+    assert lost.step(r, .AuditedFailure).state_cloned() == .Held
+    assert sent.step(r, .ValidationFailed).state_cloned() == .Held
+    let changed = r.clone()
+    changed.attempt += 1
+    assert lost.step(changed, .AuditedSuccess).is_rejected()
+    let verify = lost.step(r, .AuditedSuccess).state_cloned()
+    assert sent.step(r, .Accepted).state_cloned() == verify
+    assert verify.step(r, .Read(r.delta.row.clone())).is_rejected()
+    assert verify.step(r, .Read(row.clone())) == flatline.state.accept(XsConfirmation.Complete, [XsReceipt.Applied(r.clone(), row.clone())])
+    row.email = "wrong@example.invalid"
+    assert verify.step(r, .Read(row.clone())).state_cloned() == .Held
+    row.key.contact += 1
+    assert verify.step(r, .Read(row.clone())).is_rejected()
+}
+
+
+@derive(Eq, Show)
+priv enum XsPull { Listening(XsBase), Refresh(XsBase, u64), Routed, Paused }
+
+@derive(Eq, Show)
+priv enum XsPullEvent { Delivery(XsRange), Unrelated(XsRange), LocalEdit, Snapshot(XsRow) }
+
+priv fn XsPull.step(s: XsPull, e: XsPullEvent) -> flatline.state.Transition<XsPull, XsPlan> {
+    match (s.clone(), e.clone()) {
+        (.Listening(b), .Delivery(r)) | (.Listening(b), .Unrelated(r)) => {
+            let .Accepted(window) = XsWindow.Inspect.step(b.key.subscription, b.cursor, r) else {
+                return flatline.state.reject(s.clone(), "invalid envelope")
+            }
+            if window.next == .Duplicate { return flatline.state.ignore(s.clone(), "known delivery") }
+            let .Some(last) = window.commands.get_cloned(0) else {
+                return flatline.state.accept(XsPull.Paused, [XsPlan.Stop(b.clone())])
+            }
+            // The durable application router supplies every window, including
+            // a verified empty projection for this mapping on other tenants.
+            if e is .Unrelated(_) {
+                return flatline.state.accept(XsPull.Routed, [XsPlan.Advance(b.clone(), r)])
+            }
+            flatline.state.accept_quiet(XsPull.Refresh(b.clone(), last))
+        }
+        (.Listening(b), .LocalEdit) => flatline.state.accept_quiet(XsPull.Refresh(b.clone(), b.cursor))
+        (.Refresh(b, last), .Snapshot(row)) => {
+            let .Accepted(check) = XsBinding.Inspect.step(b, row) else {
+                return flatline.state.reject(s.clone(), "wrong contact or serial")
+            }
+            let .Some(active) = check.commands.get_cloned(0) else {
+                return flatline.state.accept(XsPull.Paused, [XsPlan.Stop(b.clone())])
+            }
+            let d = XsDelta { base: b.clone(), row: move active, through: last }
+            let .Accepted(route) = XsMerge.Compare.step(d) else {
+                return flatline.state.reject(s.clone(), "invalid read window")
+            }
+            let next = if route.next == .Conflict { XsPull.Paused } else { XsPull.Routed }
+            flatline.state.accept(next, route.commands.clone())
+        }
+        _ => flatline.state.reject(s.clone(), "unrequested observation")
+    }
+}
+
+priv fn verify_xs_pull(b: XsBase, trigger: XsPullEvent, row: XsRow) -> XsPlan needs { std.test.Asserts } {
+    let pending = XsPull.Listening(b.clone()).step(trigger).state_cloned()
+    let .Accepted(decision) = pending.step(.Snapshot(row.clone())) else {
+        assert false
+        return .Stop(b.clone())
+    }
+    assert decision.commands.len() == 1
+    decision.commands[0].clone()
+}
+
+test "XsPull stages the window and reads current contact data before selecting a direction" {
+    let b = xs_base()
+    let r = xs_range()
+    let s = XsPull.Listening(b.clone())
+    let row = xs_read(b, "xero@example.invalid", 31)
+    assert s.step(.Snapshot(row.clone())).is_rejected()
+    let delta = XsDelta { base: b.clone(), row: row.clone(), through: 23 }
+    assert verify_xs_pull(b, .Delivery(r), row) == .Adopt(move delta)
+    row.status = .Archived
+    assert verify_xs_pull(b, .Delivery(r), row) == .Stop(b.clone())
+    row.status = .Active
+    b.local = "erp@example.invalid"
+    b.revision += 1
+    assert verify_xs_pull(b, .LocalEdit, row) == .Stop(b.clone())
+    assert verify_xs_pull(b, .LocalEdit, xs_read(b, b.common, 31)) == .Send(xs_change())
+    r.first += 1
+    r.last += 1
+    assert s.step(.Delivery(r)).state_cloned() == .Paused
+    r.first = 18
+    r.last = 20
+    r.known_payload = true
+    assert s.step(.Delivery(r)).is_ignored()
+}
+
+@derive(Eq, Show)
+priv enum XsPush { Pending(XsRequest), Watching(XsConfirmation), Finished, Review }
+
+@derive(Eq, Show)
+priv enum XsPushEvent { Claim(XsRequest, XsRow, u64, bool), Result(XsRequest, XsReply) }
+@derive(Eq, Show)
+priv enum XsPushAction { Issue(XsRequest), Notify(XsReceipt) }
+
+priv fn XsPush.step(s: XsPush, e: XsPushEvent) -> flatline.state.Transition<XsPush, XsPushAction> {
+    match (s.clone(), e.clone()) {
+        (.Pending(p), .Claim(r, observed, revision, exclusive)) => {
+            if p != r || observed.key != p.delta.base.key || observed.serial <= p.delta.row.serial {
+                return flatline.state.reject(s.clone(), "changed reservation or stale read")
+            }
+            if !exclusive || revision != p.delta.base.revision || observed.email != p.delta.base.common ||
+                XsBinding.Inspect.step(p.delta.base, observed).state_cloned() != .Eligible {
+                return flatline.state.accept(XsPush.Review, [XsPushAction.Notify(.Failed(p.clone()))])
+            }
+            let .Accepted(intent) = XsIntent.Empty(p.delta.clone()).step(r) else {
+                return flatline.state.reject(s.clone(), "invalid intent")
+            }
+            let .Some(ticket) = intent.commands.get_cloned(0) else {
+                return flatline.state.reject(s.clone(), "no authorised operation")
+            }
+            flatline.state.accept(XsPush.Watching(.Sent(ticket.clone(), observed.serial)), [XsPushAction.Issue(ticket.clone())])
+        }
+        (.Watching(observer), .Result(r, reply)) => {
+            let .Accepted(outcome) = observer.step(r, reply) else {
+                return flatline.state.reject(s.clone(), "unexpected outcome")
+            }
+            let .Some(notice) = outcome.commands.get_cloned(0) else {
+                return flatline.state.accept_quiet(XsPush.Watching(outcome.next.clone()))
+            }
+            let next = if outcome.next == .Complete { XsPush.Finished } else { XsPush.Review }
+            flatline.state.accept(next, [XsPushAction.Notify(move notice)])
+        }
+        _ => flatline.state.reject(s.clone(), "claim not available")
+    }
+}
+
+priv fn verify_xs_push(r: XsRequest, lost: bool) -> XsReceipt needs { std.test.Asserts } {
+    let reserved = XsPush.Pending(r.clone())
+    let b = r.delta.base
+    let latest = xs_read(b, b.common, 32)
+    let claim = XsPushEvent.Claim(r.clone(), latest.clone(), b.revision, true)
+    let sent = reserved.step(claim)
+    let .Accepted(ticket) = sent else {
+        assert false
+        return .Failed(r.clone())
+    }
+    assert ticket.commands == [XsPushAction.Issue(r.clone())]
+    assert ticket.next.step(claim).is_rejected()
+    let waiting = ticket.next.clone()
+    if lost {
+        waiting = waiting.step(.Result(r.clone(), .Lost)).state_cloned()
+        assert waiting.step(claim).is_rejected()
+        assert waiting.step(.Result(r.clone(), .Inconclusive)).state_cloned() == waiting
+        waiting = waiting.step(.Result(r.clone(), .AuditedSuccess)).state_cloned()
+    } else {
+        waiting = waiting.step(.Result(r.clone(), .Accepted)).state_cloned()
+    }
+    let row = xs_read(b, b.local, 33)
+    assert waiting.step(.Result(r.clone(), .Read(latest.clone()))).is_rejected()
+    let .Accepted(done) = waiting.step(.Result(r.clone(), .Read(row.clone()))) else {
+        assert false
+        return .Failed(r.clone())
+    }
+    assert done.next == .Finished && done.commands.len() == 1
+    let .Notify(receipt) = done.commands[0] else {
+        assert false
+        return .Failed(r.clone())
+    }
+    receipt.clone()
+}
+
+test "XsPush revalidates the field and ERP revision before a single claimed update" {
+    let r = xs_request()
+    let b = r.delta.base
+    let row = xs_read(b, b.common, 32)
+    let pending = XsPush.Pending(r.clone())
+    assert pending.step(.Claim(r.clone(), row.clone(), 7, true)).state_cloned() == .Review
+    assert pending.step(.Claim(r.clone(), row.clone(), 8, false)).state_cloned() == .Review
+    let sent = pending.step(.Claim(r.clone(), row.clone(), 8, true)).state_cloned()
+    assert sent.step(.Result(r.clone(), .ValidationFailed)).state_cloned() == .Review
+    row.email = "external@example.invalid"
+    assert pending.step(.Claim(r.clone(), row.clone(), 8, true)).state_cloned() == .Review
+    let expected = XsReceipt.Applied(r.clone(), xs_read(b, b.local, 33))
+    assert verify_xs_push(r, true) == expected && verify_xs_push(r, false) == expected
+}
+
+
+@derive(Eq, Show)
+priv enum XsSync { Ready(XsBase), Writing(XsRequest), Paused(XsBase) }
+
+@derive(Eq, Show)
+priv enum XsChange { Edit(XsKey, u64, str), Decide(XsPlan, u64, u64), Resolve(XsReceipt) }
+
+@derive(Eq, Show)
+priv enum XsAction { Reserve(XsRequest), Review(XsKey) }
+
+// The ERP field, its revision, common value, checkpoint and any notice
+// share one transaction. Remote workers never receive an editable copy of
+// the ERP party. Queue fresh edits while a write is unresolved.
+priv fn XsSync.step(s: XsSync, e: XsChange) -> flatline.state.Transition<XsSync, XsAction> {
+    match (s.clone(), e.clone()) {
+        (.Ready(b), .Edit(k, revision, email)) if k == b.key && revision == b.revision && !email.is_empty() => {
+            if b.local == email { return flatline.state.ignore(s.clone(), "local replay") }
+            let .Ok(next) = (try std.u64.checked_add(revision, 1)) else {
+                return flatline.state.reject(s.clone(), "ERP revision exhausted")
+            }
+            let updated = b.clone()
+            updated.local = email.clone()
+            updated.revision = next
+            flatline.state.accept_quiet(XsSync.Ready(move updated))
+        }
+        (.Ready(b), .Decide(.Advance(pin, r), _, _)) if b == pin => {
+            if XsWindow.Inspect.step(b.key.subscription, b.cursor, r).state_cloned() != .Staged {
+                return flatline.state.reject(s.clone(), "projection checkpoint mismatch")
+            }
+            let updated = b.clone()
+            updated.cursor = r.last
+            flatline.state.accept_quiet(XsSync.Ready(move updated))
+        }
+        (.Ready(b), .Decide(.Stop(pin), _, _)) if b == pin =>
+            flatline.state.accept(XsSync.Paused(b.clone()), [XsAction.Review(b.key)])
+        (.Ready(b), .Decide(plan, key, attempt)) => {
+            let d = match plan {
+                .Send(x) | .Adopt(x) | .Align(x) => x.clone()
+                .Stop(_) | .Advance(_, _) => return flatline.state.reject(s.clone(), "stale decision")
+            }
+            if b != d.base { return flatline.state.reject(s.clone(), "stale ERP comparison") }
+            let .Accepted(result) = XsMerge.Compare.step(d) else {
+                return flatline.state.reject(s.clone(), "invalid comparison")
+            }
+            if result.commands != [plan.clone()] { return flatline.state.reject(s.clone(), "wrong direction") }
+            if result.next == .Export {
+                if key == 0 || attempt == 0 { return flatline.state.reject(s.clone(), "missing write identity") }
+                let r = XsRequest { delta: move d, idempotency: key, attempt }
+                return flatline.state.accept(XsSync.Writing(r.clone()), [XsAction.Reserve(move r)])
+            }
+            let updated = b.clone()
+            if result.next == .Import {
+                let .Ok(next) = (try std.u64.checked_add(b.revision, 1)) else {
+                    return flatline.state.reject(s.clone(), "ERP revision exhausted")
+                }
+                updated.revision = next
+                updated.local = d.row.email.clone()
+            }
+            updated.common = d.row.email.clone()
+            updated.serial = d.row.serial
+            updated.cursor = d.through
+            flatline.state.accept_quiet(XsSync.Ready(move updated))
+        }
+        (.Writing(pin), .Resolve(.Failed(r))) if pin == r =>
+            flatline.state.accept(XsSync.Paused(r.delta.base.clone()), [XsAction.Review(r.delta.base.key)])
+        (.Writing(pin), .Resolve(.Applied(r, row))) if pin == r => {
+            if XsBinding.Inspect.step(r.delta.base, row).state_cloned() != .Eligible ||
+                row.serial <= r.delta.row.serial || row.email != r.delta.base.local {
+                return flatline.state.reject(s.clone(), "invalid write receipt")
+            }
+            let updated = r.delta.base.clone()
+            updated.common = row.email.clone()
+            updated.serial = row.serial
+            updated.cursor = r.delta.through
+            flatline.state.accept_quiet(XsSync.Ready(move updated))
+        }
+        _ => flatline.state.reject(s.clone(), "wrong generation, busy or paused")
+    }
+}
+
+test "XsSync integration imports and exports an email, suppresses echoes and fences competing edits" {
+    let b = xs_base()
+    let fresh = XsSync.Ready(b.clone())
+    let full = b.clone()
+    full.revision = std.u64.MAX
+    assert XsSync.Ready(move full).step(.Edit(b.key, std.u64.MAX, "full@example.invalid")).is_rejected()
+    let changed = xs_read(b, "xero@example.invalid", 31)
+    let pull = verify_xs_pull(b, .Delivery(xs_range()), changed)
+    let imported = fresh.step(.Decide(pull.clone(), 0, 0)).state_cloned()
+    let expected = b.clone()
+    expected.revision = 8
+    expected.local = changed.email.clone()
+    expected.common = changed.email.clone()
+    expected.cursor = 23
+    expected.serial = 31
+    assert imported == .Ready(expected.clone())
+    let other_window = XsRange { subscription: 5, first: 24, last: 25, count: 2, known_payload: false }
+    let .Accepted(skip) = XsPull.Listening(expected.clone()).step(.Unrelated(other_window)) else {
+        assert false
+        return
+    }
+    assert skip.commands == [XsPlan.Advance(expected.clone(), other_window)]
+    let idle = imported.step(.Decide(skip.commands[0].clone(), 0, 0))
+    expected.cursor = 25
+    assert idle == flatline.state.accept_quiet(XsSync.Ready(expected.clone()))
+    assert idle.state_cloned().step(.Decide(skip.commands[0].clone(), 0, 0)).is_rejected()
+    let next = XsRange { subscription: 5, first: 26, last: 26, count: 1, known_payload: false }
+    let listen = XsPull.Listening(expected.clone())
+    let relevant = verify_xs_pull(expected, .Delivery(next), xs_read(expected, expected.local, 32))
+    let aligned = idle.state_cloned().step(.Decide(move relevant, 0, 0))
+    next.first = 27
+    next.last = 27
+    assert listen.step(.Delivery(next)).state_cloned() == .Paused
+    assert listen.step(.Unrelated(next)).state_cloned() == .Paused
+    expected.cursor = 26
+    expected.serial = 32
+    assert aligned == flatline.state.accept_quiet(XsSync.Ready(move expected))
+    assert imported.step(.Decide(pull.clone(), 0, 0)).is_rejected()
+    assert imported.step(.Edit(b.key, 7, "stale@example.invalid")).is_rejected()
+    let edited = fresh.step(.Edit(b.key, 7, "erp@example.invalid")).state_cloned()
+    assert edited.step(.Decide(move pull, 0, 0)).is_rejected()
+    let r = xs_request()
+    assert edited == .Ready(r.delta.base.clone())
+    let clash = verify_xs_pull(r.delta.base, .Delivery(xs_range()), changed)
+    assert edited.step(.Decide(move clash, 0, 0)).state_cloned() == .Paused(r.delta.base.clone())
+    let correction = verify_xs_pull(r.delta.base, .LocalEdit, r.delta.row)
+    let reservation = edited.step(.Decide(move correction, 71, 1))
+    assert reservation == flatline.state.accept(XsSync.Writing(r.clone()), [XsAction.Reserve(r.clone())])
+    let writing = reservation.state_cloned()
+    let other = r.clone()
+    other.delta.base.local = "swapped@example.invalid"
+    assert writing.step(.Resolve(.Failed(move other))).is_rejected()
+    assert writing.step(.Resolve(.Failed(r.clone()))).state_cloned() == .Paused(r.delta.base.clone())
+    assert writing.step(.Edit(b.key, 8, "queued@example.invalid")).is_rejected()
+    let notice = verify_xs_push(r, true)
+    let synced = writing.step(.Resolve(notice.clone())).state_cloned()
+    let baseline = r.delta.base.clone()
+    baseline.common = baseline.local.clone()
+    baseline.serial = 33
+    assert synced == .Ready(baseline.clone())
+    assert synced.step(.Resolve(move notice)).is_rejected()
+    let echo = xs_read(baseline, baseline.local, 34)
+    let same = verify_xs_pull(baseline, .Delivery(xs_range()), echo)
+    let quiet = synced.step(.Decide(move same, 0, 0))
+    baseline.cursor = 23
+    baseline.serial = 34
+    assert quiet == flatline.state.accept_quiet(XsSync.Ready(baseline.clone()))
+    let archive = xs_read(baseline, "", 35)
+    archive.status = .Archived
+    let stop = verify_xs_pull(baseline, .LocalEdit, archive)
+    let held = quiet.state_cloned().step(.Decide(move stop, 0, 0))
+    assert held == flatline.state.accept(XsSync.Paused(baseline.clone()), [XsAction.Review(b.key)])
+    assert held.state_cloned().step(.Edit(b.key, 8, "again@example.invalid")).is_rejected()
+}

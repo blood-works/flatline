@@ -1,0 +1,80 @@
+namespace flatline.example.demo
+
+// No ERP writes. The outbox tells a local projection to reread the receipt.
+priv fn receipt_decode(_version: u32, data: str) -> str { data.clone() }
+
+priv fn receipt_encode(n: ReceiptNotice) -> flatline.workflow.CommandSpec {
+    flatline.workflow.CommandSpec {
+        queue: "receipt-audit", activity_name: "receipt-changed", payload_json: std.json.encode(n),
+    }
+}
+
+priv fn receipt_record(m: ReceiptClose, id: str, e: ReceiptEvidence)
+    -> flatline.workflow.AppliedTransition<ReceiptJournal, ReceiptNotice>
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.apply_event<ReceiptClose, ReceiptJournal, ReceiptEvidence, ReceiptNotice>(
+        m, id, 1, e, flatline.workflow.ApplyEventOptions {}, receipt_decode, receipt_encode,
+    )?
+}
+
+test "ReceiptRecovery preserves the split and suppresses a stale projection after cancellation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("erp-receipt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("receipt.db")?
+        let (m, events) = verify_receipt_trace()
+        let id = "receipt/1/2/3/4"
+        let posted = flatline.workflow.new_idempotency_key(id, 3, 0, "receipt-changed")?
+        let review = flatline.workflow.new_idempotency_key(id, 4, 0, "receipt-changed")?
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let _ = flatline.workflow.init_workflow<ReceiptClose, ReceiptJournal, ReceiptEvidence, ReceiptNotice>(m, id, 1)?
+                let split = receipt_record(m, id, events[0])?
+                let bank = receipt_record(m, id, events[2])?
+                assert split.scheduled_keys.is_empty() && bank.scheduled_keys.is_empty() && bank.revision == 2
+            }
+        }
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let (rev, s) = flatline.workflow.load_state<ReceiptJournal>(id, 1, receipt_decode)?
+                assert rev == 2 && s.deposit == .Some(receipt_deposit()) && !s.ledger && s.plan == m.plan
+                assert receipt_record(m, id, events[2])?.transition.is_ignored()
+                let old = m.plan.key
+                old.generation -= 1
+                assert receipt_record(m, id, .Ledger(.Recheck(old)))?.transition.is_rejected()
+                let booked = receipt_record(m, id, events[1])?
+                assert booked.revision == 3 && booked.scheduled_keys == [posted.clone()]
+                let out = flatline.workflow.Store.load_intent(posted)?
+                assert receipt_current(booked.transition.state_cloned(), std.json.decode<ReceiptNotice>(out.payload_json)?)
+            }
+        }
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let cancelled = receipt_record(m, id, events[3])?
+                assert cancelled.revision == 4 && cancelled.scheduled_keys == [review.clone()]
+                assert receipt_record(m, id, events[3])?.transition.is_ignored()
+            }
+        }
+        let db = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move db)
+        provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+            let late = flatline.workflow.Store.load_intent(posted)?
+            let current = flatline.workflow.Store.load_intent(review)?
+            for e in events {
+                let stale = receipt_record(m, id, e)?
+                assert stale.transition.is_ignored() && stale.scheduled_keys.is_empty()
+            }
+            let (rev, held) = flatline.workflow.load_state<ReceiptJournal>(id, 1, receipt_decode)?
+            assert rev == 4 && held.exception == .Some(events[3].clone())
+            assert held.deposit == .Some(receipt_deposit()) && held.ledger && held.plan == m.plan
+            assert !receipt_current(held, std.json.decode<ReceiptNotice>(late.payload_json)?)
+            assert receipt_current(held, std.json.decode<ReceiptNotice>(current.payload_json)?)
+        }
+    }
+}

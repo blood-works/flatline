@@ -612,3 +612,276 @@ test("every scenario has a scoped agent brief with the original test and trace",
   }
   assert.equal(checked, totalScenarios);
 });
+
+test("database index links each published observation to a tested gated path", async () => {
+  async function get(name) {
+    const r = await catalogueResponse(new Request("http://localhost/catalogue/v1/" + name), name);
+    assert.equal(r.status, 200, name);
+    return r.json();
+  }
+  const manifest = await get("manifest.json");
+  assert.equal(manifest.databases, "/catalogue/v1/databases.json");
+  const db = await get("databases.json");
+  const {machines,workflows,systems} = db.counts;
+  assert.ok(machines >= 500 && workflows >= 200 && systems >= 30);
+  assert.ok(new Set(db.systems.map(s=>s.engine)).size >= 14);
+  assert.equal(search({q:"", industry:db.industry, level:"System"}).total,systems);
+  assert.equal(search({q:"", industry:db.industry, level:"Workflow"}).total,workflows);
+  assert.equal(search({q:"", industry:db.industry, level:"Machine"}).total,machines);
+  const registered = new Set();
+  const predicates = new Set();
+  const journal = readFileSync(new URL("../../examples/demo/database_journal_tests.blood",import.meta.url),"utf8").trimEnd();
+  function inspect(row,level) {
+    assert.ok(!registered.has(row.id),row.id);
+    registered.add(row.id);
+    const item=entry(row.id);
+    assert.equal(item.level,level);
+    assert.equal(item.title,row.title);
+    assert.equal(item.industry, db.industry);
+    assert.equal(item.support.code,journal);
+    assert.ok(item.excerpt.includes("verify_db_stage("));
+    assert.ok(item.excerpt.includes("db_guard(m.initial(), s, e)"));
+    assert.ok(item.excerpt.includes("db_stale("));
+    const stale=item.edges.filter(e=>e[1]==="StaleGeneration");
+    assert.equal(stale.length,1);
+    assert.equal(stale[0][3],item.initial);
+    return item;
+  }
+  function composition(row,children,level) {
+    const parent=inspect(row,level);
+    assert.deepEqual(parent.components.map(c=>c.id), children.map(c=>c.id));
+    let state=parent.initial;
+    for(const child of children) {
+      const source=entry(child.id);
+      assert.ok(parent.excerpt.includes(source.reference.symbol+".outcomes()"),child.id);
+      const edges=parent.edges.filter(e=>e[0]===state && e[1]!=="StaleGeneration");
+      assert.deepEqual(new Set(edges.map(e=>e[1])),new Set(source.terminals));
+      const pass=child.pass ?? source.terminals.find(t=>t.endsWith("Complete"));
+      assert.ok(pass && source.terminals.includes(pass));
+      const next=edges.find(e=>e[1]===pass)[3];
+      for (const [,event,guard,to] of edges) {
+        assert.ok(guard.includes(child.id+" reports "+event+" "));
+        if (event!==pass) {
+          assert.ok(parent.terminals.includes(to) && to!==next && to.startsWith("StoppedAt"),child.id);
+        }
+      }
+      state=next;
+    }
+    assert.ok(parent.terminals.includes(state) && state.endsWith("Complete"));
+  }
+  for (const system of db.systems) {
+    assert.ok(system.engine && system.edition);
+    composition(system,system.workflows,"System");
+    const bundle=await get(system.bundle.split("/").at(-1));
+    assert.equal(bundle.root,system.id);
+    assert.equal(bundle.support.code,journal);
+    for(const flow of system.workflows) {
+      composition(flow,flow.machines,"Workflow");
+      for(const rule of flow.machines) {
+        const m=inspect(rule,"Machine");
+        assert.equal(m.evidence,"Specification");
+        assert.equal(m.source.url,rule.url);
+        assert.equal(m.source.section,rule.section);
+        assert.equal(new URL(rule.url).protocol,"https:");
+        const guards=m.edges.filter(e=>e[1]!=="StaleGeneration").map(e=>e[2].trim().toLowerCase()).sort();
+        assert.equal(guards.length,new Set(guards).size,m.id);
+        assert.ok(!predicates.has(JSON.stringify(guards)),m.id);
+        predicates.add(JSON.stringify(guards));
+        assert.equal(m.edges[0][3],rule.pass);
+      }
+    }
+  }
+  assert.deepEqual(registered,new Set(index.filter(r=>r.industry===db.industry).map(r=>r.id)));
+  assert.equal(predicates.size,machines);
+  const verdict = entry("db.pg-write-verdict");
+  assert.ok(verdict.durability.excerpt.includes("DbCommitRecovery"));
+  assert.ok(verdict.durability.excerpt.includes("reconcile_intent"));
+  const unknown=verdict.scenarios.find(s=>s.events.includes("CommitUnknown"));
+  assert.ok(unknown.end.startsWith("StoppedAt"));
+  for(const [q,id] of [["40001","db.pg-abort-kind"],["SKIP LOCKED","db.pg-batch-lock"],
+    ["SQLITE_BUSY","db.sqlite-commit-busy"],["UnknownTransactionCommitResult","db.mongo-commit-unpin"]]) {
+    assert.ok(search({q,industry:db.industry}).results.some(item=>item.id===id),q);
+  }
+});
+
+test("treasury separates bank, FX, payout and accounting evidence through a late failure", async () => {
+  const get=async name=>{
+    const result=await catalogueResponse(new Request("http://localhost/catalogue/v1/"+name),name);
+    assert.equal(result.status,200,name);
+    return result.json();
+  };
+  const manifest=await get("manifest.json");
+  assert.equal(manifest.finance,"/catalogue/v1/finance.json");
+  const finance=await get("finance.json");
+  const ids=new Set(), workflows=new Set(), machines=new Set();
+  for (const system of finance.systems) {
+    ids.add(system.id);
+    assert.equal(system.test,entry(system.id).reference.command);
+    assert.equal(system.summary,entry(system.id).summary);
+    assert.deepEqual(entry(system.id).components.map(w=>w.id),system.workflows.map(w=>w.id));
+    for(const w of system.workflows){
+      workflows.add(w.id);
+      assert.equal(w.bundle,"/catalogue/v1/"+w.id+".bundle.json");
+      assert.equal(w.test,entry(w.id).reference.command);
+      assert.deepEqual(entry(w.id).components.map(m=>m.id),w.machines.map(m=>m.id));
+      for (const m of w.machines) {
+        const record=entry(m.id);
+        assert.equal(record.evidence,"Specification");
+        assert.equal(m.test,record.reference.command);
+        assert.equal(m.publisher,record.source.publisher);
+        assert.equal(m.rule,record.source.rule);
+        assert.equal(m.boundary,record.source.boundary);
+        assert.ok(system.providers.includes(m.publisher));
+        assert.ok(finance.providers.find(p=>p.publisher===m.publisher).systems.includes(system.id));
+        assert.equal(m.url,record.source.url);
+        assert.equal(m.section,record.source.section);
+        machines.add(m.id);
+      }
+    }
+  }
+  assert.deepEqual(finance.counts,{systems:ids.size,workflows:workflows.size,machines:machines.size});
+  assert.ok(ids.size>=18 && workflows.size>=35 && machines.size>=87);
+  const results=search({q:"treasury",level:"System",limit:100}).results.map(r=>r.id);
+  for(const id of ids) assert.ok(results.includes(id),id);
+  for(const [q,id] of [["accounting integrations","accounting.payment-register"],["FX settlement","fx.correspondent-settlement"],
+    ["Plaid","banking.feed-reconciliation"],["Airwallex","fx.wallet-exchange"],
+    ["multi currency batch payments","airwallex.batch-payments"],["bidirectional ERP sync","xero.contact-sync"],
+    ["Xero bank reconciliation","finance.batch-reconciliation"],["Airwallex FX settlement","fx.postfunded-settlement"],
+    ["multi currency payments","wise.multi-currency-transfer"],["bank reconciliation","banking.stripe-reconciliation"],
+    ["ERP sync","erp.business-central-sync"],["ERPNext","erpnext.receivable-sync"]]) {
+    assert.ok(search({q,level:"System"}).results.some(row=>row.id===id),q);
+  }
+  const root=entry(finance.root);
+  const pack=await get(finance.example.split("/").at(-1));
+  assert.equal(pack.root,"finance.supplier-settlement");
+  assert.deepEqual(root.components.map(c=>c.id), ["banking.posted-entry","fx.conversion-settlement","fx.payout-evidence","accounting.payment-readback"]);
+  assert.match(pack.records[0].durability.excerpt,/supplier_current/);
+  for (const name of ["verify_fx_receipt","verify_bank_debit","verify_xero_receipt","verify_payout"]) {
+    assert.ok(pack.sources.some(s=>s.code.includes("fn "+name+"(")),name);
+    assert.ok(root.excerpt.includes("= "+name+"()"),name);
+  }
+  const complete=root.scenarios.filter(s=>s.end==="Matched");
+  assert.equal(new Set(complete.map(s=>s.events.join(" "))).size,24);
+  const facts=["BankDebit","BillApplied","PayoutPaid","WalletSettled"];
+  for(const {events} of complete) {
+    assert.deepEqual(events.toSorted(),facts);
+    let state=root.initial;
+    for(const [i,e] of events.entries()){
+      const from=root.edges.filter(row=>row[0]===state);
+      assert.ok(from.some(row=>row[1]==="Dispute" && row[3]==="Review"));
+      state=from.find(row=>row[1]===e)[3];
+      assert.equal(state==="Matched",i===3);
+    }
+  }
+  assert.equal(root.scenarios.filter(s=>s.end==="Review").length,16);
+  assert.deepEqual(root.scenarios.find(s=>s.name==="Late payout failure").events,
+    ["BankDebit","WalletSettled","PayoutPaid","BillApplied","Dispute"]);
+  assert.deepEqual(root.edges.filter(e=>e[0]==="Matched").map(e=>e[3]),["Review"]);
+  assert.ok(!root.terminals.includes("Matched"));
+  assert.ok(!entry("fx.payout-delivery").terminals.includes("Paid"));
+});
+
+test("TigerBeetle banking patterns expose verified ledger rules and keep recovery read-only", () => {
+  const cases = ["tigerbeetle.transfer-recovery","tigerbeetle.card-authorisation","tigerbeetle.liquidity-sweep","tigerbeetle.fx-settlement"];
+  for (const q of ["TigerBeetle", "tiger beetle patterns", "banking patterns", "double entry ledger"]) {
+    const rows = search({q,level:"System",industry:"Banking"}).results;
+    for (const id of cases) assert.ok(rows.some(r=>r.id===id),q+" missing "+id);
+  }
+  for (const [level,minimum] of [["Machine",21],["Workflow",8],["System",4]]) {
+    const rows = search({q:"TigerBeetle",level,limit:100}).results;
+    assert.ok(rows.length >= minimum);
+    for (const row of rows) {
+      const record = entry(row.id);
+      checkChart(record);
+      if (level === "Machine") assert.equal(new URL(record.source.url).hostname,"docs.tigerbeetle.com");
+    }
+  }
+  const root = entry(cases[0]);
+  assert.match(root.durability.excerpt,/test "TigerRecovery /);
+  assert.match(root.durability.excerpt,/recover_expired_intents/);
+  assert.match(root.durability.excerpt,/reconcile_intent/);
+  assert.deepEqual(root.edges.filter(e=>e[0]==="Parked").map(e=>e[3]).sort(),["Parked","Recorded","Review"]);
+  assert.equal(root.edges.filter(e=>e[3]==="Issued").length,1);
+  assert.deepEqual(root.scenarios.find(s=>s.name==="Lost reply after dispatch").events,["Reserve","Lost","Inconclusive","Reconcile"]);
+});
+
+test("finance bundles keep source rules, disputed amounts and correction paths with each system", async () => {
+  const cases = [
+    ["tigerbeetle.transfer-recovery","TigerBeetle","Lost reply after dispatch","Recorded",["tigerbeetle.transfer-intake","tigerbeetle.posting-proof"]],
+    ["tigerbeetle.card-authorisation","TigerBeetle","Partial capture","Captured",["tigerbeetle.place-hold","tigerbeetle.resolve-hold"]],
+    ["tigerbeetle.liquidity-sweep","TigerBeetle","Late zero","Closed",["tigerbeetle.sweep-preflight","tigerbeetle.sweep-readback"]],
+    ["tigerbeetle.fx-settlement","TigerBeetle","Liquidity refusal","Refused",["tigerbeetle.fx-instructions","tigerbeetle.fx-receipt"]],
+    ["airwallex.batch-payments","Airwallex","Late payout failure","Review",["airwallex.batch-submission","airwallex.batch-reconciliation"]],
+    ["fx.postfunded-settlement","Airwallex","Late conversion reversal","Review",["fx.funding-watch","fx.wallet-postings"]],
+    ["xero.contact-sync","Xero","Concurrent edits","Paused",["xero.contact-pull","xero.contact-push"]],
+    ["xero.batch-register","Xero","Foreign import","Confirmed",["xero.batch-policy","xero.batch-readback"]],
+    ["wise.multi-currency-transfer","Wise Platform","Partial Swift return","Shortfall",["wise.transfer-booking","wise.return-reconciliation"]],
+    ["banking.stripe-reconciliation","Stripe","Late payout failure","Review",["banking.stripe-control","banking.stripe-deposit"]],
+    ["erp.business-central-sync","Microsoft","Late cancellation","Review",["erp.invoice-amendment","erp.posting-readback"]],
+    ["erpnext.receivable-sync","Frappe","Cancellation after reconciliation","Review",["erpnext.split-allocation","erpnext.ledger-readback","erpnext.statement-match"]],
+  ];
+  for (const [id, publisher, scenario, expected, workflowIds] of cases) {
+    const path = id + ".bundle.json";
+    const response = await catalogueResponse(new Request("http://localhost/catalogue/v1/"+path),path);
+    assert.equal(response.status,200);
+    const {records,sources} = await response.json();
+    const root = records[0];
+    assert.equal(root.id,id);
+    assert.deepEqual(records.filter(r=>r.level==="Workflow").map(r=>r.id),workflowIds);
+    const machines = records.filter(r=>r.level==="Machine");
+    assert.ok(machines.length >= 5);
+    for (const m of machines) {
+      assert.equal(m.source.publisher,publisher);
+      assert.ok(m.source.section && m.source.boundary);
+      assert.ok(sources[m.sourceIndex].code.includes('test "' + m.reference.symbol + ' '));
+    }
+    assert.equal(root.scenarios.find(row=>row.name===scenario)?.end,expected);
+    if (id==="erpnext.receivable-sync") {
+      assert.match(root.durability.excerpt,/test "ReceiptRecovery /);
+      assert.match(root.durability.excerpt,/!receipt_current/);
+      assert.deepEqual(root.scenarios.filter(r=>r.end==="Reconciled").map(r=>r.events),[
+        ["SplitChecked","LedgerRead","BankCleared"],["SplitChecked","BankCleared","LedgerRead"],
+      ]);
+    }
+  }
+});
+
+test("a payment run needs exact book and bank readbacks after all three independent reports", async () => {
+  const id = "finance.batch-reconciliation";
+  const name = id + ".bundle.json";
+  const response = await catalogueResponse(new Request("http://localhost/catalogue/v1/"+name), name);
+  const {records, sources} = await response.json();
+  const run = records[0];
+  assert.deepEqual(records.filter(r=>r.level==="Workflow").map(r=>r.id),
+    ["airwallex.batch-reconciliation","xero.batch-readback","banking.batch-debit"]);
+  assert.deepEqual([...new Set(records.filter(r=>r.level==="Machine").map(r=>r.source.publisher))].sort(),
+    ["Airwallex","TrueLayer","Xero"]);
+  for (const fn of ["verify_aw_batch","verify_book_reads","verify_run_debit"]) {
+    assert.ok(sources.some(s=>s.code.includes("fn "+fn+"(")));
+    assert.ok(sources[run.sourceIndex].code.includes("= "+fn+"("));
+  }
+  assert.match(run.durability.excerpt,/test "BatchRecovery /);
+  assert.match(run.durability.excerpt,/!bridge_current/);
+  const confirmed = run.scenarios.filter(r=>r.end==="Confirmed");
+  assert.equal(new Set(confirmed.map(r=>r.events.join(" "))).size,6);
+  for (const r of confirmed) {
+    assert.deepEqual(r.events.slice(0,-1).toSorted(),["BookBatch","DebitAndFee","PartnerPaid"]);
+    assert.equal(r.events.at(-1),"BothReconciled");
+    let state = run.initial;
+    for (const event of r.events) {
+      const next = run.edges.filter(e=>e[0]===state);
+      assert.ok(next.some(e=>e[1]==="Exception" && e[3]==="Review"));
+      const edge = next.find(e=>e[1]===event);
+      assert.equal(edge[3]==="Confirmed",event==="BothReconciled");
+      state = edge[3];
+    }
+  }
+  assert.equal(run.scenarios.find(r=>r.name==="Awaiting Xero").end,"Candidate");
+  assert.equal(run.scenarios.find(r=>r.name==="Late payout return").end,"Review");
+  const policy = entry("xero.batch-policy");
+  assert.equal(policy.scenarios.find(r=>r.name==="EUR and USD bills").end,"ImportOnly");
+  const sync = entry("xero.contact-sync");
+  assert.equal(sync.scenarios.find(r=>r.name==="Outbound echo").end,"Ready");
+  assert.deepEqual(sync.scenarios.find(r=>r.name==="Interleaved contacts").events,
+    ["AdoptXero","OtherWindow","SameValue"]);
+});

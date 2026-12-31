@@ -60,4 +60,11 @@ export function test(label: string, file: string, filter = ""): DocCodeExample {
 }
 
 export const repo = "https://github.com/blood-works/flatline";
-export const version = "Flatline 0.1.0 · Blood 0.0.28 (pre-alpha)";
+export const compatibility = {
+  flatline: "0.1.0",
+  blood: "0.0.28",
+  stable: false,
+  policy: "Flatline’s 0.x API can change. We aim to release Flatline 1.0.0 alongside Blood 1.0.0 once Blood is stable and Flatline passes its own API, upgrade and crash recovery checks.",
+} as const;
+export const version = `Flatline ${compatibility.flatline} · Blood ${compatibility.blood} (pre-alpha)`;
+export const releaseGuidance = `Flatline ${compatibility.flatline} targets Blood ${compatibility.blood}. ${compatibility.policy} Use the compiler pinned in workspace.blood and verify each new pairing before claiming support.`;

@@ -1,0 +1,421 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum TbFxAccounts { Inspect, WrongLedger, WrongProvider, Paired }
+
+// Synthetic local keys stand for immutable records. The adapter must preserve
+// complete TigerBeetle IDs and validate all account reads against one cluster.
+@derive(Copy, Eq, Show)
+priv struct TbFxAccount { id: u64, ledger: u64, owner: u64 }
+
+@derive(Eq, Show)
+priv struct TbFxBook {
+    payer: TbFxAccount, provider_in: TbFxAccount, provider_out: TbFxAccount, payee: TbFxAccount
+}
+
+priv fn TbFxAccounts.route(s: TbFxAccounts, b: TbFxBook) -> flatline.state.Transition<TbFxAccounts, u64> {
+    if s != .Inspect { return flatline.state.ignore(s, "accounts checked") }
+    for a in [b.payer, b.provider_in, b.provider_out, b.payee] {
+        if a.id == 0 || a.owner == 0 || a.ledger == 0 { return flatline.state.reject(s, "missing account binding") }
+    }
+    if b.payer.ledger != b.provider_in.ledger || b.provider_out.ledger != b.payee.ledger ||
+        b.payer.ledger == b.payee.ledger { return flatline.state.accept_quiet(TbFxAccounts.WrongLedger) }
+    if b.provider_in.owner != b.provider_out.owner || b.payer.id == b.provider_in.id ||
+        b.payee.id == b.provider_out.id || b.payer.id == b.provider_out.id ||
+        b.provider_in.id == b.provider_out.id || b.provider_in.id == b.payee.id || b.payer.id == b.payee.id {
+        return flatline.state.accept_quiet(TbFxAccounts.WrongProvider)
+    }
+    flatline.state.accept_quiet(TbFxAccounts.Paired)
+}
+
+priv fn tb_fx_book() -> TbFxBook {
+    TbFxBook {
+        payer: TbFxAccount { id: 1, ledger: 840, owner: 20 },
+        provider_in: TbFxAccount { id: 2, ledger: 840, owner: 21 },
+        provider_out: TbFxAccount { id: 3, ledger: 356, owner: 21 },
+        payee: TbFxAccount { id: 4, ledger: 356, owner: 22 },
+    }
+}
+
+test "TbFxAccounts pairs distinct accounts across two currency ledgers" {
+    let s = TbFxAccounts.Inspect
+    let b = tb_fx_book()
+    assert s.route(b).state_cloned() == .Paired
+    b.provider_out.ledger = 840
+    assert s.route(b).state_cloned() == .WrongLedger
+    b.payee.ledger = 840
+    assert s.route(b).state_cloned() == .WrongLedger
+    b = tb_fx_book()
+    b.provider_out.owner = 33
+    assert s.route(b).state_cloned() == .WrongProvider
+    b = tb_fx_book()
+    b.payee.id = 1
+    assert s.route(b).state_cloned() == .WrongProvider
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbFxAmounts { Price, InvalidQuote, ChangedTerms, Exact }
+
+@derive(Copy, Eq, Show)
+priv struct TbFxPrice {
+    sell_ledger: u64, buy_ledger: u64, principal: u64, proceeds: u64, spread: u64, debit_total: u64
+}
+
+// Compare approved integers after upstream conversion and rounding. Validate
+// principal + spread by bounded subtraction so an overflowing sum cannot pass.
+priv fn TbFxAmounts.check(s: TbFxAmounts, approved: TbFxPrice, proposed: TbFxPrice)
+    -> flatline.state.Transition<TbFxAmounts, u64> {
+    if s != .Price { return flatline.state.ignore(s, "price checked") }
+    if approved.sell_ledger == 0 || approved.buy_ledger == 0 || approved.sell_ledger == approved.buy_ledger ||
+        approved.principal == 0 || approved.proceeds == 0 || approved.spread == 0 ||
+        approved.principal >= approved.debit_total || approved.debit_total - approved.principal != approved.spread {
+        return flatline.state.accept_quiet(TbFxAmounts.InvalidQuote)
+    }
+    if approved != proposed { return flatline.state.accept_quiet(TbFxAmounts.ChangedTerms) }
+    flatline.state.accept_quiet(TbFxAmounts.Exact)
+}
+
+priv fn tb_fx_price() -> TbFxPrice {
+    TbFxPrice { sell_ledger: 840, buy_ledger: 356, principal: 10000, proceeds: 824214, spread: 35, debit_total: 10035 }
+}
+
+test "TbFxAmounts isolates the source spread and checks both approved legs" {
+    let p = tb_fx_price()
+    let s = TbFxAmounts.Price
+    assert s.check(p, p).state_cloned() == .Exact
+    let q = p
+    q.proceeds -= 1
+    assert s.check(p, q).state_cloned() == .ChangedTerms
+    q = p
+    q.principal -= 1
+    q.spread += 1
+    assert s.check(p, q).state_cloned() == .ChangedTerms
+    q.principal = 18446744073709551615
+    assert s.check(q, q).state_cloned() == .InvalidQuote
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbFxLink { Layout, DuplicateId, Split, Overrun, Closed }
+
+// Fixed batch order: source, destination, spread, independent transfer.
+@derive(Copy, Eq, Show)
+priv struct TbFxSlots {
+    source: u64, destination: u64, fee: u64, other: u64
+    source_link: bool, destination_link: bool, fee_link: bool, other_link: bool
+}
+
+priv fn TbFxLink.inspect(s: TbFxLink, t: TbFxSlots) -> flatline.state.Transition<TbFxLink, u64> {
+    if s != .Layout { return flatline.state.ignore(s, "layout checked") }
+    if t.source == 0 || t.destination == 0 || t.fee == 0 || t.other == 0 {
+        return flatline.state.reject(s, "missing transfer ID")
+    }
+    if t.source == t.destination || t.source == t.fee || t.destination == t.fee ||
+        t.other == t.source || t.other == t.destination || t.other == t.fee {
+        return flatline.state.accept_quiet(TbFxLink.DuplicateId)
+    }
+    if !t.source_link || !t.destination_link { return flatline.state.accept_quiet(TbFxLink.Split) }
+    if t.fee_link || t.other_link { return flatline.state.accept_quiet(TbFxLink.Overrun) }
+    flatline.state.accept_quiet(TbFxLink.Closed)
+}
+
+priv fn tb_fx_slots() -> TbFxSlots {
+    TbFxSlots { source: 101, destination: 102, fee: 103, other: 104,
+        source_link: true, destination_link: true, fee_link: false, other_link: false }
+}
+
+test "TbFxLink excludes an unrelated neighbour and requires a terminating spread" {
+    let t = tb_fx_slots()
+    let s = TbFxLink.Layout
+    assert s.inspect(t).state_cloned() == .Closed
+    t.fee_link = true
+    assert s.inspect(t).state_cloned() == .Overrun
+    t.fee_link = false
+    t.destination_link = false
+    assert s.inspect(t).state_cloned() == .Split
+    t.other = t.source
+    assert s.inspect(t).state_cloned() == .DuplicateId
+    t.other = 0
+    assert s.inspect(t).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbFxResults { Decode, AllCreated, SourceFailed, DestinationFailed, SpreadFailed, Uncertain }
+
+@derive(Copy, Eq, Show)
+priv enum TbFxStatus { Created, LinkedEventFailed, LinkedEventChainOpen, ExceedsCredits, Exists, Other }
+
+// Client 0.17+ dense results. An unsupported or sparse reply is inconclusive.
+// A linked error for the standalone fourth slot contradicts the saved layout.
+priv fn TbFxResults.decode(s: TbFxResults, results: Vec<TbFxStatus>) -> flatline.state.Transition<TbFxResults, u64> {
+    if s != .Decode { return flatline.state.ignore(s, "reply consumed") }
+    if results.len() != 4 || results[3] == .LinkedEventFailed || results[3] == .LinkedEventChainOpen {
+        return flatline.state.accept_quiet(TbFxResults.Uncertain)
+    }
+    let a = results[0]
+    let b = results[1]
+    let c = results[2]
+    if a == .Created && b == .Created && c == .Created { return flatline.state.accept_quiet(TbFxResults.AllCreated) }
+    if a == .ExceedsCredits && b == .LinkedEventFailed && c == .LinkedEventFailed {
+        return flatline.state.accept_quiet(TbFxResults.SourceFailed)
+    }
+    if a == .LinkedEventFailed && b == .ExceedsCredits && c == .LinkedEventFailed {
+        return flatline.state.accept_quiet(TbFxResults.DestinationFailed)
+    }
+    if a == .LinkedEventFailed && b == .LinkedEventFailed && c == .ExceedsCredits {
+        return flatline.state.accept_quiet(TbFxResults.SpreadFailed)
+    }
+    flatline.state.accept_quiet(TbFxResults.Uncertain)
+}
+
+test "TbFxResults attributes the root cause and isolates the fourth receipt" {
+    let s = TbFxResults.Decode
+    let f = TbFxStatus.LinkedEventFailed
+    for other in [TbFxStatus.Created, TbFxStatus.ExceedsCredits, TbFxStatus.Exists] {
+        assert s.decode([.Created, .Created, .Created, other]).state_cloned() == .AllCreated
+        assert s.decode([.ExceedsCredits, f, f, other]).state_cloned() == .SourceFailed
+        assert s.decode([f, .ExceedsCredits, f, other]).state_cloned() == .DestinationFailed
+        assert s.decode([f, f, .ExceedsCredits, other]).state_cloned() == .SpreadFailed
+        assert s.decode([.Created, f, .ExceedsCredits, other]).state_cloned() == .Uncertain
+        assert s.decode([.Exists, f, f, other]).state_cloned() == .Uncertain
+    }
+    assert s.decode([]).state_cloned() == .Uncertain
+    assert s.decode([.Created, .Created, .Created]).state_cloned() == .Uncertain
+    for impossible in [f, TbFxStatus.LinkedEventChainOpen] {
+        assert s.decode([.Created, .Created, .Created, impossible]).state_cloned() == .Uncertain
+        assert s.decode([f, f, .ExceedsCredits, impossible]).state_cloned() == .Uncertain
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbFxReadback { Compare, Incomplete, Conflict, Matched }
+
+// Projection of normal posted transfers, with the deal key in user_data_128.
+// Require the adapter to reject unexpected flags, reserved fields or metadata.
+@derive(Copy, Eq, Show)
+priv struct TbFxRow {
+    id: u64, deal: u64, ledger: u64, debit: u64, credit: u64, amount: u64, code: u64
+}
+
+priv fn TbFxReadback.compare(s: TbFxReadback, expected: Vec<TbFxRow>, found: Vec<TbFxRow>)
+    -> flatline.state.Transition<TbFxReadback, u64> {
+    if s != .Compare { return flatline.state.ignore(s, "read checked") }
+    if expected.len() != 3 || expected[0].id == expected[1].id || expected[0].id == expected[2].id ||
+        expected[1].id == expected[2].id { return flatline.state.reject(s, "three distinct transfer IDs required") }
+    if found.len() > 3 { return flatline.state.accept_quiet(TbFxReadback.Conflict) }
+    for row in found {
+        if row != expected[0] && row != expected[1] && row != expected[2] {
+            return flatline.state.accept_quiet(TbFxReadback.Conflict)
+        }
+        let matches: u64 = 0
+        for r in found {
+            if r.id == row.id { matches += 1 }
+        }
+        if matches != 1 { return flatline.state.accept_quiet(TbFxReadback.Conflict) }
+    }
+    if found.len() != 3 { return flatline.state.accept_quiet(TbFxReadback.Incomplete) }
+    flatline.state.accept_quiet(TbFxReadback.Matched)
+}
+
+test "TbFxReadback requires three distinct matches even after a reordered lookup" {
+    let s = TbFxReadback.Compare
+    let a = TbFxRow { id: 101, deal: 7, ledger: 840, debit: 1, credit: 2, amount: 10000, code: 1 }
+    let b = TbFxRow { id: 102, deal: 7, ledger: 356, debit: 3, credit: 4, amount: 824214, code: 2 }
+    let c = TbFxRow { id: 103, deal: 7, ledger: 840, debit: 1, credit: 2, amount: 35, code: 3 }
+    assert s.compare([a,b,c], [c,a,b]).state_cloned() == .Matched
+    assert s.compare([a,b,c], [a,c]).state_cloned() == .Incomplete
+    assert s.compare([a,b,c], [a,b,b]).state_cloned() == .Conflict
+    let changed = b
+    changed.deal = 8
+    assert s.compare([a,b,c], [a,changed,c]).state_cloned() == .Conflict
+    changed = b
+    changed.amount -= 1
+    assert s.compare([a,b,c], [a,changed,c]).state_cloned() == .Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbFxInstructions { Proposed, RoutingError, PriceError, LayoutError, Prepared }
+
+@derive(Eq, Show)
+priv struct TbFxOrder { deal: u64, book: TbFxBook, price: TbFxPrice, slots: TbFxSlots }
+
+priv fn tb_fx_order() -> TbFxOrder {
+    TbFxOrder { deal: 7, book: tb_fx_book(), price: tb_fx_price(), slots: tb_fx_slots() }
+}
+
+priv fn TbFxInstructions.prepare(s: TbFxInstructions, order: TbFxOrder, proposal: TbFxPrice)
+    -> flatline.state.Transition<TbFxInstructions, TbFxOrder> {
+    if s != .Proposed { return flatline.state.ignore(s, "preparation finished") }
+    if order.deal == 0 { return flatline.state.reject(s, "missing deal") }
+    if TbFxAccounts.Inspect.route(order.book).state_cloned() != .Paired ||
+        order.book.payer.ledger != order.price.sell_ledger || order.book.payee.ledger != order.price.buy_ledger {
+        return flatline.state.accept_quiet(TbFxInstructions.RoutingError)
+    }
+    if TbFxAmounts.Price.check(order.price, proposal).state_cloned() != .Exact {
+        return flatline.state.accept_quiet(TbFxInstructions.PriceError)
+    }
+    if TbFxLink.Layout.inspect(order.slots).state_cloned() != .Closed {
+        return flatline.state.accept_quiet(TbFxInstructions.LayoutError)
+    }
+    flatline.state.accept(TbFxInstructions.Prepared, [order.clone()])
+}
+
+test "TbFxInstructions emits one pinned plan only after all three checks" {
+    let s = TbFxInstructions.Proposed
+    let o = tb_fx_order()
+    assert s.prepare(o, o.price) == flatline.state.accept(TbFxInstructions.Prepared, [o.clone()])
+    assert TbFxInstructions.Prepared.prepare(o, o.price).is_ignored()
+    let p = o.price
+    p.spread += 1
+    assert s.prepare(o, p) == flatline.state.accept_quiet(TbFxInstructions.PriceError)
+    o.book.payer.ledger = 978
+    o.book.provider_in.ledger = 978
+    assert s.prepare(o, o.price).state_cloned() == .RoutingError
+    o = tb_fx_order()
+    o.slots.fee_link = true
+    assert s.prepare(o, o.price).state_cloned() == .LayoutError
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbFxReceipt { Awaiting, Refused, UnknownOutcome, Recorded }
+
+@derive(Eq, Show)
+priv enum TbFxObservation { Reply(Vec<TbFxStatus>), Lost, Reconcile(Vec<TbFxRow>) }
+
+// The parent binds the immutable expected rows and authenticates the batch
+// correlation. A late success reply cannot substitute for reconciliation.
+priv fn TbFxReceipt.apply(s: TbFxReceipt, expected: Vec<TbFxRow>, event: TbFxObservation)
+    -> flatline.state.Transition<TbFxReceipt, TbFxResults> {
+    if s == .Recorded || s == .Refused { return flatline.state.ignore(s, "already resolved") }
+    match event {
+        .Reply(statuses) => {
+            if s != .Awaiting { return flatline.state.reject(s, "need explicit lookup") }
+            let result = TbFxResults.Decode.decode(statuses).state_cloned()
+            if result == .AllCreated { return flatline.state.accept(TbFxReceipt.Recorded, [result]) }
+            if result == .SourceFailed || result == .DestinationFailed || result == .SpreadFailed {
+                return flatline.state.accept(TbFxReceipt.Refused, [result])
+            }
+            flatline.state.accept_quiet(TbFxReceipt.UnknownOutcome)
+        }
+        .Lost => flatline.state.accept_quiet(TbFxReceipt.UnknownOutcome)
+        .Reconcile(rows) => {
+            if s != .UnknownOutcome { return flatline.state.reject(s, "no uncertain write") }
+            let read = TbFxReadback.Compare.compare(expected, rows).state_cloned()
+            if read == .Matched { return flatline.state.accept_quiet(TbFxReceipt.Recorded) }
+            flatline.state.accept_quiet(TbFxReceipt.UnknownOutcome)
+        }
+    }
+}
+
+test "TbFxReceipt holds ambiguous replies until an explicit complete lookup" {
+    let s = TbFxReceipt.Awaiting
+    let a = TbFxRow { id: 101, deal: 7, ledger: 840, debit: 1, credit: 2, amount: 10000, code: 1 }
+    let b = TbFxRow { id: 102, deal: 7, ledger: 356, debit: 3, credit: 4, amount: 824214, code: 2 }
+    let c = TbFxRow { id: 103, deal: 7, ledger: 840, debit: 1, credit: 2, amount: 35, code: 3 }
+    let expected: Vec<TbFxRow> = [a,b,c]
+    let good = TbFxObservation.Reply([.Created, .Created, .Created, .ExceedsCredits])
+    assert s.apply(expected, good).state_cloned() == .Recorded
+    assert s.apply(expected, .Reply([.LinkedEventFailed, .LinkedEventFailed, .ExceedsCredits, .Created])) ==
+        flatline.state.accept(TbFxReceipt.Refused, [TbFxResults.SpreadFailed])
+    assert s.apply(expected, .Reply([])).state_cloned() == .UnknownOutcome
+    let parked = s.apply(expected, .Lost).state_cloned()
+    assert parked == .UnknownOutcome
+    assert parked.apply(expected, good).is_rejected()
+    assert parked.apply(expected, .Reconcile([b,c])).state_cloned() == .UnknownOutcome
+    assert parked.apply(expected, .Reconcile([b,c,a])).state_cloned() == .Recorded
+}
+
+@derive(Eq, Show)
+priv struct TbFxSettlement { order: TbFxOrder, stage: TbFxStage }
+
+@derive(Copy, Eq, Show)
+priv enum TbFxStage { Draft, Blocked, Awaiting, UnknownOutcome, Recorded, Refused(TbFxResults) }
+
+@derive(Eq, Show)
+priv enum TbFxEvent { Prepare(TbFxPrice), Observe(TbFxOrder, TbFxObservation) }
+
+priv fn TbFxOrder.rows(o: TbFxOrder) -> Vec<TbFxRow> {
+    [
+        TbFxRow { id: o.slots.source, deal: o.deal, ledger: o.price.sell_ledger,
+            debit: o.book.payer.id, credit: o.book.provider_in.id, amount: o.price.principal, code: 1 },
+        TbFxRow { id: o.slots.destination, deal: o.deal, ledger: o.price.buy_ledger,
+            debit: o.book.provider_out.id, credit: o.book.payee.id, amount: o.price.proceeds, code: 2 },
+        TbFxRow { id: o.slots.fee, deal: o.deal, ledger: o.price.sell_ledger,
+            debit: o.book.payer.id, credit: o.book.provider_in.id, amount: o.price.spread, code: 3 },
+    ]
+}
+
+priv fn TbFxSettlement.step(s: TbFxSettlement, event: TbFxEvent)
+    -> flatline.state.Transition<TbFxSettlement, TbFxOrder> {
+    let next = s.clone()
+    match event {
+        .Prepare(p) => {
+            if s.stage != .Draft { return flatline.state.reject(s.clone(), "cannot repeat preparation") }
+            let .Accepted(d) = TbFxInstructions.Proposed.prepare(s.order, p) else {
+                return flatline.state.reject(s.clone(), "invalid instruction")
+            }
+            if d.next != .Prepared {
+                next.stage = .Blocked
+                return flatline.state.accept_quiet(move next)
+            }
+            next.stage = .Awaiting
+            return flatline.state.accept(move next, d.commands.clone())
+        }
+        .Observe(order, observation) => {
+            if s.order != order { return flatline.state.reject(s.clone(), "wrong batch binding") }
+            if s.stage != .Awaiting && s.stage != .UnknownOutcome {
+                return flatline.state.ignore(s.clone(), "no open batch")
+            }
+            let current = if s.stage == .Awaiting { TbFxReceipt.Awaiting } else { TbFxReceipt.UnknownOutcome }
+            let .Accepted(d) = current.apply(s.order.rows(), observation) else {
+                return flatline.state.reject(s.clone(), "unexpected receipt")
+            }
+            next.stage = match d.next {
+                .Awaiting => TbFxStage.Awaiting
+                .Refused => TbFxStage.Refused(d.commands[0])
+                .UnknownOutcome => TbFxStage.UnknownOutcome
+                .Recorded => TbFxStage.Recorded
+            }
+            flatline.state.accept_quiet(move next)
+        }
+    }
+}
+
+test "TbFxSettlement integration protects the spread and resolves only the original FX order" {
+    let o = tb_fx_order()
+    let draft = TbFxSettlement { order: o.clone(), stage: .Draft }
+    let changed = o.price
+    changed.proceeds -= 1
+    assert draft.step(.Prepare(changed)).state_cloned().stage == .Blocked
+    let .Accepted(batch) = draft.step(.Prepare(o.price)) else {
+        assert false
+        return
+    }
+    assert batch.commands == [o.clone()]
+    let ready = batch.next.clone()
+    assert ready.stage == .Awaiting
+    let success = TbFxObservation.Reply([.Created, .Created, .Created, .ExceedsCredits])
+    let recorded = ready.step(.Observe(o.clone(), success.clone())).state_cloned()
+    assert recorded.stage == .Recorded
+    assert recorded.step(.Observe(o.clone(), success.clone())).is_ignored()
+    let failed = TbFxObservation.Reply([.LinkedEventFailed, .ExceedsCredits, .LinkedEventFailed, .Created])
+    let refused = ready.step(.Observe(o.clone(), move failed)).state_cloned()
+    assert refused.stage == .Refused(.DestinationFailed)
+    assert refused.step(.Observe(o.clone(), success.clone())).is_ignored()
+    let impossible = TbFxObservation.Reply([.Created, .Created, .Created, .LinkedEventFailed])
+    assert ready.step(.Observe(o.clone(), move impossible)).state_cloned().stage == .UnknownOutcome
+    let parked = ready.step(.Observe(o.clone(), .Lost)).state_cloned()
+    assert parked.stage == .UnknownOutcome
+    assert parked.step(.Prepare(o.price)).is_rejected()
+    assert parked.step(.Observe(o.clone(), move success)).is_rejected()
+    let foreign = o.clone()
+    foreign.slots.fee += 5
+    assert parked.step(.Observe(foreign.clone(), .Reconcile(foreign.rows()))).is_rejected()
+    let rows = batch.commands[0].rows()
+    assert rows[0].debit == 1 && rows[0].credit == 2 && rows[0].amount == 10000
+    assert rows[1].debit == 3 && rows[1].credit == 4 && rows[1].amount == 824214
+    assert rows[2].debit == 1 && rows[2].credit == 2 && rows[2].amount == 35
+    assert parked.step(.Observe(o.clone(), .Reconcile([rows[0],rows[1]]))).state_cloned().stage == .UnknownOutcome
+    assert parked.step(.Observe(o.clone(), .Reconcile(foreign.rows()))).state_cloned().stage == .UnknownOutcome
+    let done = parked.step(.Observe(o.clone(), .Reconcile(move rows))).state_cloned()
+    assert done.stage == .Recorded
+}

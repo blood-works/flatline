@@ -43,6 +43,145 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/drive_sync_tests.bloo
 
 The integration guide at `/statecharts/catalogue/sync` covers snapshots, incremental feeds, webhook recovery, conditional writes, conflicts and retry ownership. Browse `--level Contract` for individual provider operations. Read the receipt rules before mapping any provider response to a workflow event.
 
+## TigerBeetle banking patterns
+
+Search [the ledger systems](/statecharts/catalogue?q=TigerBeetle&level=System) or start with the [lost receipt walkthrough](/docs/catalogue#ledger). Each system combines two workflows. Open a machine for the exact provider rule, application assumptions, test command and Blood implementation. The [finance index](/catalogue/v1/finance.json) groups them under TigerBeetle.
+
+| Example | Decision to preserve | Evidence to keep |
+| --- | --- | --- |
+| [Bank transfer recovery](/statecharts/catalogue/tigerbeetle.transfer-recovery) | A worker loses the reply to an £87.50 book transfer. An empty lookup leaves the original claim parked. | Keep the [client ID](https://docs.tigerbeetle.com/coding/reliable-transaction-submission/), frozen request, cluster and attempt. Match the [immutable row](https://docs.tigerbeetle.com/reference/requests/lookup_transfers/) before explicit reconciliation. |
+| [Card authorisation](/statecharts/catalogue/tigerbeetle.card-authorisation) | A capture of 60 against a hold of 80 releases 20. A later void cannot win. | Keep the original reservation, [post or void](https://docs.tigerbeetle.com/coding/two-phase-transfers/) and attributable balance changes. A local timer alone cannot prove expiry cleanup. |
+| [Deposit to loan sweep](/statecharts/catalogue/tigerbeetle.liquidity-sweep) | A concurrent debit cuts the £2.50 forecast to £1.30. Allocate the amount posted under the £5 cap. | Keep the original mandate and both account limits. Compare the [balancing transfer](https://docs.tigerbeetle.com/reference/transfer/) with the cap, including the zero outcome. |
+| [Multi-currency FX settlement](/statecharts/catalogue/tigerbeetle.fx-settlement) | Link USD 100, INR 8,242.14 and a USD 0.35 spread. Another payment in the batch has a separate outcome. | Persist the ordered [linked transfers](https://docs.tigerbeetle.com/coding/linked-events/), quote, IDs and account mapping. Check each currency separately using the [exchange recipe](https://docs.tigerbeetle.com/coding/recipes/currency-exchange/). |
+
+```sh
+flatline --json catalogue search "TigerBeetle" --level System
+flatline catalogue show tigerbeetle.transfer-recovery --format bundle
+flatline catalogue show tigerbeetle.fx-settlement --format architecture
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/tiger_*_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/tiger_journal_tests.blood -k TigerRecovery
+```
+
+The Blood fixtures use synthetic ledger observations. The recovery test uses a real SQLite file. It stops after the claim, after an inconclusive read and after reconciliation but before projecting the receipt. A replacement worker must never claim the debit. The fixture exercises one payment. Enforce uniqueness of both the business key and the cluster-scoped transfer ID across payments in the application store.
+
+To check selected ledger behaviours independently, use the [official executable](https://docs.tigerbeetle.com/start/) and Python 3. The test uses the TigerBeetle 0.18.2 REPL, creates a single development replica in a temporary directory, binds an ephemeral loopback port and removes the data on exit. Allow at least 2 GiB of free disk space. It takes no provider credentials or existing cluster address.
+
+```sh
+python3 web/scripts/test-tigerbeetle.py /path/to/tigerbeetle
+```
+
+This probe checks duplicate IDs, changed fields, balances, partial capture, a smaller sweep and linked rollback alongside an independent payment. The application still owns authentication, account mapping, durable dispatch and reconciliation. Check external payment finality and accounting publication separately.
+
+## FX settlement, banking and accounting
+
+### Trace a multi-currency supplier run
+
+Start with [the combined reconciliation](/statecharts/catalogue/finance.batch-reconciliation). Treasury has independently assigned two payout IDs, two invoice payments, a fee expense and one posted bank line to the same run. A shared amount or a free-text reference cannot establish this mapping.
+
+| Source | Observation | Decision |
+| --- | --- | --- |
+| [Airwallex batch](/statecharts/catalogue/airwallex.batch-payments) | £81 for €95 and £102 for US$125, including £1 and £2 in fees | Check each beneficiary and transfer after booking. A partial booking requires item-level investigation. |
+| [Xero batch register](/statecharts/catalogue/xero.batch-register) | Two existing invoice payments with £80 and £100 bank allocations | Retain invoice amounts in their original currencies. Sum only the bank amounts. |
+| [Bank funding and expense](/statecharts/catalogue/banking.batch-debit) | One TrueLayer payment-account debit of £183 and one separately authorised £3 Xero expense | Follow bank and fee changes independently. A newer expense observation cannot suppress a bank reversal. |
+| [Reconciliation readback](/statecharts/catalogue/finance.batch-reconciliation) | The assigned payments and fee have current reconciliation markers in Xero | Emit one local confirmation. Withdraw it on a disputed debit, failed payout or deleted batch. |
+
+The [Xero BatchPayments API](https://developer.xero.com/documentation/api/accounting/batchpayments/) can create batches only in the organisation's base currency. Foreign batches in this example already exist and are read by ID. [Statement reconciliation happens inside Xero](https://developer.xero.com/documentation/api/accounting/bankstatements). The model uses an independently assigned bank line and never attempts to reconcile it through the Accounting API.
+
+Compare the [three-stream integration test](../examples/demo/batch_bridge_tests.blood) with the [SQLite restart histories](../examples/demo/batch_bridge_recovery_tests.blood). The test uses a synthetic fee allocation and a single aggregate debit. Confirm the actual funding model, available reports, fee treatment and permitted operations before adapting it.
+
+```sh
+flatline --json catalogue search "multi currency batch payments" --level System
+flatline catalogue show finance.batch-reconciliation --format bundle
+flatline --json catalogue search "bidirectional ERP sync" --level System
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/batch_bridge_recovery_tests.blood -k BatchRecovery
+```
+
+### Compare providers before choosing a workflow
+
+Use `providers[].systems` in the [finance index](/catalogue/v1/finance.json) to find a provider. Follow the workflow contract to each machine's published rule, boundary and test. Check which IDs remain stable across requests, who owns the write, how unknown outcomes are resolved and which later events invalidate a success. Test the substitute adapter with those events before relying on it.
+
+The [post-funded FX example](/statecharts/catalogue/fx.postfunded-settlement) waits for the provider's settlement status and both currency postings. Restored liquidity alone cannot close the trade. The [two-way Xero sync](/statecharts/catalogue/xero.contact-sync) models the email field on an existing ERP contact. It records webhook ranges for other contacts, suppresses echoes and preserves divergent edits for review.
+
+### Follow one supplier invoice
+
+Start with [the supplier payment](/statecharts/catalogue/finance.supplier-settlement). A buyer uses £80 to pay a €95 supplier bill. An approved allocation links one Plaid bank debit, one Airwallex conversion, one Airwallex payout and one Xero payment. The example assumes no deductions. Equal amounts alone cannot establish the link.
+
+The [Blood integration test](../examples/demo/supplier_tests.blood) checks all 24 orders of arrival. A late payout failure keeps the original match on file and opens a review. The [SQLite restart test](../examples/demo/supplier_recovery_tests.blood) delivers the old match notice after the failure and checks that the hold survives. The examples use synthetic observations and issue no transfers or accounting entries.
+
+For a trade settled through correspondent banks, use [the separate FX register](/statecharts/catalogue/fx.correspondent-settlement). It tracks exposure from loss of recall until final credit is allocated to the correct trade. The [finance index](/catalogue/v1/finance.json) links each system to its workflow bundles, published rules and Blood test commands.
+
+| System | Decision to verify |
+| --- | --- |
+| [Wise transfers](/statecharts/catalogue/wise.multi-currency-transfer) | A USD 150 debit receives a USD 144.50 Swift return. Keep USD 5.50 open and prevent a same-amount credit on another transfer from clearing this one. |
+| [Stripe payouts](/statecharts/catalogue/banking.stripe-reconciliation) | Compare a £100 charge, £2.50 refund and £3.10 fees against the booked £94.40 credit. Reopen a match on failure or bank return. |
+| [Dynamics 365 Business Central](/statecharts/catalogue/erp.business-central-sync) | Bind the conditional edit to its invoice line and quantity. Verify the posted record mapping, follow partial and full payments and retain later cancellations. |
+| [ERPNext receipts](/statecharts/catalogue/erpnext.receivable-sync) | Allocate €100 to invoices of €70 and €50. Check the remaining €20 independently of the USD bank deposit. |
+
+In the [ERPNext integration test](../examples/demo/erp_receipt_tests.blood), the allocated items carry a combined value of $110. The converted gross is $112. The $1.50 fee reduces the bank deposit to $110.50 and the realised exchange gain remains $2. The [restart test](../examples/demo/erp_receipt_recovery_tests.blood) preserves the allocation and blocks a delayed reconciliation notice after a cancellation.
+
+```sh
+flatline --json catalogue search "treasury" --level System
+flatline catalogue show finance.supplier-settlement --format bundle
+flatline catalogue show erpnext.receivable-sync --format bundle
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/erp_receipt_recovery_tests.blood -k ReceiptRecovery
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/supplier_recovery_tests.blood -k SupplierRecovery
+```
+
+## Database operations
+
+[Browse database systems](/statecharts/catalogue?industry=Database%20operations&level=System) or read the [engine index](/catalogue/v1/databases.json). Pick a system by engine and edition. Each workflow lists its machines in evaluation order with the published reference, decision and required terminal. The system and workflow boundaries are Flatline examples. The engine publisher supplies the underlying behaviour.
+
+```sh
+flatline --json catalogue search "" --industry "Database operations" --level System
+flatline --json catalogue search "40001" --industry "Database operations"
+flatline catalogue show db.pg-write-service --format bundle > write-service.json
+flatline catalogue show db.pg-write-verdict
+flatline catalogue show db.pg-commit-reply
+```
+
+### Follow a missing commit reply
+
+A worker has saved a request key, immutable request digest, result and mutation in the same PostgreSQL transaction. It sends COMMIT and the connection closes. A transport timeout alone leaves both commit and rollback possible.
+
+1. [Classify the reply](/statecharts/catalogue/db.pg-commit-reply). Bind the observation to the tenant, database, request, generation and source. Preserve its raw evidence. The adapter emits `CommitUnknown` on loss of the reply.
+2. [Stop the workflow](/statecharts/catalogue/db.pg-write-verdict). The transaction body reported `WorkCompleted`. The commit machine reports `CommitUnknown`. The workflow closes at `StoppedAtPgCommitReply` and retains both receipts. An exact replay stays quiet. A conflicting acknowledgement cannot overwrite the original observation.
+3. [Hold publication](/statecharts/catalogue/db.pg-write-service). The system cannot advance to result release. Recover the durable activity as `UnknownOutcome` under exclusive ownership. Read the authoritative primary using a fresh snapshot. Check timeline, tenant, key and digest. A missing row alone cannot rule out a late commit.
+4. With conclusive evidence, reconcile the original intent. The closed journal remains evidence of the uncertainty at the time. A definitive [serialization failure](https://www.postgresql.org/docs/17/mvcc-serialization-failure-handling.html) instead requires a fresh transaction and a bounded retry of the complete decision, including application reads and calculations.
+
+Run the [SQLite recovery fixture](../examples/demo/database_recovery_tests.blood) to see the application intent survive two reopens. PostgreSQL replies are synthetic in this fixture. The separate PostgreSQL probe drops the reply at the client boundary and checks the committed result by key.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test examples/demo/db_pg_write_service_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native examples/demo/database_recovery_tests.blood -k DbCommitRecovery
+```
+
+### Choose a database boundary
+
+| Concern | Systems to inspect |
+| --- | --- |
+| Commit, contention and retries | [Serializable commands](/statecharts/catalogue/db.pg-write-service), [two-phase resolution](/statecharts/catalogue/db.pg-prepared-coordinator), [SQLite writer](/statecharts/catalogue/db.sqlite-write-session), [CockroachDB restart](/statecharts/catalogue/db.crdb-restart-audit), [Spanner transaction](/statecharts/catalogue/db.spanner-commit-journal), [MongoDB commit](/statecharts/catalogue/db.mongo-sharded-commit), [DynamoDB conditional write](/statecharts/catalogue/db.dynamo-atomic-revision) |
+| Ingestion and sync | [PostgreSQL subscriber](/statecharts/catalogue/db.pg-subscriber), [Redis stream reclaim](/statecharts/catalogue/db.redis-stream-reclaim), [MongoDB resume](/statecharts/catalogue/db.mongo-stream-resume), [Spanner change stream](/statecharts/catalogue/db.spanner-change-window), [FoundationDB watch](/statecharts/catalogue/db.fdb-selected-key-watch), [ClickHouse flush](/statecharts/catalogue/db.clickhouse-async-ingest) |
+| Migration and maintenance | [Online constraints](/statecharts/catalogue/db.pg-online-migration), [MySQL online index](/statecharts/catalogue/db.mysql-online-index), [SQLite rebuild](/statecharts/catalogue/db.sqlite-table-rebuild), [SurrealDB copy](/statecharts/catalogue/db.surreal-table-copy), [Cassandra repair](/statecharts/catalogue/db.cassandra-replica-recovery), [vacuum](/statecharts/catalogue/db.pg-vacuum-service) |
+| Continuity and restore | [PostgreSQL recovery drill](/statecharts/catalogue/db.pg-restore-drill), [SQL Server recovery](/statecharts/catalogue/db.mssql-point-restore), [MariaDB incremental backup](/statecharts/catalogue/db.maria-incremental-restore), [DynamoDB recovery](/statecharts/catalogue/db.dynamo-point-restore), [SQLite backup](/statecharts/catalogue/db.sqlite-online-backup) |
+
+### Reuse the tests safely
+
+Read `support.code` for the [shared receipt journal](../examples/demo/database_journal_tests.blood) and `sources[record.sourceIndex].code` for each reducer and test. Parent tests pass actual child outputs through the journal. The reducers check the case key, generation, source, code and order. They cannot authenticate engine responses or detect a changed payload with an identical classification. Store immutable evidence beside each receipt. Commit each journal and its outbound notice together. Keep each child journal so a parent stop can be traced to its cause.
+
+A stop ends one assessment. A pending poll, lock conflict or stale snapshot needs an explicit next observation under the applicable recovery policy. Never infer dispatch permission from a passing audit. Test the adapter with the engine, driver and isolation settings used by your deployment.
+
+```sh
+python3 web/scripts/test-database-sqlite.py
+python3 web/scripts/test-database-postgres.py
+python3 web/scripts/test-database-document.py
+# Run all three with the same prerequisites
+npm --prefix web run test:database-engines
+```
+
+The probes use Python 3.11+ and Node 22.24+. SQLite uses temporary database files. PostgreSQL and Redis use cached Docker images `postgres:17-alpine` and `redis:7-alpine` with external networking disabled. These probes check selected event mappings. They cover neither every branch nor every engine. The offline Blood and catalogue tests require no database servers.
+
+When adding a decision, update the engine declarations in [dbPostgres.ts](../web/src/catalogue/dbPostgres.ts), [dbRelational.ts](../web/src/catalogue/dbRelational.ts), [dbDocument.ts](../web/src/catalogue/dbDocument.ts) or [dbDistributed.ts](../web/src/catalogue/dbDistributed.ts). Cite the publication and edition. The first terminal is the passing result. Other observations can share that result only when they prove the same precondition. Run `npm --prefix web run catalogue:generate`, then the relevant Blood tests, engine probe and `npm --prefix web run test:catalogue`. Edit the declarations and generator to correct drift.
+
 ## Choose an integration test
 
 Use these examples when a decision depends on more than one workflow. Each system has a test that passes outputs between its reducers. The last column identifies evidence an adapter must establish before delivering the corresponding event.

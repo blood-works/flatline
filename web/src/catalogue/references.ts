@@ -18,7 +18,7 @@ export const references: Workflow[] = [
     industry: "Payments",
     pattern: "Compensating saga",
     summary: "Recover a lost debit reply, credit the destination once and wait for clearing before declaring settlement.",
-    keywords: "worker died after debit duplicate payment transfer crash lost response clearing reversal refund reconciliation reconcile_intent UnknownOutcome timeout ledger",
+    keywords: "lost debit reply worker died after debit duplicate payment transfer crash lost response clearing reversal refund reconciliation reconcile_intent UnknownOutcome timeout ledger",
     owner: "The transfer coordinator owns progress. The ledger owns debit and credit evidence. The clearing service owns the final settlement decision.",
     identity: "Use pay:{transfer_id} and supply an intake dedupe key bound to both accounts and the amount. Match each ledger receipt to its own activity key. Correlate callbacks with the clearing reference and deduplicate by signal ID.",
     invariant: "Issue credit only after a confirmed debit. Settle only after clearing submission and confirmation. Undo completed steps in reverse order. An uncertain debit cannot authorise credit or refund.",

@@ -1,0 +1,540 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum WiseQuote { Checking, Expired, Used, Review, Selected }
+@derive(Copy, Eq, Show)
+priv enum WiseUnit { Gbp, Eur, Usd, Jpy }
+@derive(Copy, Eq, Show)
+priv enum WiseOffer { Pending, Accepted, Expired, Cancelled }
+
+// IDs are local tokens for immutable records including the entire outbound
+// payload and UUIDs. All times use one UTC scale. Amounts are minor units.
+@derive(Copy, Eq, Show)
+priv struct WisePlan {
+    source: u64, target: u64, price: u64
+    profile: u32, recipient: u32, quote_id: u32, request: u32, balance: u32
+    quote_end: u32, rate_end: u32
+    sell: WiseUnit, buy: WiseUnit, swift: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct WiseTicket { plan: WisePlan, transfer: u32, session: u32 }
+
+priv fn wise_plan() -> WisePlan {
+    WisePlan { source: 10000, target: 11880, price: 100, profile: 7, recipient: 11, quote_id: 13,
+        request: 17, balance: 3, quote_end: 30, rate_end: 90, sell: .Gbp, buy: .Eur, swift: false }
+}
+
+priv fn WisePlan.valid(p: WisePlan) -> bool {
+    p.source > p.price && p.target > 0 && p.sell != p.buy && p.quote_id != 0 && p.profile != 0 &&
+        p.request != 0 && p.recipient != 0 && p.balance != 0 && p.quote_end != 0 && p.rate_end != 0
+}
+
+priv fn WiseQuote.step(s: WiseQuote, approved: WisePlan, offer: WisePlan, now: u32, status: WiseOffer,
+    balance_enabled: bool, price_unit: WiseUnit) -> flatline.state.Transition<WiseQuote, WisePlan> {
+    if s != .Checking { return flatline.state.ignore(s, "quote decision closed") }
+    if !approved.valid() || approved.profile != offer.profile || approved.quote_id != offer.quote_id {
+        return flatline.state.reject(s, "invalid instruction or unrelated quote")
+    }
+    if status == .Accepted { return flatline.state.accept_quiet(WiseQuote.Used) }
+    if status == .Expired || now >= approved.quote_end || now >= approved.rate_end {
+        return flatline.state.accept_quiet(WiseQuote.Expired)
+    }
+    if offer != approved || price_unit != approved.sell || status != .Pending || !balance_enabled {
+        return flatline.state.accept_quiet(WiseQuote.Review)
+    }
+    flatline.state.accept(WiseQuote.Selected, [offer])
+}
+
+test "WiseQuote matches a pending enabled option including recipient and the entire fee" {
+    let s = WiseQuote.Checking
+    let p = wise_plan()
+    assert s.step(p, p, 29, .Pending, true, .Gbp) == flatline.state.accept(WiseQuote.Selected, [p])
+    assert s.step(p, p, 30, .Pending, true, .Gbp).state_cloned() == WiseQuote.Expired
+    assert s.step(p, p, 14, .Accepted, true, .Gbp).state_cloned() == WiseQuote.Used
+    assert s.step(p, p, 14, .Cancelled, true, .Gbp).state_cloned() == WiseQuote.Review
+    assert s.step(p, p, 14, .Pending, false, .Gbp).state_cloned() == WiseQuote.Review
+    assert s.step(p, p, 14, .Pending, true, .Eur).state_cloned() == WiseQuote.Review
+    let other = p
+    other.recipient += 1
+    assert s.step(p, other, 14, .Pending, true, .Gbp).state_cloned() == WiseQuote.Review
+    other = p
+    other.price -= 1
+    assert s.step(p, other, 14, .Pending, true, .Gbp).state_cloned() == WiseQuote.Review
+    other = p
+    other.buy = .Jpy
+    assert s.step(p, other, 14, .Pending, true, .Gbp).state_cloned() == WiseQuote.Review
+    other = p
+    other.target += 1
+    assert s.step(p, other, 14, .Pending, true, .Gbp).state_cloned() == WiseQuote.Review
+    other = p
+    other.source -= 1
+    assert s.step(p, other, 14, .Pending, true, .Gbp).state_cloned() == WiseQuote.Review
+}
+
+@derive(Copy, Eq, Show)
+priv enum WiseCreation { InFlight, UnknownOutcome, Recorded, Refused }
+@derive(Copy, Eq, Show)
+priv enum WiseReply { Lost, Inconclusive, Created(WiseTicket), ConfirmedSucceeded(WiseTicket), ConfirmedFailed }
+
+priv fn WiseCreation.step(s: WiseCreation, p: WisePlan, request: u32, e: WiseReply)
+    -> flatline.state.Transition<WiseCreation, WiseTicket> {
+    if !p.valid() || p.request != request { return flatline.state.reject(s, "stale instruction") }
+    match (s, e) {
+        (.InFlight, .Lost) => flatline.state.accept_quiet(WiseCreation.UnknownOutcome)
+        (.UnknownOutcome, .Inconclusive) => flatline.state.ignore(s, "keep original request parked")
+        (.UnknownOutcome, .ConfirmedFailed) => flatline.state.accept_quiet(WiseCreation.Refused)
+        (.InFlight, .Created(t)) | (.UnknownOutcome, .ConfirmedSucceeded(t))
+            if t.plan == p && t.transfer != 0 && t.session != 0 => flatline.state.accept(WiseCreation.Recorded, [t])
+        _ => flatline.state.reject(s, "wrong transfer terms, missing session or invalid decision")
+    }
+}
+
+test "WiseCreation requires reviewed evidence after timeout and retains one payin session" {
+    let p = wise_plan()
+    let t = WiseTicket { plan: p, transfer: 31, session: 63 }
+    let start = WiseCreation.InFlight
+    let direct = start.step(p, 17, .Created(t))
+    assert direct == flatline.state.accept(WiseCreation.Recorded, [t])
+    let parked = start.step(p, 17, .Lost).state_cloned()
+    assert parked == WiseCreation.UnknownOutcome
+    assert parked.step(p, 17, .Created(t)).is_rejected()
+    assert parked.step(p, 17, .Inconclusive).is_ignored()
+    assert parked.step(p, 17, .ConfirmedFailed).state_cloned() == WiseCreation.Refused
+    assert parked.step(p, 17, .ConfirmedSucceeded(t)) == direct
+    assert parked.step(p, 18, .ConfirmedSucceeded(t)).is_rejected()
+    let other = t
+    other.plan.quote_id += 1
+    assert parked.step(p, 17, .ConfirmedSucceeded(other)).is_rejected()
+    other = t
+    other.session = 0
+    assert start.step(p, 17, .Created(other)).is_rejected()
+    assert direct.state_cloned().step(p, 17, .Created(t)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum WiseFunding { InFlight, Inspect, Funded, Blocked }
+@derive(Copy, Eq, Show)
+priv enum WisePayin { Created, AlreadyFunded, Uncertain, Insufficient, VerifiedDebit(u64, WiseUnit), Unresolved }
+
+priv fn WiseFunding.step(s: WiseFunding, expected: WiseTicket, observed: WiseTicket, e: WisePayin)
+    -> flatline.state.Transition<WiseFunding, WiseTicket> {
+    if !expected.plan.valid() || expected.transfer == 0 || expected.session == 0 || expected != observed {
+        return flatline.state.reject(s, "unrelated balance or payin session")
+    }
+    match (s, e) {
+        (.InFlight, .Uncertain) | (.InFlight, .AlreadyFunded) => flatline.state.accept_quiet(WiseFunding.Inspect)
+        (.InFlight, .Insufficient) => flatline.state.accept_quiet(WiseFunding.Blocked)
+        (.Inspect, .Unresolved) => flatline.state.ignore(s, "no second debit")
+        (.InFlight, .Created) => flatline.state.accept(WiseFunding.Funded, [expected])
+        (.Inspect, .VerifiedDebit(amount, unit)) if amount == expected.plan.source && unit == expected.plan.sell =>
+            flatline.state.accept(WiseFunding.Funded, [expected])
+        _ => flatline.state.reject(s, "debit not established or session already handled")
+    }
+}
+
+test "WiseFunding treats ambiguous debits and previously funded sessions as readback only" {
+    let t = WiseTicket { plan: wise_plan(), transfer: 31, session: 63 }
+    let start = WiseFunding.InFlight
+    let ok = start.step(t, t, .Created)
+    assert ok == flatline.state.accept(WiseFunding.Funded, [t])
+    assert start.step(t, t, .Insufficient).state_cloned() == WiseFunding.Blocked
+    for event in [WisePayin.Uncertain, WisePayin.AlreadyFunded] {
+        let inspect = start.step(t, t, event).state_cloned()
+        assert inspect == WiseFunding.Inspect
+        assert inspect.step(t, t, .Unresolved).is_ignored()
+        assert inspect.step(t, t, .Created).is_rejected()
+        assert inspect.step(t, t, .VerifiedDebit(9900, .Gbp)).is_rejected()
+        assert inspect.step(t, t, .VerifiedDebit(10000, .Eur)).is_rejected()
+        assert inspect.step(t, t, .VerifiedDebit(10000, .Gbp)) == ok
+    }
+    let other = t
+    other.session += 1
+    assert start.step(t, other, .Created).is_rejected()
+    other = t
+    other.plan.balance += 1
+    assert start.step(t, other, .Created).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv struct WiseWatch { profile: u32, transfer: u32, at: u64, stage: WiseTracking }
+@derive(Copy, Eq, Show)
+priv enum WiseTracking { Processing, Converted, Sent, Bounced, Returning, Cancelled, Refunded, Review }
+@derive(Copy, Eq, Show)
+priv struct WiseReport { profile: u32, transfer: u32, at: u64, prior: WiseTracking, next: WiseTracking }
+
+priv fn WiseWatch.step(s: WiseWatch, r: WiseReport)
+    -> flatline.state.Transition<WiseWatch, WiseWatch> {
+    if s.profile == 0 || s.transfer == 0 || s.profile != r.profile || s.transfer != r.transfer || r.at == 0 {
+        return flatline.state.reject(s, "foreign transfer or missing occurrence time")
+    }
+    if s.stage == .Review || s.stage == .Refunded { return flatline.state.ignore(s, "tracking closed") }
+    let current = if s.stage == .Returning { WiseTracking.Processing } else { s.stage }
+    if r.at < s.at || (r.at == s.at && r.next == current) { return flatline.state.ignore(s, "old or duplicate") }
+    // Returning records processing after a bounce. Never interpret it as a
+    // second funding request. Gaps and unsupported rollbacks require review.
+    let allowed = match (s.stage, r.next) {
+        (.Processing, .Converted) | (.Converted, .Sent) | (.Sent, .Bounced) |
+        (.Bounced, .Processing) | (.Returning, .Cancelled) | (.Cancelled, .Refunded) => true
+        _ => false
+    }
+    let next = s
+    next.at = r.at
+    next.stage = if !allowed || r.at == s.at || r.prior != current { WiseTracking.Review }
+        else if s.stage == .Bounced { WiseTracking.Returning } else { r.next }
+    flatline.state.accept(next, [next])
+}
+
+priv fn wise_change(s: WiseWatch, stage: WiseTracking) -> WiseReport {
+    WiseReport { profile: s.profile, transfer: s.transfer, at: s.at + 1,
+        prior: if s.stage == .Returning { WiseTracking.Processing } else { s.stage }, next: stage }
+}
+
+test "WiseWatch recognises processing after bounce and holds unsupported rollbacks" {
+    let s = WiseWatch { profile: 7, transfer: 31, at: 1, stage: .Processing }
+    let report = wise_change(s, .Converted)
+    let converted = s.step(report).state_cloned()
+    assert converted.stage == WiseTracking.Converted
+    assert converted.step(report).is_ignored()
+    let conflict = report
+    conflict.next = .Sent
+    assert converted.step(conflict).state_cloned().stage == WiseTracking.Review
+    conflict.profile += 1
+    assert s.step(conflict).is_rejected()
+    assert s.step(wise_change(s, .Sent)).state_cloned().stage == WiseTracking.Review
+    let sent = converted.step(wise_change(converted, .Sent)).state_cloned()
+    assert sent.step(report).is_ignored()
+    let bounce = sent.step(wise_change(sent, .Bounced)).state_cloned()
+    let returning = bounce.step(wise_change(bounce, .Processing)).state_cloned()
+    assert returning.stage == WiseTracking.Returning
+    assert returning.step(wise_change(bounce, .Processing)).is_ignored()
+    let cancelled = returning.step(wise_change(returning, .Cancelled)).state_cloned()
+    assert cancelled.step(wise_change(cancelled, .Refunded)).state_cloned().stage == WiseTracking.Refunded
+}
+
+@derive(Copy, Eq, Show)
+priv enum WiseRefund { Waiting, Announced(WiseTicket, u64), Credited(WiseTicket, u64), Agreed(u64), Review }
+@derive(Copy, Eq, Show)
+priv struct WiseAmount { profile: u32, transfer: u32, balance: u32, unit: WiseUnit, minor: u64 }
+@derive(Copy, Eq, Show)
+priv enum WiseReceipt { Refund, Credit }
+
+// Balance on a refund notice comes from the local transfer map. Credit
+// evidence must independently identify the real balance and transfer.
+priv fn WiseRefund.step(s: WiseRefund, t: WiseTicket, kind: WiseReceipt, amount: WiseAmount)
+    -> flatline.state.Transition<WiseRefund, WiseAmount> {
+    match s {
+        .Announced(prior, _) | .Credited(prior, _) if prior != t => return flatline.state.reject(s, "different refund case")
+        _ => ()
+    }
+    if !t.plan.valid() || t.transfer == 0 || t.session == 0 || amount.profile != t.plan.profile ||
+        amount.transfer != t.transfer || amount.balance != t.plan.balance {
+        return flatline.state.reject(s, "unrelated transfer or balance deposit")
+    }
+    if s is .Agreed(_) || s == .Review { return flatline.state.ignore(s, "decision recorded") }
+    let n = amount.minor
+    if amount.unit != t.plan.sell || n == 0 || n > t.plan.source {
+        return flatline.state.accept_quiet(WiseRefund.Review)
+    }
+    match (s, kind) {
+        (.Waiting, .Refund) => flatline.state.accept_quiet(WiseRefund.Announced(t, n))
+        (.Waiting, .Credit) => flatline.state.accept_quiet(WiseRefund.Credited(t, n))
+        (.Credited(_, v), .Refund) | (.Announced(_, v), .Credit) if v == n =>
+            flatline.state.accept(WiseRefund.Agreed(n), [amount])
+        (.Credited(_, v), .Credit) | (.Announced(_, v), .Refund) if v == n => flatline.state.ignore(s, "duplicate")
+        _ => flatline.state.accept_quiet(WiseRefund.Review)
+    }
+}
+
+test "WiseRefund reconciles actual credit in either order without counting a top-up or repeated notice" {
+    let t = WiseTicket { plan: wise_plan(), transfer: 31, session: 63 }
+    let a = WiseAmount { profile: 7, transfer: 31, balance: 3, unit: .Gbp, minor: 10000 }
+    let start = WiseRefund.Waiting
+    for first in [WiseReceipt.Refund, WiseReceipt.Credit] {
+        let second = if first == .Refund { WiseReceipt.Credit } else { WiseReceipt.Refund }
+        let waiting = start.step(t, first, a).state_cloned()
+        assert waiting.step(t, first, a).is_ignored()
+        let foreign = t
+        foreign.transfer += 1
+        let foreign_amount = a
+        foreign_amount.transfer = foreign.transfer
+        assert waiting.step(foreign, second, foreign_amount).is_rejected()
+        foreign = t
+        foreign.session += 1
+        assert waiting.step(foreign, second, a).is_rejected()
+        let ok = waiting.step(t, second, a)
+        assert ok == flatline.state.accept(WiseRefund.Agreed(10000), [a])
+        assert ok.state_cloned().step(t, second, a).is_ignored()
+        let other = a
+        other.unit = .Eur
+        assert waiting.step(t, second, other).state_cloned() == WiseRefund.Review
+        other = a
+        other.minor -= 1
+        assert waiting.step(t, second, other).state_cloned() == WiseRefund.Review
+        other = a
+        other.transfer = 0
+        assert waiting.step(t, second, other).is_rejected()
+        other = a
+        other.balance += 1
+        assert waiting.step(t, second, other).is_rejected()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum WiseBooking { AwaitQuote(WisePlan), Creating(WisePlan), Funding(WiseTicket), Stopped, Tracking }
+@derive(Copy, Eq, Show)
+priv enum WiseBookingInput { Chosen(WisePlan), Bound(WiseTicket), Paid(WiseTicket) }
+
+priv fn WiseBooking.step(s: WiseBooking, now: u32, e: WiseBookingInput)
+    -> flatline.state.Transition<WiseBooking, WiseTicket> {
+    match (s, e) {
+        (.AwaitQuote(p), .Chosen(a)) if p.valid() && p == a => {
+            if now >= p.quote_end || now >= p.rate_end { return flatline.state.accept_quiet(WiseBooking.Stopped) }
+            flatline.state.accept_quiet(WiseBooking.Creating(p))
+        }
+        (.Creating(p), .Bound(t)) if t.plan == p && t.transfer > 0 && t.session > 0 => {
+            if now >= p.rate_end { return flatline.state.accept_quiet(WiseBooking.Stopped) }
+            flatline.state.accept_quiet(WiseBooking.Funding(t))
+        }
+        (.Funding(t), .Paid(f)) if t == f => flatline.state.accept(WiseBooking.Tracking, [f])
+        _ => flatline.state.reject(s, "unrelated proof or wrong payment stage")
+    }
+}
+
+priv fn verify_wise_booking(p: WisePlan) -> WiseTicket needs { std.test.Asserts } {
+    let t = WiseTicket { plan: p, transfer: 31, session: 63 }
+    let .Accepted(quote) = WiseQuote.Checking.step(p, p, 15, .Pending, true, p.sell) else {
+        assert false
+        return t
+    }
+    assert quote.commands.len() == 1
+    let creating = WiseBooking.AwaitQuote(p).step(16, .Chosen(quote.commands[0])).state_cloned()
+    let lost = WiseCreation.InFlight.step(p, p.request, .Lost).state_cloned()
+    let .Accepted(creation) = lost.step(p, p.request, .ConfirmedSucceeded(t)) else {
+        assert false
+        return t
+    }
+    assert creation.commands.len() == 1
+    let funding = creating.step(35, .Bound(creation.commands[0])).state_cloned()
+    assert funding == WiseBooking.Funding(t)
+    let checking = WiseFunding.InFlight.step(t, t, .Uncertain).state_cloned()
+    let .Accepted(paid) = checking.step(t, t, .VerifiedDebit(p.source, p.sell)) else {
+        assert false
+        return t
+    }
+    assert paid.commands.len() == 1
+    let .Accepted(booked) = funding.step(100, .Paid(paid.commands[0])) else {
+        assert false
+        return t
+    }
+    assert booked.commands.len() == 1 && booked.next == WiseBooking.Tracking
+    return booked.commands[0]
+}
+
+test "WiseBooking checks the quote at creation and the locked rate at funding" {
+    let p = wise_plan()
+    let t = verify_wise_booking(p)
+    assert t.plan == p && t.transfer == 31 && t.session == 63
+    let start = WiseBooking.AwaitQuote(p)
+    assert start.step(30, .Chosen(p)).state_cloned() == WiseBooking.Stopped
+    let creating = start.step(25, .Chosen(p)).state_cloned()
+    assert creating.step(90, .Bound(t)).state_cloned() == WiseBooking.Stopped
+    assert creating.step(29, .Paid(t)).is_rejected()
+    let other = t
+    other.plan.profile += 1
+    assert creating.step(35, .Bound(other)).is_rejected()
+    let funding = creating.step(35, .Bound(t)).state_cloned()
+    other = t
+    other.session += 1
+    assert funding.step(42, .Paid(other)).is_rejected()
+    assert WiseBooking.Tracking.step(48, .Paid(t)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum WiseReturn { Watching(WiseTicket), AwaitCredit(WiseTicket), AwaitStatus(WiseTicket, WiseAmount), Matched, Held }
+@derive(Copy, Eq, Show)
+priv enum WiseProof { Status(WiseWatch), Credit(WiseAmount), Conflict }
+
+// Read the original Selected quote output from the intent journal.
+// A return is not a new quotation and does not need a live rate window.
+priv fn WiseReturn.open(archived: WisePlan, t: WiseTicket) -> WiseReturn {
+    if !archived.valid() || archived != t.plan || t.transfer == 0 || t.session == 0 { return .Held }
+    .Watching(t)
+}
+
+priv fn WiseReturn.step(s: WiseReturn, t: WiseTicket, e: WiseProof)
+    -> flatline.state.Transition<WiseReturn, WiseAmount> {
+    if s == .Matched || s == .Held { return flatline.state.ignore(s, "decision complete") }
+    match s {
+        .Watching(p) | .AwaitCredit(p) | .AwaitStatus(p, _) if p != t => return flatline.state.reject(s, "different transfer case")
+        _ => ()
+    }
+    match e {
+        .Conflict => flatline.state.accept_quiet(WiseReturn.Held)
+        .Status(w) => {
+            if w.profile != t.plan.profile || w.transfer != t.transfer || w.at == 0 {
+                return flatline.state.reject(s, "foreign state change")
+            }
+            if w.stage == .Review { return flatline.state.accept_quiet(WiseReturn.Held) }
+            if w.stage != .Refunded { return flatline.state.ignore(s, "no confirmed refund status") }
+            match s {
+                .Watching(_) => flatline.state.accept_quiet(WiseReturn.AwaitCredit(t))
+                .AwaitStatus(_, a) => flatline.state.accept(WiseReturn.Matched, [a])
+                _ => flatline.state.ignore(s, "duplicate status")
+            }
+        }
+        .Credit(a) => {
+            if a.profile != t.plan.profile || a.balance != t.plan.balance || a.transfer != t.transfer {
+                return flatline.state.reject(s, "foreign credit")
+            }
+            if a.unit != t.plan.sell || a.minor == 0 || a.minor > t.plan.source {
+                return flatline.state.accept_quiet(WiseReturn.Held)
+            }
+            match s {
+                .Watching(_) => flatline.state.accept_quiet(WiseReturn.AwaitStatus(t, a))
+                .AwaitCredit(_) => flatline.state.accept(WiseReturn.Matched, [a])
+                .AwaitStatus(_, prior) if prior != a => flatline.state.accept_quiet(WiseReturn.Held)
+                _ => flatline.state.ignore(s, "duplicate credit")
+            }
+        }
+    }
+}
+
+priv fn verify_wise_return(t: WiseTicket, n: u64, status_first: bool) -> WiseAmount needs { std.test.Asserts } {
+    let a = WiseAmount { profile: t.plan.profile, transfer: t.transfer, balance: t.plan.balance, unit: t.plan.sell, minor: n }
+    let watch = WiseWatch { profile: t.plan.profile, transfer: t.transfer, at: 30, stage: .Processing }
+    let s = WiseReturn.open(t.plan, t)
+    let first = WiseRefund.Waiting.step(t, .Credit, a).state_cloned()
+    let .Accepted(money) = first.step(t, .Refund, a) else {
+        assert false
+        return a
+    }
+    assert money.commands.len() == 1
+    if !status_first { s = s.step(t, .Credit(money.commands[0])).state_cloned() }
+    for state in [WiseTracking.Converted, WiseTracking.Sent, WiseTracking.Bounced, WiseTracking.Processing, WiseTracking.Cancelled, WiseTracking.Refunded] {
+        let .Accepted(change) = watch.step(wise_change(watch, state)) else {
+            assert false
+            return a
+        }
+        watch = change.next
+        assert change.commands.len() == 1
+        let result = s.step(t, .Status(change.commands[0]))
+        if state != .Refunded {
+            assert result.is_ignored()
+            continue
+        }
+        if status_first {
+            s = result.state_cloned()
+            assert s == WiseReturn.AwaitCredit(t)
+            result = s.step(t, .Credit(money.commands[0]))
+        }
+        let .Accepted(done) = result else {
+            assert false
+            return a
+        }
+        assert done.next == WiseReturn.Matched && done.commands.len() == 1
+        assert done.next.step(t, .Credit(a)).is_ignored()
+        return done.commands[0]
+    }
+    assert false
+    a
+}
+
+test "WiseReturn requires both matched cash and refunded status for the same transfer" {
+    let t = WiseTicket { plan: wise_plan(), transfer: 31, session: 63 }
+    let a = verify_wise_return(t, 10000, false)
+    assert a == verify_wise_return(t, 10000, true)
+    let s = WiseReturn.open(t.plan, t)
+    let wrong = a
+    wrong.transfer += 1
+    assert s.step(t, .Credit(wrong)).is_rejected()
+    assert s.step(t, .Conflict).state_cloned() == WiseReturn.Held
+    let foreign = t
+    foreign.transfer += 1
+    let confirmed = WiseWatch { profile: 7, transfer: t.transfer, at: 55, stage: .Refunded }
+    let after_status = s.step(t, .Status(confirmed)).state_cloned()
+    assert after_status.step(foreign, .Credit(wrong)).is_rejected()
+    assert after_status.step(t, .Conflict).state_cloned() == WiseReturn.Held
+    let changed = t.plan
+    changed.recipient += 1
+    assert WiseReturn.open(changed, t) == WiseReturn.Held
+    let other_status = confirmed
+    other_status.transfer = foreign.transfer
+    let waiting = s.step(t, .Credit(a)).state_cloned()
+    assert waiting.step(foreign, .Status(other_status)).is_rejected()
+    assert waiting.step(t, .Credit(a)).is_ignored()
+    wrong = a
+    wrong.minor -= 1
+    assert waiting.step(t, .Credit(wrong)).state_cloned() == WiseReturn.Held
+}
+
+@derive(Copy, Eq, Show)
+priv enum WisePayment { Approved(WisePlan), Monitoring(WiseTicket), Returned, Shortfall, Review }
+@derive(Copy, Eq, Show)
+priv enum WiseUpdate { Track(WiseTicket), Return(WiseAmount), Hold }
+@derive(Copy, Eq, Show)
+priv struct WiseDifference { credit: WiseAmount, residual: u64 }
+
+priv fn WisePayment.step(s: WisePayment, e: WiseUpdate)
+    -> flatline.state.Transition<WisePayment, WiseDifference> {
+    match (s, e) {
+        (.Approved(p), .Track(t)) if t.plan == p && p.valid() && t.transfer > 0 && t.session > 0 =>
+            flatline.state.accept_quiet(WisePayment.Monitoring(t))
+        (.Approved(_), .Hold) | (.Monitoring(_), .Hold) => flatline.state.accept_quiet(WisePayment.Review)
+        (.Monitoring(t), .Return(a)) => {
+            if a.profile != t.plan.profile || a.balance != t.plan.balance || a.transfer != t.transfer {
+                return flatline.state.reject(s, "different profile, balance or transfer")
+            }
+            if a.unit != t.plan.sell || a.minor == 0 || a.minor > t.plan.source ||
+                (a.minor < t.plan.source && !t.plan.swift) {
+                return flatline.state.accept_quiet(WisePayment.Review)
+            }
+            let delta = WiseDifference { credit: a, residual: t.plan.source - a.minor }
+            let next = if delta.residual == 0 { WisePayment.Returned } else { WisePayment.Shortfall }
+            flatline.state.accept(next, [delta])
+        }
+        _ => flatline.state.reject(s, "duplicate or premature return")
+    }
+}
+
+test "WisePayment integration preserves two currency scales and isolates a partial Swift return" {
+    let bank = wise_plan()
+    let swift = WisePlan { source: 15000, target: 21600, price: 600, profile: 9, recipient: 20,
+        quote_id: 25, request: 51, balance: 8, quote_end: 30, rate_end: 90, sell: .Usd, buy: .Jpy, swift: true }
+    for p in [bank, swift] {
+        let t = verify_wise_booking(p)
+        let start = WisePayment.Approved(p)
+        assert start.step(.Hold).state_cloned() == WisePayment.Review
+        let monitoring = start.step(.Track(t)).state_cloned()
+        assert monitoring == WisePayment.Monitoring(t)
+        assert monitoring.step(.Hold).state_cloned() == WisePayment.Review
+        let n: u64 = if p.swift { 14450 } else { 10000 }
+        let a = verify_wise_return(t, n, p.swift)
+        assert start.step(.Return(a)).is_rejected()
+        let .Accepted(done) = monitoring.step(.Return(a)) else {
+            assert false
+            return
+        }
+        assert done.commands.len() == 1
+        let d = done.commands[0]
+        assert d.credit == a && d.credit.minor + d.residual == p.source
+        if p.swift {
+            assert done.next == WisePayment.Shortfall && d.residual == 550 && a.unit == WiseUnit.Usd
+        } else {
+            assert done.next == WisePayment.Returned && d.residual == 0 && a.unit == WiseUnit.Gbp
+            let partial = a
+            partial.minor -= 1
+            assert monitoring.step(.Return(partial)).state_cloned() == WisePayment.Review
+        }
+        assert done.next.step(.Return(a)).is_rejected()
+        let other = a
+        other.profile += 1
+        assert monitoring.step(.Return(other)).is_rejected()
+        other = a
+        other.minor = std.u64.MAX
+        assert monitoring.step(.Return(other)).state_cloned() == WisePayment.Review
+        other = a
+        other.unit = p.buy
+        assert monitoring.step(.Return(other)).state_cloned() == WisePayment.Review
+    }
+}
