@@ -1,9 +1,9 @@
-import { useContext, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { MotionState } from "../site/useAnimation";
+import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useChartMotion, useSweep } from "./useSweep";
 import type { Frame } from "./types";
 import { utc } from "./metrics";
 import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
-import { createSweep, history, minute, origin } from "./strip";
+import { history, minute, origin } from "./strip";
 import "./throughput.css";
 
 const format = new Intl.NumberFormat("en-GB", { maximumFractionDigits: 0 });
@@ -64,46 +64,11 @@ function Strip({
     })
     .join("");
   const firstTick = Math.floor((latest.time - minute) / 10000) * 10000;
-  const { paused } = useContext(MotionState);
   const plot = useRef<HTMLDivElement>(null);
-  const strip = useRef<HTMLDivElement>(null);
+  const moving = useChartMotion(plot);
+  const strip = useSweep(latest.time, moving);
   const layer = useRef<HTMLDivElement>(null);
-  const [moving, setMoving] = useState(true);
-  const sweep = useRef<ReturnType<typeof createSweep> | null>(null);
   const previousStep = useRef(step);
-  useLayoutEffect(() => {
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let visible = true;
-    const sync = () => setMoving(visible && !document.hidden && !reduced.matches);
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        visible = entry.isIntersecting;
-        sync();
-      },
-      { rootMargin: "160px" },
-    );
-    observer.observe(plot.current!);
-    document.addEventListener("visibilitychange", sync);
-    reduced.addEventListener("change", sync);
-    sync();
-    return () => {
-      observer.disconnect();
-      document.removeEventListener("visibilitychange", sync);
-      reduced.removeEventListener("change", sync);
-    };
-  }, []);
-
-  useLayoutEffect(() => {
-    const motion = createSweep(strip.current!);
-    sweep.current = motion;
-    return motion.cancel;
-  }, []);
-
-  // On a missed poll let the remaining measured bars glide into place.
-  // Offline status alone must never seek to the end of the data.
-  useLayoutEffect(() => {
-    sweep.current!.update(latest.time, !moving || paused);
-  }, [latest.time, moving, paused]);
 
   // Vertical range changes have their own clock. An ordinary packet must
   // neither interrupt the easing nor nudge the horizontal scroll position.
@@ -111,7 +76,7 @@ function Strip({
     const scale = step / previousStep.current;
     previousStep.current = step;
     const bars = layer.current!;
-    if (!moving || paused || scale === 1 || !bars.animate) return;
+    if (!moving || scale === 1 || !bars.animate) return;
     const resize = bars.animate(
       [{ transform: "scaleY(" + scale + ")" }, { transform: "scaleY(1)" }],
       { duration: 520, easing: "cubic-bezier(.27,.06,.19,1)" },
@@ -123,7 +88,7 @@ function Strip({
       previousStep.current = step / (scale + (1 - scale) * progress);
       resize.cancel();
     };
-  }, [step, moving, paused]);
+  }, [step, moving]);
 
   function inspect(event: MouseEvent<HTMLDivElement>) {
     const rect = strip.current!.getBoundingClientRect();

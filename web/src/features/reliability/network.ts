@@ -13,6 +13,7 @@ const channels = [
   ["trade", "Trade", "parts"],
 ] as const;
 const services = ["payment", "shipping"] as const;
+export const queueX = { stock: 390, payment: 996, shipping: 1295 };
 type Pen = CanvasRenderingContext2D;
 type Count = (frame: Frame) => number;
 type Line = {
@@ -157,7 +158,6 @@ export function network() {
     narrow = paths(true);
   const readings = new Map<number, ReturnType<typeof networkCount>>();
   let time = 0,
-    queueEnd = 0,
     elapsed = 0,
     width = 0,
     height = 0;
@@ -205,7 +205,6 @@ export function network() {
     ) {
       prior = undefined;
       latest = data;
-      queueEnd = sample;
       readings.clear();
     } else if (gap > 0) {
       prior = latest;
@@ -216,8 +215,6 @@ export function network() {
     if (elapsed >= 0.32) prior = undefined;
     const before = prior;
     const mix = before ? 1 - (1 - elapsed / 0.32) ** 3 : 1;
-    // Scroll between actual timestamps. A delayed poll must never invent future samples.
-    queueEnd = Math.max(sample - maxSampleMs, Math.min(sample, queueEnd + dt * 1000));
     function style(heading: boolean, color: string, align: CanvasTextAlign) {
       const font = phone ? (heading ? 15 : 13) : heading ? 20 : 16;
       c.font = (heading ? "580 " : "435 ") + font * scale + 'px "Public Sans", sans-serif';
@@ -262,22 +259,10 @@ export function network() {
       const measured = live ? value : undefined;
       count(measured, x, y, limit, prefix, measured === undefined ? suffix : "/s" + suffix, color, align);
     }
-    // Each column shows one observed queue depth, with one scale across all three services.
-    const queue = (x: number, key: "payment" | "stock" | "shipping") => {
-      const { backlog, peak } = data;
+    const queueLabel = (key: keyof typeof queueX) => {
       const fault = frame?.[key].down;
-      const range = before ? before.peak + (peak - before.peak) * mix : peak;
-      for (const sample of backlog) {
-        const age = (queueEnd - sample.sampled_ms) / 1000;
-        const measure = sample[key];
-        c.fillStyle = measure.down ? red : measure.queued ? "#757f8a" : "#c9cfd5";
-        const height = 3 + Math.min(1, measure.queued / range) * 42;
-        c.globalAlpha = Math.max(0, Math.min(1, 36 - age, age < 0 ? mix : 1));
-        c.fillRect(x + 103 - age * 6, 383 - height, 3, height);
-      }
-      c.globalAlpha = 1;
       count(
-        frame?.[key].queued, x, 410, 282,
+        frame?.[key].queued, queueX[key], 410, 282,
         frame?.durable && key !== "stock" ? "≈ " : "",
         fault ? " queued · Outage" : " queued",
         fault ? red : grey,
@@ -311,13 +296,13 @@ export function network() {
     count(data.total((d) => d.available), x, y + (phone ? 62 : 82), 230, "", " available");
     if (!phone) {
       text("Reserve", 536, mid - 29, false, frame?.stock.down ? red : grey);
-      queue(390, "stock");
+      queueLabel("stock");
       text("Authorise", 812, mid - 29);
       text("Book delivery", 1140, mid - 29);
       perSecond(rate((f) => f.completed), 1050, 480, 470, "Dispatch confirmed  ·  ");
     }
     for (const [i, key] of services.entries()) {
-      const x = phone ? 104 : i ? 1295 : 996;
+      const x = phone ? 104 : queueX[key];
       const y = phone ? (i ? 716 : 550) : mid;
       const s = frame?.[key];
       const bx = phone ? 294 : x,
@@ -349,7 +334,7 @@ export function network() {
         perSecond(outgoing, x + 28, 135, 115, "", "", red, "left");
         text(data.partners[key].measured ? "received" : "sent", x - 28, 158, false, grey, "right");
         text(frame?.durable ? "receipts" : "replies", x + 28, 158, false, grey, "left");
-        queue(x, key);
+        queueLabel(key);
       }
     }
   };

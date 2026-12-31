@@ -41,6 +41,27 @@ const buffer = 2400;
 const catchUpThreshold = 5000;
 const translate = (elapsed: number) => "translate3d(" + (1 - elapsed / minute) * 100 + "%,0,0)";
 
+// The small charts crop a minute track to 36 seconds. Keep the extra bars
+// needed for catch-up, but don't let a peak long off screen flatten the plots.
+export const queueSeconds = 36;
+export function queueHistory(frames: Frame[]) {
+  const latest = frames.at(-1)!;
+  const time = latest.sampled_ms;
+  const start = origin(time);
+  const left = time - queueSeconds * 1000;
+  let peak = 10;
+  const samples = [];
+  for (const frame of frames) {
+    if (frame.started_ms !== latest.started_ms || frame.sampled_ms < left - catchUpMs) continue;
+    if (frame.sampled_ms >= left - buffer - 1000) {
+      for (const stage of stages) peak = Math.max(peak, frame[stage].queued);
+    }
+    // Position by measurement time so missing seconds stay empty.
+    samples.push({ frame, x: (frame.sampled_ms - start) / 1000 - 0.75 });
+  }
+  return { time, peak, samples };
+}
+
 export function createSweep(track: HTMLElement) {
   let slide: Animation | undefined;
   let catchUp: Animation | undefined;

@@ -113,8 +113,6 @@ export function summarise(frames: Frame[]) {
     frame.web + frame.marketplace + frame.trade === frame.received &&
     frame.completed + frame.open === frame.received &&
     frame.open === (waiting ?? 0) + (queued ?? 0);
-  const backlog = frames.slice(-36);
-  const peak = Math.max(10, ...backlog.flatMap((sample) => stages.map((k) => sample[k].queued)));
   return {
     frame,
     rate,
@@ -126,8 +124,6 @@ export function summarise(frames: Frame[]) {
     recentlyUp,
     accounted,
     unbalanced,
-    backlog,
-    peak,
   };
 }
 export type Summary = ReturnType<typeof summarise>;

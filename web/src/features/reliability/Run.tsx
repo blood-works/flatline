@@ -5,8 +5,10 @@ import { AuditHistory } from "./AuditHistory";
 import { Throughput } from "./Throughput";
 import { useFeed, type Feed } from "./useFeed";
 import { digits, drill, duration, location, orderCapacity, service, utc } from "./metrics";
-import { sites, stages, type OrderTrace, type Depot } from "./types";
-import { network } from "./network";
+import { sites, stages, type OrderTrace, type Depot, type Frame, type Partner } from "./types";
+import { network, queueX } from "./network";
+import { queueHistory, queueSeconds } from "./strip";
+import { useChartMotion, useSweep } from "./useSweep";
 import { AnimatedNumber, AnimatedReading, FittedCount } from "./AnimatedNumber";
 import { DeploymentNumbers } from "./DeploymentBadge";
 import { DeploymentProvider, RailwayBadge } from "./RailwayBadge";
@@ -19,6 +21,48 @@ function Figure({ label, value, alert = false }: { label: string; value?: number
       <dd>
         <FittedCount value={value} label={label} />
       </dd>
+    </div>
+  );
+}
+
+function QueueChart({ stage, history, moving }: {
+  stage: Partner;
+  history: ReturnType<typeof queueHistory>;
+  moving: boolean;
+}) {
+  const track = useSweep(history.time, moving);
+  return (
+    <div className="queueWindow" style={{ left: (queueX[stage] / 1440) * 100 + "%" }}>
+      <div className="queueTrack" ref={track} style={{ width: (60 / queueSeconds) * 100 + "%" }}>
+        <svg viewBox="0 0 60 45" preserveAspectRatio="none">
+          {history.samples.map(({ frame, x }) => {
+            const { queued, down } = frame[stage];
+            return (
+              <rect
+                key={frame.sampled_ms}
+                x={x}
+                y={42 * (1 - Math.min(1, queued / history.peak))}
+                width="0.5"
+                height="45"
+                fill={down ? "#d70c29" : queued ? "#757f8a" : "#c9cfd5"}
+              />
+            );
+          })}
+        </svg>
+      </div>
+    </div>
+  );
+}
+
+function QueuePlots({ frames }: { frames: Frame[] }) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const moving = useChartMotion(viewport);
+  const history = useMemo(() => queueHistory(frames), [frames]);
+  return (
+    <div className="queuePlots" aria-hidden="true" ref={viewport} data-moving={moving}>
+      {stages.map((stage) => (
+        <QueueChart key={stage} stage={stage} history={history} moving={moving} />
+      ))}
     </div>
   );
 }
@@ -56,10 +100,13 @@ function Network({ feed }: { feed: Feed }) {
         role="img"
         aria-label="Orders from the web store, marketplace and trade accounts enter the central ERP. It reserves stock in Manchester, Rotterdam or Leipzig. Each order waits for payment approval and a carrier label before the ERP records dispatch."
       />
+      {f && <QueuePlots key={f.started_ms} frames={feed.frames} />}
       <figcaption className="srOnly">
         {f && (
           <>
             Web store {digits(f.web)}, marketplace {digits(f.marketplace)}, trade {digits(f.trade)}.{" "}
+            Central ERP has {digits(f.stock.queued)} queued. Payments and dispatch have{" "}
+            {f.durable && "approximately "}{digits(f.payment.queued)} and {digits(f.shipping.queued)} queued.{" "}
           </>
         )}
         Counts update every second. Moving marks show relative traffic.
