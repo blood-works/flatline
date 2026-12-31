@@ -1,5 +1,6 @@
 import { memo, useContext, useLayoutEffect, useRef, useState } from "react";
 import { MotionState } from "../site/useAnimation";
+import { rollDirection } from "./counts";
 import "./animatedNumber.css";
 
 const integer = new Intl.NumberFormat("en-GB", { maximumFractionDigits: 0 });
@@ -18,10 +19,8 @@ export function AnimatedNumber({ value, ...motion }: ReadingProps<number>) {
 // readers. The moving glyphs are drawn in a separate, decorative layer.
 function RollingPlaces({ from, to }: { from: string; to: string }) {
   // Roll the whole value when a place appears or disappears (999 → 1,000).
-  const aligned = from.length === to.length;
+  const { aligned, falling } = rollDirection(from, to);
   const places = aligned ? [...to] : [to];
-  // These are non-negative integers or zero-padded durations.
-  const falling = aligned ? to < from : to.length < from.length;
   return (
     <span className="rollingPlaces" aria-hidden="true" data-falling={falling || undefined}>
       {places.map((next, index) => {
