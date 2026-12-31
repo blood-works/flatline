@@ -30,7 +30,15 @@ export function useFeed(section?: RefObject<HTMLElement | null>) {
         const next = incoming.at(-1)?.sampled_ms;
         if (current.signal.aborted) return;
         if (!next || (next === cursor && start - lastChange > 5000)) throw Error("Stale sample");
-        if (next !== cursor) lastChange = start;
+        if (next === cursor) {
+          // A request can arrive just before the producer emits its next second.
+          // Check once more within the display buffer, without re-rendering the
+          // identical sample or increasing the steady-state polling rate.
+          if (start - lastChange < 1200) delay = 250;
+          set((prev) => (prev.status === "live" ? prev : { ...prev, status: "live" }));
+          return;
+        }
+        lastChange = start;
         cursor = next;
         set((prev) => ({ status: "live", frames: mergeFrames(prev.frames, incoming) }));
       } catch {

@@ -37,7 +37,7 @@ export function history(frames: Frame[]) {
 // Run one sample behind so each bar can slide in after it has been measured.
 // Never extrapolate past the last real observation.
 export function createSweep() {
-  const buffer = 1200;
+  const buffer = 1600;
   let lag = 0,
     last = 0,
     speed = 1,

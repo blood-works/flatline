@@ -68,16 +68,20 @@ function Strip({
   const plot = useRef<HTMLDivElement>(null);
   const strip = useRef<HTMLDivElement>(null);
   const layer = useRef<HTMLDivElement>(null);
-  const sweep = useMemo(createSweep, []);
   const [moving, setMoving] = useState(true);
+  // Refill the buffer before a chart re-enters the viewport.
+  const sweep = useMemo(createSweep, [moving]);
   useLayoutEffect(() => {
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
     let visible = true;
     const sync = () => setMoving(visible && !document.hidden && !reduced.matches);
-    const observer = new IntersectionObserver(([entry]) => {
-      visible = entry.isIntersecting;
-      sync();
-    });
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        visible = entry.isIntersecting;
+        sync();
+      },
+      { rootMargin: "160px" },
+    );
     observer.observe(plot.current!);
     document.addEventListener("visibilitychange", sync);
     reduced.addEventListener("change", sync);
