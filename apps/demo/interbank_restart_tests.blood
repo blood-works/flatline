@@ -1,0 +1,95 @@
+namespace flatline.example.demo
+
+// SQLite stores immutable control notices. They never issue a payment,
+// adjust an account or initiate a wire return.
+priv fn wire_close_decode(_schema: u32, data: str) -> str { data.clone() }
+
+priv fn wire_close_notice(n: WireCloseNotice) -> flatline.workflow.CommandSpec {
+    flatline.workflow.CommandSpec {
+        queue: "bank-control", activity_name: "close-changed", payload_json: std.json.encode(n),
+    }
+}
+
+priv fn wire_close_apply(m: InterbankClose, id: str, e: WireCloseEvent)
+    -> flatline.workflow.AppliedTransition<WireCloseState, WireCloseNotice>
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.apply_event<InterbankClose, WireCloseState, WireCloseEvent, WireCloseNotice>(
+        m, id, 1, e, flatline.workflow.ApplyEventOptions {}, wire_close_decode, wire_close_notice,
+    )?
+}
+
+test "InterbankRestart invalidates a delayed close notice after a dispute in each evidence stream" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("interbank-close")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let m = wire_close_mandate()
+        let facts = wire_close_facts()
+        let report = fw_report()
+        report.status = .Rejected
+        let drift = tb_journal_after()
+        drift.income.credits = 201
+        let disputes = [
+            wire_close_event(.Rail(report, .None)), wire_close_event(.Book(8, tb_journal_rows(), move drift)), wire_close_reversal(),
+        ]
+        let causes = [WireCloseHold.Rail, WireCloseHold.Book, WireCloseHold.Bank]
+        let id = "tenant-19/wire-control/81/2"
+        let cleared = flatline.workflow.new_idempotency_key(id, 3, 0, "close-changed")?
+        let held = flatline.workflow.new_idempotency_key(id, 4, 0, "close-changed")?
+        for i in 0..3 {
+            let path = temp.join("cause-$i.db")?
+            {
+                let db = flatline.store.sqlite.Store.open(path)?
+                defer flatline.store.sqlite.Store.close(move db)
+                provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                    let _ = flatline.workflow.init_workflow<InterbankClose, WireCloseState, WireCloseEvent, WireCloseNotice>(m, id, 1)?
+                    assert wire_close_apply(m, id, facts[2])?.scheduled_keys.is_empty()
+                    assert wire_close_apply(m, id, facts[0])?.scheduled_keys.is_empty()
+                }
+            }
+            {
+                let db = flatline.store.sqlite.Store.open(path)?
+                defer flatline.store.sqlite.Store.close(move db)
+                provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                    let (version, partial) = flatline.workflow.load_state<WireCloseState>(id, 1, wire_close_decode)?
+                    assert version == 2 && !wire_close_ready(partial) && partial.rail && partial.bank.is_some()
+                    let stale = facts[1].clone()
+                    stale.generation = 1
+                    assert wire_close_apply(m, id, stale)?.transition.is_rejected()
+                    assert wire_close_apply(m, id, facts[0])?.transition.is_ignored()
+                    assert wire_close_apply(m, id, facts[1])?.scheduled_keys == [cleared.clone()]
+                }
+            }
+            {
+                let db = flatline.store.sqlite.Store.open(path)?
+                defer flatline.store.sqlite.Store.close(move db)
+                provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                    let (version, saved) = flatline.workflow.load_state<WireCloseState>(id, 1, wire_close_decode)?
+                    let candidate = flatline.workflow.Store.load_intent(cleared)?
+                    let n = std.json.decode<WireCloseNotice>(candidate.payload_json)?
+                    assert version == 3 && wire_close_ready(saved) && wire_close_current(saved, n)
+                    assert candidate.queue == "bank-control" && candidate.status == .Pending
+                    let .Some(bank) = n.bank else {
+                        assert false
+                        return
+                    }
+                    assert bank.cents == 10000 && bank.closing == 12500 && bank.incoming == 124
+                    assert n.binding.order.gross == 10200 && n.binding.order.fee == 200
+                    let disputed = wire_close_apply(m, id, disputes[i])?
+                    assert disputed.revision == 4 && disputed.scheduled_keys == [held.clone()]
+                }
+            }
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let (version, saved) = flatline.workflow.load_state<WireCloseState>(id, 1, wire_close_decode)?
+                let delayed = flatline.workflow.Store.load_intent(cleared)?
+                let current = flatline.workflow.Store.load_intent(held)?
+                assert version == 4 && saved.hold == .Some(causes[i]) && !wire_close_ready(saved)
+                assert !wire_close_current(saved, std.json.decode<WireCloseNotice>(delayed.payload_json)?)
+                assert wire_close_current(saved, std.json.decode<WireCloseNotice>(current.payload_json)?)
+                assert wire_close_apply(m, id, facts[i])?.transition.is_ignored()
+                assert flatline.workflow.Store.list_intents(id)?.len() == 2
+            }
+        }
+    }
+}

@@ -1,0 +1,251 @@
+namespace flatline.example.demo
+
+@derive(Eq, Show, std.Json)
+priv struct InterbankClose {
+    tenant: u64, approval: u64, generation: u64, cluster: u64
+    wire: FwWire, advice: u64, order: TbJournalOrder
+    prior: CamtCursor, statement: u64, debit_reference: u64, end_to_end: u64
+}
+
+// Read-only control of a wire already sent by a correspondent. The signed
+// crosswalk above binds its IMAD and UETR to a local deposit, a nostro,
+// a bank statement account and an independently assigned debit reference.
+// The journal snapshot is taken immediately after posting, before a separate
+// incoming credit on the closing statement. No workflow here sends funds.
+// The approved wire already passed the sending service's admission checks.
+// Replay the immutable pre-allocation books, including any prior uses. A new
+// allocation view needs its own ownership checks before becoming evidence.
+@derive(Eq, Show)
+priv enum WireCloseInput {
+    Rail(FwReport, Option<FwAdvice>)
+    Book(u64, Vec<TbJournalRow>, TbJournalBalances)
+    Bank(CamtReport, CamtBooks)
+}
+
+@derive(Eq, Show)
+priv struct WireCloseEvent { tenant: u64, approval: u64, generation: u64, input: WireCloseInput }
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum WireCloseHold { Rail, Book, Bank }
+
+@derive(Eq, Show, std.Json)
+priv struct WireCloseState {
+    binding: InterbankClose, rail: bool, book: bool, bank: Option<CamtReceipt>, hold: Option<WireCloseHold>
+    statement: Option<CamtReport>
+}
+
+// These are local control notices. The consumer must reload the current
+// snapshot, fence publication against that revision and deduplicate by the
+// durable intent key. The hold and earlier close have distinct keys.
+@derive(Eq, Show, std.Json)
+priv struct WireCloseNotice { binding: InterbankClose, bank: Option<CamtReceipt>, hold: Option<WireCloseHold> }
+
+priv fn wire_close_ready(s: WireCloseState) -> bool {
+    s.rail && s.book && s.bank.is_some() && s.statement.is_some() && s.hold.is_none()
+}
+
+priv fn wire_close_current(s: WireCloseState, n: WireCloseNotice) -> bool {
+    s.binding == n.binding && s.bank == n.bank && s.hold == n.hold && (s.hold.is_some() || wire_close_ready(s))
+}
+
+priv fn wire_close_finish(s: WireCloseState, move n: WireCloseState) -> flatline.state.Transition<WireCloseState, WireCloseNotice> {
+    if s == n { return flatline.state.ignore(s.clone(), "no change in evidence") }
+    if n.hold.is_some() || wire_close_ready(n) {
+        let notice = WireCloseNotice { binding: n.binding.clone(), bank: n.bank.clone(), hold: n.hold }
+        return flatline.state.accept(move n, [move notice])
+    }
+    flatline.state.accept_quiet(move n)
+}
+
+priv fn wire_close_mandate() -> InterbankClose {
+    InterbankClose { tenant: 19, approval: 81, generation: 2, cluster: 8, wire: fw_wire(), advice: 703,
+        order: tb_journal_order(), prior: camt_prior(), statement: 501, debit_reference: 8801, end_to_end: 123 }
+}
+
+priv fn wire_close_event(input: WireCloseInput) -> WireCloseEvent {
+    WireCloseEvent { tenant: 19, approval: 81, generation: 2, input: input.clone() }
+}
+
+priv fn wire_close_facts() -> Vec<WireCloseEvent> {
+    [
+        wire_close_event(.Rail(fw_report(), .Some(fw_advice()))),
+        wire_close_event(.Book(8, tb_journal_rows(), tb_journal_after())),
+        wire_close_event(.Bank(camt_report(), camt_books())),
+    ]
+}
+
+priv fn wire_close_reversal() -> WireCloseEvent {
+    let report = camt_report()
+    report.first.reversal = true
+    wire_close_event(.Bank(move report, camt_books()))
+}
+
+impl flatline.state.Machine<WireCloseState, WireCloseEvent, WireCloseNotice> for InterbankClose {
+    fn initial(m: InterbankClose) -> WireCloseState {
+        WireCloseState { binding: m.clone(), rail: false, book: false, bank: .None, hold: .None, statement: .None }
+    }
+    fn step(m: InterbankClose, s: WireCloseState, e: WireCloseEvent) -> flatline.state.Transition<WireCloseState, WireCloseNotice> {
+        if m != s.binding || m.tenant == 0 || m.approval == 0 || m.generation == 0 || m.cluster == 0 ||
+            m.advice == 0 || m.statement == 0 || m.debit_reference == 0 || m.end_to_end == 0 ||
+            e.tenant != m.tenant || e.approval != m.approval || e.generation != m.generation {
+            return flatline.state.reject(s.clone(), "unrelated approval or stale generation")
+        }
+        if s.hold.is_some() { return flatline.state.ignore(s.clone(), "manual investigation required") }
+        // Check the approved journal using the independent rail principal.
+        let .Accepted(plan) = tb_journal_prepare(.Proposed, m.order, m.wire.cents, m.order.fee, m.order.gross) else {
+            return flatline.state.reject(s.clone(), "invalid order")
+        }
+        if plan.next != .Prepared || m.order.ledger != 840 || m.prior.currency != 840 ||
+            m.prior.closing < 0 || m.prior.closing.to_u64() != m.order.opening {
+            return flatline.state.reject(s.clone(), "inconsistent currency, opening balance or authorised principal")
+        }
+        let next = s.clone()
+        match e.input {
+            .Rail(report, advice) => {
+                if !report.authenticated || report.wire != m.wire {
+                    return flatline.state.reject(s.clone(), "wrong payment status stream")
+                }
+                if advice is .Some(a) {
+                    if !a.authenticated || a.wire != m.wire {
+                        return flatline.state.reject(s.clone(), "wrong receiver advice")
+                    }
+                }
+                let .Accepted(result) = fw_confirm(m.wire, report, advice) else {
+                    return flatline.state.reject(s.clone(), "invalid wire")
+                }
+                if result.next == .Settled {
+                    let proof = result.commands[0]
+                    if proof.wire != m.wire || proof.advice != m.advice { next.hold = .Some(.Rail) }
+                    else { next.rail = true }
+                } else if result.next == .Refused || result.next == .Investigate {
+                    next.hold = .Some(.Rail)
+                }
+                // A delayed pending status or missing advice cannot erase a proof.
+            }
+            .Book(cluster, rows, balances) => {
+                if cluster != m.cluster { return flatline.state.reject(s.clone(), "wrong cluster") }
+                let .Accepted(result) = tb_journal_check(.Awaiting, plan.commands[0], rows, balances) else {
+                    return flatline.state.reject(s.clone(), "invalid book")
+                }
+                if result.next == .Recorded && result.commands[0] == m.order.payment { next.book = true }
+                else if result.next == .Disputed { next.hold = .Some(.Book) }
+                // Incomplete evidence creates no authority to reissue either posting.
+            }
+            .Bank(report, books) => {
+                if report.account != m.prior.account || report.statement != m.statement ||
+                    report.currency != m.prior.currency || report.date != m.wire.business_date {
+                    return flatline.state.reject(s.clone(), "wrong daily statement")
+                }
+                let .Accepted(foot) = camt_footing(.Inspect, m.prior, report) else {
+                    return flatline.state.reject(s.clone(), "missing statement context")
+                }
+                if foot.next != .Balanced {
+                    next.hold = .Some(.Bank)
+                    return wire_close_finish(s, move next)
+                }
+                let .Accepted(pair) = camt_match(.Compare, foot.commands[0], books) else {
+                    return flatline.state.reject(s.clone(), "unbound books")
+                }
+                if pair.next != .Matched {
+                    next.hold = .Some(.Bank)
+                    return wire_close_finish(s, move next)
+                }
+                let r = pair.commands[0]
+                if report.first.end_to_end != m.end_to_end || r.outgoing != m.order.payment || r.cents != m.wire.cents || r.reference != m.debit_reference ||
+                    s.bank.is_some() && (s.bank != .Some(r.clone()) || s.statement != .Some(report.clone())) {
+                    next.hold = .Some(.Bank)
+                } else {
+                    next.bank = .Some(r.clone())
+                    next.statement = .Some(report.clone())
+                }
+            }
+        }
+        wire_close_finish(s, move next)
+    }
+    fn events(_m: InterbankClose, s: WireCloseState, mut out: Vec<WireCloseEvent>) {
+        if s.hold.is_some() { return }
+        for e in wire_close_facts() { out.push(e.clone()) }
+        out.push(wire_close_reversal())
+    }
+    fn event_name(_m: InterbankClose, e: WireCloseEvent) -> str {
+        match e.input {
+            .Rail(_, _) => "WireEvidence"
+            .Book(_, _, _) => "JournalEvidence"
+            .Bank(_, _) => "StatementEvidence"
+        }
+    }
+}
+
+test "InterbankClose integration joins three independent receipts once in every order and revokes stale notices" {
+    let m = wire_close_mandate()
+    let facts = wire_close_facts()
+    let cases: u64 = 0
+    for i in 0..3 {
+        for j in 0..3 {
+            if i == j { continue }
+            let k = 3 - i - j
+            let .Accepted(first) = m.step(m.initial(), facts[i]) else {
+                assert false
+                return
+            }
+            let .Accepted(second) = m.step(first.next, facts[j]) else {
+                assert false
+                return
+            }
+            assert first.commands.is_empty() && second.commands.is_empty()
+            assert m.step(second.next, facts[i]).is_ignored()
+            let .Accepted(done) = m.step(second.next, facts[k]) else {
+                assert false
+                return
+            }
+            assert done.commands.len() == 1 && wire_close_current(done.next, done.commands[0])
+            assert m.step(done.next, facts[k]).is_ignored()
+            let .Accepted(revoked) = m.step(done.next, wire_close_reversal()) else {
+                assert false
+                return
+            }
+            assert revoked.commands.len() == 1 && revoked.next.hold == .Some(.Bank)
+            assert wire_close_current(revoked.next, revoked.commands[0]) && !wire_close_current(revoked.next, done.commands[0])
+            assert m.step(revoked.next, facts[2]).is_ignored()
+            cases += 1
+        }
+    }
+    assert cases == 6
+    let s = m.initial()
+    let partial = m.step(s, facts[2]).state_cloned()
+    let stale = facts[0].clone()
+    stale.generation = 1
+    assert m.step(s, stale).is_rejected()
+    assert m.step(s, wire_close_event(.Rail(fw_report(), .None))).is_ignored()
+    let report = fw_report()
+    report.status = .Pending
+    assert m.step(s, wire_close_event(.Rail(report, .None))).is_ignored()
+    report.status = .Rejected
+    assert m.step(partial, wire_close_event(.Rail(report, .None))).state_cloned().hold == .Some(.Rail)
+    assert m.step(s, wire_close_event(.Book(8, [], tb_journal_after()))).is_ignored()
+    let rows = tb_journal_rows()
+    rows[1].amount = 201
+    assert m.step(s, wire_close_event(.Book(8, move rows, tb_journal_after()))).state_cloned().hold == .Some(.Book)
+    let bank = camt_report()
+    let books = camt_books()
+    bank.first.end_to_end = 9001
+    books.second.end_to_end = 9001
+    assert m.step(s, wire_close_event(.Bank(move bank, books.clone()))).state_cloned().hold == .Some(.Bank)
+    books = camt_books()
+    books.second.payment = 124
+    books.first.payment = 123
+    assert m.step(s, wire_close_event(.Bank(camt_report(), move books))).state_cloned().hold == .Some(.Bank)
+    let changed = camt_report()
+    let matching = camt_books()
+    changed.second.end_to_end = 8888
+    matching.first.end_to_end = 8888
+    let replaced = wire_close_event(.Bank(move changed, move matching))
+    assert m.step(partial, replaced).state_cloned().hold == .Some(.Bank)
+    let alternate = wire_close_mandate()
+    alternate.debit_reference = 8899
+    assert alternate.step(alternate.initial(), facts[2]).state_cloned().hold == .Some(.Bank)
+    alternate = wire_close_mandate()
+    alternate.wire.cents = 10200
+    assert alternate.step(alternate.initial(), facts[1]).is_rejected()
+    assert m.step(s, wire_close_event(.Book(9, tb_journal_rows(), tb_journal_after()))).is_rejected()
+}

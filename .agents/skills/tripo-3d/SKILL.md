@@ -38,11 +38,11 @@ Call `tripo_text_to_3d` only when the user explicitly asks to skip the image and
 
 ## Flatline 3D portal asset conventions
 
-When generating `.glb` landmarks for Flatline's Three.js WebGL2 portal (`web/src/scene/`):
+When generating `.glb` landmarks for Flatline's Three.js WebGL2 portal (`apps/web/src/scene/`):
 
-- **Engine & axes:** Three.js WebGL2 (`three/examples/jsm/loaders/GLTFLoader.js`), right-handed Y-up, meters, base resting at `y = 0` so models anchor cleanly onto `sampleTerrainHeight(x, z)` and fixed coordinates in `web/src/scene/coordinates.ts` (`EMITTERS`, `VAULT_ANCHOR`, `POD_ANCHORS`, `CONSUMERS`).
-- **Format & storage:** Export binary `.glb` into `web/public/models/<asset>.glb` (served at `/models/<asset>.glb`).
-- **Performance budget:** Keep triangle budgets tight (low-poly / decimated for `< 60` total draw calls and 120–144Hz rendering; reuse shared meshes across the 4 Relays / 4 Frontline Emitters). Always preserve the procedural fallback in `web/src/scene/landmarks.ts` while loading or if a `.glb` fails to fetch.
+- **Engine & axes:** Three.js WebGL2 (`three/examples/jsm/loaders/GLTFLoader.js`), right-handed Y-up, meters, base resting at `y = 0` so models anchor cleanly onto `sampleTerrainHeight(x, z)` and fixed coordinates in `apps/web/src/scene/coordinates.ts` (`EMITTERS`, `VAULT_ANCHOR`, `POD_ANCHORS`, `CONSUMERS`).
+- **Format & storage:** Export binary `.glb` into `apps/web/public/models/<asset>.glb` (served at `/models/<asset>.glb`).
+- **Performance budget:** Keep triangle budgets tight (low-poly / decimated for `< 60` total draw calls and 120–144Hz rendering; reuse shared meshes across the 4 Relays / 4 Frontline Emitters). Always preserve the procedural fallback in `apps/web/src/scene/landmarks.ts` while loading or if a `.glb` fails to fetch.
 - **Materials & PBR:** Confirm explicitly whether the user wants PBR (`pbr: true`) or flat/stylized non-PBR (`pbr: false`) before generating; do not assume "realistic" or "high quality" implies PBR.
 - **Verification:** Confirm format, scale, ground alignment, draw calls, and visual rendering in the live Vessel portal before claiming integration acceptance.
 

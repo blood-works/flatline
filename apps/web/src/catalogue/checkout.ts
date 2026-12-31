@@ -1,0 +1,180 @@
+import type { Workflow } from "./types.ts";
+
+function reducer(symbol: string, scope: string): Workflow["reference"] {
+  const file = "apps/demo/checkout_tests.blood";
+  return { file, test: file, symbol, command: `blood --frozen test ${file} -k ${symbol}`,
+    scope: "Pure transitions with synthetic evidence. " + scope };
+}
+
+function trace(name: string, events: string, end: string, expect: string) {
+  return { name, events: events.split(" "), end, expect };
+}
+
+export const checkout: Workflow[] = [
+  {
+    id: "payments.stripe-payment-attempt", title: "Stripe payment confirmation",
+    industry: "Payments", pattern: "Payment attempt",
+    summary: "Distinguish a customer challenge from asynchronous processing. Release one order only after a matching successful PaymentIntent.",
+    keywords: "Stripe PaymentIntent requires_action 3D Secure processing succeeded requires_payment_method canceled automatic capture",
+    source: {
+      publisher: "Stripe", title: "How Payment Intents and Setup Intents work",
+      url: "https://docs.stripe.com/payments/paymentintents/lifecycle",
+      section: "PaymentIntent lifecycle table, Requires action through Canceled",
+      rule: "A PaymentIntent may need customer action or remain in processing. Success permits fulfilment. A failed attempt can return the intent to payment method selection.",
+      boundary: "This example observes one automatic capture attempt after confirmation. It excludes manual capture, SetupIntents and subsequent refunds. The exact amount gate and attempt boundaries are merchant policy.",
+    },
+    owner: "Stripe owns the PaymentIntent. The checkout service owns one outstanding confirmation attempt and a unique fulfilment claim for the order across all attempts.",
+    identity: "Bind merchant account, order revision, PaymentIntent ID, attempt number, currency and positive amount in minor units. Authenticate each event, deduplicate its ID and fetch current intent evidence before applying a change.",
+    invariant: "A browser return, completed challenge or pending payment cannot release the order. Require succeeded and the exact expected amount received. Commit the order claim and release intent together.",
+    recovery: "On missing confirmation, read the same PaymentIntent. Resolve any UnknownOutcome explicitly before accepting recovered evidence. Start another attempt only after a definitive failure and new payment details. Preserve the order claim across attempts and investigate conflicting receipts.",
+    initial: "Confirming", terminals: ["Paid", "ReplaceMethod", "Cancelled"],
+    edges: [
+      ["Confirming", "Action", "requires_action for this attempt", "Challenge", "Expose the next customer step and keep the order on hold."],
+      ["Challenge", "RepeatedAction", "Repeated Action for this attempt", "Challenge", "Keep the current challenge without another charge."],
+      ["Processing", "LateAction", "Earlier Action arrives during processing", "Processing", "Ignore the stale challenge."],
+      ["Processing", "Pending", "Still processing", "Processing", "Keep waiting without another confirmation."],
+      ...["Confirming", "Challenge"].map((from): Workflow["edges"][number] =>
+        [from, "Pending", "Intent reports processing", "Processing", "Persist pending status without fulfilment."]),
+      ...["Confirming", "Challenge", "Processing"].flatMap((from): Workflow["edges"] => [
+        [from, "Success", "succeeded with the full expected amount", "Paid", "Record the unique release for this order."],
+        [from, "Mismatch", "Success with an unexpected amount", from, "Reject the observation and investigate the discrepancy."],
+        [from, "Declined", "requires_payment_method after this failed attempt", "ReplaceMethod", "Close this attempt and request corrected details."],
+        [from, "Cancelled", "Provider confirms canceled", "Cancelled", "Close without fulfilment."],
+      ]),
+    ],
+    scenarios: [
+      trace("Direct success", "Success", "Paid", "Emit one release without a challenge."),
+      trace("Asynchronous cardholder check", "Action RepeatedAction Pending LateAction Pending Success", "Paid", "Release once after the final receipt despite delayed messages."),
+      trace("Challenge then success", "Action Success", "Paid", "Allow the provider to skip an observable processing interval."),
+      trace("Missing amount", "Mismatch Declined", "ReplaceMethod", "No release and no automatic charge."),
+      trace("Decline during authentication", "Action Mismatch Declined", "ReplaceMethod", "Reject the incorrect amount and retain the failure evidence."),
+      trace("Delayed decline", "Pending Mismatch Declined", "ReplaceMethod", "A delayed failure cannot fulfil an order."),
+      trace("Early cancellation", "Cancelled", "Cancelled", "No release intent."),
+      trace("Cancelled challenge", "Action Cancelled", "Cancelled", "Do not start a replacement challenge."),
+      trace("Confirmed asynchronous cancellation", "Pending Cancelled", "Cancelled", "Close only on a supported payment method with definitive provider cancellation."),
+    ],
+    reference: reducer("StripeAttempt", "Action covers repeated and late challenges. Mismatch is Success with an invalid amount. Provider lookup and cross-attempt uniqueness are adapter duties."),
+  },
+  {
+    id: "retail.shopify-cancellation", title: "Shopify fulfilment cancellation",
+    industry: "Retail", pattern: "Service consent",
+    summary: "After a fulfilment service accepts an order, distinguish a cancellation request from the service’s decision. A closed order needs separate review.",
+    keywords: "Shopify fulfillment order cancellation request accepted rejected closed logistics warehouse service consent",
+    source: {
+      publisher: "Shopify", title: "FulfillmentOrderRequestStatus",
+      url: "https://shopify.dev/docs/api/admin-graphql/2026-10/enums/FulfillmentOrderRequestStatus",
+      section: "GraphQL Admin API 2026-10, request status values and FulfillmentOrder lifecycle",
+      rule: "A merchant requests cancellation after acceptance. The service can accept or reject the request. CLOSED identifies closure by the service without completing fulfilment.",
+      boundary: "The chart starts at ACCEPTED and follows one cancellation decision. It does not cancel a Shopify order, restock merchandise or establish physical custody. Request rounds are local correlation keys.",
+    },
+    owner: "The merchant tracks its request. The assigned fulfilment service decides whether to accept cancellation. A stock ledger separately owns any return to availability.",
+    identity: "Correlate shop, fulfilment order ID, assigned location, affected line quantities and local cancellation round. Resolve split or moved orders against their current IDs. Treat callback delivery as a prompt to read current status.",
+    invariant: "Only CANCELLATION_ACCEPTED for the outstanding round records service consent. Neither submission nor CLOSED can free inventory, trigger refunds or authorise another shipment.",
+    recovery: "After a lost mutation reply, read requestStatus for the same fulfilment order. Explicitly reconcile the original intent before another write. If the round cannot be established, or the service has already shipped, freeze replacements and reconcile custody.",
+    initial: "Accepted", terminals: ["Granted", "Denied", "Closed"],
+    edges: [
+      ["Accepted", "Requested", "CANCELLATION_REQUESTED and a positive round ID", "Awaiting", "Record which request awaits a decision."],
+      ["Accepted", "Orphan", "Decision without a recorded request", "Accepted", "Reject and recover the request history."],
+      ["Awaiting", "Replay", "Requested again for this round", "Awaiting", "Ignore the duplicate."],
+      ["Awaiting", "Stale", "Decision names another round", "Awaiting", "Reject and retain the current request."],
+      ["Awaiting", "Granted", "CANCELLATION_ACCEPTED for this round", "Granted", "Record service consent once."],
+      ["Awaiting", "Denied", "CANCELLATION_REJECTED for this round", "Denied", "Escalate with shipment details."],
+      ...["Accepted", "Awaiting"].map((from): Workflow["edges"][number] =>
+        [from, "Closed", "Service reports CLOSED", "Closed", "Investigate incomplete fulfilment separately."]),
+    ],
+    scenarios: [
+      trace("Approved cancellation", "Requested Granted", "Granted", "One consent receipt and no automated restock."),
+      trace("Racing requests", "Orphan Requested Replay Stale Denied", "Denied", "Only the current rejection opens an escalation."),
+      trace("Service stops early", "Closed", "Closed", "Investigate without inventing cancellation consent."),
+      trace("Closure during review", "Requested Closed", "Closed", "No release of inventory on closure alone."),
+      trace("Decision outstanding", "Requested", "Awaiting", "No further mutation while waiting."),
+    ],
+    reference: reducer("ShopifyCancellation", "Orphan and Stale represent decisions without a matching round. Replay is a repeated Requested observation. Reconstruct rounds and check physical custody outside this reducer."),
+  },
+  {
+    id: "payments.paypal-capture", title: "PayPal checkout capture",
+    industry: "Payments", pattern: "Approval and capture",
+    summary: "Capture a buyer-approved order once. Wait for completed capture before fulfilment and isolate a reversal that races dispatch.",
+    keywords: "PayPal alternative payment method APM Orders API checkout order approved capture pending denied completed reversed webhook",
+    source: {
+      publisher: "PayPal", title: "Subscribe to checkout webhooks",
+      url: "https://developer.paypal.com/payment-methods/webhooks",
+      section: "Alternative payment methods with Orders API, webhook table",
+      rule: "Order approval can precede capture. A pending capture must wait for completion. A denied capture blocks fulfilment, and approval can reverse before capture.",
+      boundary: "Assumes one full capture for an alternative payment method that requires capture after approval. The intent journal, reversal investigation and one-release rule are local design choices.",
+    },
+    owner: "PayPal owns approval and capture evidence. The merchant transaction service records a single capture intent and a separate, unique fulfilment claim.",
+    identity: "Bind merchant, local order revision, PayPal order, expected payee, amount and currency. Deduplicate authenticated webhook IDs. Correlate the capture resource with the original order and capture intent.",
+    invariant: "Only PAYMENT.CAPTURE.COMPLETED for the expected full amount can release goods. Replayed CHECKOUT.ORDER.APPROVED events must never enqueue another capture.",
+    recovery: "Read the original order and capture after a lost reply. Explicitly reconcile UnknownOutcome with authoritative evidence. A pending resource can confirm submission without proving payment. On a reversal racing capture, block the worker and investigate both records before resolving the case.",
+    initial: "Offered", terminals: ["Completed", "Denied", "Reversed", "Review"],
+    edges: [
+      ["Offered", "Approved", "Verified CHECKOUT.ORDER.APPROVED still eligible for capture", "Submitted", "Commit one capture intent."],
+      ["Offered", "Reversed", "CHECKOUT.PAYMENT-APPROVAL.REVERSED before local dispatch", "Reversed", "Notify the buyer without initiating capture."],
+      ["Offered", "Orphan", "Capture result without a local intent", "Offered", "Reject and investigate correlation."],
+      ["Submitted", "ReplyLost", "Capture outcome unknown", "Uncertain", "Keep the original key and park the intent."],
+      ...["Submitted", "Pending", "Uncertain"].flatMap((from): Workflow["edges"] => [
+        [from, "Approved", "Approval already consumed", from, "Ignore without another capture."],
+        [from, "Pending", "Verified PAYMENT.CAPTURE.PENDING, submission reconciled if needed", "Pending", "Wait for completion."],
+        [from, "Completed", "Matching completed capture, reconciled if previously uncertain", "Completed", "Release this order once."],
+        [from, "Denied", "Definitive capture denial, reconciled if previously uncertain", "Denied", "Stop fulfilment."],
+        [from, "Reversed", "Approval reversal after a capture intent exists", "Review", "Escalate and block further automated processing."],
+      ]),
+    ],
+    scenarios: [
+      trace("Immediate capture", "Approved Completed", "Completed", "One capture and one fulfilment."),
+      trace("Pending twice", "Approved Pending Approved Pending Completed", "Completed", "Two pending notices never release goods twice."),
+      trace("Early reversal", "Orphan Reversed", "Reversed", "Notify the buyer once and do not capture."),
+      trace("Approval race", "Approved Approved Reversed", "Review", "Block dispatch for investigation. No second intent."),
+      trace("Reversal during processing", "Approved Pending Reversed", "Review", "No fulfilment pending independent review."),
+      trace("Reversal during recovery", "Approved ReplyLost Reversed", "Review", "Do not infer a failed capture."),
+      trace("Lost completion", "Approved ReplyLost Approved Completed", "Completed", "Reconcile the original capture without sending another."),
+      trace("Pending after recovery", "Approved ReplyLost Pending Denied", "Denied", "Record the denial and do not ship."),
+      trace("Recovered denial", "Approved ReplyLost Denied", "Denied", "No new capture on a definitive failure."),
+      trace("Direct denial", "Approved Denied", "Denied", "No fulfilment intent."),
+    ],
+    reference: reducer("PayPalCapture", "Orphan represents an unexpected capture result. The caller must quarantine rejected evidence and prevent further processing until review. Provider verification and dispatch fencing are separate."),
+  },
+  {
+    id: "payments.adyen-split", title: "Adyen partial payments",
+    industry: "Payments", pattern: "Two-signal completion",
+    summary: "Join a zero outstanding balance with a successful order closure. Accept either arrival order and track scheduled reversals separately.",
+    keywords: "Adyen gift card split tender partial payments orderData remainingAmount ORDER_CLOSED expiry cancel refund",
+    source: {
+      publisher: "Adyen", title: "Partial payments",
+      url: "https://docs.adyen.com/online-payments/partial-payments/",
+      section: "Make a payment, Completing an order and Webhook for a canceled order",
+      rule: "Each payment supplies updated orderData and remainingAmount. ORDER_CLOSED success reports full authorisation. An unsuccessful closure indicates scheduled cancellation or refund of partial payments.",
+      boundary: "The merchant additionally requires a reconciled zero balance before release. Full authorisation does not establish final settlement. This reducer assumes one currency and serial, positive contributions.",
+    },
+    owner: "Adyen owns payment results and order closure. The checkout ledger serialises tenders against the latest orderData and records closure evidence separately from payment receipts.",
+    identity: "Bind merchant, order PSP reference, currency, initial balance and each payment reference. Persist the previous balance and latest orderData atomically with each accepted receipt. Reject stale generations and deduplicate payment references before reduction.",
+    invariant: "For each new contribution, prior balance must match, amount must be positive and no larger than the balance, and reported remaining must equal prior less amount. Release exactly once after both successful closure and zero remaining.",
+    recovery: "If successful closure arrives first, stop sending tenders and reconstruct missing receipts in order. Explicitly reconcile any UnknownOutcome before applying the receipt. On failed closure verify scheduled cancellation or refund separately. Never issue a second refund from a missing callback.",
+    initial: "Open", terminals: ["Released", "Unwinding", "Review"],
+    edges: [
+      ...["Open", "ClosureSeen"].flatMap((from): Workflow["edges"] => [
+        [from, "Partial", "Consistent new receipt with positive remaining balance", from, "Update the balance and retain current orderData."],
+        [from, "Invalid", "Prior balance differs, contribution is out of range or arithmetic disagrees", from, "Reject without moving the balance."],
+      ]),
+      ["Open", "Final", "Valid receipt leaves zero remaining", "Covered", "Wait for order closure."],
+      ["Open", "Success", "Successful ORDER_CLOSED arrives before the final receipt", "ClosureSeen", "Stop new tenders and reconcile the outstanding receipts."],
+      ["ClosureSeen", "Final", "Last matching receipt reconciles the balance to zero", "Released", "Record a single order release."],
+      ["ClosureSeen", "Success", "Duplicate successful closure", "ClosureSeen", "Retain the original closure."],
+      ["ClosureSeen", "Failure", "Contradictory closure", "Review", "Escalate and block further automated processing."],
+      ["Covered", "Success", "Successful ORDER_CLOSED and reconciled zero balance", "Released", "Record a single order release."],
+      ["Covered", "Excess", "Another payment against a covered order", "Covered", "Reject the unexpected payment."],
+      ...["Open", "Covered"].map((from): Workflow["edges"][number] =>
+        [from, "Failure", "Unsuccessful ORDER_CLOSED", "Unwinding", "Check scheduled reversals without creating new refunds."]),
+    ],
+    scenarios: [
+      trace("Gift card and balance", "Partial Final Success", "Released", "Only the successful closure releases the order."),
+      trace("Receipts arrive late", "Success Success Invalid Partial Final", "Released", "Reconstruct the amounts and issue a single release."),
+      trace("Overpayment attempt", "Invalid Final Excess", "Covered", "Reject both invalid amounts and wait for closure."),
+      trace("Partial order expires", "Partial Failure", "Unwinding", "Investigate reversals without issuing duplicate refunds."),
+      trace("Failed closure at zero", "Final Failure", "Unwinding", "Do not release on arithmetic alone."),
+      trace("Contradictory evidence", "Success Failure", "Review", "Escalate and withhold release pending review."),
+    ],
+    reference: reducer("AdyenSplit", "Applied carries prior, contribution and remaining minor units. Closed carries the success flag. The adapter handles ordering, rejection quarantine and durable orderData storage."),
+  },
+];

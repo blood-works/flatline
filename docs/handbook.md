@@ -1,6 +1,6 @@
 # Flatline developer handbook
 
-Flatline 0.1.0 uses Blood 0.0.28. Begin with one failure a user would notice. If a publishing tool accepts a report but the reply disappears, what stops another worker from publishing it again?
+Flatline 0.1.1 uses Blood 0.0.28. Begin with one failure a user would notice. If a publishing tool accepts a report but the reply disappears, what stops another worker from publishing it again?
 
 ## Install the Flatline CLI
 
@@ -8,17 +8,17 @@ Flatline 0.1.0 uses Blood 0.0.28. Begin with one failure a user would notice. If
 curl -fsSL https://flatline-erp.up.railway.app/install.sh | sh
 ```
 
-The installer verifies a signed release and installs `flatline` in `~/.local/bin` without sudo. It supports Apple silicon Macs and Linux on ARM64 or x86-64 (glibc). You need curl, OpenSSL, tar and Python 3.10 or newer. Add `~/.local/bin` to PATH if needed.
+On macOS and Linux, this installs the signed CLI in `~/.local/bin` without sudo. Run `flatline setup` when you want to connect Codex and the free catalogue.
 
-Run `flatline --version` to check the installation. [Try a local recommendation](agents.md) with no account or compiler.
+See [agent setup](agents.md) for prerequisites and hook review.
 
 ## Reproduce the failure locally
 
-From the checkout root, follow [the repository setup](../AGENTS.md#commands) to install the pinned toolchain and fetch the locked dependencies. Run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test workflow/handbook_tests.blood`. Both cases should execute and pass.
+From the checkout root, follow [the repository setup](../AGENTS.md#commands) to install the pinned toolchain and fetch the locked dependencies. Run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/workflow/handbook_tests.blood`. Both cases should execute and pass.
 
-1. Read the [machine and its two tests](../workflow/handbook_tests.blood). Two approvals produce one command. A lost acknowledgement parks that command. The second worker cannot claim it.
+1. Read the [machine and its two tests](../packages/workflow/handbook_tests.blood). Two approvals produce one command. A lost acknowledgement parks that command. The second worker cannot claim it.
 2. Ask a coding agent to trace the receipt from `reconcile_intent` through to the final state. Have it identify the trusted input, the assertion that would catch a second claim and the evidence a real provider would have to supply.
-3. Compare the example with [the lease-expiry tests](../workflow/workflow_tests.blood) and [the runner](../runner/runner_tests.blood). A deployment also needs authenticated approval, durable storage, isolation between queues and a recovery drill with external probes.
+3. Compare the example with [the lease-expiry tests](../packages/workflow/workflow_tests.blood) and [the runner](../packages/runner/runner_tests.blood). A deployment also needs authenticated approval, durable storage, isolation between queues and a recovery drill with external probes.
 
 The tool, approval and receipt are synthetic. Leave an uncertain effect parked until an authorised person or system can verify the original request. A coding assignment grants no permission to replay or reconcile live work.
 
@@ -26,7 +26,7 @@ The tool, approval and receipt are synthetic. Leave an uncertain effect parked u
 
 Follow the [Vessel guide](vessel.md) to serve the site locally. These links assume port 3000.
 
-**Start with [the missing parcel](http://127.0.0.1:3000/docs/catalogue).** Follow [the order system](http://127.0.0.1:3000/statecharts/catalogue/retail.order-system) into dispatch. Ask the agent why a valid scan of parcel 63 cannot close parcel 64. The [scenario brief](http://127.0.0.1:3000/catalogue/v1/retail.parcel-dispatch.brief.json?scenario=Missing%20scan) includes the guard and expected effect. Look for the two rejected scans in [the Blood fixture](../examples/demo/fulfilment_stack_tests.blood).
+**Start with [the missing parcel](http://127.0.0.1:3000/docs/catalogue).** Follow [the order system](http://127.0.0.1:3000/statecharts/catalogue/retail.order-system) into dispatch. Ask the agent why a valid scan of parcel 63 cannot close parcel 64. The [scenario brief](http://127.0.0.1:3000/catalogue/v1/retail.parcel-dispatch.brief.json?scenario=Missing%20scan) includes the guard and expected effect. Look for the two rejected scans in [the Blood fixture](../apps/demo/fulfilment_stack_tests.blood).
 
 | Task | Start here |
 | --- | --- |
@@ -39,7 +39,7 @@ Follow the [Vessel guide](vessel.md) to serve the site locally. These links assu
 | Select a backend and rehearse recovery | [Storage](http://127.0.0.1:3000/docs/storage) and [uptime and recovery](http://127.0.0.1:3000/docs/operations) |
 | Look up a symbol or protocol | [API reference](http://127.0.0.1:3000/docs/api-reference) and [search](http://127.0.0.1:3000/search?q=reconcile_intent) |
 
-Agents can start at [/llms.txt](http://127.0.0.1:3000/llms.txt) or the [JSON section index](http://127.0.0.1:3000/docs.json) and request a single page such as [/markdown/docs/agent-tools](http://127.0.0.1:3000/markdown/docs/agent-tools). The [full handbook](http://127.0.0.1:3000/llms-full.txt) includes every package declaration. Resolve relative links against the same origin. For offline use, call [markdownFor](../web/src/content/markdown.ts) with the HTML path. The [agent guide source](../web/src/content/docs.ts) includes the Node command.
+Agents can start at [/llms.txt](http://127.0.0.1:3000/llms.txt) or the [JSON section index](http://127.0.0.1:3000/docs.json) and request a single page such as [/markdown/docs/agent-tools](http://127.0.0.1:3000/markdown/docs/agent-tools). The [full handbook](http://127.0.0.1:3000/llms-full.txt) includes every package declaration. Resolve relative links against the same origin. For offline use, call [markdownFor](../apps/web/src/content/markdown.ts) with the HTML path. The [agent guide source](../apps/web/src/content/docs.ts) includes the Node command.
 
 ## Step through a failure
 
@@ -57,28 +57,28 @@ From the repository root, reproduce that check with the same Blood 0.0.28 toolch
 
 ```sh
 draft="$(mktemp -d)/policy.blood"
-node web/scripts/lab.mjs resilience.backoff --source > "$draft"
-node web/scripts/lab.mjs resilience.backoff "$draft" Uncertain Wake
+node apps/web/scripts/lab.mjs resilience.backoff --source > "$draft"
+node apps/web/scripts/lab.mjs resilience.backoff "$draft" Uncertain Wake
 ```
 
-The [local runner](../web/scripts/lab.mjs) emits JSON. Exit 0 means every state/event pair and named trace matched. Exit 1 means at least one difference, including a newly accepted event. Exit 2 means the check could not run. The browser's agent brief includes the source, current trace and result. A new edit clears the previous result.
+The [local runner](../apps/web/scripts/lab.mjs) emits JSON. Exit 0 means every state/event pair and named trace matched. Exit 1 means at least one difference, including a newly accepted event. Exit 2 means the check could not run. The browser's agent brief includes the source, current trace and result. A new edit clears the previous result.
 
 The editor models a catalogue entry as a pure Blood decision function with fixed states and events. Match one event and source state per line. Return `.Some(.State)` for a transition or `.None` to leave it undefined. A defined self-loop differs from an undefined pair. Event names can denote specific evidence supplied by a fixture. These exercises assume the guards and omit command execution, provider calls and persistence. Use **Source walkthrough** and the cited native tests to check the actual implementation. **Full file** switches to file-relative lines. **Expand code** keeps the step controls with the source.
 
 ## Maintain examples and reference pages
 
-Edit [the shared content](../web/src/content/) once for HTML, Markdown, search and the agent index. Keep a stable slug and section IDs. Describe the observable result, failure branch, required capabilities and any assumptions that the test supplies. Give diagrams a text path for narrow screens and machine readers.
+Edit [the shared content](../apps/web/src/content/) once for HTML, Markdown, search and the agent index. Keep a stable slug and section IDs. Describe the observable result, failure branch, required capabilities and any assumptions that the test supplies. Give diagrams a text path for narrow screens and machine readers.
 
-To connect a section to the [statechart catalogue](catalogue.md), add its section key, catalogue ID, scenario name and reader question to [the lesson list](../web/src/catalogue/brief.ts). Both directions of the link and the section’s `cases` in `/docs.json` use this list. The [worked guide](../web/src/content/catalogue.ts) reads transitions and extracts Blood assertions from the same records. If a catalogue name changes, update the link and review the actual guard before changing the prose.
+To connect a section to the [statechart catalogue](catalogue.md), add its section key, catalogue ID, scenario name and reader question to [the lesson list](../apps/web/src/catalogue/brief.ts). Both directions of the link and the section’s `cases` in `/docs.json` use this list. The [worked guide](../apps/web/src/content/catalogue.ts) reads transitions and extracts Blood assertions from the same records. If a catalogue name changes, update the link and review the actual guard before changing the prose.
 
 - For Blood, add or extend an executable test in the owning package. Use a source excerpt and a focused test command. Keep declarations, excerpts and natural-language assignments distinct. A partial block needs its surrounding file.
-- Run `npm run docs:generate` in `web/` after changing public declarations, simulator handlers, related design tests or the publication example. Review the [generated output](../web/src/content/generated.ts) with the source diff. The runtime image also packages the named source files for the full-file viewer.
-- Run `npm run test:docs` in `web/`. It checks the compiler version, regenerates the public reference in memory and executes distinct focused Blood tests and queries from the guides and catalogue. Empty selections, failures, skips and refusals fail the check.
-- After building the WASM, run `npm run test:flows`. The [walkthrough checks](../web/scripts/test-replay.mjs) compare source extracts, scenario branches, agent checkpoints and observed effects for all four worker crashes.
-- In `web/`, run `npm run test:lab` for editor input checks, mutations and compiled handbook models. Run `node scripts/check-lab.mjs --all` for the complete catalogue. Each distinct Blood module is built once and tested against all charts that use it.
+- Run `npm run docs:generate` in `apps/web/` after changing public declarations, simulator handlers, related design tests or the publication example. Review the [generated output](../apps/web/src/content/generated.ts) with the source diff. The runtime image also packages the named source files for the full-file viewer.
+- Run `npm run test:docs` in `apps/web/`. It checks the compiler version, regenerates the public reference in memory and executes distinct focused Blood tests and queries from the guides and catalogue. Empty selections, failures, skips and refusals fail the check.
+- After building the WASM, run `npm run test:flows`. The [walkthrough checks](../apps/web/scripts/test-replay.mjs) compare source extracts, scenario branches, agent checkpoints and observed effects for all four worker crashes.
+- In `apps/web/`, run `npm run test:lab` for editor input checks, mutations and compiled handbook models. Run `node scripts/check-lab.mjs --all` for the complete catalogue. Each distinct Blood module is built once and tested against all charts that use it.
 - After the WASM and Vessel builds, run `npm run test:portal`. It checks direct navigation, internal handbook links, rendered code, source excerpts, machine-readable editions, WASM exports and the proxy allowlist.
-- For a new shell example, add a corresponding check in [the runtime suite](../web/scripts/test-docs-runtime.mjs). From `web/` run `npm run test:docs-runtime -- "$BIN_DIR"` with the absolute directory containing the `flatline`, `flatline-demo`, `flatline-sim` and `flatline-erp` binaries built as in [CI](../.github/workflows/ci.yml). It uses disposable loopback services. CI handles dependency installation, compilation and the complete native and VM suites separately.
+- For a new shell example, add a corresponding check in [the runtime suite](../apps/web/scripts/test-docs-runtime.mjs). From `apps/web/` run `npm run test:docs-runtime -- "$BIN_DIR"` with the absolute directory containing the `flatline`, `flatline-demo`, `flatline-sim` and `flatline-erp` binaries built as in [CI](../.github/workflows/ci.yml). It uses disposable loopback services. CI handles dependency installation, compilation and the complete native and VM suites separately.
 
-The runtime suite also executes the [CLI and API examples](../web/src/content/consoleExamples.ts) against the local hub. It substitutes ephemeral ports, submits a synthetic payment, reads the resulting workflow and runs the TypeScript lookup with the portal as its base URL. The performance page’s benchmark runs in CI without comparing timings across machines.
+The runtime suite also executes the [CLI and API examples](../apps/web/src/content/consoleExamples.ts) against the local hub. It substitutes ephemeral ports, submits a synthetic payment, reads the resulting workflow and runs the TypeScript lookup with the portal as its base URL. The performance page’s benchmark runs in CI without comparing timings across machines.
 
 Live PostgreSQL has a separate CI job. Its tests require a disposable database and can take longer through a VM. If a case times out, inspect connectivity and database logs before repeating it with a larger `BLOOD_TEST_TIMEOUT_MS`. Report that setting with the results. Deployment procedures, historical measurements and proposed designs each need their own evidence.

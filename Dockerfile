@@ -5,6 +5,7 @@
 FROM ubuntu:24.04 AS wasm-builder
 
 ARG BLOOD_VERSION=0.0.28
+ARG BLOOD_LINUX_ARM64_SHA256=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
 ARG BLOOD_LINUX_X86_64_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -13,26 +14,25 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git clang lld tar gzip \
     && rm -rf /var/lib/apt/lists/*
 
-RUN set -eu; \
-    archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"; \
-    url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"; \
-    curl -fsSL "$url" -o "/tmp/${archive}"; \
-    printf '%s  %s\n' "${BLOOD_LINUX_X86_64_SHA256}" "/tmp/${archive}" | sha256sum -c -; \
-    mkdir -p /opt/blood; \
-    tar -xzf "/tmp/${archive}" -C /opt/blood; \
-    rm -f "/tmp/${archive}"; \
-    test -x /opt/blood/blood; \
-    test -s /opt/blood/std-store/sysroot.k2
+COPY scripts/install-blood-linux.sh /tmp/
+RUN sh /tmp/install-blood-linux.sh
 
 ENV PATH="/opt/blood:${PATH}"
 ENV BLOOD_CC="/usr/bin/clang"
 ENV BLOOD_WASM_LD="/usr/bin/wasm-ld"
 
 WORKDIR /src
-COPY . .
+COPY workspace.blood package.lock blood-lint.json ./
+COPY packages/ packages/
+COPY apps/bench/ apps/bench/
+COPY apps/cli/ apps/cli/
+COPY apps/demo/ apps/demo/
+COPY apps/dev-cli/ apps/dev-cli/
+COPY apps/sim/ apps/sim/
 
+COPY apps/web/scripts/build-wasm.sh apps/web/scripts/
 RUN blood pkg fetch \
-    && bash web/scripts/build-wasm.sh /out/flatline_sim.wasm
+    && bash apps/web/scripts/build-wasm.sh /out/flatline_sim.wasm
 
 # Keep release archives out of Git. Pin them with signed manifests.
 FROM ubuntu:24.04 AS cli-feed
@@ -40,18 +40,18 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl openssl \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /feed
-COPY web/scripts/fetch-cli.sh scripts/
-COPY web/public/cli-release.pub public/
-COPY web/public/cli/ public/cli/
+COPY apps/web/scripts/fetch-cli.sh scripts/
+COPY apps/web/public/cli-release.pub public/
+COPY apps/web/public/cli/ public/cli/
 RUN sh scripts/fetch-cli.sh
 
 FROM node:22-bookworm-slim AS web-builder
 
 WORKDIR /app
-COPY web/package.json web/package-lock.json ./
+COPY apps/web/package.json apps/web/package-lock.json ./
 RUN npm ci
 
-COPY web/ ./
+COPY apps/web/ ./
 COPY --from=cli-feed /feed/public/cli/ ./public/cli/
 COPY --from=wasm-builder /out/flatline_sim.wasm ./public/flatline_sim.wasm
 
@@ -76,10 +76,10 @@ ENV FLATLINE_LAB_CACHE="/home/node/.cache/flatline-lab"
 # the prebuilt cache crosses into the portal, never the checkout or store.
 FROM portal-tools AS lab-warmup
 WORKDIR /app
-COPY web/package.json ./
-COPY web/src/ ./src/
-COPY web/scripts/lab.mjs web/scripts/test-lab.mjs ./scripts/
-COPY state/machine.blood /state/machine.blood
+COPY apps/web/package.json ./
+COPY apps/web/src/ ./src/
+COPY apps/web/scripts/lab.mjs apps/web/scripts/test-lab.mjs ./scripts/
+COPY packages/state/machine.blood /packages/state/machine.blood
 USER node
 RUN node --experimental-strip-types scripts/lab.mjs resilience.backoff >/dev/null \
     && node --experimental-strip-types --test scripts/test-lab.mjs \
@@ -100,10 +100,10 @@ COPY --from=web-builder --chown=node:node /app/public ./public
 COPY --from=web-builder --chown=node:node /app/vessel.config.json ./vessel.config.json
 
 # Full-source view. The route selects only catalogue references by ID.
-COPY examples/demo/*_tests.blood /examples/demo/
-COPY patterns/waiter.blood patterns/page.blood patterns/operation.blood patterns/saga_tests.blood /patterns/
-COPY workflow/workflow_tests.blood /workflow/
-COPY sim-core/session.blood sim-core/flows.blood /sim-core/
+COPY apps/demo/*_tests.blood /apps/demo/
+COPY packages/patterns/waiter.blood packages/patterns/page.blood packages/patterns/operation.blood packages/patterns/saga_tests.blood /packages/patterns/
+COPY packages/workflow/workflow_tests.blood /packages/workflow/
+COPY packages/sim-core/session.blood packages/sim-core/flows.blood /packages/sim-core/
 
 USER node
 EXPOSE 3000

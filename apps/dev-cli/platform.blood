@@ -1,0 +1,201 @@
+namespace flatline.dev
+
+@derive(Eq, Show)
+pub enum Error {
+    Usage(str)
+    Io(str)
+}
+
+priv fn message(e: Error) -> str {
+    match e { .Usage(s) => s.clone(), .Io(s) => s.clone() }
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? ""
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch { _ => fail Error.Io("Cannot read $path") }
+}
+
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { _ => fail Error.Io("Cannot write $path") }
+}
+
+priv fn private_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = if env("FLATLINE_CONFIG_DIR") != "" { env("FLATLINE_CONFIG_DIR") } else { "${env("HOME")}/.flatline-cli" }
+    if !std.text.starts_with(path, "/") { fail Error.Io("Use an absolute configuration path") }
+    if !exists(path) {
+        std.sys.Fs.create_dir_mode(path, 448u32) catch { _ => fail Error.Io("Cannot create $path") }
+    }
+    let info = std.sys.Fs.lstat(path) catch { _ => fail Error.Io("Cannot inspect $path") }
+    if !(info.kind is .Dir) || (info.mode & 63u16) != 0u16 { fail Error.Io("Use a private directory with mode 0700 for $path") }
+    path
+}
+
+priv fn checked(argv: Vec<str>, input: str = "", timeout_ns: u64 = 35_000_000_000) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    cmd.timeout_ns = timeout_ns
+    let out = if input == "" {
+        std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => fail Error.Io("${argv[0]} timed out")
+            _ => fail Error.Io("Cannot run ${argv[0]}")
+        }
+    } else {
+        let child = std.sys.spawn_stdin(cmd) catch { _ => fail Error.Io("Cannot start ${argv[0]}") }
+        child.write_all(std.bytes.of_str(input)) catch { _ => {
+            child.abort()
+            fail Error.Io("Cannot send input to ${argv[0]}")
+        } }
+        child.close_stdin()
+        child.close() catch { _ => fail Error.Io("No reply") }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        if argv[0] == "python3" && out.stdout != "" { fail Error.Io(std.text.trim(out.stdout)) }
+        fail Error.Io("${argv[0]} failed") }
+    std.text.trim(out.stdout)
+}
+
+priv fn safe_token(s: str) -> bool {
+    if s.len() != 43 { return false }
+    for c in std.bytes.of_str(s) {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+priv fn valid_origin(s: str) -> bool {
+    let parts = std.text.split(s, "://")
+    if parts.len() != 2 || parts[1].len() == 0 { return false }
+    if parts[0] != "https" && !(parts[0] == "http" && (std.text.starts_with(parts[1], "127.0.0.1:") || std.text.starts_with(parts[1], "localhost:"))) { return false }
+    let hp = std.text.split(parts[1], ":")
+    if hp.len() > 2 || hp[0].len() == 0 { return false }
+    for c in std.bytes.of_str(hp[0]) {
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46) { return false }
+    }
+    if hp.len() == 2 {
+        if hp[1].len() == 0 { return false }
+        for c in std.bytes.of_str(hp[1]) { if c < 48 || c > 57 { return false } }
+    }
+    true
+}
+
+priv struct Payload {
+    token: str = ""
+    body: str
+}
+
+priv fn request(base: str, action: str, payload: Payload) -> str needs { std.sys.Process } fails { Error } {
+    let token = payload.token.clone()
+    let body = payload.body.clone()
+    if !valid_origin(base) { fail Error.Usage("Choose a trusted HTTPS origin with --origin") }
+    let config = "header = \"Content-Type: application/json\"\n"
+    if token != "" {
+        if !safe_token(token) { fail Error.Io("Invalid credential") }
+        config.push("header = \"Authorization: Bearer $token\"\n")
+    }
+    if body != "" { config.push("data = ${std.json.encode(body)}\n") }
+    let raw = checked(["/usr/bin/curl", "-q", "-sS", "--max-time", "25", "--max-filesize", "4194304", "--url", "$base/api/access/$action", "--config", "-"], config)?
+    let data = std.json.Value.parse(raw) catch { _ => fail Error.Io("Invalid catalogue response length ${raw.len()}") }
+    if data.get_view("error") is .Some(v) { fail Error.Io(v.as_str() ?? "Request denied") }
+    raw
+}
+
+priv fn remember(dir: str, base: str, token: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !safe_token(token) || !valid_origin(base) { fail Error.Io("Invalid grant") }
+    if env("FLATLINE_FILE_STORE") == "1" {
+        save("$dir/credential", "$base\n$token")?
+        let _ = checked(["/bin/chmod", "600", "$dir/credential"])?
+    } else if exists("/usr/bin/security") {
+        let _ = checked(["/usr/bin/security", "-i"], "add-generic-password -U -a $base -s flatline-cli -w $token\n")?
+    } else {
+        let _ = checked(["/usr/bin/secret-tool", "store", "--label=Flatline CLI", "service", "flatline-cli", "origin", base.clone()], token)?
+    }
+    save("$dir/origin", base)?
+}
+
+priv fn credential(dir: str, base: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !valid_origin(base) { fail Error.Io("Invalid configured origin") }
+    let token = if env("FLATLINE_FILE_STORE") == "1" {
+        let pair = std.text.split(read("$dir/credential")?, "\n")
+        if pair.len() != 2 || pair[0] != base { fail Error.Io("Sign in for this origin") }
+        pair[1].clone()
+    } else if exists("/usr/bin/security") {
+        checked(["/usr/bin/security", "find-generic-password", "-a", base.clone(), "-s", "flatline-cli", "-w"])?
+    } else {
+        checked(["/usr/bin/secret-tool", "lookup", "service", "flatline-cli", "origin", base.clone()])?
+    }
+    if !safe_token(token) { fail Error.Io("Run flatline login") }
+    token
+}
+
+priv fn authenticated(action: str, body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let dir = private_dir()?
+    if !exists("$dir/origin") { fail Error.Io("Run flatline login first") }
+    let base = read("$dir/origin")?
+    let token = credential(dir, base)?
+    request(base, action, Payload { token, body: body.clone() })?
+}
+
+priv fn logout() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let dir = private_dir()?
+    let base = read("$dir/origin")?
+    let reply = authenticated("revoke", "{}") catch {
+        Error.Io("invalid_token") => r#"{"revoked":true}"#
+        e => fail Error.Io(message(e))
+    }
+    if env("FLATLINE_FILE_STORE") == "1" {
+        let _ = checked(["/bin/rm", "-f", "$dir/credential"])?
+    } else if exists("/usr/bin/security") {
+        let _ = checked(["/usr/bin/security", "delete-generic-password", "-a", base.clone(), "-s", "flatline-cli"])?
+    } else {
+        let _ = checked(["/usr/bin/secret-tool", "clear", "service", "flatline-cli", "origin", base.clone()])?
+    }
+    let _ = checked(["/bin/rm", "-f", "$dir/origin"])?
+    reply
+}
+
+@derive(std.Json)
+priv struct Device {
+    user_code: str
+    device_code: str
+    interval: i64
+    expires_in: i64
+}
+
+@derive(std.Json)
+priv struct Grant { access_token: str }
+
+priv fn login(base: str, browser: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Error } {
+    let dir = private_dir()?
+    let raw = request(base, "device", Payload { body: r#"{"client_id":"flatline-cli"}"# })?
+    let device = std.json.decode<Device>(raw) catch { _ => fail Error.Io("Invalid device response") }
+    if !safe_token(device.device_code) || device.interval != 3 || device.expires_in != 600 { fail Error.Io("Unsupported device response") }
+    std.sys.Stdio.eprintln("Visit $base/connect and enter ${std.json.encode(device.user_code)}")
+    if browser && env("CI") == "" && std.sys.Stdio.is_tty(2) {
+        let opener = if exists("/usr/bin/open") { "/usr/bin/open" } else { "/usr/bin/xdg-open" }
+        let _ = checked([opener, "$base/connect"]) ?? ""
+    }
+    let wait = device.interval
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 600_000_000_000 {
+        std.sys.Clock.sleep(std.time.seconds(wait))
+        let body = "{\"client_id\":\"flatline-cli\",\"grant_type\":\"urn:ietf:params:oauth:grant-type:device_code\",\"device_code\":\"${device.device_code}\"}"
+        let result = request(base, "token", Payload { body }) catch {
+            Error.Io("authorization_pending") => continue
+            Error.Io("slow_down") => { wait += 5; continue }
+            Error.Io(s) => fail Error.Io(s.clone())
+            Error.Usage(s) => fail Error.Usage(s.clone())
+        }
+        let grant = std.json.decode<Grant>(result) catch { _ => fail Error.Io("Invalid access grant") }
+        remember(dir, base, grant.access_token)?
+        return authenticated("me", "")?
+    }
+    fail Error.Io("Device code expired")
+}

@@ -3,6 +3,8 @@
 </h1>
 
 <p align="center">
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="SECURITY.md">Security</a> ·
   <a href="#why-flatline">Why Flatline</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#try-it-in-60-seconds">Try It in 60s</a> ·
@@ -18,11 +20,25 @@
   <a href="#license">License</a>
 </p>
 
-# Flatline `v0.1.0`
+# Flatline `v0.1.1`
 
 Flatline is a state machine and durable workflow library for [Blood 0.0.28](https://github.com/anomalyco/blood). Use it to separate a decision from its external effects. If a worker disappears after sending a payment, another worker can continue processing unrelated orders while the uncertain charge waits for reconciliation.
 
+**Development release.** The 0.x API can change. Read the [deployment limits](SECURITY.md) before using Flatline with external systems.
+
 **Branching in memory?** If a push opens a gate in one mode and raises an alarm in another, use `flatline.state` and test the event sequence. It requires zero host capabilities. Keep input-only conditions as plain Blood.
+
+## Work from source
+
+The [Blood workspace](workspace.blood) contains 11 libraries in [packages/](packages/) and five executable packages in [apps/](apps/). The [web portal](apps/web/) uses its own npm lockfile. Run these commands from the repository root with Blood 0.0.28, Clang 16+ and Python 3.10+.
+
+```sh
+python3 scripts/check-workspace.py
+blood pkg fetch
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/state/state_tests.blood
+```
+
+See [Contributing](CONTRIBUTING.md) for the repository map and checks. If you depend on a sibling checkout, change paths such as `../flatline/state` to `../flatline/packages/state`. Blood imports and the `vendor/flatline/` layout created by the installer stay the same.
 
 ## Install the Flatline CLI
 
@@ -30,17 +46,19 @@ Flatline is a state machine and durable workflow library for [Blood 0.0.28](http
 curl -fsSL https://flatline-erp.up.railway.app/install.sh | sh
 ```
 
-The installer verifies a signed release and installs `flatline` in `~/.local/bin` without sudo. It supports Apple silicon Macs and Linux on ARM64 or x86-64 (glibc). You need curl, OpenSSL, tar and Python 3.10 or newer. Add `~/.local/bin` to PATH if needed.
+This command requires a published release and verification key. On macOS and Linux, it installs the signed developer CLI in `~/.local/bin` without sudo. Run `flatline setup` when you want to connect Codex and the free catalogue.
 
-Run `flatline --version` to check the installation. [Try a local recommendation](docs/agents.md) with no account or compiler.
+The [operator CLI](apps/cli/) built here provides the local catalogue and workflow commands. The [developer CLI](apps/dev-cli/README.md) adds account setup and remote catalogue access.
 
-**Start with the [developer handbook](docs/handbook.md).** Ask a coding agent to trace an approval, reproduce a lost reply and show the assertion that prevents a second publication. The [complete test](workflow/handbook_tests.blood) runs locally without provider credentials.
+**Working with a coding agent?** [Set up discovery](docs/agents.md) and review the three user hooks with `/hooks` in Codex. Agents can then run `flatline --json recommend "task"`, inspect examples and preview the smallest package set without editing `AGENTS.md`. The [repair benchmark](docs/agent-benchmark.md) covers five failures including a lost payment reply and a worker crash.
+
+**Start with the [developer handbook](docs/handbook.md).** Ask a coding agent to trace an approval, reproduce a lost reply and show the assertion that prevents a second publication. The [complete test](packages/workflow/handbook_tests.blood) runs locally without provider credentials.
 
 The measurements below describe specific release runs. Simulated power cuts exercise the storage model. Availability and recovery targets need independent measurements on your deployment.
 
-| Metric | Verified `v0.1.0` Result |
+| Metric | Current workspace and measured results from `v0.1.0` |
 | --- | --- |
-| **Workspace** | **15 packages** (`v0.1.0`) — **10 of 15** completely free of crypto, TLS, HTTP, and TUI deps |
+| **Workspace** | **16 Blood packages** (`v0.1.1`) and a separate npm application |
 | **VOPR Chaos Simulation (`flatline-sim`)** | **578 seeds** · **41,597** workflows · **144,482** transitions · **0** double executions · **0** violations |
 | **Power-Cut Durability (`SimFs` SQLite WAL+FULL)** | **300 sudden disk power cuts survived** (`220` primary soak + `80` heavy chaos) · **0** data loss |
 | **Native `-O3` Hot Paths (Blood `0.0.28`)** | **0.82 ns–1.53 µs/iter** (`1.9–2.1 MiB` RSS) · `@budget(max_heap_allocs: 0)` regression guards |
@@ -221,7 +239,7 @@ Measured with the release-optimized `flatline-sim` binary (`blood --frozen build
 
 ### 6 Continuously Enforced Invariants
 
-Every simulation tick — and after every `SimFs` power cut and final drain — `sim/oracle.blood` verifies all 6 invariants across every workflow, intent, audit entry, bank account, and SKU:
+Every simulation tick — and after every `SimFs` power cut and final drain — [the simulation oracle](packages/sim-core/oracle.blood) verifies all 6 invariants across every workflow, intent, audit entry, bank account, and SKU:
 
 1. **`no_double_execution`** — Zero duplicate external side-effect executions across crashes, lease expiries, retries, duplicate webhooks, and power-cut restarts.
 2. **`money_conserved`** — Across all 8 bank accounts (`A0..A7`) plus pending clearing escrow, total money remains locked at `800,000` on every tick and after drain.
@@ -251,7 +269,7 @@ Measured on Apple arm64 with Blood `0.0.28` (`blood --frozen bench --samples 5 -
 
 ### Zero-Allocation Guards & Live-Heap Profile
 
-- **`@budget(max_heap_allocs: 0)` hot-path regression guards:** Enforced in tests across [`state/state_tests.blood`](state/state_tests.blood) (`Machine.step` & `Transition` predicates), [`patterns/pipeline_tests.blood`](patterns/pipeline_tests.blood) (`evaluate_confidence_route` & `BatchTracker` convergence), [`stores/sqlite/sqlite_tests.blood`](stores/sqlite/sqlite_tests.blood), and [`stores/pg/pg_tests.blood`](stores/pg/pg_tests.blood) (order-preserving XOR-biased `u64 <-> i64` SQL codecs).
+- **`@budget(max_heap_allocs: 0)` hot-path regression guards:** Enforced in tests across [`packages/state/state_tests.blood`](packages/state/state_tests.blood) (`Machine.step` & `Transition` predicates), [`packages/patterns/pipeline_tests.blood`](packages/patterns/pipeline_tests.blood) (`evaluate_confidence_route` & `BatchTracker` convergence), [`packages/stores/sqlite/sqlite_tests.blood`](packages/stores/sqlite/sqlite_tests.blood), and [`packages/stores/pg/pg_tests.blood`](packages/stores/pg/pg_tests.blood) (order-preserving XOR-biased `u64 <-> i64` SQL codecs).
 - **Deterministic multi-stage allocation profile (`blood --frozen profile flatline.bench.profile_main --alloc --heap-live --no-checksum`):**
   - `wall 9.37 ms` · `allocs 43.3K` (`20.4 MiB`, `493.5 B/alloc`)
   - **`HEAP LIVE (at exit): count 0, bytes 0B, peak 1.7 MiB`**
@@ -267,25 +285,26 @@ Measured on Apple arm64 with Blood `0.0.28` (`blood --frozen bench --samples 5 -
 
 ## Workspace Packages
 
-The [workspace](workspace.blood) contains 15 packages at version `0.1.0`. The [handbook](docs/handbook.md) explains how to regenerate the public API reference from their declarations.
+The [workspace](workspace.blood) contains 16 packages at version `0.1.1`. The [handbook](docs/handbook.md) explains how to regenerate the public API reference from their declarations.
 
 | Package | Path | Capabilities | Responsibility |
 | --- | --- | --- | --- |
-| `flatline.state` | [`state/`](state/) | `caps: []` | Pure `Machine<S, E, Cmd>` contract, explicit `Transition<S, Cmd>` (`Accepted`/`Ignored`/`Rejected`), `run_events`, `pkg/verify` (`MachineModel<M, S, Cmd>`, `verify_spec`) + `@derive(verify.Statechart)` Mermaid bridge, and `@budget(max_heap_allocs: 0)` guards. Zero I/O, WASM-friendly. |
-| `flatline.workflow` | [`workflow/`](workflow/) | `caps: [.Clock]` | Durable multi-worker kernel: versioned `std.json` envelopes & upcasting, business-key deduping, injective keys (`new_idempotency_key`, `new_intent_signal_id`, `new_intent_outbox_signal`, `new_timer_signal_id`, `new_barrier_signal_id`), priority queues, heartbeats, monotonic `attempt` fencing vs. resettable `retry_attempt`, sealed `linear struct DispatchTicket`, `UnknownOutcome` recovery + reconciliation, `DeadLetter` replay, atomic outbox signals, durable timers/cron (`schedule.CronSchedule`), leased signals (`SignalRequest`, `send_signal`), converging `BatchBarrier`s, `Filter` queries, `pkg/schedule` retries/budgets, and 29-op `Store` `service` + `Store.Memory`. |
-| `flatline.store.conformance` | [`stores/conformance/`](stores/conformance/) | `caps: [.Clock]` | Reusable formal verification harness (`IntentProtocolModel`, pure `verify.Spec.conform` for `Store.Memory`, and effectful `verify_store_conformance` trace-replay harness for SQLite, Postgres, and external adapters). |
-| `flatline.store.sqlite` | [`stores/sqlite/`](stores/sqlite/) | `caps: [.Fs, .Clock, .Random, .Stdio]` | Zero-ops durable 29-op `Store` handle and `Store.Sqlite` layer on `pkg/bsqlite` with verified WAL mode + `synchronous = FULL`, `transaction_immediate` atomicity, `@budget(max_heap_allocs: 0)` XOR-biased order-preserving `u64 <-> i64` codec, full conformance verification (memory & disk), and close/reopen durability tests. Free of crypto/TLS/HTTP/TUI deps. |
-| `flatline.store.pg` | [`stores/pg/`](stores/pg/) | `caps: [.Clock, .Fs, .Net, .Random]` | Multi-worker durable 29-op `Store` handle and `Store.Postgres` layer on `pkg/pg` + `pkg/sql.pg.Pool`. FFI-free, backend-agnostic library threading `needs { crypto.Crypto, tls.Tls }` with advisory-locked idempotent schema init, `COLLATE "C"` ordering, `@budget(max_heap_allocs: 0)` `u64 <-> i64` `BIGINT` codec, `FOR UPDATE SKIP LOCKED` claiming/recovery, PgBouncer `stmt_cache: .Off` support, conformance verification, and multi-worker E2E tests. *(Pre-alpha caution below.)* |
-| `flatline.runner` | [`runner/`](runner/) | `caps: [.Clock, .Scheduler]` | Bounded multi-queue worker runtime (`Config`, `QueueConfig`, `Stats`) over `std.tasks`, `pkg/ratelimit`, and `pkg/schedule`: `ActivityExecutor`/`WorkflowDriver` `shareable service` hooks, linear `ActivityContext`, background lease heartbeating with lease-loss cancellation and `max_execution_ns` capping, pre-claim rate limiting with idle/paused refund, `RetryBudget` support, reaper/timer/signal loops with per-signal isolation, and graceful mid-flight drain in `run_until_cancelled`. |
-| `flatline.patterns` | [`patterns/`](patterns/) | `caps: []` | Pure, JSON-serializable, `pkg/verify`-embeddable patterns: LIFO `SagaTracker<StepId>`, confidence-routed `RouteDecision<Stage>` + `ConfidencePolicy` (`evaluate_confidence_route`), and converging `BatchTracker` (`apply_barrier_report`), with exhaustive `pkg/verify` proofs, `@budget(max_heap_allocs: 0)` guards, and Legal Document Ingestion & Financial Saga reference suites. |
-| `flatline.telemetry` | [`ops/telemetry/`](ops/telemetry/) | `caps: [.Clock, .Env, .Random]` | Composable `Store.Instrumented` layer (`Config`, `Recorder`, `Recorder.export_prometheus`, `Recorder.span_processor`) over `std.Log`, `pkg/metrics` (Prometheus text exposition 0.0.4), and `pkg/otel` (`otel.SpanStatus`), verified against `flatline.store.conformance`. Free of `http`, `tls`, `.Net`, `.Process`, and `.Scheduler` deps. |
-| `flatline.admin` | [`ops/admin/`](ops/admin/) | `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | Embeddable `@derive(http.Api)` HTTP/JSON admin service (`Api`, `Api.Live`, `StatechartRegistry`) over `pkg/http` for workflow/audit/barrier/statechart inspection, DLQ & `UnknownOutcome` triage, explicit reconciliation, single/bulk DLQ replay, and queue pause/resume. *(Pre-alpha caution below.)* |
-| `flatline.cli` | [`ops/cli/`](ops/cli/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Native SQLite/PostgreSQL operator CLI (`@derive(cli.Command)` with human text & `--json` output) and interactive `pkg/tui` + `pkg/terminal` dashboard with sanitized rendering and background `Store` worker fiber. Wires `crypto.awslc.{Sys, Live}` + `tls.awslc.{Sys, Live}` once at root `main()`. *(Pre-alpha caution below.)* |
-| `flatline.example.demo` | [`examples/demo/`](examples/demo/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Standalone order-fulfillment service (`OrderMachine`, `@derive(http.Api)` `Api` + `Api.Live`, offline dark-mode Live Web Control Room at `GET /` in `ui.blood`) wiring SQLite/PostgreSQL, `Store.Instrumented` (`/metrics`), `flatline.runner`, `/health`, deduplicated `POST /orders`, and mounted `/admin` (`--sqlite`, `--pg`, `--port`, `--seed-demo`). Wires AWS-LC once at root `main()`. *(Pre-alpha caution below.)* |
-| `flatline.bench` | [`bench/`](bench/) | `caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]` | Dedicated microbenchmark and allocation-profiling package (`entry: "flatline.bench.profile_main"`) containing 8 pure `blood bench` hot-path benchmarks and deterministic `blood profile --alloc --heap-live` workload (`0B` live heap at exit). Free of `http`, `tls`, and crypto deps. |
-| `flatline.sim.core` | [`sim-core/`](sim-core/) | `caps: [.Clock, .Scheduler]` | Shared workflow models, simulation world, invariant checks and interactive sessions for native and browser runs. |
-| `flatline.sim.wasm` | [`sim-wasm/`](sim-wasm/) | `caps: [.Clock, .Scheduler]` | Browser ABI for simulation sessions, actions, statecharts and result buffers. |
-| `flatline.sim` | [`sim/`](sim/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Deterministic VOPR multi-workflow simulator, `flatline-sim` CLI (`run`, `tui`, `statecharts`), and TigerBeetle-style interactive `pkg/tui` + `pkg/terminal` cockpit (live sparklines, 8-account bank & 6-SKU conservation bars, rolling chaos event feed, `SimOp.CutState`-verified `d` power cut). Drives 4 workflow families across `Memory`, `Sqlite`, `SimFs` (`SimOp.Cut`/`CutCrash` + `SimFsFaults`), and dual-pool `Postgres` while checking 6 continuous invariants. Wires AWS-LC once at root `main()`. *(Pre-alpha caution below.)* |
+| `flatline.state` | [`packages/state/`](packages/state/) | `caps: []` | Pure `Machine<S, E, Cmd>` contract, explicit `Transition<S, Cmd>` (`Accepted`/`Ignored`/`Rejected`), `run_events`, `pkg/verify` (`MachineModel<M, S, Cmd>`, `verify_spec`) + `@derive(verify.Statechart)` Mermaid bridge, and `@budget(max_heap_allocs: 0)` guards. Zero I/O, WASM-friendly. |
+| `flatline.workflow` | [`packages/workflow/`](packages/workflow/) | `caps: [.Clock]` | Durable multi-worker kernel: versioned `std.json` envelopes & upcasting, business-key deduping, injective keys (`new_idempotency_key`, `new_intent_signal_id`, `new_intent_outbox_signal`, `new_timer_signal_id`, `new_barrier_signal_id`), priority queues, heartbeats, monotonic `attempt` fencing vs. resettable `retry_attempt`, sealed `linear struct DispatchTicket`, `UnknownOutcome` recovery + reconciliation, `DeadLetter` replay, atomic outbox signals, durable timers/cron (`schedule.CronSchedule`), leased signals (`SignalRequest`, `send_signal`), converging `BatchBarrier`s, `Filter` queries, `pkg/schedule` retries/budgets, and 29-op `Store` `service` + `Store.Memory`. |
+| `flatline.store.conformance` | [`packages/stores/conformance/`](packages/stores/conformance/) | `caps: [.Clock]` | Reusable formal verification harness (`IntentProtocolModel`, pure `verify.Spec.conform` for `Store.Memory`, and effectful `verify_store_conformance` trace-replay harness for SQLite, Postgres, and external adapters). |
+| `flatline.store.sqlite` | [`packages/stores/sqlite/`](packages/stores/sqlite/) | `caps: [.Fs, .Clock, .Random, .Stdio]` | Zero-ops durable 29-op `Store` handle and `Store.Sqlite` layer on `pkg/bsqlite` with verified WAL mode + `synchronous = FULL`, `transaction_immediate` atomicity, `@budget(max_heap_allocs: 0)` XOR-biased order-preserving `u64 <-> i64` codec, full conformance verification (memory & disk), and close/reopen durability tests. Free of crypto/TLS/HTTP/TUI deps. |
+| `flatline.store.pg` | [`packages/stores/pg/`](packages/stores/pg/) | `caps: [.Clock, .Fs, .Net, .Random]` | Multi-worker durable 29-op `Store` handle and `Store.Postgres` layer on `pkg/pg` + `pkg/sql.pg.Pool`. FFI-free, backend-agnostic library threading `needs { crypto.Crypto, tls.Tls }` with advisory-locked idempotent schema init, `COLLATE "C"` ordering, `@budget(max_heap_allocs: 0)` `u64 <-> i64` `BIGINT` codec, `FOR UPDATE SKIP LOCKED` claiming/recovery, PgBouncer `stmt_cache: .Off` support, conformance verification, and multi-worker E2E tests. *(Pre-alpha caution below.)* |
+| `flatline.runner` | [`packages/runner/`](packages/runner/) | `caps: [.Clock, .Scheduler]` | Bounded multi-queue worker runtime (`Config`, `QueueConfig`, `Stats`) over `std.tasks`, `pkg/ratelimit`, and `pkg/schedule`: `ActivityExecutor`/`WorkflowDriver` `shareable service` hooks, linear `ActivityContext`, background lease heartbeating with lease-loss cancellation and `max_execution_ns` capping, pre-claim rate limiting with idle/paused refund, `RetryBudget` support, reaper/timer/signal loops with per-signal isolation, and graceful mid-flight drain in `run_until_cancelled`. |
+| `flatline.patterns` | [`packages/patterns/`](packages/patterns/) | `caps: []` | Pure, JSON-serializable, `pkg/verify`-embeddable patterns: LIFO `SagaTracker<StepId>`, confidence-routed `RouteDecision<Stage>` + `ConfidencePolicy` (`evaluate_confidence_route`), and converging `BatchTracker` (`apply_barrier_report`), with exhaustive `pkg/verify` proofs, `@budget(max_heap_allocs: 0)` guards, and Legal Document Ingestion & Financial Saga reference suites. |
+| `flatline.telemetry` | [`packages/telemetry/`](packages/telemetry/) | `caps: [.Clock, .Env, .Random]` | Composable `Store.Instrumented` layer (`Config`, `Recorder`, `Recorder.export_prometheus`, `Recorder.span_processor`) over `std.Log`, `pkg/metrics` (Prometheus text exposition 0.0.4), and `pkg/otel` (`otel.SpanStatus`), verified against `flatline.store.conformance`. Free of `http`, `tls`, `.Net`, `.Process`, and `.Scheduler` deps. |
+| `flatline.admin` | [`packages/admin/`](packages/admin/) | `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | Embeddable `@derive(http.Api)` HTTP/JSON admin service (`Api`, `Api.Live`, `StatechartRegistry`) over `pkg/http` for workflow/audit/barrier/statechart inspection, DLQ & `UnknownOutcome` triage, explicit reconciliation, single/bulk DLQ replay, and queue pause/resume. *(Pre-alpha caution below.)* |
+| `flatline.cli` | [`apps/cli/`](apps/cli/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Native SQLite/PostgreSQL operator CLI (`@derive(cli.Command)` with human text & `--json` output) and interactive `pkg/tui` + `pkg/terminal` dashboard with sanitized rendering and background `Store` worker fiber. Wires `crypto.awslc.{Sys, Live}` + `tls.awslc.{Sys, Live}` once at root `main()`. *(Pre-alpha caution below.)* |
+| `flatline.dev` | [`apps/dev-cli/`](apps/dev-cli/) | `caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]` | Developer CLI for project setup, agent discovery and read-only catalogue access over MCP. |
+| `flatline.example.demo` | [`apps/demo/`](apps/demo/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Standalone order-fulfillment service (`OrderMachine`, `@derive(http.Api)` `Api` + `Api.Live`, offline dark-mode Live Web Control Room at `GET /` in `ui.blood`) wiring SQLite/PostgreSQL, `Store.Instrumented` (`/metrics`), `flatline.runner`, `/health`, deduplicated `POST /orders`, and mounted `/admin` (`--sqlite`, `--pg`, `--port`, `--seed-demo`). Wires AWS-LC once at root `main()`. *(Pre-alpha caution below.)* |
+| `flatline.bench` | [`apps/bench/`](apps/bench/) | `caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]` | Dedicated microbenchmark and allocation-profiling package (`entry: "flatline.bench.profile_main"`) containing 8 pure `blood bench` hot-path benchmarks and deterministic `blood profile --alloc --heap-live` workload (`0B` live heap at exit). Free of `http`, `tls`, and crypto deps. |
+| `flatline.sim.core` | [`packages/sim-core/`](packages/sim-core/) | `caps: [.Clock, .Scheduler]` | Shared workflow models, simulation world, invariant checks and interactive sessions for native and browser runs. |
+| `flatline.sim.wasm` | [`packages/sim-wasm/`](packages/sim-wasm/) | `caps: [.Clock, .Scheduler]` | Browser ABI for simulation sessions, actions, statecharts and result buffers. |
+| `flatline.sim` | [`apps/sim/`](apps/sim/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Deterministic VOPR multi-workflow simulator, `flatline-sim` CLI (`run`, `tui`, `statecharts`), and TigerBeetle-style interactive `pkg/tui` + `pkg/terminal` cockpit (live sparklines, 8-account bank & 6-SKU conservation bars, rolling chaos event feed, `SimOp.CutState`-verified `d` power cut). Drives 4 workflow families across `Memory`, `Sqlite`, `SimFs` (`SimOp.Cut`/`CutCrash` + `SimFsFaults`), and dual-pool `Postgres` while checking 6 continuous invariants. Wires AWS-LC once at root `main()`. *(Pre-alpha caution below.)* |
 
 ---
 
@@ -317,7 +336,7 @@ OUT_DIR="$(mktemp -d)" \
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:100
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm state/state_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm packages/state/state_tests.blood
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --guard=underflow --skip-tag vm_only --skip-tag pg
 
 # VOPR workflow simulations, statechart export, and live TUI cockpit
@@ -343,9 +362,9 @@ FLATLINE_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/flatline_test?sslmo
 
 ## Pre-Alpha Maturity & Security Disclosure
 
-Flatline **`v0.1.0`** targets **Blood `0.0.28`**, which is early pre-alpha with no backward-compatibility guarantee before `1.0`, and whose crypto and TLS packages and bindings (`crypto.awslc`, `tls.awslc`, `std.crypto`, `pkg/tls`) remain unaudited.
+Flatline **`v0.1.1`** targets **Blood `0.0.28`**, which is early pre-alpha with no backward-compatibility guarantee before `1.0`, and whose crypto and TLS packages and bindings (`crypto.awslc`, `tls.awslc`, `std.crypto`, `pkg/tls`) remain unaudited.
 
-- **10 of 15 workspace packages** (`flatline.state`, `flatline.patterns`, `flatline.workflow`, `flatline.store.conformance`, `flatline.store.sqlite`, `flatline.runner`, `flatline.telemetry`, `flatline.bench`, `flatline.sim.core`, and `flatline.sim.wasm`) are **completely free of crypto, TLS, HTTP, and TUI dependencies**.
+- **11 of 16 workspace packages** (`flatline.state`, `flatline.patterns`, `flatline.workflow`, `flatline.store.conformance`, `flatline.store.sqlite`, `flatline.runner`, `flatline.telemetry`, `flatline.bench`, `flatline.sim.core`, `flatline.sim.wasm` and `flatline.dev`) do not link Blood’s crypto, TLS, HTTP or TUI packages. The developer CLI uses external tools including curl.
 - **5 optional transport, ops, example, and simulation packages** use Blood `0.0.28`'s `pkg/pg` + `pkg/crypto` + `pkg/tls` (`flatline.store.pg` stays FFI-free and threads `needs { crypto.Crypto, tls.Tls }`), `pkg/http` (`flatline.admin`, `flatline.example.demo`), `pkg/tui` + `pkg/terminal` (`flatline.cli`, `flatline.sim`), and AWS-LC static bindings (`crypto.awslc` / `tls.awslc` wired once at root `main()` in `flatline.cli`, `flatline.example.demo`, and `flatline.sim`, while plaintext tests provide fail-closed `tls.Disabled`).
 - Although `crypto.awslc` / `tls.awslc` back live binaries with AWS-LC v5.19.0 + Argon2 static archives, Blood `0.0.28` and its crypto/TLS bindings remain early pre-alpha and unaudited. **Keep production TLS termination and external API workloads behind established proxies/runtimes until Blood matures.**
 

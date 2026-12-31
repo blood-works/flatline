@@ -1,0 +1,419 @@
+namespace flatline.example.demo
+
+@derive(Eq, Show, std.Json)
+priv struct RebateBasis {
+    tenant: u64, cluster: u64, payment: u64, deposit: u64, income: u64, ledger: u32
+    fee_id: u64, charged: u64, stamp: u64
+}
+
+// Closed projection of ordinary posted transfers. The adapter rejects every
+// other flag, pending field or nonzero unused metadata field before projection.
+// payment is user_data_128, original is user_data_64. Reject wide values
+// outside the local u64 profile before conversion.
+@derive(Copy, Eq, Show, std.Json)
+priv struct RebateRow {
+    id: u64, debit: u64, credit: u64, amount: u64, payment: u64
+    original: u64, ledger: u32, code: u16, stamp: u64
+}
+
+// Only posted counters in an isolated before/after window. Authenticated
+// snapshots must exclude other activity or be reconstructed by transfer ID.
+@derive(Copy, Eq, Show, std.Json)
+priv struct RebateTotals {
+    deposit_dr: u64, deposit_cr: u64, income_dr: u64, income_cr: u64, cash_dr: u64, cash_cr: u64
+}
+
+priv fn rebate_before() -> RebateTotals {
+    RebateTotals { deposit_dr: 10200, deposit_cr: 20000, income_dr: 0, income_cr: 200, cash_dr: 20000, cash_cr: 10000 }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RebateApproval {
+    before: RebateTotals, basis: RebateBasis, revision: u64, new_id: u64, target: u64, prior: Vec<RebateRow>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RebatePlan { approval: RebateApproval, instruction: RebateRow }
+
+priv fn rebate_approval() -> RebateApproval {
+    RebateApproval { before: rebate_before(), basis: rebate_basis(), revision: 1, new_id: 503, target: 125, prior: [] }
+}
+
+@derive(Copy, Eq, Show)
+priv enum RebateSource { Inspect, Missing, Foreign, Posted }
+
+priv fn rebate_basis() -> RebateBasis {
+    RebateBasis { tenant: 19, cluster: 8, payment: 123, deposit: 41, income: 43, ledger: 840,
+        fee_id: 502, charged: 200, stamp: 12 }
+}
+
+priv fn rebate_original() -> RebateRow {
+    RebateRow { id: 502, debit: 41, credit: 43, amount: 200, payment: 123, original: 0, ledger: 840, code: 2, stamp: 12 }
+}
+
+priv fn rebate_source(s: RebateSource, b: RebateBasis, row: Option<RebateRow>)
+    -> flatline.state.Transition<RebateSource, RebateBasis> {
+    if s != .Inspect { return flatline.state.ignore(s, "source already checked") }
+    if b.tenant == 0 || b.cluster == 0 || b.payment == 0 || b.deposit == 0 || b.income == 0 ||
+        b.deposit == b.income || b.ledger == 0 || b.fee_id == 0 || b.charged == 0 || b.stamp == 0 {
+        return flatline.state.reject(s, "incomplete fee authority")
+    }
+    let .Some(r) = row else { return flatline.state.accept_quiet(RebateSource.Missing) }
+    if r.id != b.fee_id || r.payment != b.payment || r.debit != b.deposit || r.credit != b.income ||
+        r.amount != b.charged || r.stamp != b.stamp || r.ledger != b.ledger || r.code != 2 || r.original != 0 {
+        return flatline.state.accept_quiet(RebateSource.Foreign)
+    }
+    flatline.state.accept(RebateSource.Posted, [b.clone()])
+}
+
+test "RebateBasis admits the original posted fee only and excludes principal" {
+    let b = rebate_basis()
+    assert rebate_source(.Inspect, b, .None).state_cloned() == .Missing
+    let r = rebate_original()
+    assert rebate_source(.Inspect, b, .Some(r)) == flatline.state.accept(RebateSource.Posted, [b.clone()])
+    r.code = 1
+    assert rebate_source(.Inspect, b, .Some(r)).state_cloned() == .Foreign
+    b.deposit = b.income
+    assert rebate_source(.Inspect, b, .Some(rebate_original())).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum RebateHistory { Scan, Broken, Overdrawn, Remaining }
+
+// rows is the complete ordered list for this fee at a serialised revision.
+// Require a complete read at the adapter. An empty page alone is insufficient.
+priv fn rebate_history(s: RebateHistory, b: RebateBasis, rows: Vec<RebateRow>)
+    -> flatline.state.Transition<RebateHistory, u64> {
+    if s != .Scan { return flatline.state.ignore(s, "history already checked") }
+    let ids = std.BTreeMap.new<u64, bool>()
+    ids.insert(b.fee_id, true)
+    let amount = b.charged
+    let last = b.stamp
+    for r in rows {
+        if r.id == 0 || ids.contains(r.id) || r.stamp <= last || r.original != b.fee_id ||
+            r.payment != b.payment || r.ledger != b.ledger || r.code != 3 ||
+            r.debit != b.income || r.credit != b.deposit || r.amount == 0 {
+            return flatline.state.accept_quiet(RebateHistory.Broken)
+        }
+        if r.amount > amount { return flatline.state.accept_quiet(RebateHistory.Overdrawn) }
+        amount -= r.amount
+        ids.insert(r.id, true)
+        last = r.stamp
+    }
+    flatline.state.accept(RebateHistory.Remaining, [amount])
+}
+
+priv fn rebate_row() -> RebateRow {
+    RebateRow { id: 503, debit: 43, credit: 41, amount: 75, payment: 123, original: 502, ledger: 840, code: 3, stamp: 13 }
+}
+
+test "RebateHistory compares prior reversals in timestamp order without underflow" {
+    let b = rebate_basis()
+    let a = rebate_row()
+    let c = a
+    c.id = 504
+    c.stamp = 14
+    c.amount = 125
+    assert rebate_history(.Scan, b, [a, c]) == flatline.state.accept(RebateHistory.Remaining, [0u64])
+    assert rebate_history(.Scan, b, [c, a]).state_cloned() == .Broken
+    c.amount = std.u64.MAX
+    assert rebate_history(.Scan, b, [a, c]).state_cloned() == .Overdrawn
+    c.id = a.id
+    assert rebate_history(.Scan, b, [a, c]).state_cloned() == .Broken
+    c = a
+    c.original = 501
+    assert rebate_history(.Scan, b, [c]).state_cloned() == .Broken
+}
+
+@derive(Copy, Eq, Show)
+priv enum RebateDelta { Assess, Surcharge, Unchanged, Credit }
+
+priv fn rebate_delta(s: RebateDelta, remaining: u64, target: u64)
+    -> flatline.state.Transition<RebateDelta, u64> {
+    if s != .Assess { return flatline.state.ignore(s, "delta already checked") }
+    if target > remaining { return flatline.state.accept_quiet(RebateDelta.Surcharge) }
+    if target == remaining { return flatline.state.accept_quiet(RebateDelta.Unchanged) }
+    flatline.state.accept(RebateDelta.Credit, [remaining - target])
+}
+
+test "RebateDelta credits only the reduction still due after earlier adjustments" {
+    assert rebate_delta(.Assess, 125, 150).state_cloned() == .Surcharge
+    assert rebate_delta(.Assess, 125, 125) == flatline.state.accept_quiet(RebateDelta.Unchanged)
+    assert rebate_delta(.Assess, 125, 100) == flatline.state.accept(RebateDelta.Credit, [25u64])
+    assert rebate_delta(.Assess, std.u64.MAX, 0) == flatline.state.accept(RebateDelta.Credit, [std.u64.MAX])
+}
+
+@derive(Copy, Eq, Show)
+priv enum RebateDraft { Open, Review, Satisfied, Ready }
+
+priv fn rebate_draft(s: RebateDraft, a: RebateApproval, revision: u64, original: Option<RebateRow>, rows: Vec<RebateRow>)
+    -> flatline.state.Transition<RebateDraft, RebatePlan> {
+    if s != .Open { return flatline.state.ignore(s, "proposal already issued") }
+    if a.revision == 0 || a.revision != revision || a.prior != rows || a.new_id == 0 || a.new_id == a.basis.fee_id {
+        return flatline.state.reject(s, "stale approval or reserved identifier")
+    }
+    for prior in rows {
+        if prior.id == a.new_id { return flatline.state.reject(s, "correction ID already used") }
+    }
+    let .Accepted(source) = rebate_source(.Inspect, a.basis, original) else { return flatline.state.reject(s, "bad authority") }
+    if source.next != .Posted { return flatline.state.accept_quiet(RebateDraft.Review) }
+    let b = source.commands[0]
+    let .Accepted(history) = rebate_history(.Scan, b, rows) else { return flatline.state.reject(s, "bad history") }
+    if history.next != .Remaining { return flatline.state.accept_quiet(RebateDraft.Review) }
+    let .Accepted(delta) = rebate_delta(.Assess, history.commands[0], a.target) else { return flatline.state.reject(s, "bad delta") }
+    if delta.next == .Surcharge { return flatline.state.accept_quiet(RebateDraft.Review) }
+    if delta.next == .Unchanged { return flatline.state.accept_quiet(RebateDraft.Satisfied) }
+    let instruction = RebateRow { id: a.new_id, debit: b.income, credit: b.deposit, amount: delta.commands[0],
+        payment: b.payment, original: b.fee_id, ledger: b.ledger, code: 3, stamp: 0 }
+    flatline.state.accept(RebateDraft.Ready, [RebatePlan { approval: a.clone(), instruction }])
+}
+
+test "RebateDraft fences the correction by revision and the exact approved history" {
+    let a = rebate_approval()
+    let .Accepted(plan) = rebate_draft(.Open, a, 1, .Some(rebate_original()), []) else {
+        assert false
+        return
+    }
+    let expected = rebate_row()
+    expected.stamp = 0
+    assert plan.next == .Ready && plan.commands[0].instruction == expected
+    assert rebate_draft(.Open, a, 2, .Some(rebate_original()), []).is_rejected()
+    assert rebate_draft(.Open, a, 1, .Some(rebate_original()), [rebate_row()]).is_rejected()
+    assert rebate_draft(.Open, a, 1, .None, []).state_cloned() == .Review
+    a.prior.push(rebate_row())
+    a.revision = 2
+    assert rebate_draft(.Open, a, 2, .Some(rebate_original()), a.prior).is_rejected()
+    a.new_id = 504
+    assert rebate_draft(.Open, a, 2, .Some(rebate_original()), a.prior).state_cloned() == .Satisfied
+    a.target = 100
+    let .Accepted(second) = rebate_draft(.Open, a, 2, .Some(rebate_original()), a.prior) else {
+        assert false
+        return
+    }
+    assert second.commands[0].instruction.amount == 25
+}
+
+@derive(Copy, Eq, Show)
+priv enum RebateLookup { Inspect, Absent, Conflict, Exact }
+
+priv fn rebate_lookup(s: RebateLookup, plan: RebatePlan, found: Option<RebateRow>)
+    -> flatline.state.Transition<RebateLookup, RebateRow> {
+    if s != .Inspect { return flatline.state.ignore(s, "receipt already checked") }
+    let .Some(r) = found else { return flatline.state.accept_quiet(RebateLookup.Absent) }
+    let expected = plan.instruction
+    if expected.stamp != 0 || expected.id != plan.approval.new_id || r.stamp <= plan.approval.basis.stamp {
+        return flatline.state.accept_quiet(RebateLookup.Conflict)
+    }
+    expected.stamp = r.stamp
+    if r != expected { return flatline.state.accept_quiet(RebateLookup.Conflict) }
+    flatline.state.accept(RebateLookup.Exact, [r])
+}
+
+priv fn rebate_plan() -> RebatePlan {
+    let instruction = rebate_row()
+    instruction.stamp = 0
+    RebatePlan { approval: rebate_approval(), instruction }
+}
+
+test "RebateLookup refuses a different fee reference even when the credit amount matches" {
+    let p = rebate_plan()
+    let r = rebate_row()
+    assert rebate_lookup(.Inspect, p, .None).state_cloned() == .Absent
+    assert rebate_lookup(.Inspect, p, .Some(r)) == flatline.state.accept(RebateLookup.Exact, [r])
+    r.original = 501
+    assert rebate_lookup(.Inspect, p, .Some(r)).state_cloned() == .Conflict
+    r = rebate_row()
+    r.stamp = 12
+    assert rebate_lookup(.Inspect, p, .Some(r)).state_cloned() == .Conflict
+    r = rebate_row()
+    r.debit = 42
+    assert rebate_lookup(.Inspect, p, .Some(r)).state_cloned() == .Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv enum RebateCounters { Verify, Stale, Diverged, Balanced }
+
+priv fn rebate_counters(s: RebateCounters, amount: u64, before: RebateTotals, after: RebateTotals)
+    -> flatline.state.Transition<RebateCounters, u64> {
+    if s != .Verify { return flatline.state.ignore(s, "deltas already checked") }
+    if amount == 0 { return flatline.state.reject(s, "positive credit required") }
+    if before == after { return flatline.state.accept_quiet(RebateCounters.Stale) }
+    if before.deposit_dr != after.deposit_dr || before.income_cr != after.income_cr ||
+        before.cash_dr != after.cash_dr || before.cash_cr != after.cash_cr ||
+        after.deposit_cr < before.deposit_cr || after.deposit_cr - before.deposit_cr != amount ||
+        after.income_dr < before.income_dr || after.income_dr - before.income_dr != amount {
+        return flatline.state.accept_quiet(RebateCounters.Diverged)
+    }
+    flatline.state.accept(RebateCounters.Balanced, [amount])
+}
+
+priv fn rebate_after() -> RebateTotals {
+    RebateTotals { deposit_dr: 10200, deposit_cr: 20075, income_dr: 75, income_cr: 200, cash_dr: 20000, cash_cr: 10000 }
+}
+
+test "RebateCounters isolates a fee refund from the settled principal and detects counter regression" {
+    let b = rebate_before()
+    let a = rebate_after()
+    assert rebate_counters(.Verify, 75, b, b).state_cloned() == .Stale
+    assert rebate_counters(.Verify, 75, b, a) == flatline.state.accept(RebateCounters.Balanced, [75u64])
+    a.cash_cr = 9925
+    assert rebate_counters(.Verify, 75, b, a).state_cloned() == .Diverged
+    a = rebate_after()
+    a.deposit_cr = 19925
+    assert rebate_counters(.Verify, 75, b, a).state_cloned() == .Diverged
+    a = rebate_after()
+    a.income_dr = 0
+    assert rebate_counters(.Verify, 75, b, a).state_cloned() == .Diverged
+}
+
+@derive(Copy, Eq, Show)
+priv enum RebateAudit { Read, Waiting, Review, Verified }
+
+@derive(Eq, Show)
+priv struct RebateObservation {
+    tenant: u64, cluster: u64, original: Option<RebateRow>, corrections: Vec<RebateRow>,
+    before: RebateTotals, after: RebateTotals
+}
+
+priv fn rebate_observation() -> RebateObservation {
+    RebateObservation { tenant: 19, cluster: 8, original: .Some(rebate_original()), corrections: [rebate_row()],
+        before: rebate_before(), after: rebate_after() }
+}
+
+priv fn rebate_audit(s: RebateAudit, p: RebatePlan, e: RebateObservation)
+    -> flatline.state.Transition<RebateAudit, RebateRow> {
+    if s != .Read && s != .Waiting { return flatline.state.ignore(s, "closed review") }
+    let a = p.approval
+    if e.tenant != a.basis.tenant || e.cluster != a.basis.cluster || e.before != a.before { return flatline.state.reject(s, "wrong source") }
+    let .Accepted(source) = rebate_source(.Inspect, a.basis, e.original) else { return flatline.state.reject(s, "bad authority") }
+    if source.next != .Posted { return flatline.state.accept_quiet(RebateAudit.Review) }
+    if e.corrections.len() < a.prior.len() { return flatline.state.accept_quiet(RebateAudit.Review) }
+    for i in 0..a.prior.len() {
+        if e.corrections[i] != a.prior[i] { return flatline.state.accept_quiet(RebateAudit.Review) }
+    }
+    let last = a.prior.len()
+    if e.corrections.len() - last > 1 { return flatline.state.accept_quiet(RebateAudit.Review) }
+    let .Accepted(match_row) = rebate_lookup(.Inspect, p, e.corrections.get_cloned(last)) else {
+        return flatline.state.reject(s, "bad lookup")
+    }
+    if match_row.next == .Absent {
+        if rebate_counters(.Verify, p.instruction.amount, e.before, e.after).state_cloned() == .Diverged {
+            return flatline.state.accept_quiet(RebateAudit.Review)
+        }
+        return flatline.state.accept_quiet(RebateAudit.Waiting)
+    }
+    if match_row.next != .Exact { return flatline.state.accept_quiet(RebateAudit.Review) }
+    let net = rebate_history(.Scan, source.commands[0], e.corrections)
+    if net != flatline.state.accept(RebateHistory.Remaining, [a.target]) { return flatline.state.accept_quiet(RebateAudit.Review) }
+    let counters = rebate_counters(.Verify, match_row.commands[0].amount, e.before, e.after).state_cloned()
+    if counters == .Stale { return flatline.state.accept_quiet(RebateAudit.Waiting) }
+    if counters != .Balanced { return flatline.state.accept_quiet(RebateAudit.Review) }
+    flatline.state.accept(RebateAudit.Verified, [match_row.commands[0]])
+}
+
+test "RebateAudit requires unchanged history and the authorised final fee alongside exact deltas" {
+    let p = rebate_plan()
+    let e = rebate_observation()
+    assert rebate_audit(.Read, p, e).state_cloned() == .Verified
+    assert rebate_audit(.Waiting, p, e).state_cloned() == .Verified
+    e.after = rebate_before()
+    assert rebate_audit(.Read, p, e).state_cloned() == .Waiting
+    assert rebate_audit(.Waiting, p, e).state_cloned() == .Waiting
+    e = rebate_observation()
+    e.corrections.push(rebate_row())
+    assert rebate_audit(.Waiting, p, e).state_cloned() == .Review
+    assert rebate_audit(.Read, p, e).state_cloned() == .Review
+    e = rebate_observation()
+    e.cluster = 9
+    assert rebate_audit(.Read, p, e).is_rejected()
+    e = rebate_observation()
+    p.approval.target = 120
+    assert rebate_audit(.Read, p, e).state_cloned() == .Review
+    p = rebate_plan()
+    p.approval.prior.push(rebate_row())
+    e.corrections[0].amount = 50
+    assert rebate_audit(.Read, p, e).state_cloned() == .Review
+}
+
+@derive(Eq, Show, std.Json)
+priv enum RebateDesk { Open, NoChange, Review, Submitted(RebatePlan), Parked(RebatePlan, Option<RebateRow>), Closed(RebateRow) }
+
+priv fn RebateDesk.propose(s: RebateDesk, a: RebateApproval, revision: u64, source: Option<RebateRow>, prior: Vec<RebateRow>)
+    -> flatline.state.Transition<RebateDesk, RebateRow> {
+    if s != .Open { return flatline.state.ignore(s.clone(), "one instruction per approval") }
+    let .Accepted(d) = rebate_draft(.Open, a, revision, source, prior) else {
+        return flatline.state.reject(s.clone(), "stale or invalid approval")
+    }
+    if d.next == .Satisfied { return flatline.state.accept_quiet(RebateDesk.NoChange) }
+    if d.next != .Ready { return flatline.state.accept_quiet(RebateDesk.Review) }
+    flatline.state.accept(RebateDesk.Submitted(d.commands[0].clone()), [d.commands[0].instruction])
+}
+
+priv fn RebateDesk.read(s: RebateDesk, e: RebateObservation, explicit_reconciliation: bool)
+    -> flatline.state.Transition<RebateDesk, RebateRow> {
+    let plan = match s {
+        .Submitted(p) => p.clone()
+        .Parked(p, _) => {
+            if !explicit_reconciliation { return flatline.state.reject(s.clone(), "reconciliation required") }
+            p.clone()
+        }
+        _ => return flatline.state.ignore(s.clone(), "no instruction awaiting evidence")
+    }
+    let .Accepted(proof) = rebate_audit(.Read, plan, e) else { return flatline.state.reject(s.clone(), "wrong source") }
+    if s is .Parked(_, .Some(r)) {
+        if e.corrections.get_cloned(plan.approval.prior.len()) != .Some(r) {
+            return flatline.state.accept_quiet(RebateDesk.Review)
+        }
+    }
+    if proof.next == .Waiting {
+        let seen = e.corrections.get_cloned(plan.approval.prior.len())
+        return flatline.state.accept_quiet(RebateDesk.Parked(move plan, seen))
+    }
+    if proof.next != .Verified { return flatline.state.accept_quiet(RebateDesk.Review) }
+    flatline.state.accept_quiet(RebateDesk.Closed(proof.commands[0]))
+}
+
+test "RebateDesk integration preserves the principal through a lost fee correction reply" {
+    let a = rebate_approval()
+    let .Accepted(sent) = RebateDesk.Open.propose(a, 1, .Some(rebate_original()), []) else {
+        assert false
+        return
+    }
+    assert sent.commands == [rebate_plan().instruction]
+    let e = rebate_observation()
+    assert sent.next.read(e, false) == flatline.state.accept_quiet(RebateDesk.Closed(rebate_row()))
+    e.corrections = []
+    let waiting = sent.next.read(e, false).state_cloned()
+    assert waiting is .Parked(_, _)
+    let saved = std.json.decode<RebateDesk>(std.json.encode(waiting))?
+    assert saved.read(e, true) == flatline.state.accept_quiet(saved.clone())
+    assert saved.propose(a, 1, .Some(rebate_original()), []).is_ignored()
+    assert saved.read(rebate_observation(), false).is_rejected()
+    let closed = saved.read(rebate_observation(), true)
+    assert closed == flatline.state.accept_quiet(RebateDesk.Closed(rebate_row()))
+    assert closed.state_cloned().read(rebate_observation(), true).is_ignored()
+    e = rebate_observation()
+    e.after = rebate_before()
+    let lag = sent.next.read(e, false).state_cloned()
+    assert lag is .Parked(_, _)
+    e.corrections = []
+    e.tenant = 20
+    assert lag.read(e, true).is_rejected()
+    e.tenant = 19
+    e.after.cash_cr = 0
+    assert sent.next.read(e, false).state_cloned() == .Review
+    e = rebate_observation()
+    e.corrections[0].stamp = 14
+    assert lag.read(e, true).state_cloned() == .Review
+    e = rebate_observation()
+    e.before.cash_dr = 19925
+    assert lag.read(e, true).is_rejected()
+    e = rebate_observation()
+    e.after.cash_dr = 19925
+    assert saved.read(e, true).state_cloned() == .Review
+    assert sent.next.read(e, false).state_cloned() == .Review
+    a.target = 200
+    assert RebateDesk.Open.propose(a, 1, .Some(rebate_original()), []).state_cloned() == .NoChange
+    a.target = 201
+    assert RebateDesk.Open.propose(a, 1, .Some(rebate_original()), []).state_cloned() == .Review
+}

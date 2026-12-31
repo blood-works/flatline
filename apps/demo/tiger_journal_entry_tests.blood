@@ -1,0 +1,383 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum TbJournalMandate { Inspect, BadRoute, Reversed, Authorised }
+
+// Bank perspective. Local keys resolve to immutable identities on one cluster.
+// This journal recognises principal and earned fee after external finality.
+@derive(Copy, Eq, Show, std.Json)
+priv enum TbJournalRole { DepositLiability, NostroAsset, FeeIncome }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct TbJournalAccount { id: u64, ledger: u64, role: TbJournalRole }
+
+@derive(Eq, Show, std.Json)
+priv struct TbJournalOrder {
+    payment: u64, ledger: u64, principal: u64, fee: u64, gross: u64, opening: u64
+    deposit: TbJournalAccount, nostro: TbJournalAccount, income: TbJournalAccount
+    cash_id: u64, fee_id: u64, cash_linked: bool, fee_linked: bool
+}
+
+priv fn tb_journal_order() -> TbJournalOrder {
+    TbJournalOrder {
+        payment: 123, ledger: 840, principal: 10000, fee: 200, gross: 10200, opening: 20000,
+        deposit: TbJournalAccount { id: 41, ledger: 840, role: .DepositLiability },
+        nostro: TbJournalAccount { id: 42, ledger: 840, role: .NostroAsset },
+        income: TbJournalAccount { id: 43, ledger: 840, role: .FeeIncome },
+        cash_id: 501, fee_id: 502, cash_linked: true, fee_linked: false,
+    }
+}
+
+priv fn TbJournalMandate.validate(s: TbJournalMandate, o: TbJournalOrder)
+    -> flatline.state.Transition<TbJournalMandate, u64> {
+    if s != .Inspect { return flatline.state.ignore(s, "roles checked") }
+    if o.payment == 0 || o.ledger == 0 { return flatline.state.reject(s, "missing payment or ledger") }
+    for account in [o.deposit, o.nostro, o.income] {
+        if account.id == 0 || account.ledger != o.ledger { return flatline.state.accept_quiet(TbJournalMandate.BadRoute) }
+    }
+    if o.deposit.id == o.nostro.id || o.deposit.id == o.income.id || o.nostro.id == o.income.id {
+        return flatline.state.accept_quiet(TbJournalMandate.BadRoute)
+    }
+    if o.deposit.role != .DepositLiability || o.nostro.role != .NostroAsset || o.income.role != .FeeIncome {
+        return flatline.state.accept_quiet(TbJournalMandate.Reversed)
+    }
+    flatline.state.accept_quiet(TbJournalMandate.Authorised)
+}
+
+test "TbJournalMandate binds three different bank accounts in one currency" {
+    let o = tb_journal_order()
+    let s = TbJournalMandate.Inspect
+    assert s.validate(o).state_cloned() == .Authorised
+    o.nostro.ledger = 826
+    assert s.validate(o).state_cloned() == .BadRoute
+    o = tb_journal_order()
+    o.income.id = o.nostro.id
+    assert s.validate(o).state_cloned() == .BadRoute
+    o = tb_journal_order()
+    o.nostro.role = .DepositLiability
+    assert s.validate(o).state_cloned() == .Reversed
+    o.payment = 0
+    assert s.validate(o).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbJournalSplit { Verify, Unbalanced, Overdrawn, Balanced }
+
+priv fn TbJournalSplit.check(s: TbJournalSplit, principal: u64, fee: u64, gross: u64, opening: u64)
+    -> flatline.state.Transition<TbJournalSplit, u64> {
+    if s != .Verify { return flatline.state.ignore(s, "amounts already checked") }
+    if principal == 0 || fee == 0 || gross <= principal || gross - principal != fee {
+        return flatline.state.accept_quiet(TbJournalSplit.Unbalanced)
+    }
+    if gross > opening { return flatline.state.accept_quiet(TbJournalSplit.Overdrawn) }
+    flatline.state.accept_quiet(TbJournalSplit.Balanced)
+}
+
+test "TbJournalSplit proves the customer debit including fee without adding untrusted amounts" {
+    let s = TbJournalSplit.Verify
+    assert s.check(10000, 200, 10200, 20000).state_cloned() == .Balanced
+    assert s.check(10000, 200, 10200, 10199).state_cloned() == .Overdrawn
+    assert s.check(10000, 200, 10000, 20000).state_cloned() == .Unbalanced
+    assert s.check(std.u64.MAX, 200, 199, 20000).state_cloned() == .Unbalanced
+    assert s.check(1, 0, 1, 1).state_cloned() == .Unbalanced
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbJournalLink { Inspect, Collision, Detached, OpenChain, Atomic }
+
+priv fn TbJournalLink.check(s: TbJournalLink, cash_id: u64, fee_id: u64, cash_linked: bool, fee_linked: bool)
+    -> flatline.state.Transition<TbJournalLink, u64> {
+    if s != .Inspect { return flatline.state.ignore(s, "links already checked") }
+    if cash_id == 0 || fee_id == 0 || cash_id == fee_id { return flatline.state.accept_quiet(TbJournalLink.Collision) }
+    if !cash_linked { return flatline.state.accept_quiet(TbJournalLink.Detached) }
+    if fee_linked { return flatline.state.accept_quiet(TbJournalLink.OpenChain) }
+    flatline.state.accept_quiet(TbJournalLink.Atomic)
+}
+
+test "TbJournalLink keeps the earned fee in the same closed chain as the principal" {
+    let s = TbJournalLink.Inspect
+    assert s.check(501, 502, true, false).state_cloned() == .Atomic
+    assert s.check(501, 501, true, false).state_cloned() == .Collision
+    assert s.check(501, 502, false, false).state_cloned() == .Detached
+    assert s.check(501, 502, true, true).state_cloned() == .OpenChain
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbJournalProof { Match, Missing, Conflict, Proven }
+
+// Project normal posted rows only. Preserve full IDs in the adapter, reject
+// unexpected flags and validate unused fields before building these observations.
+@derive(Copy, Eq, Show)
+priv struct TbJournalRow {
+    id: u64, payment: u64, ledger: u64, debit: u64, credit: u64, amount: u64, code: u64, linked: bool
+}
+
+priv fn tb_journal_rows() -> Vec<TbJournalRow> {
+    [
+        TbJournalRow { id: 501, payment: 123, ledger: 840, debit: 41, credit: 42, amount: 10000, code: 1, linked: true },
+        TbJournalRow { id: 502, payment: 123, ledger: 840, debit: 41, credit: 43, amount: 200, code: 2, linked: false },
+    ]
+}
+
+priv fn TbJournalProof.match_rows(s: TbJournalProof, cash: TbJournalRow, fee: TbJournalRow, rows: Vec<TbJournalRow>)
+    -> flatline.state.Transition<TbJournalProof, u64> {
+    if s != .Match { return flatline.state.ignore(s, "read consumed") }
+    if cash.id == fee.id { return flatline.state.reject(s, "ambiguous expected identities") }
+    if rows.len() > 2 { return flatline.state.accept_quiet(TbJournalProof.Conflict) }
+    for row in rows {
+        if row != cash && row != fee { return flatline.state.accept_quiet(TbJournalProof.Conflict) }
+    }
+    if rows.len() < 2 { return flatline.state.accept_quiet(TbJournalProof.Missing) }
+    if rows[0].id == rows[1].id { return flatline.state.accept_quiet(TbJournalProof.Conflict) }
+    flatline.state.accept_quiet(TbJournalProof.Proven)
+}
+
+test "TbJournalProof requires both exact postings regardless of lookup order" {
+    let s = TbJournalProof.Match
+    let rows = tb_journal_rows()
+    let a = rows[0]
+    let b = rows[1]
+    assert s.match_rows(a, b, [b,a]).state_cloned() == .Proven
+    assert s.match_rows(a, b, [a]).state_cloned() == .Missing
+    assert s.match_rows(a, b, [b,b]).state_cloned() == .Conflict
+    let altered = b
+    altered.code = 1
+    assert s.match_rows(a, b, [a,altered]).state_cloned() == .Conflict
+    altered = a
+    altered.linked = false
+    assert s.match_rows(a, b, [b,altered]).state_cloned() == .Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbJournalControls { Review, Incomplete, Contaminated, Drift, Tied }
+
+// Isolated three-account control book starts with equal deposit credits and
+// nostro debits. Opening income, other posted counters and all pending are zero.
+@derive(Copy, Eq, Show)
+priv struct TbJournalPosition {
+    id: u64, debits: u64, credits: u64, debits_pending: u64 = 0, credits_pending: u64 = 0
+}
+
+@derive(Eq, Show)
+priv struct TbJournalBalances {
+    complete: bool, exclusive: bool, ledger: u64
+    deposit: TbJournalPosition, nostro: TbJournalPosition, income: TbJournalPosition
+}
+
+priv fn tb_journal_after() -> TbJournalBalances {
+    TbJournalBalances {
+        complete: true, exclusive: true, ledger: 840,
+        deposit: TbJournalPosition { id: 41, debits: 10200, credits: 20000 },
+        nostro: TbJournalPosition { id: 42, debits: 20000, credits: 10000 },
+        income: TbJournalPosition { id: 43, debits: 0, credits: 200 },
+    }
+}
+
+priv fn TbJournalControls.compare(s: TbJournalControls, opening: u64, gross: u64, principal: u64, fee: u64, b: TbJournalBalances)
+    -> flatline.state.Transition<TbJournalControls, u64> {
+    if s != .Review { return flatline.state.ignore(s, "control observed") }
+    if !b.complete { return flatline.state.accept_quiet(TbJournalControls.Incomplete) }
+    if !b.exclusive { return flatline.state.accept_quiet(TbJournalControls.Contaminated) }
+    for p in [b.deposit, b.nostro, b.income] {
+        if p.debits_pending != 0 || p.credits_pending != 0 {
+            return flatline.state.accept_quiet(TbJournalControls.Contaminated)
+        }
+    }
+    if b.deposit.debits != gross || b.deposit.credits != opening ||
+        b.nostro.debits != opening || b.nostro.credits != principal ||
+        b.income.debits != 0 || b.income.credits != fee {
+        return flatline.state.accept_quiet(TbJournalControls.Drift)
+    }
+    flatline.state.accept_quiet(TbJournalControls.Tied)
+}
+
+test "TbJournalControls catches phantom turnover even with unchanged net income" {
+    let s = TbJournalControls.Review
+    let b = tb_journal_after()
+    assert s.compare(20000, 10200, 10000, 200, b).state_cloned() == .Tied
+    b.income.debits = 1
+    b.income.credits = 201
+    assert s.compare(20000, 10200, 10000, 200, b).state_cloned() == .Drift
+    b = tb_journal_after()
+    b.nostro.credits_pending = 1
+    assert s.compare(20000, 10200, 10000, 200, b).state_cloned() == .Contaminated
+    b = tb_journal_after()
+    b.exclusive = false
+    assert s.compare(20000, 10200, 10000, 200, b).state_cloned() == .Contaminated
+    b.complete = false
+    assert s.compare(20000, 10200, 10000, 200, b).state_cloned() == .Incomplete
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbJournalPosting { Proposed, WrongBook, WrongAmount, UnsafeChain, Prepared }
+
+priv fn tb_journal_prepare(s: TbJournalPosting, order: TbJournalOrder, principal: u64, fee: u64, gross: u64)
+    -> flatline.state.Transition<TbJournalPosting, TbJournalOrder> {
+    if s != .Proposed { return flatline.state.ignore(s, "journal already reviewed") }
+    if TbJournalMandate.Inspect.validate(order).state_cloned() != .Authorised {
+        return flatline.state.accept_quiet(TbJournalPosting.WrongBook)
+    }
+    if order.principal != principal || order.fee != fee || order.gross != gross ||
+        TbJournalSplit.Verify.check(principal, fee, gross, order.opening).state_cloned() != .Balanced {
+        return flatline.state.accept_quiet(TbJournalPosting.WrongAmount)
+    }
+    if TbJournalLink.Inspect.check(order.cash_id, order.fee_id, order.cash_linked, order.fee_linked).state_cloned() != .Atomic {
+        return flatline.state.accept_quiet(TbJournalPosting.UnsafeChain)
+    }
+    flatline.state.accept(TbJournalPosting.Prepared, [order.clone()])
+}
+
+test "TbJournalPosting emits a single approved order and rejects a balanced fee substitution" {
+    let s = TbJournalPosting.Proposed
+    let o = tb_journal_order()
+    assert tb_journal_prepare(s, o, 10000, 200, 10200) == flatline.state.accept(TbJournalPosting.Prepared, [o.clone()])
+    assert tb_journal_prepare(.Prepared, o, 10000, 200, 10200).is_ignored()
+    assert tb_journal_prepare(s, o, 9900, 300, 10200) == flatline.state.accept_quiet(TbJournalPosting.WrongAmount)
+    o.cash_linked = false
+    assert tb_journal_prepare(s, o, 10000, 200, 10200).state_cloned() == .UnsafeChain
+    o.income.role = .NostroAsset
+    assert tb_journal_prepare(s, o, 10000, 200, 10200).state_cloned() == .WrongBook
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbJournalReconciliation { Awaiting, UnknownOutcome, Disputed, Recorded }
+
+// Calling this after loss is an explicit, authenticated reconciliation event.
+// The adapter must compare against the stored order, never recreate it from rows.
+priv fn tb_journal_check(s: TbJournalReconciliation, order: TbJournalOrder, rows: Vec<TbJournalRow>, balances: TbJournalBalances)
+    -> flatline.state.Transition<TbJournalReconciliation, u64> {
+    if s == .Disputed || s == .Recorded { return flatline.state.ignore(s, "observation closed") }
+    if TbJournalMandate.Inspect.validate(order).state_cloned() != .Authorised ||
+        TbJournalSplit.Verify.check(order.principal, order.fee, order.gross, order.opening).state_cloned() != .Balanced ||
+        TbJournalLink.Inspect.check(order.cash_id, order.fee_id, order.cash_linked, order.fee_linked).state_cloned() != .Atomic {
+        return flatline.state.reject(s, "invalid saved order")
+    }
+    let cash = TbJournalRow { id: order.cash_id, payment: order.payment, ledger: order.ledger, debit: order.deposit.id,
+        credit: order.nostro.id, amount: order.principal, code: 1, linked: order.cash_linked }
+    let fee = TbJournalRow { id: order.fee_id, payment: order.payment, ledger: order.ledger, debit: order.deposit.id,
+        credit: order.income.id, amount: order.fee, code: 2, linked: order.fee_linked }
+    let proof = TbJournalProof.Match.match_rows(cash, fee, rows).state_cloned()
+    let control = TbJournalControls.Review.compare(order.opening, order.gross, order.principal, order.fee, balances).state_cloned()
+    let wrong_book = balances.complete && (balances.ledger != order.ledger || balances.nostro.id != order.nostro.id ||
+        balances.deposit.id != order.deposit.id || balances.income.id != order.income.id)
+    if proof == .Conflict || wrong_book || control == .Drift {
+        if s == .UnknownOutcome { return flatline.state.accept_quiet(TbJournalReconciliation.UnknownOutcome) }
+        return flatline.state.accept_quiet(TbJournalReconciliation.Disputed)
+    }
+    if proof != .Proven || control != .Tied {
+        return flatline.state.accept_quiet(TbJournalReconciliation.UnknownOutcome)
+    }
+    flatline.state.accept(TbJournalReconciliation.Recorded, [order.payment])
+}
+
+test "TbJournalReconciliation requires both transfer evidence and an isolated control reading" {
+    let o = tb_journal_order()
+    let s = TbJournalReconciliation.Awaiting
+    let r = tb_journal_rows()
+    let b = tb_journal_after()
+    assert tb_journal_check(s, o, r, b) == flatline.state.accept(TbJournalReconciliation.Recorded, [123u64])
+    assert tb_journal_check(s, o, [r[1],r[0]], b).state_cloned() == .Recorded
+    assert tb_journal_check(s, o, [r[0],r[0]], b).state_cloned() == .Disputed
+    let lost = tb_journal_check(s, o, [], b).state_cloned()
+    assert lost == .UnknownOutcome
+    assert tb_journal_check(lost, o, [r[0]], b).state_cloned() == .UnknownOutcome
+    assert tb_journal_check(lost, o, r, b).state_cloned() == .Recorded
+    b.nostro.id = 99
+    assert tb_journal_check(s, o, r, b).state_cloned() == .Disputed
+    assert tb_journal_check(lost, o, r, b).state_cloned() == .UnknownOutcome
+    b = tb_journal_after()
+    b.income.credits -= 1
+    assert tb_journal_check(s, o, r, b).state_cloned() == .Disputed
+    b.complete = false
+    assert tb_journal_check(s, o, r, b).state_cloned() == .UnknownOutcome
+    o.payment = 0
+    assert tb_journal_check(s, o, r, b).is_rejected()
+}
+
+@derive(Eq, Show)
+priv struct TbBankJournal { order: TbJournalOrder, stage: TbJournalStage }
+
+@derive(Copy, Eq, Show)
+priv enum TbJournalStage { Draft, Blocked, Awaiting, UnknownOutcome, Recorded, Disputed }
+
+@derive(Eq, Show)
+priv enum TbJournalEvent {
+    Prepare { principal: u64, fee: u64, gross: u64 }
+    Lost
+    Check { rows: Vec<TbJournalRow>, balances: TbJournalBalances }
+}
+
+@derive(Eq, Show)
+priv enum TbJournalNotice { Submit(TbJournalOrder), Publish(u64) }
+
+priv fn TbBankJournal.step(s: TbBankJournal, e: TbJournalEvent)
+    -> flatline.state.Transition<TbBankJournal, TbJournalNotice> {
+    let next = s.clone()
+    match e {
+        .Prepare { principal, fee, gross } => {
+            if s.stage != .Draft { return flatline.state.reject(s.clone(), "cannot dispatch again") }
+            let .Accepted(d) = tb_journal_prepare(.Proposed, s.order, principal, fee, gross) else {
+                return flatline.state.reject(s.clone(), "bad approval")
+            }
+            if d.next != .Prepared {
+                next.stage = .Blocked
+                return flatline.state.accept_quiet(move next)
+            }
+            next.stage = .Awaiting
+            flatline.state.accept(move next, [TbJournalNotice.Submit(d.commands[0].clone())])
+        }
+        .Lost => {
+            if s.stage != .Awaiting { return flatline.state.ignore(s.clone(), "no open dispatch") }
+            next.stage = .UnknownOutcome
+            flatline.state.accept_quiet(move next)
+        }
+        .Check { rows, balances } => {
+            if s.stage != .Awaiting && s.stage != .UnknownOutcome {
+                return flatline.state.ignore(s.clone(), "no outstanding journal")
+            }
+            let prior = if s.stage == .Awaiting { TbJournalReconciliation.Awaiting } else { TbJournalReconciliation.UnknownOutcome }
+            let .Accepted(d) = tb_journal_check(prior, s.order, rows, balances) else {
+                return flatline.state.reject(s.clone(), "invalid saved approval")
+            }
+            if d.next == .Recorded {
+                next.stage = .Recorded
+                return flatline.state.accept(move next, [TbJournalNotice.Publish(d.commands[0])])
+            }
+            next.stage = if d.next == .Disputed { TbJournalStage.Disputed } else { TbJournalStage.UnknownOutcome }
+            flatline.state.accept_quiet(move next)
+        }
+    }
+}
+
+test "TbBankJournal integration publishes only after a proven compound journal" {
+    let o = tb_journal_order()
+    let draft = TbBankJournal { order: o.clone(), stage: .Draft }
+    let post = TbJournalEvent.Prepare { principal: 10000, fee: 200, gross: 10200 }
+    let proof = TbJournalEvent.Check { rows: tb_journal_rows(), balances: tb_journal_after() }
+    assert draft.step(proof).is_ignored()
+    assert draft.step(.Prepare { principal: 10001, fee: 199, gross: 10200 }).state_cloned().stage == .Blocked
+    let .Accepted(d) = draft.step(post) else {
+        assert false
+        return
+    }
+    assert d.commands == [TbJournalNotice.Submit(o.clone())]
+    let waiting = d.next.clone()
+    assert waiting.stage == .Awaiting
+    let lost = waiting.step(.Lost).state_cloned()
+    assert lost.stage == .UnknownOutcome && lost.step(post).is_rejected()
+    let wrong = tb_journal_rows()
+    wrong[0].payment = 125
+    let mismatch = TbJournalEvent.Check { rows: move wrong, balances: tb_journal_after() }
+    assert waiting.step(mismatch).state_cloned().stage == .Disputed
+    assert lost.step(mismatch) == flatline.state.accept_quiet(lost.clone())
+    let missing = TbJournalEvent.Check { rows: [], balances: tb_journal_after() }
+    assert waiting.step(missing) == flatline.state.accept_quiet(lost.clone())
+    for stage in [waiting, lost] {
+        let .Accepted(done) = stage.step(proof) else {
+            assert false
+            return
+        }
+        assert done.next.stage == .Recorded && done.commands == [TbJournalNotice.Publish(123)]
+        assert done.next.step(proof).is_ignored() && done.next.step(post).is_rejected()
+    }
+}

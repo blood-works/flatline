@@ -1,0 +1,440 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct FwWire {
+    sender: u64, receiver: u64, business_date: u32, imad: u64, uetr: u64, cents: u64
+}
+
+// Local immutable keys represent complete routing numbers, IMAD and UETR.
+// The adapter validates XML, date syntax, USD scale, authority and message profile.
+@derive(Copy, Eq, Show)
+priv enum FwRoute { Inspect, WrongService, BadBinding, Core }
+
+@derive(Copy, Eq, Show)
+priv enum FwInstrument { CoreCustomer, Drawdown, SpecialAccount, Institution }
+
+priv fn FwWire.route(w: FwWire, s: FwRoute, instrument: FwInstrument, usd: bool)
+    -> flatline.state.Transition<FwRoute, FwWire> {
+    if s != .Inspect { return flatline.state.ignore(s, "route decided") }
+    if instrument != .CoreCustomer || !usd { return flatline.state.accept_quiet(FwRoute.WrongService) }
+    if w.sender == 0 || w.receiver == 0 || w.sender == w.receiver || w.business_date == 0 ||
+        w.imad == 0 || w.uetr == 0 || w.cents == 0 {
+        return flatline.state.accept_quiet(FwRoute.BadBinding)
+    }
+    flatline.state.accept(FwRoute.Core, [w])
+}
+
+priv fn fw_wire() -> FwWire {
+    FwWire { sender: 11, receiver: 22, business_date: 20261230, imad: 701, uetr: 702, cents: 10000 }
+}
+
+test "FwWire separates a USD core customer order from other service profiles" {
+    let w = fw_wire()
+    assert w.route(.Inspect, .CoreCustomer, true) == flatline.state.accept(FwRoute.Core, [w])
+    for other in [FwInstrument.Drawdown, FwInstrument.SpecialAccount, FwInstrument.Institution] {
+        assert w.route(.Inspect, other, true).state_cloned() == .WrongService
+    }
+    assert w.route(.Inspect, .CoreCustomer, false).state_cloned() == .WrongService
+    w.receiver = w.sender
+    assert w.route(.Inspect, .CoreCustomer, true).state_cloned() == .BadBinding
+    w = fw_wire()
+    w.cents = 0
+    assert w.route(.Inspect, .CoreCustomer, true).state_cloned() == .BadBinding
+}
+
+@derive(Copy, Eq, Show)
+priv enum FwWindow { Compare, WrongDay, Closed, Eligible }
+
+// The calendar adapter provides the current effective CTRC interval in UTC
+// seconds after applying business-day rules, extensions and service notices.
+@derive(Copy, Eq, Show)
+priv struct FwSession {
+    business_date: u32, opens: u64, cutoff_exclusive: u64, available: bool
+}
+
+priv fn FwWindow.check(s: FwWindow, business_date: u32, session: FwSession, now: u64)
+    -> flatline.state.Transition<FwWindow, u32> {
+    if s != .Compare { return flatline.state.ignore(s, "calendar already checked") }
+    if business_date == 0 || business_date != session.business_date {
+        return flatline.state.accept_quiet(FwWindow.WrongDay)
+    }
+    if !session.available || now < session.opens || now >= session.cutoff_exclusive {
+        return flatline.state.accept_quiet(FwWindow.Closed)
+    }
+    flatline.state.accept(FwWindow.Eligible, [business_date])
+}
+
+priv fn fw_session() -> FwSession {
+    FwSession { business_date: 20261230, opens: 100, cutoff_exclusive: 900, available: true }
+}
+
+test "FwWindow uses the service business date and excludes the first second beyond the cutoff" {
+    let s = FwWindow.Compare
+    let a = fw_session()
+    let date = a.business_date
+    assert s.check(date + 1, a, 200).state_cloned() == .WrongDay
+    assert s.check(date, a, 99).state_cloned() == .Closed
+    assert s.check(date, a, 100).state_cloned() == .Eligible
+    assert s.check(date, a, 899).state_cloned() == .Eligible
+    assert s.check(date, a, 900).state_cloned() == .Closed
+    a.cutoff_exclusive += 60
+    assert s.check(date, a, 900).state_cloned() == .Eligible
+    a.available = false
+    assert s.check(date, a, 900).state_cloned() == .Closed
+}
+
+@derive(Copy, Eq, Show)
+priv enum FwIdentifiers { Inspect, Stale, ReusedImad, ReusedUetr, Fresh }
+
+// Both index results must come from one serialised reservation transaction.
+@derive(Copy, Eq, Show)
+priv struct FwSearch { wire: FwWire, imad_used: bool, uetr_used: bool }
+
+priv fn FwIdentifiers.inspect(s: FwIdentifiers, w: FwWire, keys: FwSearch)
+    -> flatline.state.Transition<FwIdentifiers, FwWire> {
+    if s != .Inspect { return flatline.state.ignore(s, "identity checked") }
+    if keys.wire != w || w.imad == 0 || w.uetr == 0 { return flatline.state.accept_quiet(FwIdentifiers.Stale) }
+    if keys.imad_used { return flatline.state.accept_quiet(FwIdentifiers.ReusedImad) }
+    if keys.uetr_used { return flatline.state.accept_quiet(FwIdentifiers.ReusedUetr) }
+    flatline.state.accept(FwIdentifiers.Fresh, [w])
+}
+
+priv fn fw_search() -> FwSearch {
+    FwSearch { wire: fw_wire(), imad_used: false, uetr_used: false }
+}
+
+test "FwIdentifiers rejects a previously allocated IMAD or UETR independently" {
+    let s = FwIdentifiers.Inspect
+    let w = fw_wire()
+    let keys = fw_search()
+    assert s.inspect(w, keys) == flatline.state.accept(FwIdentifiers.Fresh, [w])
+    keys.imad_used = true
+    assert s.inspect(w, keys).state_cloned() == .ReusedImad
+    keys.imad_used = false
+    keys.uetr_used = true
+    assert s.inspect(w, keys).state_cloned() == .ReusedUetr
+    keys.wire.cents += 1
+    assert s.inspect(w, keys).state_cloned() == .Stale
+}
+
+@derive(Copy, Eq, Show)
+priv enum FwDisposition { Inspect, Uncertain, Pending, Completed, Declined }
+
+@derive(Copy, Eq, Show)
+priv enum FwStatus { Lost, Pending, Acsc, Rejected, Duplicate }
+
+// Authenticated reports are normalised against the immutable dispatch journal.
+// Rejected means a definitive RJCT for the original attempt only. A duplicate
+// complaint about another submission says nothing final about the first.
+@derive(Copy, Eq, Show)
+priv struct FwReport { wire: FwWire, authenticated: bool, status: FwStatus }
+
+priv fn FwDisposition.read(s: FwDisposition, w: FwWire, r: FwReport)
+    -> flatline.state.Transition<FwDisposition, FwWire> {
+    if s != .Inspect { return flatline.state.ignore(s, "report consumed") }
+    if !r.authenticated || r.wire != w { return flatline.state.accept_quiet(FwDisposition.Uncertain) }
+    match r.status {
+        .Lost | .Duplicate => flatline.state.accept_quiet(FwDisposition.Uncertain)
+        .Pending => flatline.state.accept_quiet(FwDisposition.Pending)
+        .Rejected => flatline.state.accept_quiet(FwDisposition.Declined)
+        .Acsc => flatline.state.accept(FwDisposition.Completed, [r.wire])
+    }
+}
+
+priv fn fw_report() -> FwReport {
+    FwReport { wire: fw_wire(), authenticated: true, status: .Acsc }
+}
+
+test "FwDisposition requires a correlated original status and keeps duplicate rejections ambiguous" {
+    let s = FwDisposition.Inspect
+    let w = fw_wire()
+    let r = fw_report()
+    assert s.read(w, r) == flatline.state.accept(FwDisposition.Completed, [w])
+    r.authenticated = false
+    assert s.read(w, r).state_cloned() == .Uncertain
+    r = fw_report()
+    r.wire.sender += 1
+    assert s.read(w, r).state_cloned() == .Uncertain
+    r = fw_report()
+    r.wire.imad += 1
+    assert s.read(w, r).state_cloned() == .Uncertain
+    r = fw_report()
+    r.status = .Pending
+    assert s.read(w, r).state_cloned() == .Pending
+    r.status = .Rejected
+    assert s.read(w, r).state_cloned() == .Declined
+    r.status = .Duplicate
+    assert s.read(w, r).state_cloned() == .Uncertain
+    r.status = .Lost
+    assert s.read(w, r).state_cloned() == .Uncertain
+}
+
+@derive(Copy, Eq, Show)
+priv enum FwCredit { Inspect, Absent, Conflict, Matched }
+
+// Receiver-side evidence shared under an independent bilateral arrangement.
+// The wire is joined by the reader. These are not assumed to be literal XML fields.
+@derive(Copy, Eq, Show)
+priv struct FwAdvice { wire: FwWire, authenticated: bool, reference: u64 }
+
+priv fn FwCredit.read(s: FwCredit, w: FwWire, advice: Option<FwAdvice>)
+    -> flatline.state.Transition<FwCredit, FwAdvice> {
+    if s != .Inspect { return flatline.state.ignore(s, "advice consumed") }
+    let .Some(a) = advice else { return flatline.state.accept_quiet(FwCredit.Absent) }
+    if !a.authenticated || a.reference == 0 || a.wire != w {
+        return flatline.state.accept_quiet(FwCredit.Conflict)
+    }
+    flatline.state.accept(FwCredit.Matched, [a])
+}
+
+priv fn fw_advice() -> FwAdvice {
+    FwAdvice { wire: fw_wire(), authenticated: true, reference: 703 }
+}
+
+test "FwCredit checks the receiving participant, business date, transaction references and cents" {
+    let s = FwCredit.Inspect
+    let w = fw_wire()
+    let a = fw_advice()
+    assert s.read(w, .None).state_cloned() == .Absent
+    assert s.read(w, .Some(a)) == flatline.state.accept(FwCredit.Matched, [a])
+    a.wire.receiver += 1
+    assert s.read(w, .Some(a)).state_cloned() == .Conflict
+    a = fw_advice()
+    a.wire.business_date += 1
+    assert s.read(w, .Some(a)).state_cloned() == .Conflict
+    a = fw_advice()
+    a.wire.uetr += 1
+    assert s.read(w, .Some(a)).state_cloned() == .Conflict
+    a = fw_advice()
+    a.wire.cents -= 1
+    assert s.read(w, .Some(a)).state_cloned() == .Conflict
+    a = fw_advice()
+    a.authenticated = false
+    assert s.read(w, .Some(a)).state_cloned() == .Conflict
+    a = fw_advice()
+    a.reference = 0
+    assert s.read(w, .Some(a)).state_cloned() == .Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv struct FwProof { wire: FwWire, advice: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum FwPair { Compare, Missing, Disputed, Proven, Negative, Tracking }
+
+// Reconcile a classified sender status with separately classified credit evidence.
+// This internal receipt does not determine legal timing or beneficiary posting.
+priv fn FwProof.issue(s: FwPair, disposition: FwDisposition, credit: FwCredit, order: FwWire, advice: Option<FwAdvice>)
+    -> flatline.state.Transition<FwPair, FwProof> {
+    if s != .Compare { return flatline.state.ignore(s, "pair reviewed") }
+    if credit == .Absent && advice is .None {
+        if disposition == .Completed { return flatline.state.accept_quiet(FwPair.Missing) }
+        if disposition == .Declined { return flatline.state.accept_quiet(FwPair.Negative) }
+        if disposition == .Pending { return flatline.state.accept_quiet(FwPair.Tracking) }
+    }
+    if disposition != .Completed || credit != .Matched { return flatline.state.accept_quiet(FwPair.Disputed) }
+    let .Some(a) = advice else { return flatline.state.accept_quiet(FwPair.Disputed) }
+    if a.wire != order || !a.authenticated || a.reference == 0 {
+        return flatline.state.accept_quiet(FwPair.Disputed)
+    }
+    flatline.state.accept(FwPair.Proven, [FwProof { wire: order, advice: a.reference }])
+}
+
+test "FwProof prevents contradictory outcomes and substitution after both reads" {
+    let w = fw_wire()
+    let a = fw_advice()
+    assert FwProof.issue(.Compare, .Completed, .Absent, w, .None).state_cloned() == .Missing
+    assert FwProof.issue(.Compare, .Pending, .Absent, w, .None).state_cloned() == .Tracking
+    assert FwProof.issue(.Compare, .Declined, .Absent, w, .None).state_cloned() == .Negative
+    assert FwProof.issue(.Compare, .Declined, .Matched, w, .Some(a)).state_cloned() == .Disputed
+    assert FwProof.issue(.Compare, .Completed, .Matched, w, .Some(a)) ==
+        flatline.state.accept(FwPair.Proven, [FwProof { wire: w, advice: 703 }])
+    a.wire.imad += 1
+    assert FwProof.issue(.Compare, .Completed, .Matched, w, .Some(a)).state_cloned() == .Disputed
+}
+
+@derive(Copy, Eq, Show)
+priv enum FwPreparation { Draft, Excluded, Deferred, Reserved, Ready }
+
+@derive(Eq, Show)
+priv struct FwInstruction {
+    wire: FwWire, instrument: FwInstrument, usd: bool, session: FwSession, now: u64, keys: FwSearch
+}
+
+priv fn fw_instruction() -> FwInstruction {
+    FwInstruction { wire: fw_wire(), instrument: .CoreCustomer, usd: true, session: fw_session(), now: 250, keys: fw_search() }
+}
+
+priv fn FwPreparation.prepare(s: FwPreparation, p: FwInstruction)
+    -> flatline.state.Transition<FwPreparation, FwWire> {
+    if s != .Draft { return flatline.state.ignore(s, "instruction already reviewed") }
+    let .Accepted(route) = p.wire.route(.Inspect, p.instrument, p.usd) else { return flatline.state.reject(s, "bad route") }
+    if route.next != .Core { return flatline.state.accept_quiet(FwPreparation.Excluded) }
+    if FwWindow.Compare.check(route.commands[0].business_date, p.session, p.now).state_cloned() != .Eligible {
+        return flatline.state.accept_quiet(FwPreparation.Deferred)
+    }
+    let .Accepted(keys) = FwIdentifiers.Inspect.inspect(route.commands[0], p.keys) else {
+        return flatline.state.reject(s, "missing identity check")
+    }
+    if keys.next != .Fresh { return flatline.state.accept_quiet(FwPreparation.Reserved) }
+    flatline.state.accept(FwPreparation.Ready, [keys.commands[0]])
+}
+
+test "FwPreparation proposes only a fresh core transfer during its effective session" {
+    let p = fw_instruction()
+    let s = FwPreparation.Draft
+    assert s.prepare(p) == flatline.state.accept(FwPreparation.Ready, [fw_wire()])
+    p.keys.uetr_used = true
+    assert s.prepare(p).state_cloned() == .Reserved
+    p.now = p.session.cutoff_exclusive
+    assert s.prepare(p).state_cloned() == .Deferred
+    p.usd = false
+    assert s.prepare(p).state_cloned() == .Excluded
+}
+
+@derive(Copy, Eq, Show)
+priv enum FwConfirmation { Check, Investigate, Pending, Refused, AwaitAdvice, Settled }
+
+priv fn fw_confirm(wire: FwWire, report: FwReport, advice: Option<FwAdvice>)
+    -> flatline.state.Transition<FwConfirmation, FwProof> {
+    let s = FwConfirmation.Check
+    if wire.route(.Inspect, .CoreCustomer, true).state_cloned() != .Core { return flatline.state.reject(s, "bad order") }
+    let .Accepted(r) = FwDisposition.Inspect.read(wire, report) else { return flatline.state.reject(s, "bad report") }
+    let .Accepted(a) = FwCredit.Inspect.read(wire, advice) else { return flatline.state.reject(s, "bad credit") }
+    let matched: Option<FwAdvice> = if a.next == .Matched { .Some(a.commands[0]) } else { .None }
+    let order = if r.next == .Completed { r.commands[0] } else { wire }
+    let .Accepted(pair) = FwProof.issue(.Compare, r.next, a.next, order, matched) else {
+        return flatline.state.reject(s, "missing comparison")
+    }
+    match pair.next {
+        .Tracking => flatline.state.accept_quiet(FwConfirmation.Pending)
+        .Negative => flatline.state.accept_quiet(FwConfirmation.Refused)
+        .Missing => flatline.state.accept_quiet(FwConfirmation.AwaitAdvice)
+        .Proven => flatline.state.accept(FwConfirmation.Settled, [pair.commands[0]])
+        .Disputed | .Compare => flatline.state.accept_quiet(FwConfirmation.Investigate)
+    }
+}
+
+test "FwConfirmation issues a proof only for corroborated original settlement" {
+    let w = fw_wire()
+    let r = fw_report()
+    let a = fw_advice()
+    assert fw_confirm(w, r, .Some(a)) == flatline.state.accept(FwConfirmation.Settled, [FwProof { wire: w, advice: 703 }])
+    assert fw_confirm(w, r, .None).state_cloned() == .AwaitAdvice
+    r.status = .Pending
+    assert fw_confirm(w, r, .None).state_cloned() == .Pending
+    r.status = .Rejected
+    assert fw_confirm(w, r, .None).state_cloned() == .Refused
+    assert fw_confirm(w, r, .Some(a)) == flatline.state.accept_quiet(FwConfirmation.Investigate)
+    r.status = .Duplicate
+    assert fw_confirm(w, r, .None).state_cloned() == .Investigate
+    r = fw_report()
+    r.authenticated = false
+    assert fw_confirm(w, r, .Some(a)).state_cloned() == .Investigate
+}
+
+@derive(Copy, Eq, Show)
+priv struct FwSettlement {
+    wire: FwWire, stage: FwStage = .Draft, completed: bool = false, credit: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum FwStage { Draft, Blocked, Submitted, Review, AwaitAdvice, Settled, Refused }
+
+@derive(Copy, Eq, Show)
+priv enum FwNotice { Intent(FwWire), Receipt(FwProof) }
+
+priv fn FwSettlement.prepare(s: FwSettlement, instruction: FwInstruction)
+    -> flatline.state.Transition<FwSettlement, FwNotice> {
+    if s.stage != .Draft { return flatline.state.ignore(s, "no second intent") }
+    if instruction.wire != s.wire { return flatline.state.reject(s, "changed approval") }
+    let .Accepted(p) = FwPreparation.Draft.prepare(instruction) else { return flatline.state.reject(s, "bad instruction") }
+    let n = s
+    if p.next != .Ready {
+        n.stage = .Blocked
+        return flatline.state.accept_quiet(n)
+    }
+    n.stage = .Submitted
+    flatline.state.accept(n, [FwNotice.Intent(p.commands[0])])
+}
+
+@derive(Copy, Eq, Show)
+priv enum FwRead { Observe, Reconcile }
+
+// Reconcile is an authorised review of the complete journal and fresh evidence.
+// Never accept an unsolicited late reply as a decision on an ambiguous attempt.
+priv fn FwSettlement.read(s: FwSettlement, mode: FwRead, r: FwReport, advice: Option<FwAdvice>)
+    -> flatline.state.Transition<FwSettlement, FwNotice> {
+    if s.stage != .Submitted && s.stage != .Review && s.stage != .AwaitAdvice {
+        return flatline.state.ignore(s, "no outstanding wire")
+    }
+    if (s.stage == .Review) != (mode == .Reconcile) {
+        return flatline.state.reject(s, "wrong review authority")
+    }
+    let .Accepted(d) = fw_confirm(s.wire, r, advice) else { return flatline.state.reject(s, "invalid binding") }
+    let n = s
+    n.stage = .Review
+    if r.authenticated && r.wire == s.wire && r.status == .Acsc { n.completed = true }
+    if advice is .Some(a) {
+        if a.wire == s.wire && a.authenticated && a.reference != 0 {
+            if s.credit != 0 && s.credit != a.reference { return flatline.state.accept_quiet(n) }
+            n.credit = a.reference
+        }
+    }
+    if d.next == .Settled {
+        n.stage = .Settled
+        return flatline.state.accept(n, [FwNotice.Receipt(d.commands[0])])
+    }
+    if d.next == .AwaitAdvice && n.credit == 0 { n.stage = .AwaitAdvice }
+    if !n.completed && n.credit == 0 {
+        if d.next == .Pending && s.stage == .Submitted { n.stage = .Submitted }
+        if d.next == .Refused { n.stage = .Refused }
+    }
+    flatline.state.accept_quiet(n)
+}
+
+test "FwSettlement integration journals one instruction and reconciles a lost reply without reversing positive evidence" {
+    let w = fw_wire()
+    let start = FwSettlement { wire: w }
+    let p = fw_instruction()
+    let .Accepted(intent) = start.prepare(p) else {
+        assert false
+        return
+    }
+    let sent = intent.next
+    assert sent.stage == .Submitted && intent.commands == [FwNotice.Intent(w)]
+    assert sent.prepare(p).is_ignored()
+    p.keys.imad_used = true
+    assert start.prepare(p).state_cloned().stage == .Blocked
+    let r = fw_report()
+    let a = fw_advice()
+    let done = sent.read(.Observe, r, .Some(a))
+    let closed = FwSettlement { wire: w, stage: .Settled, completed: true, credit: 703 }
+    assert done == flatline.state.accept(closed, [FwNotice.Receipt(FwProof { wire: w, advice: 703 })])
+    assert closed.read(.Observe, r, .Some(a)).is_ignored()
+    let waiting = sent.read(.Observe, r, .None).state_cloned()
+    assert waiting.stage == .AwaitAdvice
+    assert waiting.read(.Observe, r, .None).state_cloned() == waiting
+    assert waiting.read(.Observe, r, .Some(a)) == done
+    r.status = .Pending
+    assert sent.read(.Observe, r, .None).state_cloned() == sent
+    r.status = .Rejected
+    assert sent.read(.Observe, r, .None).state_cloned().stage == .Refused
+    let dispute = waiting.read(.Observe, r, .None).state_cloned()
+    assert dispute.stage == .Review && dispute.completed
+    assert dispute.read(.Reconcile, r, .None).state_cloned().stage == .Review
+    let early = sent.read(.Observe, r, .Some(a)).state_cloned()
+    assert early.stage == .Review && early.credit == 703
+    assert early.read(.Reconcile, r, .None).state_cloned().stage == .Review
+    a.reference += 1
+    assert early.read(.Reconcile, fw_report(), .Some(a)).state_cloned().stage == .Review
+    r.status = .Lost
+    let parked = sent.read(.Observe, r, .None).state_cloned()
+    assert parked.stage == .Review && parked.prepare(p).is_ignored()
+    assert parked.read(.Observe, fw_report(), .Some(fw_advice())).is_rejected()
+    assert parked.read(.Reconcile, r, .None).state_cloned() == parked
+    assert parked.read(.Reconcile, fw_report(), .None).state_cloned() == waiting
+    assert parked.read(.Reconcile, fw_report(), .Some(fw_advice())) == done
+    r.status = .Rejected
+    assert parked.read(.Reconcile, r, .None).state_cloned().stage == .Refused
+}

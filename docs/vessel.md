@@ -2,7 +2,7 @@
 
 Use **Vessel’s regular server build**. Vessel serves prerendered HTML alongside the live ERP feeds, the Blood editor and the optional simulation hub proxy. A static export loses the live API. The standalone executable in this release rejects the catch-all routes used by the docs and proxy. See [Vessel’s deployment guide](https://vesseljs.com/deployment).
 
-Flatline consumes [Vessel](https://vesseljs.com/) from npm. [web/package.json](../web/package.json) pins `vessel-react@0.2.0-alpha.32` and React 19.3.1. The package bundles the HTTP listener for supported platforms. The separate Blood compilation below builds **Flatline’s browser simulation**. You can build the portal without cloning [handotdev/vessel](https://github.com/handotdev/vessel).
+Flatline consumes [Vessel](https://vesseljs.com/) from npm. [apps/web/package.json](../apps/web/package.json) pins `vessel-react@0.2.0-alpha.32` and React 19.3.1. The package bundles the HTTP listener for supported platforms. The separate Blood compilation below builds **Flatline’s browser simulation**. You can build the portal without cloning [handotdev/vessel](https://github.com/handotdev/vessel).
 
 See [portal architecture](portal-architecture.md) for feature boundaries, loading behaviour and performance checks.
 
@@ -12,10 +12,10 @@ Use Blood 0.0.28, Clang 16+ with the wasm32 target, `wasm-ld`, a patched Node.js
 
 ```sh
 blood pkg fetch
-bash web/scripts/build-wasm.sh
-node web/scripts/test-wasm-abi.mjs
+bash apps/web/scripts/build-wasm.sh
+node apps/web/scripts/test-wasm-abi.mjs
 
-cd web
+cd apps/web
 npm ci
 npm run check
 npm run build
@@ -31,34 +31,34 @@ npm run test:proxy
 npm run test:architecture
 ```
 
-The first build writes `web/public/flatline_sim.wasm`. Vessel copies public files into its production output, so regenerate the WASM **before** rebuilding Vessel after a simulation change. Keep `web/.vessel/`, the generated WASM and `node_modules/` out of Git. The [CI workflow](../.github/workflows/ci.yml) runs the corresponding checks.
+The first build writes `apps/web/public/flatline_sim.wasm`. Vessel copies public files into its production output, so regenerate the WASM **before** rebuilding Vessel after a simulation change. Keep `apps/web/.vessel/`, the generated WASM and `node_modules/` out of Git. The [CI workflow](../.github/workflows/ci.yml) runs the corresponding checks.
 
 ## Rendering choices
 
 - **Homepage and statecharts.** Vessel prerenders the public pages. The homepage shows a stock reservation. Seven inline examples live at `/statecharts`. The hero river and the red equipment drawings use local canvas renderers. The river is illustrative. Offscreen drawings stop, and reduced motion shows the chart’s result without requiring a player.
-- **Integration examples.** The backorder and enrichment diagrams use [local TypeScript state machines](../web/src/features/flows/examples.ts) and synthetic events. They restore serialised checkpoints in memory. They make no external calls. The backorder policy rechecks availability after a matching delivery, while the native order example compensates for insufficient stock. Enrichment retries on a timer only after a known pre-submission outage. [Transition tests](../web/scripts/test-examples.mjs) cover restart, approval and duplicate inputs.
-- **Event provenance.** The [chart loader](../web/src/features/flows/chartLoader.ts) requests the in-memory WASM engine when the first seeded chart approaches the viewport. It prepares each example on demand and reuses its trace during the visit. If the engine cannot load, the chart labels its recorded fallback. Background traffic uses separate recorded paths. Trade tickets and external marketplace, warehouse and payment messages are illustrative. No connected accounts are involved. [Flow tests](../web/scripts/test-flows.mjs) compare the WASM states, events, balances and rendered paths against the [published evidence](../web/public/evidence/).
-- **Live simulations.** The order network at `/reliability` uses measured samples from the ERP simulation. Its live feed is independent of the local simulation hub. The [statecharts](../web/app/statecharts/page.tsx) and replay pages demonstrate individual failure and recovery paths.
-- **Browser code.** [vessel.config.json](../web/vessel.config.json) sets a compressed initial JavaScript budget for each route. The initial budget excludes the deferred chart controller, WASM and recordings. Inspect the network waterfall for total cost.
-- **HTML pages.** Direct visits to [Why Flatline](../web/app/why/page.tsx) at `/why`, `/performance`, `/docs` and its reference guides use zero initial JavaScript. The [payment guide](../web/app/docs/page.tsx) links into the reference pages. The catch-all route uses `loadDoc` and lists paths with `generateStaticParams`. Keep private fields out of the entire loader result because navigation JSON also exposes it.
+- **Integration examples.** The backorder and enrichment diagrams use [local TypeScript state machines](../apps/web/src/features/flows/examples.ts) and synthetic events. They restore serialised checkpoints in memory. They make no external calls. The backorder policy rechecks availability after a matching delivery, while the native order example compensates for insufficient stock. Enrichment retries on a timer only after a known pre-submission outage. [Transition tests](../apps/web/scripts/test-examples.mjs) cover restart, approval and duplicate inputs.
+- **Event provenance.** The [chart loader](../apps/web/src/features/flows/chartLoader.ts) requests the in-memory WASM engine when the first seeded chart approaches the viewport. It prepares each example on demand and reuses its trace during the visit. If the engine cannot load, the chart labels its recorded fallback. Background traffic uses separate recorded paths. Trade tickets and external marketplace, warehouse and payment messages are illustrative. No connected accounts are involved. [Flow tests](../apps/web/scripts/test-flows.mjs) compare the WASM states, events, balances and rendered paths against the [published evidence](../apps/web/public/evidence/).
+- **Live simulations.** The order network at `/reliability` uses measured samples from the ERP simulation. Its live feed is independent of the local simulation hub. The [statecharts](../apps/web/app/statecharts/page.tsx) and replay pages demonstrate individual failure and recovery paths.
+- **Browser code.** [vessel.config.json](../apps/web/vessel.config.json) sets a compressed initial JavaScript budget for each route. The initial budget excludes the deferred chart controller, WASM and recordings. Inspect the network waterfall for total cost.
+- **HTML pages.** Direct visits to [Why Flatline](../apps/web/app/why/page.tsx) at `/why`, `/performance`, `/docs` and its reference guides use zero initial JavaScript. The [payment guide](../apps/web/app/docs/page.tsx) links into the reference pages. The catch-all route uses `loadDoc` and lists paths with `generateStaticParams`. Keep private fields out of the entire loader result because navigation JSON also exposes it.
 - **Proxy.** Keep the hub URL in server code and use request handlers for the existing JSON API. Live frames and health checks must reflect the current hub, so leave shared loader caching off.
 
 ## Interactive Blood editor
 
-[State Academy](../web/src/content/academy.ts) pairs questions with named catalogue scenarios. [Lesson experiments](../web/src/content/experiments.ts) supply the diagram layout and narrative for three paths per lesson. The browser steps through catalogue events, highlights the corresponding Blood rule and uses the same compiler and WebAssembly verifier as the standalone editor. A changed transition stops the story at its first divergence. Only interactive lesson pages hydrate, with a 100,000-byte compressed initial JavaScript budget. The Academy index, history and developer handbook remain HTML-only. The worker crash loads a separate seeded simulation on demand. Pin the event, occurrence and expected state. The public lesson, editor, JSON checkpoint and Markdown use the same decision. The course and [developer handbook](../web/src/content/start.ts) are separate entries in `/docs.json`. Run `npm run test:portal` after building to check answers, links and delivery, and `npm run test:docs` for the native reference tests.
+[State Academy](../apps/web/src/content/academy.ts) pairs questions with named catalogue scenarios. [Lesson experiments](../apps/web/src/content/experiments.ts) supply the diagram layout and narrative for three paths per lesson. The browser steps through catalogue events, highlights the corresponding Blood rule and uses the same compiler and WebAssembly verifier as the standalone editor. A changed transition stops the story at its first divergence. Only interactive lesson pages hydrate, with a 100,000-byte compressed initial JavaScript budget. The Academy index, history and developer handbook remain HTML-only. The worker crash loads a separate seeded simulation on demand. Pin the event, occurrence and expected state. The public lesson, editor, JSON checkpoint and Markdown use the same decision. The course and [developer handbook](../apps/web/src/content/start.ts) are separate entries in `/docs.json`. Run `npm run test:portal` after building to check answers, links and delivery, and `npm run test:docs` for the native reference tests.
 
-From any replay, choose **Edit chart in Blood**. The [editor](../web/src/features/lab/Lab.tsx) runs on its own interactive route so the guides stay HTML-only. The [compiler adapter](../web/src/server/compiler.server.ts) rebuilds a validated decision function from catalogue variants, embeds the generated copy of `state/machine.blood`, then calls the pinned compiler with a frozen, dependency-free package and no host capabilities. Each compilation uses a private temporary store. Local runs keep a temporary cache per process. The portal image precompiles the freestanding runtime objects into a dedicated cache as the unprivileged runtime user. A second process tests edited rules before the image can ship. The server never executes the WebAssembly. The browser checks every transition, including absent pairs, and all named scenario paths. See [the exercise and agent command](handbook.md#edit-a-failure-rule).
+From any replay, choose **Edit chart in Blood**. The [editor](../apps/web/src/features/lab/Lab.tsx) runs on its own interactive route so the guides stay HTML-only. The [compiler adapter](../apps/web/src/server/compiler.server.ts) rebuilds a validated decision function from catalogue variants, embeds the generated copy of `packages/state/machine.blood`, then calls the pinned compiler with a frozen, dependency-free package and no host capabilities. Each compilation uses a private temporary store. Local runs keep a temporary cache per process. The portal image precompiles the freestanding runtime objects into a dedicated cache as the unprivileged runtime user. A second process tests edited rules before the image can ship. The server never executes the WebAssembly. The browser checks every transition, including absent pairs, and all named scenario paths. See [the exercise and agent command](handbook.md#edit-a-failure-rule).
 
 - GET `/api/lab/{id}` returns the starter function, allowed names, guards and expected paths. POST a JSON object containing only `source` to the same URL. The limit is 8,192 characters, 64 rules and 16 KiB per request. Never submit credentials. The service discards comments and constructs the compiler input from known identifiers.
 - A 202 response means repeat the same request after `retryAfterMs`. A 200 includes the compiler version and base64 module. The import-free `chart_step` export takes zero-based indices in `states` and `events`. Zero means no rule. Positive results are one-based state indices. Compilation alone says nothing about correctness.
 - Invalid rules return 422 with the line. Each process admits one build at a time, keeps 32 recent modules and permits 30 new builds per minute. Handle 429 with backoff. A missing or mismatched toolchain returns 503. Set CPU, memory and request limits at the hosting boundary before enabling public compilation.
-- The runtime needs Blood 0.0.28, its matching standard store, wasm32 Clang, wasm-ld and writable temporary storage. The Docker build includes those tools. Railway checks the read-only model at `/api/lab/resilience.backoff` before sending traffic to a new portal. The lightweight `/api/health` endpoint remains available. Direct local starts should use `web/` as the working directory. The full-file endpoint selects public Blood files from the parent directory by catalogue ID. A file that lacks the current excerpt cannot replace it in the viewer.
+- The runtime needs Blood 0.0.28, its matching standard store, wasm32 Clang, wasm-ld and writable temporary storage. The Docker build includes those tools. Railway checks the read-only model at `/api/lab/resilience.backoff` before sending traffic to a new portal. The lightweight `/api/health` endpoint remains available. Direct local starts should use `apps/web/` as the working directory. The full-file endpoint selects public Blood files from the parent directory by catalogue ID. A file that lacks the current excerpt cannot replace it in the viewer.
 
 ## Run locally
 
-From `web/`, run `npm run dev -- --no-open` and open the address printed by Vessel. The home page and `/reliability` can display the public [Railway demo](https://flatline-erp.up.railway.app/reliability) without a local ERP or credentials. The development server polls the public, read-only `/api/reliability`, `/api/deployment` and `/api/history` feeds. Only validated sample and history cursors go upstream. The demo processes synthetic orders.
+From `apps/web/`, run `npm run dev -- --no-open` and open the address printed by Vessel. The home page and `/reliability` can display the public [Railway demo](https://flatline-erp.up.railway.app/reliability) without a local ERP or credentials. The development server polls the public, read-only `/api/reliability`, `/api/deployment` and `/api/history` feeds. Only validated sample and history cursors go upstream. The demo processes synthetic orders.
 
-To opt out for one session, run `FLATLINE_ERP_URL='' npm run dev -- --no-open`. The live feeds will be unavailable unless you supply local services. Setting either `FLATLINE_ERP_URL` or `FLATLINE_AUDITOR_URL` disables the public fallback for all three feeds so local and public results stay separate. The fallback is disabled in production and when a Railway project ID is present. Test the routing offline with `node --test scripts/test-railway-preview.mjs` in `web/`.
+To opt out for one session, run `FLATLINE_ERP_URL='' npm run dev -- --no-open`. The live feeds will be unavailable unless you supply local services. Setting either `FLATLINE_ERP_URL` or `FLATLINE_AUDITOR_URL` disables the public fallback for all three feeds so local and public results stay separate. The fallback is disabled in production and when a Railway project ID is present. Test the routing offline with `node --test scripts/test-railway-preview.mjs` in `apps/web/`.
 
 To inspect the production build, start a fresh process after the build succeeds.
 
@@ -76,19 +76,19 @@ blood --frozen run flatline.sim.main -- serve --host 127.0.0.1 --port 8081 --sql
 
 This optional local preview runs in memory. The [Railway services](#railway-service-layout) use the separate durable Blood build.
 
-Start the [native order simulator](../sim/erp.blood) and [read-only relay](../web/scripts/erp-stream.mjs) from the repository root. The relay owns the process, so closing the page leaves the run going.
+Start the [native order simulator](../apps/sim/erp.blood) and [read-only relay](../apps/web/scripts/erp-stream.mjs) from the repository root. The relay owns the process, so closing the page leaves the run going.
 
 ```sh
 RUN_DIR="$(mktemp -d)"
 blood --frozen build flatline.sim.erp.main --release -o "$RUN_DIR/flatline-erp"
-FLATLINE_ERP_BIN="$RUN_DIR/flatline-erp" node --test web/scripts/test-erp-stream.mjs
-FLATLINE_ERP_BIN="$RUN_DIR/flatline-erp" HOST=127.0.0.1 PORT=4336 node web/scripts/erp-stream.mjs
+FLATLINE_ERP_BIN="$RUN_DIR/flatline-erp" node --test apps/web/scripts/test-erp-stream.mjs
+FLATLINE_ERP_BIN="$RUN_DIR/flatline-erp" HOST=127.0.0.1 PORT=4336 node apps/web/scripts/erp-stream.mjs
 ```
 
 Start the built web service in another terminal.
 
 ```sh
-cd web
+cd apps/web
 FLATLINE_ERP_URL=http://127.0.0.1:4336 npm start -- --host 127.0.0.1 --port 3000
 ```
 
@@ -98,11 +98,11 @@ Open [European order flow](http://127.0.0.1:3000/reliability). The homepage char
 
 The [order flow](/reliability#orders), [service topology](/reliability#deployment) and [test method](/reliability#method) show the same continuous soak test. The hero uses the simulator’s first and latest timestamps. Elapsed time includes interruptions. The graph shows open orders over the last minute and leaves gaps when samples are missing. A stale stream freezes the clock and labels the last reading.
 
-Add a view in [Run.tsx](../web/src/features/reliability/Run.tsx) with a stable fragment ID, a full label and a short phone label. [SimulationViews](../web/src/features/reliability/Soak.tsx) supports keyboard selection, history navigation and a render function for panels that load on demand. Keep the subscription outside the tabs so a view change preserves the current run. A different industry simulation needs its own source, clock, units, failure schedule and accounting checks. Only show a live status once that source has supplied fresh evidence.
+Add a view in [Run.tsx](../apps/web/src/features/reliability/Run.tsx) with a stable fragment ID, a full label and a short phone label. [SimulationViews](../apps/web/src/features/reliability/Soak.tsx) supports keyboard selection, history navigation and a render function for panels that load on demand. Keep the subscription outside the tabs so a view change preserves the current run. A different industry simulation needs its own source, clock, units, failure schedule and accounting checks. Only show a live status once that source has supplied fresh evidence.
 
 ### Reading the numbers
 
-- Each admitted order runs the [Flatline order state machine](../sim-core/flows.blood) in memory. A transition counts only when the machine accepts an event. Arrival bursts, unequal demand for six products and regional preferences generate a synthetic workload. Time between samples determines the displayed rates. Missing intervals leave gaps.
+- Each admitted order runs the [Flatline order state machine](../packages/sim-core/flows.blood) in memory. A transition counts only when the machine accepts an event. Arrival bursts, unequal demand for six products and regional preferences generate a synthetic workload. Time between samples determines the displayed rates. Missing intervals leave gaps.
 - Manchester, Rotterdam and Leipzig track available, reserved and shipped units per product. Receipts include initial stock. The ERP checks alternate sites when a local reservation would exceed stock. A reservation counts once at the accepting site. Unallocated orders are still in progress. Restocking and shipping are accelerated.
 - Partial stock, payment and carrier failures affect a subset of requests. A refusal before execution permits a delayed retry. A lost authorisation reply requires a lookup of the original key and amount. The order can advance only after confirmation. Recovered orders count once at completion, even after several retries.
 - Every sample checks issued IDs against the pending set, active records and completions. It also checks unit conservation for each product at each site. Duplicate completions and failed samples remain visible in cumulative counters. An order open over 30 seconds is overdue. A restart starts a new run. These checks cover the running simulation. Independent availability monitoring and persistent-store crash testing measure different properties.
@@ -127,9 +127,9 @@ The TEC 2000 layout has eleven order services, one independent Blood auditor, on
 | Dispatch | Accept authorised batches and wait for a booking. | Book the carrier, then send the confirmation to the ERP. |
 | Carrier API | Record the simulated booking once. | Return the stored receipt for the same packet. |
 
-[Dockerfile.node](../Dockerfile.node) builds one native Blood executable. [The entry point](../sim/rail_main.blood) selects the role from `ERP_ROLE` or the Railway service name. Give each of the eleven order services a dedicated volume mounted at `/data`. Each opens its own `/data/flatline.sqlite` with WAL and full synchronisation. Keep one writer per volume. The executable refuses to start on Railway if the mount setting is missing. [Dockerfile.auditor](../Dockerfile.auditor) builds a separate [PostgreSQL executable](../sim/rail_pg_main.blood) for the auditor. It needs the old SQLite mount only during import.
+[Dockerfile.node](../Dockerfile.node) builds one native Blood executable. [The entry point](../apps/sim/rail_main.blood) selects the role from `ERP_ROLE` or the Railway service name. Give each of the eleven order services a dedicated volume mounted at `/data`. Each opens its own `/data/flatline.sqlite` with WAL and full synchronisation. Keep one writer per volume. The executable refuses to start on Railway if the mount setting is missing. [Dockerfile.auditor](../Dockerfile.auditor) builds a separate [PostgreSQL executable](../apps/sim/rail_pg_main.blood) for the auditor. It needs the old SQLite mount only during import.
 
-The [business state machines](../sim/rail_roles.blood) run inside one long-lived [Flatline workflow per role](../sim/rail_journal.blood). Each transition commits the latest receipt, local business effect, counters and next outgoing messages in the same revision. The workflow owns batches of orders. An order number is unique within its source channel. No live banking, carrier or retail account is connected.
+The [business state machines](../apps/sim/rail_roles.blood) run inside one long-lived [Flatline workflow per role](../apps/sim/rail_journal.blood). Each transition commits the latest receipt, local business effect, counters and next outgoing messages in the same revision. The workflow owns batches of orders. An order number is unique within its source channel. No live banking, carrier or retail account is connected.
 
 Keep port 4336 private. Use `ORIGIN_<UPPERCASE_SERVICE_NAME>` with hyphens converted to underscores. For example, set `ORIGIN_PAYMENTS` to `http://${{payments.RAILWAY_PRIVATE_DOMAIN}}:4336`. A sender checks `POST /receipt` before `POST /ingress`. It only sends a command after an explicit absence response. A timeout leaves the packet pending. The receiver accepts an identical retry without repeating the effect. Stale, conflicting and skipped sequences fail closed. A subsequent sequence from the same producer proves consumption of the previous receipt. This depends on ordered delivery and persistent storage on both sides. Never discard or rewind one volume independently.
 
@@ -137,13 +137,13 @@ The ERP's public listener on `ERP_VIEWER_PORT=4337` serves a redirect, `/health`
 
 ### Independent auditor and release history
 
-1. Deploy the evidence-capable build to all eleven order services, preserving their existing volumes. Each accepted revision records a [fact](../sim/rail_fact.blood) in the same transaction as the workflow state. Check that Railway supplies `RAILWAY_GIT_COMMIT_SHA`. For local release tests, set `FLATLINE_RELEASE_SHA` to a full lowercase Git SHA. Without either value, local runs share the all-zero identifier.
-2. Configure [PostgreSQL and the initial import](#postgresql-18-and-the-initial-import) before starting the [auditor](../sim/rail_auditor.blood) with service name `auditor` and private `PORT=4336`. Give it access to all eleven [private origins](../sim/rail_runtime.blood). It polls `GET /evidence?after=<revision>` in pages of up to 128 facts. It never sends orders or blocks dispatch. A fresh SQLite run waits for evidence from every role. PostgreSQL resumes the imported cursors. A successful `/health` check alone does not establish coverage.
-3. Set `FLATLINE_AUDITOR_URL=http://${{auditor.RAILWAY_PRIVATE_DOMAIN}}:4336` on the portal. The [server handler](../web/src/server/history.server.ts) validates the private `/history` response and publishes aggregate fields only. Check `/reliability#history` and `GET /api/history` for an advancing `sampled_ms`, eleven reporting services, zero gaps and increasing verified counts as orders complete. The live chart and audit poll independently.
+1. Deploy the evidence-capable build to all eleven order services, preserving their existing volumes. Each accepted revision records a [fact](../apps/sim/rail_fact.blood) in the same transaction as the workflow state. Check that Railway supplies `RAILWAY_GIT_COMMIT_SHA`. For local release tests, set `FLATLINE_RELEASE_SHA` to a full lowercase Git SHA. Without either value, local runs share the all-zero identifier.
+2. Configure [PostgreSQL and the initial import](#postgresql-18-and-the-initial-import) before starting the [auditor](../apps/sim/rail_auditor.blood) with service name `auditor` and private `PORT=4336`. Give it access to all eleven [private origins](../apps/sim/rail_runtime.blood). It polls `GET /evidence?after=<revision>` in pages of up to 128 facts. It never sends orders or blocks dispatch. A fresh SQLite run waits for evidence from every role. PostgreSQL resumes the imported cursors. A successful `/health` check alone does not establish coverage.
+3. Set `FLATLINE_AUDITOR_URL=http://${{auditor.RAILWAY_PRIVATE_DOMAIN}}:4336` on the portal. The [server handler](../apps/web/src/server/history.server.ts) validates the private `/history` response and publishes aggregate fields only. Check `/reliability#history` and `GET /api/history` for an advancing `sampled_ms`, eleven reporting services, zero gaps and increasing verified counts as orders complete. The live chart and audit poll independently.
 
-The [matching rules](../sim/rail_match.blood) require ten distinct effects per batch, from creation through ERP completion. The auditor recalculates catalogue prices and checks the source range, warehouse, quantities, reserved and shipped units, and bank amount. A batch stays pending until its evidence matches. Pending counts can include completed orders. Evidence outstanding for over a minute counts as overdue. A mismatch counts an exception, which can affect multiple orders.
+The [matching rules](../apps/sim/rail_match.blood) require ten distinct effects per batch, from creation through ERP completion. The auditor recalculates catalogue prices and checks the source range, warehouse, quantities, reserved and shipped units, and bank amount. A batch stays pending until its evidence matches. Pending counts can include completed orders. Evidence outstanding for over a minute counts as overdue. A mismatch counts an exception, which can affect multiple orders.
 
-Each [durable checkpoint](../sim/rail_history.blood) saves the eleven cursors, unfinished checks, completed ranges, lifetime totals and release summaries together before publication. Lifetime starts with the ERP journal. Verification starts at the latest of the eleven first evidence timestamps. Existing ERP totals appear once under `baseline`. Orders placed before verification began remain unverified even if they finish later.
+Each [durable checkpoint](../apps/sim/rail_history.blood) saves the eleven cursors, unfinished checks, completed ranges, lifetime totals and release summaries together before publication. Lifetime starts with the ERP journal. Verification starts at the latest of the eleven first evidence timestamps. Existing ERP totals appear once under `baseline`. Orders placed before verification began remain unverified even if they finish later.
 
 Release rows group work by ERP commit and record the Flatline and Blood versions. Each step belongs to the commit that ran it. An order received under one commit can complete under another, so a release can have more completions than receipts. Verification belongs to the completing commit. Redeploying a commit adds to its existing row. Pages contain up to ten releases, newest first by first observation. When `more` is true, pass the last row's `first_ms` as `/api/history?before=<first_ms>`.
 
@@ -158,15 +158,15 @@ Configure these server-side variables only on `auditor`. Keep connection strings
 | Variable | Setting |
 | --- | --- |
 | `FLATLINE_AUDIT_DATABASE_URL` | Private PostgreSQL URL for the restricted login. Use the service hostname ending in `.railway.internal` and `sslmode=verify-full`. |
-| `FLATLINE_AUDIT_CA` | Trusted root certificate in PEM format for the private server. [Blood’s trust layer](../sim/rail_pg_main.blood) reads the PEM directly. Check the hostname and trust chain again after a restore or certificate rotation. |
+| `FLATLINE_AUDIT_CA` | Trusted root certificate in PEM format for the private server. [Blood’s trust layer](../apps/sim/rail_pg_main.blood) reads the PEM directly. Check the hostname and trust chain again after a restore or certificate rotation. |
 | `FLATLINE_AUDIT_IMPORT` | Set to `1` only for the first migration from the original SQLite volume. Remove it for ordinary starts and every recovery drill. |
 
 **Cutover**
 
 1. Record the current run and audit start times, lifetime totals and all release pages. Stop the SQLite auditor alone. Keep the eleven order services running. Preserve its complete volume, including `/data/history.sqlite`, WAL and side files, and retain a backup. Make a consistent read of the final workflow and ordered diagnostics after stopping the writer. A public sample may precede the last checkpoint.
-2. Start the PostgreSQL auditor with the original volume mounted at `/data` and the one-time import enabled. The [migration](../sim/rail_pg_migrate.blood) reads the existing SQLite journal and copies the workflow, deduplication key, exact snapshot and retained diagnostics in a single locked PostgreSQL transaction. Every copied field must match before commit. It saves the original journal and diagnostics in `rail_auditor_import`. A repeat start with a valid receipt uses the existing PostgreSQL workflow.
+2. Start the PostgreSQL auditor with the original volume mounted at `/data` and the one-time import enabled. The [migration](../apps/sim/rail_pg_migrate.blood) reads the existing SQLite journal and copies the workflow, deduplication key, exact snapshot and retained diagnostics in a single locked PostgreSQL transaction. Every copied field must match before commit. It saves the original journal and diagnostics in `rail_auditor_import`. A repeat start with a valid receipt uses the existing PostgreSQL workflow.
 3. Compare the receipt’s `state_json`, revision, last sequence and ordered `diagnostics` with the final SQLite records. Decode the journal’s `payload` to compare every release, lifetime totals, all eleven cursor positions, retired ranges and pending proofs. The receipt stores ordinary positive revision and sequence numbers. Both stores use signed integers biased by 2⁶³ for workflow revision and audit sequence, so add `9223372036854775808` to each raw value when comparing it with the receipt.
-4. Remove `FLATLINE_AUDIT_IMPORT` and restart the PostgreSQL auditor. Verify that the run and audit start times still match and the history advances with all eleven services reporting. The [PostgreSQL startup path](../sim/rail_postgres.blood) refuses a missing or inconsistent checkpoint. Investigate failures before proceeding. Keep the frozen SQLite source available for rollback until recovery has been tested. It stops advancing at cutover.
+4. Remove `FLATLINE_AUDIT_IMPORT` and restart the PostgreSQL auditor. Verify that the run and audit start times still match and the history advances with all eleven services reporting. The [PostgreSQL startup path](../apps/sim/rail_postgres.blood) refuses a missing or inconsistent checkpoint. Investigate failures before proceeding. Keep the frozen SQLite source available for rollback until recovery has been tested. It stops advancing at cutover.
 
 For local SQLite mode, run `flatline.sim.rail.main` with `ERP_ROLE=auditor`, `FLATLINE_DB` pointing to a dedicated file and all eleven private origins set. A fresh installation needs an initialised SQLite checkpoint before the first PostgreSQL import. For a local import, give the PostgreSQL executable that same file path in `FLATLINE_DB`. The PostgreSQL executable never falls back to SQLite.
 
@@ -186,7 +186,7 @@ A database restore cannot rewind the eleven independent order journals. The PITR
 - Every 20 seconds, one service declines new work for 3.5 seconds. Tests rotate through Manchester reservations, bank authorisations and carrier bookings. The first packet and every 53rd packet thereafter on each lane also simulate a missing reply after commit. Backoff delays increase from 100 ms to one second. The dashboard uses server timestamps and peer readings to label scheduled interruptions. A missing reading alone cannot establish a cause.
 - Completed orders leave the active set. Keep pending orders, undelivered messages, sequence numbers and last receipts without a time limit. The ERP retains a sample of the last completion. Every 64 revisions, diagnostics are trimmed to 128 recent audit entries. The live chart holds up to 61 samples. Neither provides a permanent order history.
 - Cumulative business totals and the start timestamp follow the journal across compatible deployments. The graph, observed outages, failed sample checks and process uptime restart with the process. Elapsed run time includes downtime. The auditor shares the deployment region and cannot independently measure regional availability.
-- Each [evidence archive](../sim/rail_evidence.blood) holds up to 65,536 revisions alongside recent diagnostics. The catch-up window depends on traffic. Restore connectivity promptly if fewer than eleven services report or the last audit is over 15 seconds old. A missing revision or a replaced journal can leave a persistent gap. The auditor stops advancing that cursor. Preserve the databases and investigate before claiming complete coverage. Restarting cannot regenerate overwritten facts.
+- Each [evidence archive](../apps/sim/rail_evidence.blood) holds up to 65,536 revisions alongside recent diagnostics. The catch-up window depends on traffic. Restore connectivity promptly if fewer than eleven services report or the last audit is over 15 seconds old. A missing revision or a replaced journal can leave a persistent gap. The auditor stops advancing that cursor. Preserve the databases and investigate before claiming complete coverage. Restarting cannot regenerate overwritten facts.
 - Back up the order volumes separately. PostgreSQL PITR protects only the auditor database. Release summaries have no automatic expiry. Monitor database and archive growth as unresolved checks and additional releases accumulate.
 - Each SQLite order service checks the database and its side files once a second. The local SQLite auditor checks before polling. These file limits apply only to SQLite. `FLATLINE_JOURNAL_BYTES` defaults to 2 GiB. A threshold breach or inspection failure pauses order service writes and causes an affected SQLite auditor to exit. At 32 MiB of WAL, the service requests a truncating checkpoint. Monitor total volume use separately. Other files, filesystem overhead, write bursts and storage failures can still exhaust capacity. Preserve the volume, inspect usage and restore headroom before resuming. Never delete a live WAL or pending work to free space.
 - The ERP checks received counts against completed and open ranges. Warehouses check stock conservation by product. Queue splits are estimates from independently polled counters. Aggregate totals cannot rule out offsetting errors. The local crash test additionally compares all 13 delivery lanes, stock by SKU, authorisation amounts and replay effects.
@@ -203,14 +203,14 @@ python3 scripts/test-rail-recovery.py "$RUN_DIR/flatline-rail" --backlog
 python3 scripts/test-rail-auditor.py "$RUN_DIR/flatline-rail"
 blood --frozen build flatline.sim.pgauditor.main --release -o "$RUN_DIR/flatline-auditor"
 python3 scripts/test-rail-pg-auditor.py "$RUN_DIR/flatline-rail" "$RUN_DIR/flatline-auditor"
-node --test web/scripts/test-reliability-ui.mjs web/scripts/test-throughput.mjs web/scripts/test-history.mjs
+node --test apps/web/scripts/test-reliability-ui.mjs apps/web/scripts/test-throughput.mjs apps/web/scripts/test-history.mjs
 ```
 
-The homepage and order-flow graphs buffer about 1.6 seconds of measured data to scroll continuously. They stop at the latest sample, leave gaps in the history and respect reduced motion. Run `node --test web/scripts/test-deployment.mjs web/scripts/test-probe.mjs web/scripts/test-throughput.mjs` to check these behaviours.
+The homepage and order-flow graphs buffer about 1.6 seconds of measured data to scroll continuously. They stop at the latest sample, leave gaps in the history and respect reduced motion. Run `node --test apps/web/scripts/test-deployment.mjs apps/web/scripts/test-probe.mjs apps/web/scripts/test-throughput.mjs` to check these behaviours.
 
 ## Verify the production result
 
-`npm run test:portal` starts a local production listener and a disposable HTTP hub. It checks legacy redirects, proxy responses with and without a hub, offline reading copies, the built docs, index and WASM. Run it from `web/` after building.
+`npm run test:portal` starts a local production listener and a disposable HTTP hub. It checks legacy redirects, proxy responses with and without a hub, offline reading copies, the built docs, index and WASM. Run it from `apps/web/` after building.
 
 | Request or check | Expected result |
 | --- | --- |
@@ -229,8 +229,23 @@ If the docs gain JavaScript, inspect `build.browser.reason` and the imports shar
 
 ## Package for deployment
 
+The four Dockerfiles select the pinned Linux compiler for ARM64 or AMD64 and check its SHA-256 digest. Build natively where possible. AMD64 builds require x86-64-v3, including under emulation. Keep the Railway configuration files and Dockerfiles at the repository root.
+
 Use the repository root as the build context for [Dockerfile](../Dockerfile). It builds the WASM, installs the locked npm dependencies, builds the portal and starts Vessel on the supplied `PORT`. Keep `.vessel/build` private and `.vessel` writable by the runtime user. The default listener on supported systems is Blood, with Node handling React, loaders and API routes. The same build can use the Node listener with `npm start -- --engine node`.
 
-[The portal example](../railway.portal.toml) uses `/api/health` for the portal. For an isolated development deployment only, set `FLATLINE_BACKEND_URL` to the private hub address on the server. [Dockerfile.blood](../Dockerfile.blood) builds the separate cluster services. Use test data and keep the experimental listener behind an established proxy for TLS termination.
+[The portal example](../railway.portal.toml) checks `/api/lab/resilience.backoff` to confirm catalogue loading. Use `/api/health` for a basic liveness check. For an isolated development deployment only, set `FLATLINE_BACKEND_URL` to the private hub address on the server. [Dockerfile.blood](../Dockerfile.blood) builds the separate cluster services. Use test data and keep the experimental listener behind an established proxy for TLS termination.
 
 Verify the deployed WASM response. The pinned listener serves it with the correct MIME type but leaves compression to the hosting layer.
+
+### Before publishing the developer CLI installer
+
+Regenerate [the installer](../apps/web/public/install.sh) from the repository root
+with `sh apps/dev-cli/scripts/bootstrap.sh > apps/web/public/install.sh`.
+The portal image builds its CLI feed with [fetch-cli.sh](../apps/web/scripts/fetch-cli.sh).
+It verifies the signed platform manifests against the public key at
+`apps/web/public/cli-release.pub`, checks expiry and compares the archive
+digests before packaging. An expired manifest or unavailable release blocks
+the image build. Keep private signing material outside the checkout.
+
+Test installation in a disposable prefix. See the [developer CLI guide](../apps/dev-cli/README.md)
+for local release and update tests.
