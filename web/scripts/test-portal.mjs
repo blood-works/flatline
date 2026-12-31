@@ -449,7 +449,10 @@ try {
   }
   for (const path of ["/docs", "/docs/agents", "/markdown/docs", "/markdown/docs/agents", "/llms.txt"]) {
     const body = await (await get(path)).text();
-    assert.ok(body.replace(/<[^>]+>/g, "").includes(install), path + " should contain the CLI one-liner");
+    const expected = path.startsWith("/docs")
+      ? '<code><span class="keyword">curl</span>' + install.slice("curl".length) + "</code>"
+      : install;
+    assert.ok(body.includes(expected), path + " should contain the CLI one-liner");
   }
   const bootstrap = await get("/install.sh");
   assert.equal(bootstrap.status, 200);
