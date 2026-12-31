@@ -1,6 +1,5 @@
 import { createContext, memo, useContext, useRef, type ReactNode } from "react";
-import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
-import { duration } from "./metrics";
+import { digits, duration } from "./metrics";
 import { DeploymentProvider, Observed, RailwayBadge } from "./RailwayBadge";
 import { Throughput } from "./Throughput";
 import { useFeed, type Feed } from "./useFeed";
@@ -34,7 +33,7 @@ const marks = [
 
 const ProjectMarks = memo(function ProjectMarks() {
   return (
-    <div className="demoWindow demoBrands" role="group" aria-label="Project organisations and technologies" tabIndex={0}>
+    <div className="demoBrands" role="group" aria-label="Project organisations and technologies" tabIndex={0}>
       <div className="demoTrack">
         {[false, true].map((copy) => (
           <ul key={String(copy)} aria-hidden={copy || undefined}>
@@ -57,39 +56,31 @@ function HomeHeadline({ feed }: { feed: Feed }) {
   // The ERP's boot clock is independent of the ledger, which survives restarts.
   const uptime = !stale && data ? duration(data.relay.uptime * 1000) : undefined;
   const readings = [
+    ["Orders received", frame?.received],
     ["Orders completed", frame?.completed],
     ["Orders recovered", frame?.recovered],
-    ["ERP steps /s", feed.live ? feed.rate((s) => s.transitions) : undefined],
-    ["Services reporting", stale ? undefined : data?.nodes?.length],
-    ["Orders received", frame?.received],
-    ["Order retries", frame?.retries],
     ["Open orders", frame?.open],
+    ["Services reporting", stale ? undefined : data?.nodes?.length],
     ["Orders in /s", feed.live ? feed.rate((s) => s.received) : undefined],
+    ["ERP steps /s", feed.live ? feed.rate((s) => s.transitions) : undefined],
+    ["Order retries", frame?.retries],
     ["Receipts reconciled", frame?.reconciled],
   ] as const;
   return (
-    <section className="size demoSummary" aria-label="Live ERP simulation">
+    <section className="demoSummary" aria-label="Live ERP simulation">
       <div className="demoBar">
-        <div className="demoLead">
-          <RailwayBadge feed={feed} toSimulation />
-          <div className="demoUptime" title="Time since the demo ERP process last started">
-            ERP uptime <AnimatedReading value={uptime} />
+        <dl className="size">
+          <div title="Time since the demo ERP process last started">
+            <dt>ERP uptime</dt>
+            <dd>{uptime ?? "—"}</dd>
           </div>
-        </div>
-        <div className="demoWindow" role="group" aria-label="Order simulation readings" tabIndex={0}>
-          <div className="demoTrack">
-            {[false, true].map((copy) => (
-              <dl key={String(copy)} aria-hidden={copy || undefined}>
-                {readings.map(([label, value]) => (
-                  <div key={label}>
-                    <dt>{label}</dt>
-                    <dd><AnimatedNumber value={value} /></dd>
-                  </div>
-                ))}
-              </dl>
-            ))}
-          </div>
-        </div>
+          {readings.map(([label, value]) => (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>{digits(value)}</dd>
+            </div>
+          ))}
+        </dl>
       </div>
       <ProjectMarks />
     </section>
