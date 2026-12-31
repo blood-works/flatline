@@ -1,5 +1,6 @@
 import { createContext, memo, useContext, useRef, type ReactNode } from "react";
-import { digits, duration } from "./metrics";
+import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
+import { duration } from "./metrics";
 import { DeploymentProvider, Observed, RailwayBadge } from "./RailwayBadge";
 import { Throughput } from "./Throughput";
 import { useFeed, type Feed } from "./useFeed";
@@ -72,12 +73,12 @@ function HomeHeadline({ feed }: { feed: Feed }) {
         <dl className="size">
           <div title="Time since the demo ERP process last started">
             <dt>ERP uptime</dt>
-            <dd>{uptime ?? "—"}</dd>
+            <dd><AnimatedReading value={uptime} rollDigits /></dd>
           </div>
           {readings.map(([label, value]) => (
             <div key={label}>
               <dt>{label}</dt>
-              <dd>{digits(value)}</dd>
+              <dd><AnimatedNumber value={value} rollDigits /></dd>
             </div>
           ))}
         </dl>
