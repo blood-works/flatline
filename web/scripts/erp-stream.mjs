@@ -9,12 +9,14 @@ import { createProbe } from "./probe.mjs";
 
 export function createRelay(
   now = Date.now,
-  { identity = railwayService, host = process.env.FLATLINE_PROBE_HOST, fetchImpl = fetch } = {},
+  { coordinator, identity = railwayService, host = process.env.FLATLINE_PROBE_HOST, fetchImpl = fetch } = {},
 ) {
   const frames = [];
   const probe = identity() && createProbe(host, frames, { now, fetchImpl });
   const server = createServer((req, res) => {
     res.setHeader("cache-control", "no-store");
+    if (coordinator && (req.url === "/batch" || req.url === "/identity"))
+      return coordinator.transport.server.emit("request", req, res);
     if (req.method !== "GET") return res.writeHead(405, { allow: "GET" }).end();
     let url, since;
     try {
@@ -26,7 +28,7 @@ export function createRelay(
     if (url.pathname === "/deployment") {
       const service = identity();
       if (!service) return res.writeHead(404).end();
-      const body = JSON.stringify({ service, checks: probe?.status() ?? null });
+      const body = JSON.stringify({ service, checks: probe?.status() ?? null, nodes: coordinator?.nodes() });
       res.setHeader("content-length", Buffer.byteLength(body));
       res.setHeader("content-type", "application/json");
       return res.end(body);

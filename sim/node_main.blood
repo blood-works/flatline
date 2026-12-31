@@ -1,0 +1,186 @@
+namespace flatline.sim.nodes
+
+// Private host protocol. A missing run or SKU is different from the valid
+// zero values used by the simulation.
+@derive(Eq, Show, std.Json)
+priv struct RequestItem {
+    run: u64 = std.u64.MAX
+    id: u64 = 0
+    sku: u64 = std.u64.MAX
+    quantity: u64 = 0
+    cents: u64 = 0
+    preferred: str = ""
+    primary: bool = false
+    down: bool = false
+    count: u64 = 0
+    status: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+priv struct Reply {
+    status: str = ""
+    cents: u64 = 0
+    sku: u64 = 0
+    quantity: u64 = 0
+    preferred: str = ""
+    inbound: u64 = 0
+    available: u64 = 0
+    reserved: u64 = 0
+    shipped: u64 = 0
+    orders: u64 = 0
+    rerouted: u64 = 0
+}
+
+priv struct Node {
+    role: str
+    rng: std.rand.Rng
+    transitions: u64 = 0
+    event: str = ""
+    warehouse: Warehouse = Warehouse {}
+    partner: Partner = Partner {}
+    gateway: Gateway = Gateway {}
+}
+
+priv fn new_node(role: str, seed: u64) -> Node {
+    Node { role: role.clone(), rng: std.rand.seeded(seed) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Intake {
+    Open
+    Checked { sku: u64, quantity: u64 }
+    Submitted
+}
+
+@derive(Copy, Eq, Show)
+priv enum Purchase {
+    Buy { sku: u64, quantity: u64 }
+    Route { market: u64 }
+}
+
+priv struct Checkout {
+    role: str
+}
+
+impl flatline.state.Machine<Intake, Purchase, Reply> for Checkout {
+    fn initial(_m: Checkout) -> Intake { Intake.Open }
+
+    fn step(m: Checkout, s: Intake, e: Purchase) -> flatline.state.Transition<Intake, Reply> {
+        match e {
+            .Buy { sku, quantity } => {
+                let valid = if m.role == "trade" {
+                    quantity % 12 == 0 && quantity <= 60
+                } else {
+                    quantity <= 3
+                }
+                if s != Intake.Open || sku >= 6 || quantity == 0 || !valid {
+                    return flatline.state.reject(s, "invalid basket")
+                }
+                flatline.state.accept_quiet(Intake.Checked { sku, quantity })
+            }
+            .Route { market } => {
+                let .Checked { sku, quantity } = s else { return flatline.state.reject(s, "unchecked basket") }
+                if market >= 100 { return flatline.state.reject(s, "invalid region") }
+                let uk: u64 = match m.role {
+                    "web-store" => 68
+                    "marketplace" => 23
+                    "trade" => 20
+                    _ => return flatline.state.reject(s, "unknown sales channel")
+                }
+                let west: u64 = if m.role == "trade" { 86 } else if m.role == "marketplace" { 43 } else { 78 }
+                let preferred = if market < uk { "manchester" } else if market < west { "rotterdam" } else { "leipzig" }
+                flatline.state.accept(Intake.Submitted, [Reply { sku, quantity, preferred: move preferred }])
+            }
+        }
+    }
+
+    fn events(m: Checkout, s: Intake, mut out: Vec<Purchase>) {
+        match s {
+            .Open => out.push(Purchase.Buy { sku: 0, quantity: if m.role == "trade" { 12 } else { 1 } })
+            .Checked { .. } => out.push(Purchase.Route { market: 0 })
+            .Submitted => {}
+        }
+    }
+
+    fn event_name(m: Checkout, e: Purchase) -> str {
+        match e {
+            .Buy { .. } => "Basket validated"
+            .Route { .. } => match m.role {
+                "trade" => "Purchase order approved"
+                "marketplace" => "Marketplace order imported"
+                _ => "Order submitted"
+            }
+        }
+    }
+}
+
+// Each request generates independent checkouts using the same demand mix as
+// the single-process ERP. Only a validated and routed basket emits an order.
+priv fn source_batch(mut node: Node, action: str, items: Vec<RequestItem>) -> Vec<Reply> {
+    if action != "orders" || items.len() != 1 || items[0].count > 10000 { return [] }
+    let m = Checkout { role: node.role.clone() }
+    let orders: Vec<Reply> = []
+    for _i in 0..items[0].count {
+        let quantity = if m.role == "trade" { (1 + node.rng.below(5)) * 12 } else { 1 + node.rng.below(3) }
+        let demand = node.rng.below(100)
+        let sku: u64 = if demand < 28 { 0 } else if demand < 52 { 1 } else if demand < 71 { 2 }
+            else if demand < 85 { 3 } else if demand < 95 { 4 } else { 5 }
+        let .Accepted(basket) = m.step(m.initial(), Purchase.Buy { sku, quantity }) else { return [] }
+        let route = Purchase.Route { market: node.rng.below(100) }
+        let .Accepted(order) = m.step(basket.next, route) else { return [] }
+        let reply = order.commands.pop() ?? return []
+        orders.push(move reply)
+        node.transitions += 2
+        node.event = m.event_name(route)
+    }
+    move orders
+}
+
+@derive(std.Json)
+priv struct Request {
+    role: str
+    seq: u64
+    action: str
+    items: Vec<RequestItem>
+    now: u64
+    seed: u64
+}
+
+@derive(std.Json)
+priv struct Response {
+    seq: u64
+    transitions: u64
+    event: str
+    results: Vec<Reply>
+}
+
+priv fn process_batch(mut node: Node, req: Request) -> Vec<Reply> {
+    if req.action == "ping" { return [] }
+    match req.role {
+        "web-store" | "marketplace" | "trade" => source_batch(mut node, req.action, req.items)
+        "manchester" | "rotterdam" | "leipzig" => warehouse_batch(mut node, req.action, req.items, req.now)
+        "bank-api" | "carrier-api" => partner_batch(mut node, req.action, req.items, req.now)
+        "payments" | "dispatch" => gateway_batch(mut node, req.action, req.items, req.now)
+        _ => []
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, std.json.Bad } {
+    provide { std.sys.Host } {
+        let reader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1048576, buffer_bytes: 65536 })
+        let node = new_node("", 0)
+        let seq: u64 = 0
+        loop {
+            let .Some(line) = reader.next_line()? else { return 0 }
+            let req = std.json.decode<Request>(line)?
+            if seq == 0 { node = new_node(req.role, req.seed) }
+            if req.seq != seq + 1 || node.role != req.role || req.items.len() > 8192 { return 1 }
+            seq = req.seq
+            let results = process_batch(mut node, req)
+            let response = std.json.encode(Response {
+                seq, transitions: node.transitions, event: node.event.clone(), results: move results
+            })
+            std.sys.Stdio.write_out("$response\n")?
+        }
+    }
+}

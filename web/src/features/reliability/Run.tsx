@@ -7,7 +7,12 @@ import { digits, duration, location, service, utc } from "./metrics";
 import { sites, stages, type OrderTrace, type Depot } from "./types";
 import { network } from "./network";
 import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
-import { Deployment, DeploymentNumbers, DeploymentProvider } from "./DeploymentBadge";
+import {
+  Deployment,
+  DeploymentNumbers,
+  DeploymentProvider,
+  useDistributedDeployment,
+} from "./DeploymentBadge";
 import "./run.css";
 
 function Figure({ label, value, alert = false }: { label: string; value?: number; alert?: boolean }) {
@@ -57,7 +62,8 @@ function Network({ feed }: { feed: Feed }) {
       <figcaption className="srOnly">
         {f && (
           <>
-            Web store {digits(f.web)}, marketplace {digits(f.marketplace)}, trade {digits(f.trade)}.{" "}
+            Web store {digits(f.web)}, marketplace {digits(f.marketplace)}, trade {digits(f.trade)}
+            .{" "}
           </>
         )}
         Counts update every second. Moving marks show relative traffic.
@@ -75,7 +81,8 @@ function explanation(feed: Feed) {
         ? "Connecting to the order simulator…"
         : "The order simulator is offline. The network shows the routes without traffic.";
   if (!f) return "";
-  if (!accounted) return "The order counts disagree. Check the open, missing and duplicate orders below.";
+  if (!accounted)
+    return "The order counts disagree. Check the open, missing and duplicate orders below.";
   if (unbalanced)
     return "Warehouse stock does not balance. Check deliveries against available, reserved and shipped units.";
   if (f.overdue)
@@ -133,11 +140,11 @@ function Topology({ feed }: { feed: Feed }) {
               </time>
             )}
           </div>
-          <Deployment live={live} />
+          <Deployment />
         </div>
         <dl className="rateFigures">
           <Figure value={live ? rate((s) => s.received) : undefined} label="Orders in /s" />
-          <Figure value={live ? rate((s) => s.transitions) : undefined} label="Transitions /s" />
+          <Figure value={live ? rate((s) => s.transitions) : undefined} label="ERP transitions /s" />
           <Figure value={live ? rate((s) => s.completed) : undefined} label="Completed /s" />
         </dl>
       </div>
@@ -145,7 +152,7 @@ function Topology({ feed }: { feed: Feed }) {
       <div className="runStory" data-alert={!!(warning || fault)}>
         <p>{explanation(feed)}</p>
         <dl>
-          <Figure value={feed.waiting} label="Awaiting replies" />
+          <Figure value={feed.waiting} label="In processing" />
           <Figure value={feed.queued} label="Queued" />
           <Figure value={f?.missing} alert={!!f?.missing} label="Missing" />
         </dl>
@@ -184,7 +191,7 @@ function History({ feed }: { feed: Feed }) {
                 : f.audit_failures || feed.unbalanced
                   ? "Check the audit history"
                   : live
-                    ? "Every order accounted for"
+                    ? "Every received order accounted for"
                     : "Last known order counts"}
           </h3>
           {f && (
@@ -370,7 +377,7 @@ function Decisions({ feed }: { feed: Feed }) {
           <dl className="decisionCounts">
             <Figure label="Partner outages" value={f?.outages} />
             <Figure label="Retry attempts" value={f?.retries} />
-            <Figure label="Payments reconciled" value={f?.reconciled} />
+            <Figure label="Receipts reconciled" value={f?.reconciled} />
             <Figure label="Orders recovered" value={f?.recovered} />
           </dl>
           <a href="/statecharts#shop" className="wideLink">
@@ -394,68 +401,92 @@ export function Run() {
         <Stock feed={feed} key={f?.started_ms} />
         <Decisions feed={feed} />
         <DeploymentNumbers sample={feed.live ? f?.sampled_ms : undefined} />
-        <section className="size split method">
-          <div>
-            <h2>How this runs</h2>
-            <ol className="pipeline" aria-label="Service architecture for Railway">
-              <li>
-                Flatline in Blood<span>Order state machines</span>
-              </li>
-              <li>
-                Private relay<span>One sample per second</span>
-              </li>
-              <li>
-                VesselJS portal<span>Read-only metrics</span>
-              </li>
-            </ol>
-            <div className="facts">
-              <a href="/performance" className="line">
-                View benchmarks
-              </a>
-              {feed.live && (
-                <a href="/api/reliability" className="line" download="order-samples.json">
-                  Download samples
-                </a>
-              )}
-            </div>
-          </div>
-          <div>
-            <p>
-              A native Blood process runs Flatline’s order state machine in memory. It generates purchases
-              for six products, batches of replacement stock, partner replies and service failures. Each
-              second it sends measured totals to a private relay. The Railway configuration keeps the
-              simulator and relay together, separate from the web service.
-            </p>
-            <p>
-              Each moving mark represents a group of requests. Queue histories show the last 36 samples. A
-              lost bank reply leaves a gap between requests and replies even after a lookup confirms
-              payment.
-            </p>
-            <p>
-              The simulation continues when you leave the page. A process restart resets the counts.
-              Elapsed time measures this run only. See the storage tests for recovery after a crash.
-            </p>
-            <dl className="partnerTotals">
-              {stages.map((key) => (
-                <div key={key}>
-                  <dt>{service[key]}</dt>
-                  <dd>
-                    <span>
-                      <AnimatedNumber value={f?.[key].sent} /> sent
-                    </span>
-                    <span>
-                      <AnimatedNumber value={f?.[key].replies} /> replies
-                    </span>
-                    <span>
-                      <AnimatedNumber value={f?.[key].waiting} /> waiting
-                    </span>
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          </div>
-        </section>
+        <Method feed={feed} />
       </div>
     </DeploymentProvider>
+  );
+}
+
+function Method({ feed }: { feed: Feed }) {
+  const distributed = useDistributedDeployment();
+  const f = feed.frame;
+  return (
+    <section className="size split method">
+      <div>
+        <h2>How this runs</h2>
+        <ol className="pipeline" aria-label="Service architecture">
+          <li>
+            Flatline in Blood<span>Order state machines</span>
+          </li>
+          <li>
+            {distributed ? "Railway services" : "Private relay"}
+            <span>{distributed ? "HTTP batches" : "One sample per second"}</span>
+          </li>
+          <li>
+            VesselJS website<span>Read-only metrics</span>
+          </li>
+        </ol>
+        <div className="facts">
+          <a href="/performance" className="line">
+            View benchmarks
+          </a>
+          {feed.live && (
+            <a href="/api/reliability" className="line" download="order-samples.json">
+              Download samples
+            </a>
+          )}
+        </div>
+      </div>
+      <div>
+        {distributed ? (
+          <p>
+            The ERP collects simulated orders for six products from three sales channels. It runs the
+            order state machines in Blood and asks the warehouses to reserve stock. The payment service
+            checks with the bank. Dispatch then books a carrier and returns confirmation to the ERP.
+          </p>
+        ) : (
+          <p>
+            A native Blood process runs Flatline’s order state machines in memory. It simulates
+            purchases, stock deliveries, partner replies and service failures. A private relay sends
+            measured totals to the website every second.
+          </p>
+        )}
+        {distributed && (
+          <p>
+            Each of the 11 services runs a Flatline state machine in native Blood. Node.js moves
+            batches over Railway’s private network and schedules the simulated delays. The bank and
+            carrier are simulations. The VesselJS website reads the results once a second.
+          </p>
+        )}
+        <p>
+          Each moving mark on the order chart represents a group of requests. Queue histories show the
+          last 36 samples. A lost bank reply leaves a gap between requests and replies even after a
+          lookup confirms payment.
+        </p>
+        <p>
+          The simulation runs in memory and continues when you leave the page. Restarting the ERP resets
+          its order counts. Elapsed time measures this run only. See the storage tests for recovery
+          after a crash.
+        </p>
+        <dl className="partnerTotals">
+          {stages.map((key) => (
+            <div key={key}>
+              <dt>{service[key]}</dt>
+              <dd>
+                <span>
+                  <AnimatedNumber value={f?.[key].sent} /> sent
+                </span>
+                <span>
+                  <AnimatedNumber value={f?.[key].replies} /> replies
+                </span>
+                <span>
+                  <AnimatedNumber value={f?.[key].waiting} /> waiting
+                </span>
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </section>
   );
 }

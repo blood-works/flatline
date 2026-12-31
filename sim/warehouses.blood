@@ -1,0 +1,202 @@
+namespace flatline.sim.nodes
+
+// The run epoch scopes both ledgers. An ID cannot be rebound to a different order.
+@derive(Copy, Eq, Show)
+priv struct StockKey {
+    id: u64
+    sku: u64
+    quantity: u64
+    cents: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum Reservation {
+    New
+    Reserved(StockKey)
+    Shipped(StockKey)
+}
+
+@derive(Copy, Eq, Show)
+priv enum StockEvent {
+    Reserve(StockKey)
+    Ship(StockKey)
+}
+
+@derive(Copy, Eq, Show)
+priv enum StockCommand {
+    HoldUnits(StockKey)
+    DispatchUnits(StockKey)
+}
+
+@derive(Copy)
+priv struct ReservationMachine {}
+
+impl flatline.state.Machine<Reservation, StockEvent, StockCommand> for ReservationMachine {
+    fn initial(_m: ReservationMachine) -> Reservation {
+        Reservation.New
+    }
+
+    fn step(_m: ReservationMachine, s: Reservation, e: StockEvent) -> flatline.state.Transition<Reservation, StockCommand> {
+        let key = match e {
+            .Reserve(k) => k
+            .Ship(k) => k
+        }
+        if key.id == 0 || key.sku >= 6 || key.quantity == 0 || key.cents == 0 {
+            return flatline.state.reject(s, "invalid reservation key")
+        }
+        match s {
+            .New => match e {
+                .Reserve(_) => flatline.state.accept(Reservation.Reserved(key), [StockCommand.HoldUnits(key)])
+                .Ship(_) => flatline.state.reject(s, "no reservation")
+            }
+            .Reserved(k) => {
+                if k != key { return flatline.state.reject(s, "reservation mismatch") }
+                match e {
+                    .Reserve(_) => flatline.state.ignore(s, "already reserved")
+                    .Ship(_) => flatline.state.accept(Reservation.Shipped(key), [StockCommand.DispatchUnits(key)])
+                }
+            }
+            .Shipped(k) => {
+                if k != key { return flatline.state.reject(s, "shipment mismatch") }
+                flatline.state.ignore(s, "already shipped")
+            }
+        }
+    }
+
+    fn events(_m: ReservationMachine, s: Reservation, mut out: Vec<StockEvent>) {
+        match s {
+            .New => out.push(StockEvent.Reserve(StockKey { id: 1, sku: 0, quantity: 1, cents: 1295 }))
+            .Reserved(k) => out.push(StockEvent.Ship(k))
+            .Shipped(_) => {}
+        }
+    }
+
+    fn event_name(_m: ReservationMachine, e: StockEvent) -> str {
+        match e {
+            .Reserve(_) => "Stock reserved"
+            .Ship(_) => "Dispatch confirmed"
+        }
+    }
+}
+
+priv const RECEIPT_SPAN: u64 = 60000
+
+priv struct Warehouse {
+    run: u64 = std.u64.MAX
+    bins: Vec<Reply> = Vec.filled(6, Reply { inbound: 1800, available: 1800 })
+    due: Vec<u64> = Vec.filled(6, 0)
+    pending: std.BTreeMap<u64, Reservation> = std.BTreeMap.new()
+    // A slot can be reused only outside the previous ID's receipt window.
+    receipts: std.BTreeMap<u64, Reservation> = std.BTreeMap.new()
+    highest: u64 = 0
+}
+
+priv fn receipt_expired(w: Warehouse, id: u64) -> bool {
+    w.highest >= RECEIPT_SPAN && id <= w.highest - RECEIPT_SPAN
+}
+
+priv fn reservation_state(w: Warehouse, id: u64) -> Reservation {
+    // Outstanding reservations survive eviction of old shipment receipts.
+    if w.pending.get_cloned(id) is .Some(saved) { return saved }
+    if !receipt_expired(w, id) {
+        if w.receipts.get_cloned(id % RECEIPT_SPAN) is .Some(saved) {
+            if saved is .Shipped(k) {
+                if k.id == id { return saved }
+            }
+        }
+    }
+    ReservationMachine {}.initial()
+}
+
+priv fn replenish(mut w: Warehouse, sku: u64, now: u64) {
+    if w.due[sku] != 0 && now >= w.due[sku] {
+        w.bins[sku].available += 1800
+        w.bins[sku].inbound += 1800
+        w.due[sku] = 0
+    }
+}
+
+priv fn warehouse_order(mut node: Node, action: str, item: RequestItem, now: u64) -> str {
+    let key = StockKey { id: item.id, sku: item.sku, quantity: item.quantity, cents: item.cents }
+    let previous = reservation_state(node.warehouse, item.id)
+    if action == "reservation" {
+        return if previous == Reservation.Reserved(key) { "ok" } else { "unknown" }
+    }
+    if action == "shipped" {
+        return if previous == Reservation.Shipped(key) { "ok" } else { "unknown" }
+    }
+    let event = if action == "reserve" { StockEvent.Reserve(key) } else { StockEvent.Ship(key) }
+    let machine = ReservationMachine {}
+    let step = machine.step(previous, event)
+    if step.is_ignored() { return "ok" }
+    let .Accepted(decision) = step else {
+        return if action == "reserve" { "busy" } else { "unknown" }
+    }
+
+    // No await or external effect between the stock check and the ledger write.
+    for cmd in decision.commands {
+        match cmd {
+            .HoldUnits(k) => {
+                if node.warehouse.pending.len() >= RECEIPT_SPAN || receipt_expired(node.warehouse, k.id) ||
+                    (item.down && item.primary) || node.rng.below(1000) < 3 {
+                    return "busy"
+                }
+                replenish(mut node.warehouse, k.sku, now)
+                if node.warehouse.bins[k.sku].available < k.quantity { return "out" }
+                node.warehouse.bins[k.sku].available -= k.quantity
+                node.warehouse.bins[k.sku].reserved += k.quantity
+                node.warehouse.bins[k.sku].orders += 1
+                if item.preferred != node.role { node.warehouse.bins[k.sku].rerouted += 1 }
+                node.warehouse.pending.insert(k.id, decision.next)
+                if node.warehouse.due[k.sku] == 0 && node.warehouse.bins[k.sku].available < 450 {
+                    node.warehouse.due[k.sku] = now + 1400 + node.rng.below(5600)
+                }
+            }
+            .DispatchUnits(k) => {
+                let _ = node.warehouse.pending.remove(k.id)
+                node.warehouse.bins[k.sku].reserved -= k.quantity
+                node.warehouse.bins[k.sku].shipped += k.quantity
+                if !receipt_expired(node.warehouse, k.id) {
+                    node.warehouse.highest = std.num.max(node.warehouse.highest, k.id)
+                    node.warehouse.receipts.insert(k.id % RECEIPT_SPAN, decision.next)
+                }
+            }
+        }
+    }
+    node.transitions += 1
+    node.event = machine.event_name(event)
+    "ok"
+}
+
+priv fn warehouse_batch(mut node: Node, action: str, items: Vec<RequestItem>, now: u64) -> Vec<Reply> {
+    if items.is_empty() { return [] }
+    let run = items[0].run
+    if run == std.u64.MAX { return [] }
+    if action != "reserve" && action != "ship" && action != "reservation" && action != "shipped" && action != "inventory" {
+        return []
+    }
+    for item in items {
+        if item.run != run || (action != "inventory" && item.id == 0) { return [] }
+        if action == "reserve" {
+            if item.sku >= 6 || item.quantity == 0 || item.cents == 0 { return [] }
+            if item.preferred != "manchester" && item.preferred != "rotterdam" && item.preferred != "leipzig" { return [] }
+        }
+    }
+    if (node.warehouse.run == std.u64.MAX || run > node.warehouse.run) && (action == "reserve" || action == "inventory") {
+        node.warehouse = Warehouse { run }
+    }
+    if run != node.warehouse.run {
+        if action == "inventory" { return [] }
+        let status = if action == "reserve" { "busy" } else { "unknown" }
+        return Vec.filled(items.len(), Reply { status })
+    }
+    if action == "inventory" {
+        for sku in 0..6 { replenish(mut node.warehouse, sku, now) }
+        return node.warehouse.bins.clone()
+    }
+    let replies: Vec<Reply> = Vec.with_capacity(items.len())
+    for item in items {
+        replies.push(Reply { status: warehouse_order(mut node, action, item, now) })
+    }
+    replies
+}

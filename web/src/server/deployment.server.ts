@@ -1,9 +1,28 @@
 import { readFileSync } from "node:fs";
-import type { Checks, LiveService, DeploymentInfo } from "../features/reliability/deployment.ts";
+import type {
+  Checks,
+  LiveService,
+  DeploymentInfo,
+  ServiceNode,
+} from "../features/reliability/deployment.ts";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const region = /^[a-z0-9-]{2,45}$/;
 const integer = (v: unknown) => Number.isSafeInteger(v) && Number(v) >= 0;
+const maxDeploymentBytes = 8 * 1024;
+const nodeNames = new Set([
+  "web-store",
+  "marketplace",
+  "trade",
+  "flatline-erp",
+  "manchester",
+  "rotterdam",
+  "leipzig",
+  "payments",
+  "dispatch",
+  "bank-api",
+  "carrier-api",
+]);
 
 // These four identifiers are supplied by Railway to each running container.
 // Whitelist them individually. No project API token is needed in either service.
@@ -38,9 +57,9 @@ function readService(s: LiveService, portal: LiveService): LiveService {
     !s ||
     s.project !== portal.project ||
     s.environment !== portal.environment ||
-    s.id === portal.id ||
     typeof s.id !== "string" ||
     !uuid.test(s.id) ||
+    s.id.toLowerCase() === portal.id.toLowerCase() ||
     typeof s.region !== "string" ||
     !region.test(s.region) ||
     !integer(s.uptime) ||
@@ -50,6 +69,33 @@ function readService(s: LiveService, portal: LiveService): LiveService {
   const { project, environment, id, region: where, uptime, memoryMiB } = s;
   return { project, environment, id, region: where, uptime, memoryMiB };
 }
+
+function readNodes(nodes: unknown, portal: LiveService, relay: LiveService): ServiceNode[] {
+  if (!Array.isArray(nodes) || nodes.length > nodeNames.size) throw Error("Invalid service list");
+  const names = new Set<string>();
+  const ids = new Set<string>();
+  return nodes.map((node: ServiceNode) => {
+    const service = readService(node, portal);
+    const { name, requests, transitions, event } = node;
+    const id = service.id.toLowerCase();
+    const isRelay = id === relay.id.toLowerCase();
+    if (
+      !nodeNames.has(name) ||
+      !integer(requests) ||
+      (transitions !== undefined && !integer(transitions)) ||
+      (event !== undefined &&
+        (typeof event !== "string" || event.length > 64 || /[^A-Za-z0-9 .,'():_-]/.test(event))) ||
+      names.has(name) ||
+      ids.has(id) ||
+      isRelay !== (name === "flatline-erp")
+    )
+      throw Error("Unverified service node");
+    names.add(name);
+    ids.add(id);
+    return { ...service, name, requests, transitions, event: event || undefined };
+  });
+}
+
 function readChecks(c: Checks | null, now: number): Checks | null {
   if (!c) return null;
   const { since, at, ok, successes, failures, skipped, latencyMs } = c;
@@ -89,11 +135,34 @@ export async function deploymentInfo(request: Request): Promise<Response> {
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(2000)]),
     });
     const bytes = Number(upstream.headers.get("content-length"));
-    if (!upstream.ok || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 4096) {
+    if (
+      !upstream.ok ||
+      !upstream.body ||
+      !Number.isSafeInteger(bytes) ||
+      bytes < 1 ||
+      bytes > maxDeploymentBytes
+    ) {
       await upstream.body?.cancel();
       throw Error("Deployment unavailable");
     }
-    const { service, checks } = await upstream.json();
+    // Enforce the cap on decoded bytes too, even if the advertised length is smaller.
+    const body = new Uint8Array(maxDeploymentBytes);
+    const reader = upstream.body.getReader();
+    let length = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (length + value.byteLength > maxDeploymentBytes) throw Error("Deployment too large");
+        body.set(value, length);
+        length += value.byteLength;
+      }
+    } finally {
+      await reader.cancel();
+    }
+    const { service, checks, nodes } = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(body.subarray(0, length)),
+    );
     const at = Date.now();
     const info: DeploymentInfo = {
       portal,
@@ -101,6 +170,7 @@ export async function deploymentInfo(request: Request): Promise<Response> {
       at,
       checks: readChecks(checks, at),
     };
+    if (nodes !== undefined) info.nodes = readNodes(nodes, portal, info.relay);
     return Response.json(info, { headers });
   } catch {
     return Response.json({ error: "deployment_unavailable" }, { headers, status: 503 });

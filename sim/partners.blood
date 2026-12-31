@@ -1,0 +1,198 @@
+namespace flatline.sim.nodes
+
+// A request belongs to one partner process and one ERP run. Keep a bounded
+// window of order IDs, independent of the order in which requests arrive.
+priv const PARTNER_WINDOW: u64 = 60_000
+
+@derive(Copy, Eq, Show)
+priv enum PartnerPhase {
+    Pending
+    Authorised
+    LabelIssued
+    ReplyLost
+    Verified
+}
+
+@derive(Copy, Eq, Show)
+priv enum PartnerEvent {
+    Request
+    Unavailable
+    LoseReply
+    Inspect
+}
+
+@derive(Copy, Eq, Show)
+priv enum PartnerCommand {
+    Authorise
+    IssueLabel
+    Refuse
+    WithholdReply
+    ReturnReceipt
+}
+
+@derive(Copy)
+priv struct PartnerMachine {
+    bank: bool
+}
+
+impl flatline.state.Machine<PartnerPhase, PartnerEvent, PartnerCommand> for PartnerMachine {
+    fn initial(_m: PartnerMachine) -> PartnerPhase {
+        .Pending
+    }
+
+    fn step(
+        m: PartnerMachine,
+        phase: PartnerPhase,
+        event: PartnerEvent,
+    ) -> flatline.state.Transition<PartnerPhase, PartnerCommand> {
+        if (m.bank && phase == PartnerPhase.LabelIssued) || (!m.bank && phase == PartnerPhase.Authorised) {
+            return flatline.state.reject(phase, "wrong partner")
+        }
+        match event {
+            .Request => match phase {
+                .Pending => if m.bank {
+                    flatline.state.accept(PartnerPhase.Authorised, [PartnerCommand.Authorise])
+                } else {
+                    flatline.state.accept(PartnerPhase.LabelIssued, [PartnerCommand.IssueLabel])
+                }
+                .ReplyLost => flatline.state.reject(phase, "inspect the committed receipt first")
+                .Authorised | .LabelIssued | .Verified => flatline.state.ignore(phase, "duplicate request")
+            }
+            .Unavailable => if phase == PartnerPhase.Pending {
+                flatline.state.accept(phase, [PartnerCommand.Refuse])
+            } else {
+                flatline.state.reject(phase, "already committed")
+            }
+            .LoseReply => if phase == PartnerPhase.Authorised || phase == PartnerPhase.LabelIssued {
+                flatline.state.accept(PartnerPhase.ReplyLost, [PartnerCommand.WithholdReply])
+            } else {
+                flatline.state.reject(phase, "no new receipt")
+            }
+            .Inspect => match phase {
+                .Pending => flatline.state.reject(phase, "missing receipt")
+                .Verified => flatline.state.ignore(phase, "already verified")
+                .Authorised | .LabelIssued | .ReplyLost => {
+                    flatline.state.accept(PartnerPhase.Verified, [PartnerCommand.ReturnReceipt])
+                }
+            }
+        }
+    }
+
+    fn events(_m: PartnerMachine, phase: PartnerPhase, mut out: Vec<PartnerEvent>) {
+        match phase {
+            .Pending => {
+                out.push(PartnerEvent.Request)
+                out.push(PartnerEvent.Unavailable)
+            }
+            .Authorised | .LabelIssued => {
+                out.push(PartnerEvent.LoseReply)
+                out.push(PartnerEvent.Inspect)
+            }
+            .ReplyLost => out.push(PartnerEvent.Inspect)
+            .Verified => {}
+        }
+    }
+
+    fn event_name(m: PartnerMachine, event: PartnerEvent) -> str {
+        match event {
+            .Request => if m.bank { "Payment authorised" } else { "Label issued" }
+            .Unavailable => if m.bank { "Bank busy" } else { "Carrier busy" }
+            .LoseReply => if m.bank { "Bank reply lost" } else { "Carrier reply lost" }
+            .Inspect => if m.bank { "Payment verified" } else { "Label verified" }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PartnerReceipt {
+    id: u64
+    cents: u64
+    phase: PartnerPhase
+}
+
+priv struct Partner {
+    run: u64 = std.u64.MAX
+    highest: u64 = 0
+    receipts: std.BTreeMap<u64, PartnerReceipt> = std.BTreeMap.new()
+}
+
+priv fn partner_item(mut node: Node, machine: PartnerMachine, item: RequestItem, inspect: bool) -> str {
+    let id = item.id
+    let highest = node.partner.highest
+    if highest >= PARTNER_WINDOW && id <= highest - PARTNER_WINDOW { return "unknown" }
+
+    let slot = id % PARTNER_WINDOW
+    let phase = machine.initial()
+    if node.partner.receipts.get_view(slot) is .Some(prior) {
+        if prior.id == id {
+            if prior.cents != item.cents { return "unknown" }
+            phase = prior.phase
+        }
+    }
+    let event: PartnerEvent = if inspect {
+        .Inspect
+    } else if phase == PartnerPhase.Pending
+        && ((item.down && item.primary) || node.rng.below(1000) < 3) {
+        .Unavailable
+    } else {
+        .Request
+    }
+    // A new commitment can have a second step for a lost reply. No command
+    // resubmits a request. Only an explicit inspection can verify a lost reply.
+    loop {
+        let decision = match machine.step(phase, event) {
+            .Rejected { .. } => return "unknown"
+            .Ignored { .. } => return "ok"
+            .Accepted(d) => move d
+        }
+        let command = decision.commands.pop() ?? return "unknown"
+        node.transitions += 1
+        node.event = machine.event_name(event)
+        phase = decision.next
+        if command != PartnerCommand.Refuse {
+            node.partner.receipts.insert(slot, PartnerReceipt { id, cents: item.cents, phase })
+        }
+        match command {
+            .Authorise | .IssueLabel => {
+                // Commit before the response fault. The receipt remains readable
+                // even while new work on the primary route is unavailable.
+                node.partner.highest = std.num.max(highest, id)
+                let loss: u64 = if machine.bank { 7 } else { 3 }
+                if node.rng.below(1000) >= loss { return "ok" }
+                event = PartnerEvent.LoseReply
+            }
+            .WithholdReply => return "lost"
+            .ReturnReceipt => return "ok"
+            .Refuse => return "busy"
+        }
+    }
+}
+
+priv fn partner_batch(mut node: Node, action: str, items: Vec<RequestItem>, _now: u64) -> Vec<Reply> {
+    let inspect = match (node.role, action) {
+        ("bank-api", "pay") | ("carrier-api", "dispatch") => false
+        ("bank-api", "lookup") | ("carrier-api", "track") => true
+        _ => return []
+    }
+    if items.is_empty() { return [] }
+    let run = items[0].run
+    if run == std.u64.MAX { return [] }
+    // Validate the entire batch before advancing the epoch or touching receipts.
+    for item in items {
+        if item.run != run || item.id == 0 || item.cents == 0 { return [] }
+    }
+    if !inspect && (node.partner.run == std.u64.MAX || run > node.partner.run) {
+        node.partner = Partner { run }
+    }
+    let machine = PartnerMachine { bank: node.role == "bank-api" }
+    let replies: Vec<Reply> = Vec.with_capacity(items.len())
+    for item in items {
+        let status = if run == node.partner.run {
+            partner_item(mut node, machine, item, inspect)
+        } else {
+            "unknown"
+        }
+        replies.push(Reply { status, cents: item.cents })
+    }
+    replies
+}

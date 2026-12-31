@@ -15,7 +15,14 @@ export type Checks = {
   skipped: number;
   latencyMs: number;
 };
+export type ServiceNode = LiveService & {
+  name: string;
+  requests: number;
+  transitions?: number;
+  event?: string;
+};
 export type DeploymentInfo = {
+  nodes?: ServiceNode[];
   portal: LiveService;
   relay: LiveService;
   at: number;

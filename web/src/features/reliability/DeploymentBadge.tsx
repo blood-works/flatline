@@ -1,15 +1,21 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { stackState } from "../flows/plates";
+import { ServiceDetails, ServiceMap, ServicePlate } from "./ServiceMap";
 import { Icon } from "../site/Icon";
 import { MotionState } from "../site/useAnimation";
-import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
+import { AnimatedNumber } from "./AnimatedNumber";
 import type { DeploymentInfo } from "./deployment";
-import { duration, utc } from "./metrics";
+import { utc } from "./metrics";
 import "./deployment.css";
 
-const Observed = createContext<DeploymentInfo | null>(null);
+type Observation = { data?: DeploymentInfo; previous?: DeploymentInfo; stale: boolean };
+const interval = 5000;
+const Observed = createContext<Observation>({ stale: false });
+export function useDistributedDeployment() {
+  return useContext(Observed).data?.nodes !== undefined;
+}
+
 export function DeploymentProvider({ children }: { children: ReactNode }) {
-  const [info, update] = useState<DeploymentInfo | null>(null);
+  const [info, update] = useState<Observation>({ stale: false });
   useEffect(() => {
     const abort = new AbortController();
     let timer = 0;
@@ -25,15 +31,18 @@ export function DeploymentProvider({ children }: { children: ReactNode }) {
         if (!r.ok) throw Error("Unavailable");
         const data = await r.json();
         if (abort.signal.aborted) return;
-        update(data);
-        if (!data) return; // Local and private environments have no public Railway canvas.
+        if (!data) {
+          update({ stale: false });
+          return; // The deployment endpoint is disabled in local and private environments.
+        }
+        update((last) => ({ data, previous: last.stale ? undefined : last.data, stale: false }));
       } catch {
         if (abort.signal.aborted) return;
-        update(null);
+        update((last) => ({ data: last.data, stale: true }));
       } finally {
         pending = false;
       }
-      timer = window.setTimeout(poll, 15000);
+      timer = window.setTimeout(poll, interval);
     }
     function resume() {
       window.clearTimeout(timer);
@@ -56,109 +65,106 @@ function project(data: DeploymentInfo) {
   );
 }
 
-export function Deployment({ live }: { live: boolean }) {
-  const data = useContext(Observed);
+export function Deployment() {
+  const { data } = useContext(Observed);
   if (!data) return null;
   return (
     <div className="railLinks">
       <a
         className="railBadge"
-        href={project(data)}
-        target="_blank"
-        rel="noopener noreferrer"
-        aria-label="Deployed on Railway. Open the public Railway canvas"
+        href="#deployment"
+        aria-label="Deployed on Railway. Inspect the deployment and service uptime"
       >
-        Deployed on Railway <Icon name="arrow-up-right" />
-      </a>
-      <a href="#deployment">
-        {live ? "Deployment and uptime" : "Deployment details"}
-        <span aria-hidden="true"> ↓</span>
+        Deployed on Railway <Icon name="arrow-right" />
       </a>
     </div>
   );
 }
 
-function ServicePlate({ portal }: { portal: boolean }) {
-  const canvas = useRef<HTMLCanvasElement>(null);
-  useEffect(() => {
-    const pen = canvas.current?.getContext("2d");
-    if (!pen) return;
-    pen.clearRect(0, 0, 360, 300);
-    pen.setTransform(3, 0, 0, 3, 180, 174);
-    stackState(pen, 0, 0, portal ? "shop" : "layers", 0.5, true, true);
-  }, [portal]);
-  return <canvas aria-hidden="true" ref={canvas} width={360} height={300} />;
-}
-
 export function DeploymentNumbers({ sample }: { sample?: number }) {
-  const data = useContext(Observed);
+  const { data, previous, stale } = useContext(Observed);
   const { paused } = useContext(MotionState);
-  if (!data) return null;
+  const section = useRef<HTMLElement>(null);
+  const ready = !!data || stale;
+  // A direct visit can resolve the URL fragment before the first reading arrives.
+  useEffect(() => {
+    if (ready && window.location.hash === "#deployment") section.current?.scrollIntoView();
+  }, [ready]);
+  if (!ready) return null;
+  if (!data)
+    return (
+      <section id="deployment" ref={section} className="size railDeployment">
+        <h2>Railway deployment</h2>
+        <p>Deployment readings are unavailable. We’ll check again in five seconds.</p>
+      </section>
+    );
   const { portal, relay, checks } = data;
   // Advance only with measured order samples, never with the visitor's clock.
-  const elapsed = Math.min(15000, Math.max(0, (sample ?? data.at) - data.at));
+  const elapsed = stale ? 0 : Math.min(interval, Math.max(0, (sample ?? data.at) - data.at));
   return (
-    <section id="deployment" className="size railDeployment">
+    <section
+      ref={section}
+      id="deployment"
+      className="size railDeployment"
+      aria-labelledby="rail-heading"
+    >
       <div className="row">
-        <h2>Railway deployment</h2>
-        <a href={project(data)} target="_blank" rel="noopener noreferrer" className="wideLink">
-          Open the public canvas <Icon name="arrow-up-right" />
-        </a>
-      </div>
-      <div
-        className="railMap"
-        data-moving={!!sample && !paused}
-        aria-label="Deployment architecture"
-        role="group"
-      >
-        <div>
-          <ServicePlate portal />
-          <strong>VesselJS portal</strong>
-        </div>
-        <div className="railWire">
-          <span>Private network</span>
-          <i aria-hidden="true" />
-        </div>
-        <div>
-          <ServicePlate portal={false} />
-          <strong>Flatline ERP</strong>
+        <h2 id="rail-heading">Railway deployment</h2>
+        <div className="railSources">
+          <a href="/api/deployment" className="line">
+            Live JSON
+          </a>
+          <a href={project(data)} target="_blank" rel="noopener noreferrer" className="wideLink">
+            Railway dashboard <small>(sign-in may be required)</small> <Icon name="arrow-up-right" />
+          </a>
         </div>
       </div>
-      <div className="railServices">
-        {[portal, relay].map((s, i) => (
-          <div key={s.id}>
-            <h3>{i === 0 ? "Public web service" : "Private simulator"}</h3>
-            <dl>
-              <div>
-                <dt>Deployment ID</dt>
-                <dd>
-                  <code>{s.id}</code>
-                </dd>
-              </div>
-              <div>
-                <dt>Region</dt>
-                <dd>
-                  <code>{s.region}</code>
-                </dd>
-              </div>
-              <div>
-                <dt>Process uptime</dt>
-                <dd>
-                  <AnimatedReading value={duration(s.uptime * 1000 + elapsed)} />
-                </dd>
-              </div>
-              {s.memoryMiB !== null && (
-                <div>
-                  <dt>Container memory</dt>
-                  <dd>
-                    <AnimatedNumber value={s.memoryMiB} /> MiB
-                  </dd>
-                </div>
-              )}
-            </dl>
+      {stale && (
+        <p className="exception" role="status">
+          The deployment feed is unavailable. Showing the last readings from {utc(data.at)} UTC.
+        </p>
+      )}
+      {data.nodes ? (
+        <ServiceMap
+          nodes={data.nodes}
+          at={data.at}
+          previous={previous}
+          portal={portal}
+          elapsed={elapsed}
+          moving={!!sample && !paused}
+          stale={stale}
+        />
+      ) : (
+        <>
+          <div
+            className="railMap"
+            data-moving={!!sample && !paused && !stale}
+            aria-label="Deployment architecture"
+            role="group"
+          >
+            <div>
+              <ServicePlate icon="shop" selected />
+              <strong>VesselJS portal</strong>
+            </div>
+            <div className="railWire">
+              <span>Private network</span>
+              <i aria-hidden="true" />
+            </div>
+            <div>
+              <ServicePlate icon="layers" selected />
+              <strong>Flatline ERP</strong>
+            </div>
           </div>
-        ))}
-      </div>
+          <div className="railServices">
+            {[portal, relay].map((s, i) => (
+              <div key={s.id}>
+                <h3>{i === 0 ? "Public web service" : "Private simulator"}</h3>
+                <ServiceDetails service={s} elapsed={elapsed} />
+              </div>
+            ))}
+          </div>
+        </>
+      )}
       <div className="railReadings">
         <div>
           <h3>Public feed checks</h3>
@@ -172,20 +178,17 @@ export function DeploymentNumbers({ sample }: { sample?: number }) {
         <div>
           {checks ? (
             <p>
-              At {utc(checks.at)} UTC the public feed {checks.ok ? "responded" : "failed its check"} after{" "}
-              <AnimatedNumber value={checks.latencyMs} /> ms. The ERP checks the public endpoint every 30
-              seconds. {checks.skipped > 0 && <>{checks.skipped} checks were missed. </>}Checks began on{" "}
-              {new Date(checks.since).toISOString().slice(0, 10)} at {utc(checks.since)} UTC. Restarting
-              the ERP resets this record.
+              At {utc(checks.at)} UTC the public feed {checks.ok ? "responded" : "failed its check"}{" "}
+              after <AnimatedNumber value={checks.latencyMs} /> ms. The ERP checks the public endpoint
+              every 30 seconds. {checks.skipped > 0 && <>{checks.skipped} checks were missed. </>}Checks
+              began on {new Date(checks.since).toISOString().slice(0, 10)} at {utc(checks.since)} UTC.
+              Restarting the ERP resets this record.
             </p>
           ) : (
             <p>Waiting for the next check of the public feed.</p>
           )}
           <p className="small">
-            Uptime covers the current processes. These checks can only run while the ERP is online.{" "}
-            <a href="/api/deployment" className="line">
-              View live readings
-            </a>
+            Process uptime starts at the latest restart. These checks run only while the ERP is online.
           </p>
         </div>
       </div>
