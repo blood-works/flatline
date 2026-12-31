@@ -47,7 +47,7 @@ RUN npm run check \
     && npm run build \
     && npm run --silent explain -- /docs --json >/dev/null
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:22-bookworm-slim AS portal-tools
 
 # The editor builds only whitelisted, capability-free transition tables.
 # Use the exact compiler verified in the WASM stage, under the non-root user.
@@ -58,19 +58,23 @@ RUN apt-get update \
 ENV PATH="/opt/blood:${PATH}"
 ENV BLOOD_CC="/usr/bin/clang-16"
 ENV BLOOD_WASM_LD="/usr/bin/wasm-ld-16"
-
-# Build the freestanding runtime objects with the same compiler, linker and
-# unprivileged user that serve edits. Check actual edits in a second process
-# with a fresh HOME and store. The mounted source stays out of the image.
 ENV FLATLINE_LAB_CACHE="/home/node/.cache/flatline-lab"
+
+# Railway accepts a separate build stage without special RUN flags. Only
+# the prebuilt cache crosses into the portal, never the checkout or store.
+FROM portal-tools AS lab-warmup
+WORKDIR /app
+COPY web/package.json ./
+COPY web/src/ ./src/
+COPY web/scripts/lab.mjs web/scripts/test-lab.mjs ./scripts/
+COPY state/machine.blood /state/machine.blood
 USER node
-RUN --network=none \
-    --mount=type=bind,from=web-builder,source=/app,target=/app \
-    --mount=type=bind,from=wasm-builder,source=/src/state,target=/state \
-    cd /app \
-    && node --experimental-strip-types scripts/lab.mjs resilience.backoff >/dev/null \
+RUN node --experimental-strip-types scripts/lab.mjs resilience.backoff >/dev/null \
     && node --experimental-strip-types --test scripts/test-lab.mjs \
     && rm -f "$FLATLINE_LAB_CACHE/plan.key"
+
+FROM portal-tools AS runtime
+COPY --from=lab-warmup --chown=node:node /home/node/.cache/flatline-lab/ /home/node/.cache/flatline-lab/
 
 ENV NODE_ENV=production
 ENV PORT=3000
@@ -89,6 +93,7 @@ COPY patterns/waiter.blood patterns/page.blood patterns/operation.blood patterns
 COPY workflow/workflow_tests.blood /workflow/
 COPY sim-core/session.blood sim-core/flows.blood /sim-core/
 
+USER node
 EXPOSE 3000
 
 CMD ["sh", "-c", "exec ./node_modules/.bin/vessel start --host 0.0.0.0 --port \"${PORT:-3000}\""]
