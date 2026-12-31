@@ -2,6 +2,7 @@ import { sites, stages, type Frame } from "./types.ts";
 
 export const maxSampleMs = 1500;
 export const orderCapacity = 50_000;
+export const catchUpMs = 10_000;
 
 // A responsive metrics endpoint does not imply that any orders are completing.
 // Compare cumulative totals in simulator time, never the visitor's wall clock.
@@ -52,14 +53,16 @@ export function duration(ms: number) {
 export function mergeFrames(previous: Frame[], incoming: Frame[]) {
   const last = incoming.at(-1);
   if (!last) throw Error("Empty feed");
-  // Two extra observations keep the left edge of the scrolling minute covered.
+  // Retain the previous point for the line and enough history to glide
+  // through a short disconnect when several seconds arrive together.
+  const windowMs = 60_000 + catchUpMs + 1000;
   const keep = previous.filter(
     (f) =>
       f.started_ms === last.started_ms &&
       f.sampled_ms < incoming[0].sampled_ms &&
-      f.sampled_ms >= last.sampled_ms - 63000,
+      f.sampled_ms >= last.sampled_ms - windowMs,
   );
-  return keep.concat(incoming).slice(-63);
+  return keep.concat(incoming).slice(-(windowMs / 1000 + 1));
 }
 
 export function summarise(frames: Frame[]) {

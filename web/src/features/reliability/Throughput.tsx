@@ -69,8 +69,8 @@ function Strip({
   const strip = useRef<HTMLDivElement>(null);
   const layer = useRef<HTMLDivElement>(null);
   const [moving, setMoving] = useState(true);
-  // Refill the buffer before a chart re-enters the viewport.
-  const sweep = useMemo(createSweep, [moving]);
+  const sweep = useRef<ReturnType<typeof createSweep> | null>(null);
+  const previousStep = useRef(step);
   useLayoutEffect(() => {
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
     let visible = true;
@@ -93,35 +93,37 @@ function Strip({
     };
   }, []);
 
-  // Hand one measured stretch to the compositor. It can advance between
-  // packets even if the main thread is busy or rendering frames infrequently.
   useLayoutEffect(() => {
-    const track = strip.current!;
-    const translate = (x: number) => "translate3d(" + x * 100 + "%,0,0)";
-    sweep.update(latest.time, step);
-    const state = sweep.advance(0, !live || !moving || paused || !track.animate);
-    track.style.transform = translate(state.end);
-    if (!state.duration) return;
-    const slide = track.animate(
-      [{ transform: translate(state.offset) }, { transform: translate(state.end) }],
-      { duration: state.duration, easing: "linear" },
+    const motion = createSweep(strip.current!);
+    sweep.current = motion;
+    return motion.cancel;
+  }, []);
+
+  // On a missed poll let the remaining measured bars glide into place.
+  // Offline status alone must never seek to the end of the data.
+  useLayoutEffect(() => {
+    sweep.current!.update(latest.time, !moving || paused);
+  }, [latest.time, moving, paused]);
+
+  // Vertical range changes have their own clock. An ordinary packet must
+  // neither interrupt the easing nor nudge the horizontal scroll position.
+  useLayoutEffect(() => {
+    const scale = step / previousStep.current;
+    previousStep.current = step;
+    const bars = layer.current!;
+    if (!moving || paused || scale === 1 || !bars.animate) return;
+    const resize = bars.animate(
+      [{ transform: "scaleY(" + scale + ")" }, { transform: "scaleY(1)" }],
+      { duration: 520, easing: "cubic-bezier(.27,.06,.19,1)" },
     );
-    // Avoid waiting for a new main-thread frame before establishing time zero.
-    if (document.timeline.currentTime != null) slide.startTime = document.timeline.currentTime;
-    const scale =
-      state.scale === 1
-        ? null
-        : layer.current!.animate(
-            [{ transform: "scaleY(" + state.scale + ")" }, { transform: "scaleY(1)" }],
-            { duration: 440, easing: "cubic-bezier(.16,.65,.24,1)" },
-          );
     return () => {
-      // Carry forward the rendered position before rebasing for the next packet.
-      sweep.advance(Math.max(0, Number(slide.currentTime)) / 1000, false);
-      slide.cancel();
-      scale?.cancel();
+      // If a second peak arrives mid-transition, start from the visible
+      // height using the browser's actual eased progress.
+      const progress = resize.effect?.getComputedTiming().progress ?? 1;
+      previousStep.current = step / (scale + (1 - scale) * progress);
+      resize.cancel();
     };
-  }, [latest.time, step, sweep, live, moving, paused]);
+  }, [step, moving, paused]);
 
   function inspect(event: MouseEvent<HTMLDivElement>) {
     const rect = strip.current!.getBoundingClientRect();

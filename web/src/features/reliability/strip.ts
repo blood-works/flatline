@@ -1,4 +1,4 @@
-import { drill, maxSampleMs, service } from "./metrics.ts";
+import { catchUpMs, drill, maxSampleMs, service } from "./metrics.ts";
 import { stages, type Frame } from "./types.ts";
 
 export const minute = 60_000;
@@ -33,41 +33,74 @@ export function history(frames: Frame[]) {
   });
 }
 
-// The time at the right edge is independent of the one-second polling cadence.
-// Run one sample behind so each bar can slide in after it has been measured.
-// Never extrapolate past the last real observation.
-export function createSweep() {
-  const buffer = 1600;
-  let lag = 0,
-    last = 0,
-    speed = 1,
-    step = 0,
-    goal = 0;
-  return {
-    update(time: number, target: number) {
-      lag += time - last;
-      if (!last || time < last || lag > 3500) {
-        lag = buffer;
-        step = target;
-      }
-      if (last !== time) {
-        // Spread network jitter over several seconds, never a single frame.
-        speed = 1 + Math.max(-0.15, Math.min(0.15, (lag - buffer) / 4000));
-      }
-      last = time;
-      goal = target;
-    },
-    advance(dt: number, stationary: boolean) {
-      if (stationary) {
-        lag = 0;
-        step = goal;
-      } else {
-        lag = Math.max(0, lag - dt * 1000 * speed);
-        step += (goal - step) * (1 - Math.exp(-dt * 9));
-        if (Math.abs(step - goal) < 0.05) step = goal;
-      }
-      const end = 1 - (last - origin(last)) / minute;
-      return { offset: end + lag / minute, end, duration: lag / speed, scale: goal / step, step };
-    },
-  };
+// The track covers two minutes. Its right edge moves from the start of the
+// drawing grid to the end, at one millisecond of data per millisecond of play.
+// A fractional iteration ends the animation exactly at the newest observation.
+const span = 2 * minute;
+const buffer = 2400;
+const catchUpThreshold = 5000;
+const translate = (elapsed: number) => "translate3d(" + (1 - elapsed / minute) * 100 + "%,0,0)";
+
+export function createSweep(track: HTMLElement) {
+  let slide: Animation | undefined;
+  let catchUp: Animation | undefined;
+  let base = 0;
+
+  function cancel() {
+    slide?.cancel();
+    catchUp?.cancel();
+    catchUp = undefined;
+    slide = undefined;
+  }
+
+  function update(time: number, stationary: boolean) {
+    const grid = origin(time);
+    const limit = time - grid;
+    if (stationary || !track.animate) {
+      cancel();
+      track.style.transform = translate(limit);
+      return;
+    }
+
+    const displayed = base + Number(slide?.currentTime ?? 0);
+    const lag = time - displayed;
+    const reset = !slide || lag > catchUpThreshold || lag < 0;
+    const stopped = slide?.playState === "finished";
+    const iterations = limit / span;
+    if (!slide) {
+      track.style.removeProperty("transform");
+      slide = track.animate(
+        [{ transform: translate(0) }, { transform: translate(span) }],
+        { duration: span, iterations, easing: "linear", fill: "both" },
+      );
+    } else {
+      // Extend the same compositor animation. A late poll can exhaust the
+      // buffer but cannot move the track into unobserved time.
+      slide.effect!.updateTiming({ iterations });
+    }
+
+    // Only seek on first paint, a grid change, or after an interruption.
+    if (reset || grid !== base || stopped) {
+      slide.currentTime = reset ? limit - buffer : displayed - grid;
+    }
+    // Bridge a brief disconnect from the last displayed bar. The independent
+    // translate eases away without interrupting the normal one-second clock.
+    if (stopped && lag > catchUpThreshold && lag <= catchUpMs) {
+      const distance = lag - buffer;
+      catchUp = track.animate(
+        [{ translate: (distance / minute) * 100 + "%" }, { translate: "0%" }],
+        { duration: Math.max(buffer, distance * 0.75), easing: "cubic-bezier(.37,0,.63,1)" },
+      );
+    }
+    base = grid;
+    if (stopped && lag > 0) slide.play();
+
+    // Ignore normal polling jitter. Recover larger clock differences gently,
+    // without forcing a new playback rate on every incoming sample.
+    const drift = reset ? 0 : lag - Math.max(buffer - 400, Math.min(buffer + 400, lag));
+    const rate = 1 + Math.max(-0.04, Math.min(0.04, drift / 16000));
+    if (slide.playbackRate !== rate) slide.playbackRate = rate;
+  }
+
+  return { update, cancel };
 }
