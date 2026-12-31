@@ -14,6 +14,16 @@ const channels = [
 ] as const;
 const services = ["payment", "shipping"] as const;
 export const queueX = { stock: 390, payment: 996, shipping: 1295 };
+const serviceY = { payment: 550, shipping: 736 };
+// Shared with the SVG overlays so each count stays underneath its queue.
+export const phoneMap = {
+  width: 400,
+  height: 870,
+  serviceX: 104,
+  queueX: 294,
+  queueHeight: 34,
+  queueTop: { stock: 222, payment: serviceY.payment + 57, shipping: serviceY.shipping + 57 },
+};
 type Pen = CanvasRenderingContext2D;
 type Count = (frame: Frame) => number;
 type Line = {
@@ -45,9 +55,9 @@ function paths(phone: boolean) {
       a = (f: Frame) => f[site].orders;
     const offset = (i - 1) * 14;
     if (phone) {
-      link([lane[i], 121], [202 + offset, 173], s);
-      link([202 + offset, 290], [lane[i], 337], a);
-      link([lane[i], 447], [104 + offset, 510], a);
+      link([lane[i], 121], [phoneMap.serviceX + offset, 173], s);
+      link([phoneMap.serviceX + offset, 290], [lane[i], 337], a);
+      link([lane[i], 447], [phoneMap.serviceX + offset, serviceY.payment - 40], a);
     } else {
       link([126, row[i]], [312, mid + offset], s);
       link([415, mid + offset], [624, row[i]], a);
@@ -57,8 +67,8 @@ function paths(phone: boolean) {
   wire(
     phone
       ? [
-          [104, 627],
-          [104, 676],
+          [phoneMap.serviceX, serviceY.payment + 77],
+          [phoneMap.serviceX, serviceY.shipping - 40],
         ]
       : [
           [1045, mid],
@@ -66,9 +76,9 @@ function paths(phone: boolean) {
         ],
     (f) => f.durable ? f.payment.partnerReceived ?? f.payment.sent : f.authorised,
   );
-  for (const [i, key] of services.entries()) {
-    const x = i ? 1295 : 996;
-    const y = i ? 716 : 550;
+  for (const key of services) {
+    const x = queueX[key];
+    const y = serviceY[key];
     for (const back of [false, true]) {
       const offset = back ? 10 : -10;
       const start: Point = phone ? [145, y + offset] : [x + offset, 184];
@@ -82,9 +92,9 @@ function paths(phone: boolean) {
   }
   const returnLine: Point[] = phone
     ? [
-        ...curve([62, 716], [25, 716], [10, 716], [10, 674]),
+        ...curve([62, serviceY.shipping], [25, serviceY.shipping], [10, serviceY.shipping], [10, serviceY.shipping - 42]),
         [10, 254],
-        ...curve([10, 254], [10, 212], [24, 212], [147, 212]),
+        ...curve([10, 254], [10, 212], [24, 212], [phoneMap.serviceX - 55, 212]),
       ]
     : [
         ...curve([1354, mid], [1428, mid], [1416, 283], [1416, 420]),
@@ -178,8 +188,8 @@ export function network() {
     if (!pen || !width || !height) return;
     const c = pen;
     const phone = width < 740;
-    const w = phone ? 400 : 1440,
-      h = phone ? 810 : 540;
+    const w = phone ? phoneMap.width : 1440,
+      h = phone ? phoneMap.height : 540;
     const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1.65), 2);
     const pixels = Math.round(width * dpr),
       rows = Math.round(height * dpr);
@@ -262,7 +272,10 @@ export function network() {
     const queueLabel = (key: keyof typeof queueX) => {
       const fault = frame?.[key].down;
       count(
-        frame?.[key].queued, queueX[key], 410, 282,
+        frame?.[key].queued,
+        phone ? phoneMap.queueX : queueX[key],
+        phone ? phoneMap.queueTop[key] + phoneMap.queueHeight + 18 : 410,
+        phone ? 184 : 282,
         frame?.durable && key !== "stock" ? "≈ " : "",
         fault ? " queued · Outage" : " queued",
         fault ? red : grey,
@@ -289,23 +302,23 @@ export function network() {
       text(location[site], ax, ay + (phone ? 35 : 45), true);
       perSecond(rate((f) => f[site].orders), ax, ay + (phone ? 54 : 69), phone ? 115 : 180);
     }
-    const x = phone ? 202 : 365,
+    const x = phone ? phoneMap.serviceX : 365,
       y = phone ? 212 : mid;
     node(x, y, "layers", rate((f) => f.transitions) ? 0.55 + pulse(0) * 0.55 : 0, phone ? 1 : 1.19);
     text("Central ERP", x, y + (phone ? 43 : 56), true);
-    count(data.total((d) => d.available), x, y + (phone ? 62 : 82), 230, "", " available");
+    count(data.total((d) => d.available), x, y + (phone ? 62 : 82), phone ? 190 : 230, "", " available");
+    queueLabel("stock");
     if (!phone) {
       text("Reserve", 536, mid - 29, false, frame?.stock.down ? red : grey);
-      queueLabel("stock");
       text("Authorise", 812, mid - 29);
       text("Book delivery", 1140, mid - 29);
       perSecond(rate((f) => f.completed), 1050, 480, 470, "Dispatch confirmed  ·  ");
     }
     for (const [i, key] of services.entries()) {
-      const x = phone ? 104 : queueX[key];
-      const y = phone ? (i ? 716 : 550) : mid;
+      const x = phone ? phoneMap.serviceX : queueX[key];
+      const y = phone ? serviceY[key] : mid;
       const s = frame?.[key];
-      const bx = phone ? 294 : x,
+      const bx = phone ? phoneMap.queueX : x,
         by = phone ? y : top + 11;
       const fault = s?.down;
       node(
@@ -323,19 +336,13 @@ export function network() {
       if (phone) {
         perSecond(incoming, 199, y - 32, 108, "", " →");
         perSecond(outgoing, 199, y + 32, 108, "← ", "", red);
-        if (fault) {
-          readings.delete((by + 62) * w + bx);
-          text("Partial outage", bx, by + 62, false, red);
-        } else {
-          count(s?.queued, bx, by + 62, 170, frame?.durable ? "≈ " : "", " queued");
-        }
       } else {
         perSecond(incoming, x - 28, 135, 115, "", "", ink, "right");
         perSecond(outgoing, x + 28, 135, 115, "", "", red, "left");
         text(data.partners[key].measured ? "received" : "sent", x - 28, 158, false, grey, "right");
         text(frame?.durable ? "receipts" : "replies", x + 28, 158, false, grey, "left");
-        queueLabel(key);
       }
+      queueLabel(key);
     }
   };
 }

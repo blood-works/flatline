@@ -1,4 +1,4 @@
-import { memo, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { MotionState, useAnimation } from "../site/useAnimation";
 import { Icon } from "../site/Icon";
 import { AuditHistory } from "./AuditHistory";
@@ -6,7 +6,7 @@ import { Throughput } from "./Throughput";
 import { useFeed, type Feed } from "./useFeed";
 import { digits, drill, duration, location, orderCapacity, service, utc } from "./metrics";
 import { sites, stages, type OrderTrace, type Depot, type Frame, type Partner } from "./types";
-import { network, queueX } from "./network";
+import { network, phoneMap, queueX } from "./network";
 import { queueHistory, queueSeconds } from "./strip";
 import { useChartMotion, useSweep } from "./useSweep";
 import { AnimatedNumber, AnimatedReading, FittedCount } from "./AnimatedNumber";
@@ -32,7 +32,14 @@ function QueueChart({ stage, history, moving }: {
 }) {
   const track = useSweep(history.time, moving);
   return (
-    <div className="queueWindow" style={{ left: (queueX[stage] / 1440) * 100 + "%" }}>
+    <div
+      className="queueWindow"
+      data-queue={stage}
+      style={{
+        "--desktop-x": (queueX[stage] / 1440) * 100 + "%",
+        "--phone-y": (phoneMap.queueTop[stage] / phoneMap.height) * 100 + "%",
+      } as CSSProperties}
+    >
       <div className="queueTrack" ref={track} style={{ width: (60 / queueSeconds) * 100 + "%" }}>
         <svg viewBox="0 0 60 45" preserveAspectRatio="none">
           {history.samples.map(({ frame, x }) => {
@@ -67,6 +74,12 @@ function QueuePlots({ frames }: { frames: Frame[] }) {
   );
 }
 
+const phoneGeometry = {
+  "--phone-aspect": phoneMap.width + " / " + phoneMap.height,
+  "--phone-queue-x": (phoneMap.queueX / phoneMap.width) * 100 + "%",
+  "--phone-queue-height": (phoneMap.queueHeight / phoneMap.height) * 100 + "%",
+} as CSSProperties;
+
 function Network({ feed }: { feed: Feed }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const draw = useMemo(network, []);
@@ -94,7 +107,7 @@ function Network({ feed }: { feed: Feed }) {
   useAnimation(canvas, animate);
   const { frame: f } = feed;
   return (
-    <figure className="orderNetwork">
+    <figure className="orderNetwork" style={phoneGeometry}>
       <canvas
         ref={canvas}
         role="img"
