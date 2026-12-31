@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:http";
 import { createTransport } from "./erp-transport.mjs";
 import { createCoordinator } from "./erp-coordinator.mjs";
@@ -10,7 +11,9 @@ export function viewer(relay) {
     res.setHeader("cache-control", "no-store");
     if (req.method !== "GET") return res.writeHead(405, { allow: "GET" }).end();
     if (req.url === "/") {
-      return res.writeHead(302, { location: "https://flatline-erp.up.railway.app/reliability#deployment" }).end();
+      return res
+        .writeHead(302, { location: "https://flatline-erp.up.railway.app/reliability#deployment" })
+        .end();
     }
     if (req.url === "/health" || /^\/snapshot(?:\?since=\d{1,16})?$/.test(req.url)) {
       return relay.emit("request", req, res);
@@ -24,7 +27,9 @@ async function run() {
   const port = Number(process.env.PORT || 4336);
   const host = process.env.HOST || "::";
   const services = [];
-  let heartbeat, coordinator, stopping = false;
+  let heartbeat,
+    coordinator,
+    stopping = false;
   function stop(failed = false) {
     if (stopping) return;
     stopping = true;
@@ -59,7 +64,16 @@ async function run() {
     publicServer.listen(Number(process.env.ERP_VIEWER_PORT), host);
   }
   try {
-    await coordinator.runLoop(record);
+    let previous = "";
+    while (!stopping) {
+      const pending = await coordinator.pendingServices();
+      if (!pending.length) break;
+      const list = pending.join(", ");
+      if (list !== previous) console.log("Waiting for private service links", list);
+      previous = list;
+      await delay(1500);
+    }
+    if (!stopping) await coordinator.runLoop(record);
   } catch {
     stop(true);
   }

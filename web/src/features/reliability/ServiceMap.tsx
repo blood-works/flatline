@@ -251,7 +251,9 @@ export function ServiceMap({
     observer.observe(scheme.current!);
     return () => observer.disconnect();
   }, []);
-  const [, title, , , , , role] = services.find(([key]) => key === name)!;
+  const selected = services.find(([key]) => key === name)!;
+  const title = selected[1];
+  const role: string = selected[7];
   const byName = new Map(nodes.map((node) => [node.name, node]));
   const active = byName.get(name);
   const native = nodes.filter((node) => node.transitions !== undefined).length;

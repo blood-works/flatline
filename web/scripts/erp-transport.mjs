@@ -17,6 +17,15 @@ const actions = new Map([
   ["carrier-api", ["dispatch", "track"]],
   ["flatline-erp", ["confirm"]],
 ]);
+// Only follow the named service links. A readiness request never emits an
+// order. The callback points to the ERP that is itself waiting to start.
+const links = {
+  manchester: ["payments"],
+  rotterdam: ["payments"],
+  leipzig: ["payments"],
+  payments: ["bank-api", "dispatch"],
+  dispatch: ["carrier-api"],
+};
 const limit = 1024 * 1024;
 const deadline = 1200;
 
@@ -91,6 +100,25 @@ export function createTransport({ role, env = process.env, onConfirm, now, seed 
     return identity;
   }
 
+  async function checkLinks() {
+    if (role === "dispatch") origin(env, "flatline-erp");
+    await node?.ping();
+    await Promise.all(
+      (links[role] ?? []).map(async (target) => {
+        const peer = await observe(target);
+        if (env.RAILWAY_PROJECT_ID && !peer) throw Error("Missing peer identity");
+      }),
+    );
+  }
+
+  // An ERP cutover must wait for all ten upstream builds. Otherwise an
+  // earlier container can accept reservations and disappear mid-order.
+  async function ready(target) {
+    const peer = await exchange(new URL("/ready", origin(env, target)));
+    if (peer?.name !== target || peer.revision !== (env.RAILWAY_GIT_COMMIT_SHA ?? "local"))
+      throw Error("Waiting for matching ERP revision");
+  }
+
   async function call(target, action, items) {
     if (!actions.get(target)?.includes(action) || !Array.isArray(items))
       throw Error("Unsupported ERP batch");
@@ -118,13 +146,20 @@ export function createTransport({ role, env = process.env, onConfirm, now, seed 
       return true;
     });
     if (!outgoing.length) return commands;
-    const target = release ? "payments" : role === "dispatch" ? "carrier-api"
-      : action === "pay" || action === "lookup" ? "bank-api" : "dispatch";
+    const target = release
+      ? "payments"
+      : role === "dispatch"
+        ? "carrier-api"
+        : action === "pay" || action === "lookup"
+          ? "bank-api"
+          : "dispatch";
     const replies = await call(target, action, outgoing).catch(() => []);
     const receipts = outgoing.map((item, i) => ({
-      ...item, status: replies[i]?.cents === item.cents ? replies[i].status : "unknown",
+      ...item,
+      status: replies[i]?.cents === item.cents ? replies[i].status : "unknown",
     }));
-    const results = release ? receipts.map(({ status, cents }) => ({ status, cents }))
+    const results = release
+      ? receipts.map(({ status, cents }) => ({ status, cents }))
       : await node.batch("result", receipts);
     if (role === "dispatch") {
       const confirmed = outgoing.filter((_, i) => results[i].status === "confirm");
@@ -132,12 +167,13 @@ export function createTransport({ role, env = process.env, onConfirm, now, seed 
         const acks = await call("flatline-erp", "confirm", confirmed).catch(() => []);
         let cursor = 0;
         for (const row of results) {
-          if (row.status === "confirm")
-            row.status = acks[cursor++]?.status === "ok" ? "ok" : "lost";
+          if (row.status === "confirm") row.status = acks[cursor++]?.status === "ok" ? "ok" : "lost";
         }
       }
     }
-    indexes.forEach((index, i) => { commands[index] = results[i]; });
+    indexes.forEach((index, i) => {
+      commands[index] = results[i];
+    });
     return commands;
   }
 
@@ -147,6 +183,14 @@ export function createTransport({ role, env = process.env, onConfirm, now, seed 
       const body = encode(value);
       res.writeHead(200, { "content-type": "application/json", "content-length": body.length });
       res.end(body);
+    }
+    if (req.method === "GET" && req.url === "/ready") {
+      try {
+        await checkLinks();
+        return reply({ name: role, revision: env.RAILWAY_GIT_COMMIT_SHA ?? "local" });
+      } catch {
+        return res.writeHead(503).end();
+      }
     }
     if (req.method === "GET" && (req.url === "/health" || req.url === "/identity")) {
       try {
@@ -186,5 +230,5 @@ export function createTransport({ role, env = process.env, onConfirm, now, seed 
     }
   });
   server.once("close", () => node?.close());
-  return { server, call, requests, observe, getStats, ping: () => node?.ping() };
+  return { server, call, requests, observe, ready, checkLinks, getStats, ping: () => node?.ping() };
 }
