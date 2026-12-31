@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState, type Ref } from "react";
 import { useAnimation } from "../site/useAnimation";
 import type { ChartKind, loadCharts, Status } from "./controller";
 import "./flows.css";
@@ -112,11 +112,13 @@ function Explanation({ status }: { status?: Status }) {
 function Chart({
   family,
   embedded,
+  preview,
   charts,
   unavailable,
 }: {
   family: ChartKind;
   embedded: boolean;
+  preview?: Ref<HTMLDivElement>;
   charts?: Charts;
   unavailable: boolean;
 }) {
@@ -152,7 +154,7 @@ function Chart({
           {unavailable ? " Static example." : source === "recorded" ? " Showing a recorded run." : ""}
         </p>
       </div>
-      <div className="flowSpace">
+      <div className="flowSpace" ref={preview}>
         <canvas ref={canvas} role="img" aria-label={title + ". " + path.join(", then ") + "."} />
         <ol className="flowFallback">
           {path.map((label) => (
@@ -181,26 +183,46 @@ function Chart({
 }
 
 export function FlowSections({ embedded = false }: { embedded?: boolean }) {
+  const preview = useRef<HTMLDivElement>(null);
   const [charts, setCharts] = useState<Charts>();
   const [unavailable, setUnavailable] = useState(false);
   useEffect(() => {
     const request = new AbortController();
     const { signal } = request;
-    import("./controller")
-      .then(({ loadCharts }) => loadCharts(embedded ? ["supply"] : examples, signal))
-      .then((result) => {
-        if (!signal.aborted) setCharts(result);
-      })
-      .catch((err) => {
-        if (!signal.aborted) {
-          console.error("Unable to prepare Flatline examples", err);
-          setUnavailable(true);
-        }
-      });
-    return () => request.abort();
+    function load() {
+      import("./controller")
+        .then(({ loadCharts }) => loadCharts(embedded ? ["supply"] : examples, signal))
+        .then((result) => {
+          if (!signal.aborted) setCharts(result);
+        })
+        .catch((err) => {
+          if (!signal.aborted) {
+            console.error("Unable to prepare Flatline examples", err);
+            setUnavailable(true);
+          }
+        });
+    }
+
+    // The home hero can paint without downloading or starting the simulation engine.
+    if (!preview.current) {
+      load();
+      return () => request.abort();
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting || signal.aborted) return;
+      observer.disconnect();
+      load();
+    });
+    observer.observe(preview.current);
+    return () => {
+      observer.disconnect();
+      request.abort();
+    };
   }, [embedded]);
 
-  if (embedded) return <Chart family="supply" embedded charts={charts} unavailable={unavailable} />;
+  if (embedded) {
+    return <Chart family="supply" embedded preview={preview} charts={charts} unavailable={unavailable} />;
+  }
   return (
     <>
       <div className="size flowHeader">

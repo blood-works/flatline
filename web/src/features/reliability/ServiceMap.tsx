@@ -3,6 +3,7 @@ import { stackState, type SymbolName } from "../flows/plates";
 import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
 import type { DeploymentInfo, LiveService, ServiceNode } from "./deployment";
 import { duration, utc } from "./metrics";
+import "./servicePreview.css";
 
 const warehouse =
   "Reserves stock for incoming orders, forwards reservations to Payments and records shipments.";
@@ -143,6 +144,90 @@ const routes: [Name, Name, string, string][] = [
   ],
 ];
 
+function mapReadings(nodes: ServiceNode[], previous?: DeploymentInfo) {
+  const byName = new Map(nodes.map((node) => [node.name, node]));
+  const traffic = new Set(
+    nodes
+      .filter((node) => {
+        const prior = previous?.nodes?.find((s) => s.name === node.name && s.id === node.id);
+        if (!prior) return false;
+        if (node.transitions !== undefined || prior.transitions !== undefined)
+          return (
+            node.transitions !== undefined &&
+            prior.transitions !== undefined &&
+            node.transitions > prior.transitions
+          );
+        return node.requests > prior.requests;
+      })
+      .map((s) => s.name),
+  );
+  return { byName, traffic };
+}
+
+function position(x: number, y: number, u: number, v: number) {
+  return {
+    "--x": x / 10 + "%",
+    "--y": y / 4.6 + "%",
+    "--u": u / 3.6 + "%",
+    "--v": v / 6.8 + "%",
+  } as CSSProperties;
+}
+
+function Connections({
+  readings: { byName, traffic },
+  name,
+  phone = false,
+}: {
+  readings: ReturnType<typeof mapReadings>;
+  name: Name;
+  phone?: boolean;
+}) {
+  return (
+    <svg
+      aria-hidden="true"
+      className={phone ? "railPhone" : "railWide"}
+      viewBox={phone ? "0 0 360 680" : "0 0 1000 460"}
+      preserveAspectRatio="none"
+    >
+      {routes.map(([from, to, wide, narrow]) => {
+        const missing = !byName.has(from) || !byName.has(to);
+        const d = phone ? narrow : wide;
+        return (
+          <g key={from + to} data-missing={missing} data-selected={from === name || to === name}>
+            <path d={d} vectorEffect="non-scaling-stroke" />
+            {!missing && traffic.has(from) && traffic.has(to) && (
+              <path d={d} vectorEffect="non-scaling-stroke" className="railFlow" />
+            )}
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+export function ServicePreview({
+  nodes,
+  previous,
+  moving,
+}: {
+  nodes: ServiceNode[];
+  previous?: DeploymentInfo;
+  moving: boolean;
+}) {
+  const readings = mapReadings(nodes, previous);
+  return (
+    <div className="servicePreview" aria-hidden="true" data-moving={moving}>
+      <Connections readings={readings} name="flatline-erp" />
+      {services.map(([key, label, icon, x, y, u, v]) => (
+        <div key={key} data-missing={!readings.byName.has(key)} style={position(x, y, u, v)}>
+          <ServicePlate icon={icon} selected={key === "flatline-erp"} />
+          <span>{label}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export const ServicePlate = memo(function ServicePlate({
   icon,
   selected,
@@ -270,25 +355,11 @@ export function ServiceMap({
   const selected = services.find(([key]) => key === name)!;
   const title = selected[1];
   const role: string = selected[7];
-  const byName = new Map(nodes.map((node) => [node.name, node]));
+  const readings = mapReadings(nodes, previous);
+  const { byName } = readings;
   const active = byName.get(name);
   const native = nodes.filter((node) => node.transitions !== undefined).length;
   const available = services.filter(([key]) => byName.has(key)).length;
-  const traffic = new Set(
-    nodes
-      .filter((node) => {
-        const prior = previous?.nodes?.find((s) => s.name === node.name && s.id === node.id);
-        if (!prior) return false;
-        if (node.transitions !== undefined || prior.transitions !== undefined)
-          return (
-            node.transitions !== undefined &&
-            prior.transitions !== undefined &&
-            node.transitions > prior.transitions
-          );
-        return node.requests > prior.requests;
-      })
-      .map((s) => s.name),
-  );
   const links = routes.filter(([from, to]) => from === name || to === name);
   const neighbours = services.filter(
     ([key]) => key !== name && links.some(([from, to]) => from === key || to === key),
@@ -324,28 +395,8 @@ export function ServiceMap({
           aria-describedby="rail-map-caption"
           data-moving={moving && !stale && visible}
         >
-          {[false, true].map((phone) => (
-            <svg
-              key={String(phone)}
-              aria-hidden="true"
-              className={phone ? "railPhone" : "railWide"}
-              viewBox={phone ? "0 0 360 680" : "0 0 1000 460"}
-              preserveAspectRatio="none"
-            >
-              {routes.map(([from, to, wide, narrow]) => {
-                const missing = !byName.has(from) || !byName.has(to);
-                const d = phone ? narrow : wide;
-                return (
-                  <g key={from + to} data-missing={missing} data-selected={from === name || to === name}>
-                    <path d={d} vectorEffect="non-scaling-stroke" />
-                    {!missing && traffic.has(from) && traffic.has(to) && (
-                      <path d={d} vectorEffect="non-scaling-stroke" className="railFlow" />
-                    )}
-                  </g>
-                );
-              })}
-            </svg>
-          ))}
+          <Connections readings={readings} name={name} />
+          <Connections readings={readings} name={name} phone />
           {services.map(([key, label, icon, x, y, u, v]) => {
             const node = byName.get(key);
             return (
@@ -356,14 +407,7 @@ export function ServiceMap({
                 aria-controls="rail-inspector"
                 aria-pressed={name === key}
                 data-missing={!node}
-                style={
-                  {
-                    "--x": x / 10 + "%",
-                    "--y": y / 4.6 + "%",
-                    "--u": u / 3.6 + "%",
-                    "--v": v / 6.8 + "%",
-                  } as CSSProperties
-                }
+                style={position(x, y, u, v)}
                 onClick={() => {
                   select(key);
                   if (

@@ -8,11 +8,8 @@ import { digits, drill, duration, location, orderCapacity, service, utc } from "
 import { sites, stages, type OrderTrace, type Depot } from "./types";
 import { network } from "./network";
 import { AnimatedNumber, AnimatedReading } from "./AnimatedNumber";
-import {
-  Deployment,
-  DeploymentNumbers,
-  DeploymentProvider,
-} from "./DeploymentBadge";
+import { DeploymentNumbers } from "./DeploymentBadge";
+import { DeploymentProvider, RailwayBadge } from "./RailwayBadge";
 import "./run.css";
 
 function Figure({ label, value, alert = false }: { label: string; value?: number; alert?: boolean }) {
@@ -137,12 +134,7 @@ function explanation(feed: Feed) {
 }
 
 function Topology({ feed }: { feed: Feed }) {
-  const { frame: f, rate, live, status, accounted, unbalanced, fault } = feed;
-  const notice = live
-    ? feed.alert ?? (fault && !drill(feed.frames) ? `${service[fault]} delayed` : undefined)
-    : status === "offline"
-      ? "Feed unavailable"
-      : f ? "Reconnecting" : "Connecting";
+  const { frame: f, rate, live, accounted, unbalanced, fault } = feed;
   const warning = f && (feed.alert || !accounted || unbalanced || f.overdue > 0 || f.audit_failures > 0);
   return (
     <section aria-labelledby="run-heading" className="size">
@@ -151,7 +143,7 @@ function Topology({ feed }: { feed: Feed }) {
           <h1 id="run-heading">European order flow</h1>
           <div className="runOrigin">
             <span role="status">
-              <Deployment notice={notice} />
+              <RailwayBadge feed={feed} />
             </span>
             {f && (
               <time dateTime={new Date(f.sampled_ms).toISOString()}>

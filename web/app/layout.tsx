@@ -21,7 +21,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           <div className="menu">
             <a href="/why">Why</a>
             <a href="/statecharts">Statecharts</a>
-            <a href="/reliability">Order flow</a>
+            <a href="/reliability">Live simulations</a>
             <a href="/performance">Performance</a>
             <a href="/docs">Developers</a>
             <a href="/sponsor">Sponsorship</a>

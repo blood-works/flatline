@@ -33,8 +33,9 @@ export function useAnimation(
       cancelAnimationFrame(raf);
       previous = 0;
       if (!visible || document.hidden) return;
-      paint(0, reduced.matches);
-      if (!paused && !reduced.matches) raf = requestAnimationFrame(draw);
+      // Coalesce resize, font and visibility notifications into one first paint.
+      if (paused || reduced.matches) paint(0, reduced.matches);
+      else raf = requestAnimationFrame(draw);
     };
     const observer = new IntersectionObserver(
       ([entry]) => {

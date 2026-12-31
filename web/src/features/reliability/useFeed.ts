@@ -4,6 +4,7 @@ import type { Frame } from "./types";
 
 type Status = "connecting" | "live" | "offline";
 export function useFeed(section?: RefObject<HTMLElement | null>) {
+  const [observing, setObserving] = useState(!section);
   const [{ frames, status }, set] = useState<{ frames: Frame[]; status: Status }>({
     frames: [],
     status: "connecting",
@@ -72,6 +73,7 @@ export function useFeed(section?: RefObject<HTMLElement | null>) {
       new IntersectionObserver(
         ([entry]) => {
           visible = entry.isIntersecting;
+          setObserving(visible);
           resume();
         },
         { rootMargin: "250px" },
@@ -86,6 +88,6 @@ export function useFeed(section?: RefObject<HTMLElement | null>) {
     };
   }, [section]);
   const live = status === "live";
-  return { frames, status, live, alert: flowAlert(frames, live), ...summarise(frames) };
+  return { frames, status, live, observing, alert: flowAlert(frames, live), ...summarise(frames) };
 }
 export type Feed = ReturnType<typeof useFeed>;

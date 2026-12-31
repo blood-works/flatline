@@ -1,4 +1,5 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef } from "react";
+import { Observed } from "./RailwayBadge";
 import { ServiceDetails, ServiceMap, ServicePlate } from "./ServiceMap";
 import { Icon } from "../site/Icon";
 import { MotionState } from "../site/useAnimation";
@@ -7,74 +8,9 @@ import type { DeploymentInfo } from "./deployment";
 import { utc } from "./metrics";
 import "./deployment.css";
 
-type Observation = { data?: DeploymentInfo; previous?: DeploymentInfo; stale: boolean };
-const interval = 5000;
-const Observed = createContext<Observation>({ stale: false });
-export function DeploymentProvider({ children }: { children: ReactNode }) {
-  const [info, update] = useState<Observation>({ stale: false });
-  useEffect(() => {
-    const abort = new AbortController();
-    let timer = 0;
-    let pending = false;
-    async function poll() {
-      if (document.hidden || abort.signal.aborted || pending) return;
-      pending = true;
-      try {
-        const r = await fetch("/api/deployment", {
-          cache: "no-store",
-          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(3500)]),
-        });
-        if (!r.ok) throw Error("Unavailable");
-        const data = await r.json();
-        if (abort.signal.aborted) return;
-        if (!data) {
-          update({ stale: false });
-          return; // The deployment endpoint is disabled in local and private environments.
-        }
-        update((last) => ({ data, previous: last.stale ? undefined : last.data, stale: false }));
-      } catch {
-        if (abort.signal.aborted) return;
-        update((last) => ({ data: last.data, stale: true }));
-      } finally {
-        pending = false;
-      }
-      timer = window.setTimeout(poll, interval);
-    }
-    function resume() {
-      window.clearTimeout(timer);
-      if (!document.hidden) void poll();
-    }
-    document.addEventListener("visibilitychange", resume);
-    void poll();
-    return () => {
-      abort.abort();
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", resume);
-    };
-  }, []);
-  return <Observed.Provider value={info}>{children}</Observed.Provider>;
-}
-
 function project(data: DeploymentInfo) {
   return (
     "https://railway.com/project/" + data.portal.project + "?environmentId=" + data.portal.environment
-  );
-}
-
-export function Deployment({ notice }: { notice?: string }) {
-  const { data, stale } = useContext(Observed);
-  if (!data && !stale) return <>{notice ?? "Live ERP simulation"}</>;
-  const label = notice ?? (stale ? "Railway data stale" : "Live on Railway");
-  return (
-    <a
-      className="railBadge"
-      href="#deployment"
-      data-live={!notice && !stale}
-      aria-label={`${label}. Inspect the Railway deployment and service uptime`}
-    >
-      {label}
-      <Icon name="arrow-right" />
-    </a>
   );
 }
 
