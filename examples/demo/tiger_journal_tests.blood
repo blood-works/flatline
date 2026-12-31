@@ -1,0 +1,119 @@
+namespace flatline.example.demo
+
+// Real store, synthetic single-phase ledger evidence. No network access.
+priv fn tiger_decode(_schema: u32, data: str) -> str { data.clone() }
+
+priv fn tiger_encode(p: TigerBinding) -> flatline.workflow.CommandSpec {
+    flatline.workflow.CommandSpec {
+        queue: "book", activity_name: "create_transfers", payload_json: std.json.encode(p),
+    }
+}
+
+priv fn tiger_store(m: TigerBook, id: str, e: TigerEvent)
+    -> flatline.workflow.AppliedTransition<TigerSnapshot, TigerBinding>
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.apply_event<TigerBook, TigerSnapshot, TigerEvent, TigerBinding>(
+        m, id, 1, e, flatline.workflow.ApplyEventOptions {}, tiger_decode, tiger_encode,
+    )?
+}
+
+priv fn tiger_check_queue()
+    needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError } {
+    let claim = flatline.workflow.claim_next_activity("book", "replacement", 5_000_000_000)?
+    match move claim {
+        .None => {}
+        .Some(ticket) => {
+            let _ = flatline.workflow.mark_unknown_outcome(move ticket, "unexpected dispatch")?
+            assert false
+        }
+    }
+}
+
+test "TigerRecovery fences an expired claim and resumes after reconciliation across SQLite reopens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tiger-recovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("book.db")?
+        let id = "book/tenant-19/payment-123"
+        let key = flatline.workflow.new_idempotency_key(id, 1, 0, "create_transfers")?
+        let m = TigerBook { approval: tiger_order() }
+        let submit = TigerEvent.Submit(tiger_order(), tiger_accounts(), [])
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let _ = flatline.workflow.init_workflow<TigerBook, TigerSnapshot, TigerEvent, TigerBinding>(m, id, 1)?
+                let issued = tiger_store(m, id, submit)?
+                assert issued.revision == 1 && issued.scheduled_keys == [key.clone()]
+                let ready = flatline.workflow.Store.load_intent(key)?
+                assert ready.status == .Pending && std.json.decode<TigerBinding>(ready.payload_json)? == m.approval
+                // Inject the crash at the store boundary, after claim persistence
+                // and before a worker could persist the ledger response.
+                let active = flatline.workflow.Store.claim_intent(key, "writer", ready.created_at_ns, 5_000_000_000)?
+                assert active.status == .InFlight && active.attempt == 1
+            }
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let recovered = flatline.workflow.recover_expired_intents(.Some(id.clone()), 10)?
+                assert recovered.len() == 1 && recovered[0].idempotency_key == key
+                assert recovered[0].status == .UnknownOutcome && recovered[0].attempt == 1
+                let parked = tiger_store(m, id, .Response(tiger_lost()))?
+                assert parked.revision == 2 && parked.scheduled_keys.is_empty()
+                assert tiger_store(m, id, submit)?.transition.is_ignored()
+                assert tiger_store(m, id, .Reconcile(tiger_lost()))?.transition.is_ignored()
+                let stale = tiger_lost()
+                stale.attempt = 2
+                stale.rows.push(tiger_record())
+                assert tiger_store(m, id, .Reconcile(move stale))?.transition.is_rejected()
+                tiger_check_queue()?
+            }
+        }
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let (revision, saved) = flatline.workflow.load_state<TigerSnapshot>(id, 1, tiger_decode)?
+                let pending = flatline.workflow.Store.load_intent(key)?
+                assert revision == 2 && saved.phase == .Parked && saved.order == m.approval
+                assert pending.status == .UnknownOutcome && pending.attempt == saved.attempt
+                let lookup = tiger_lost()
+                lookup.request = std.json.decode<TigerBinding>(pending.payload_json)?
+                lookup.attempt = pending.attempt
+                lookup.rows.push(tiger_record())
+                let .Accepted(proof) = tiger_prove(.Inconclusive, saved.order, saved.attempt, lookup) else {
+                    assert false
+                    return
+                }
+                assert proof.next == .Verified && proof.commands == [tiger_record()]
+                let settled = flatline.workflow.reconcile_intent(key, .ConfirmedSucceeded {
+                    output_json: std.json.encode(proof.commands[0]),
+                })?
+                assert settled.status == .Succeeded && settled.attempt == 1
+                // Second interruption before projecting the durable receipt.
+            }
+        }
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let receipt = flatline.workflow.Store.load_intent(key)?
+                assert receipt.status == .Succeeded && receipt.attempt == 1
+                let evidence = tiger_lost()
+                evidence.attempt = receipt.attempt
+                evidence.request = std.json.decode<TigerBinding>(receipt.payload_json)?
+                evidence.rows.push(std.json.decode<TigerRecord>(receipt.output_json)?)
+                let recorded = tiger_store(m, id, .Reconcile(move evidence))?
+                assert recorded.revision == 3 && recorded.scheduled_keys.is_empty()
+                assert tiger_store(m, id, submit)?.transition.is_ignored()
+                let (revision, saved) = flatline.workflow.load_state<TigerSnapshot>(id, 1, tiger_decode)?
+                assert revision == 3 && saved.phase == .Recorded && saved.receipt == .Some(tiger_record())
+                assert flatline.workflow.Store.list_intents(id)?.len() == 1
+                tiger_check_queue()?
+            }
+        }
+    }
+}

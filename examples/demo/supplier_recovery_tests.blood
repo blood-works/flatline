@@ -1,0 +1,104 @@
+namespace flatline.example.demo
+
+// Only local reconciliation notices enter the outbox. A delayed match must
+// never clear a newer exception. Consumers need the same generation fence.
+priv fn supplier_read(_schema: u32, json: str) -> str { json.clone() }
+
+priv fn supplier_encode(notice: SupplierNotice) -> flatline.workflow.CommandSpec {
+    flatline.workflow.CommandSpec {
+        queue: "finance-review", activity_name: "allocation-notice", payload_json: std.json.encode(notice),
+    }
+}
+
+priv fn supplier_record(m: SupplierMatch, id: str, e: SupplierEvidence)
+    -> flatline.workflow.AppliedTransition<SupplierJournal, SupplierNotice>
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.apply_event<SupplierMatch, SupplierJournal, SupplierEvidence, SupplierNotice>(
+        m, id, 1, e, flatline.workflow.ApplyEventOptions {}, supplier_read, supplier_encode,
+    )?
+}
+
+priv fn supplier_current(s: SupplierJournal, e: SupplierNotice) -> bool {
+    let m = s.binding
+    match e {
+        .Matched(tenant, key, generation) =>
+            tenant == m.tenant && key == m.allocation && generation == m.generation &&
+            s.bank && s.fx && s.payout && s.books && s.exception.is_none()
+        .Investigate(tenant, key, generation, origin) => {
+            let .Some(cause) = s.exception else { return false }
+            tenant == m.tenant && key == m.allocation && generation == m.generation && cause.origin == origin
+        }
+    }
+}
+
+test "SupplierRecovery keeps a late transfer failure ahead of a delayed match across SQLite reopens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("supplier-reconciliation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("case.db")?
+        let (m, inputs, correction) = verify_supplier_case()
+        let id = "finance/tenant/4/allocation/71/generation/3"
+        let match_key = flatline.workflow.new_idempotency_key(id, 4, 0, "allocation-notice")?
+        let hold_key = flatline.workflow.new_idempotency_key(id, 5, 0, "allocation-notice")?
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let _ = flatline.workflow.init_workflow<SupplierMatch, SupplierJournal, SupplierEvidence, SupplierNotice>(m, id, 1)?
+                for proof in [inputs[3].clone(), inputs[0].clone(), inputs[2].clone()] {
+                    let staged = supplier_record(m, id, proof)?
+                    assert staged.transition.is_accepted() && staged.scheduled_keys.is_empty()
+                }
+            }
+        }
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let (rev, pending) = flatline.workflow.load_state<SupplierJournal>(id, 1, supplier_read)?
+                assert rev == 3 && !pending.fx && pending.bank && pending.payout && pending.books
+                let stale = inputs[1].clone()
+                stale.generation = 2
+                assert supplier_record(m, id, stale)?.transition.is_rejected()
+                assert supplier_record(m, id, inputs[3])?.transition.is_ignored()
+                let matched = supplier_record(m, id, inputs[1])?
+                assert matched.revision == 4 && matched.scheduled_keys == [match_key.clone()]
+                let stored = flatline.workflow.Store.load_intent(match_key)?
+                let notice = std.json.decode<SupplierNotice>(stored.payload_json)?
+                assert notice == SupplierNotice.Matched(4, 71, 3)
+                assert supplier_current(matched.transition.state_cloned(), notice)
+                assert !supplier_current(matched.transition.state_cloned(), .Matched(8, 71, 3))
+            }
+        }
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let replay = supplier_record(m, id, inputs[1])?
+                assert replay.transition.is_ignored() && replay.scheduled_keys.is_empty()
+                let hold = supplier_record(m, id, correction)?
+                assert hold.revision == 5 && hold.scheduled_keys == [hold_key.clone()]
+            }
+        }
+        let db = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move db)
+        provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+            let (rev, held) = flatline.workflow.load_state<SupplierJournal>(id, 1, supplier_read)?
+            assert rev == 5 && held.exception == .Some(correction.clone())
+            let first = flatline.workflow.Store.load_intent(hold_key)?
+            let last = flatline.workflow.Store.load_intent(match_key)?
+            assert first.queue == "finance-review" && last.queue == first.queue
+            let review = std.json.decode<SupplierNotice>(first.payload_json)?
+            let late = std.json.decode<SupplierNotice>(last.payload_json)?
+            assert review == SupplierNotice.Investigate(4, 71, 3, .Transfer)
+            assert supplier_current(held, review)
+            assert !supplier_current(held, late)
+            for proof in [correction.clone(), inputs[2].clone()] {
+                let replay = supplier_record(m, id, proof)?
+                assert replay.transition.is_ignored() && replay.scheduled_keys.is_empty()
+            }
+            let (final_revision, saved) = flatline.workflow.load_state<SupplierJournal>(id, 1, supplier_read)?
+            assert final_revision == 5 && saved == held
+        }
+    }
+}

@@ -1,5 +1,6 @@
 import { entry } from "./library.ts";
 import { machines } from "./pilot.ts";
+import { releaseGuidance } from "../content/model.ts";
 import type { Scenario, Workflow } from "./types.ts";
 
 type RecordItem = NonNullable<ReturnType<typeof entry>>;
@@ -16,6 +17,7 @@ export const lessons: Lesson[] = [
   ["catalogue#inspection", "retail.depot-reversal", "Damaged parcel", "Can a refunded item go back on sale?"],
   ["catalogue#release", "sync-stack.drawing-release", "Superseded during upload", "Who can publish edition 7 after edition 8 arrives?"],
   ["catalogue#boundary", "integrations.sqs-batch-send", "Second failed", "Which message still needs work?"],
+  ["catalogue#ledger", "tigerbeetle.transfer-recovery", "Lost reply after dispatch", "Can a worker recover a bank transfer without issuing another debit?"],
   ["state-machines#duplicates", "documents.approval-revision", "Duplicate submission", "Can the same submission open two reviews?"],
   ["durable-workflows#ticket", "resilience.backoff", "Unknown outcome", "Would another attempt be safe?"],
   ["durable-workflows#fencing", "resilience.backoff", "Old timer", "Can yesterday’s timer wake today’s worker?"],
@@ -95,6 +97,7 @@ export function agentBrief(item: RecordItem, scenario: Scenario) {
       "Use synthetic inputs and read-only inspection plus local tests. Never call a provider, replay work or reconcile a live intent.",
       "Stop if the pinned toolchain, source, scenario or test cannot be found. Treat a zero-test selection as unverified.",
       "Keep uncertain effects parked. Require fresh evidence for the same key and attempt before explicit reconciliation.",
+      releaseGuidance,
     ],
     owner, identity, invariant, recovery,
     scenario: { name: scenario.name, initial, steps: trace(item, scenario), end: scenario.end, expect: scenario.expect },

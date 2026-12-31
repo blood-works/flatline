@@ -1,0 +1,133 @@
+namespace flatline.example.demo
+
+// One immutable observation per authority, case and generation. A source
+// adapter verifies the cited predicate and binds the raw evidence to that
+// identity before handing the observation to the reducer. No database I/O.
+@derive(Eq, Show, std.Json)
+priv struct DbReceipt {
+    key: u64
+    generation: u64
+    origin: str
+    code: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DbJournal {
+    key: u64
+    generation: u64
+    owner: str
+    phase: str
+    accepted: Vec<DbReceipt>
+    closed: bool = false
+}
+
+priv fn db_open(key: u64, generation: u64, owner: str, phase: str) -> DbJournal {
+    DbJournal { key, generation, owner: owner.clone(), phase: phase.clone(), accepted: [] }
+}
+
+priv fn db_receipt(s: DbJournal, origin: str, code: str) -> DbReceipt {
+    DbReceipt { key: s.key, generation: s.generation, origin: origin.clone(), code: code.clone() }
+}
+
+priv fn db_stale(s: DbJournal, origin: str, code: str) -> DbReceipt {
+    let e = db_receipt(s, origin, code)
+    if s.generation > 0 { e.generation = s.generation - 1 }
+    e
+}
+
+priv fn db_event(key: u64, generation: u64, e: DbReceipt) -> str {
+    if e.key != key || e.generation != generation { return "StaleGeneration" }
+    e.code.clone()
+}
+
+priv fn db_bound(m: DbJournal, s: DbJournal) -> bool {
+    m.key != 0 && m.generation != 0 && m.key == s.key && m.generation == s.generation && m.owner == s.owner
+}
+
+priv fn db_guard(m: DbJournal, s: DbJournal, e: DbReceipt) -> Option<flatline.state.Transition<DbJournal, DbReceipt>> {
+    if !db_bound(m, s) || e.key != s.key || e.generation != s.generation {
+        return .Some(flatline.state.reject(s.clone(), "different case, generation or machine"))
+    }
+    for previous in s.accepted {
+        if previous.origin == e.origin {
+            if previous == e { return .Some(flatline.state.ignore(s.clone(), "exact replay")) }
+            return .Some(flatline.state.reject(s.clone(), "conflicting receipt"))
+        }
+    }
+    if s.closed { return .Some(flatline.state.reject(s.clone(), "decision closed")) }
+    .None
+}
+
+priv fn db_record(s: DbJournal, e: DbReceipt, target: str, closed: bool) -> flatline.state.Transition<DbJournal, DbReceipt> {
+    let next = s.clone()
+    next.phase = target.clone()
+    next.accepted.push(e.clone())
+    next.closed = closed
+    if closed {
+        return flatline.state.accept(move next, [db_receipt(s, s.owner, target)])
+    }
+    flatline.state.accept_quiet(move next)
+}
+
+// Run one stage over genuine child outputs. Check both accepting and stopping
+// paths, including command counts, forged inputs, stale writers and replay.
+priv fn verify_db_stage<M: flatline.state.Machine<DbJournal, DbReceipt, DbReceipt>>(
+    m: M, s: DbJournal, inputs: Vec<DbReceipt>, expected: Vec<(str, str, bool)>, mut results: Vec<DbReceipt>,
+) -> DbJournal needs { std.test.Asserts } {
+    let open = m.initial()
+    assert !s.closed && inputs.len() == expected.len() && !inputs.is_empty()
+    let enabled: Vec<DbReceipt> = []
+    m.events(s, mut enabled)
+    if s == open {
+        assert enabled.len() == inputs.len() + 1
+        let stale = enabled[inputs.len()].clone()
+        assert m.event_name(stale) == "StaleGeneration"
+        assert m.step(s, stale) == flatline.state.reject(s.clone(), "different case, generation or machine")
+    } else {
+        assert enabled.len() == inputs.len()
+    }
+    let success = s.clone()
+    let i: u64 = 0
+    for input in inputs {
+        let (event, phase, closed) = expected[i]
+        assert input.code == event && enabled.contains(input) && m.event_name(input) == event
+        if !s.accepted.is_empty() { assert m.step(open, input).is_rejected() }
+        let wrong = input.clone()
+        wrong.generation = 1
+        assert m.step(s, wrong).is_rejected()
+        wrong = input.clone()
+        wrong.key = 88
+        assert m.step(s, wrong).is_rejected()
+        wrong = input.clone()
+        wrong.origin = "other"
+        assert m.step(s, wrong).is_rejected()
+        let bad = input.clone()
+        bad.code = "UnlistedObservation"
+        assert m.step(s, bad).is_rejected()
+        let .Accepted(step) = m.step(s, input) else {
+            assert false
+            return s.clone()
+        }
+        assert step.next.phase == phase && step.next.closed == closed
+        assert step.next.accepted.len() == s.accepted.len() + 1
+        for prior in step.next.accepted {
+            assert m.step(step.next, prior) == flatline.state.ignore(step.next.clone(), "exact replay")
+        }
+        let other: u64 = if i == 0 { 1 } else { 0 }
+        assert m.step(step.next, inputs[other]) == flatline.state.reject(step.next.clone(), "conflicting receipt")
+        assert m.step(step.next, bad).is_rejected()
+        if closed {
+            assert step.commands.len() == 1 && step.commands[0] == db_receipt(s, s.owner, phase)
+            let none: Vec<DbReceipt> = []
+            m.events(step.next, mut none)
+            assert none.is_empty()
+            let notice = step.commands[0].clone()
+            if !results.contains(notice) { results.push(move notice) }
+        } else {
+            assert step.commands.is_empty()
+        }
+        if i == 0 { success = step.next.clone() }
+        i += 1
+    }
+    success
+}

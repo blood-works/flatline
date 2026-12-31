@@ -1,0 +1,413 @@
+namespace flatline.example.demo
+
+// Xero BatchPayments. This profile binds two bills and a bank account.
+// No outbound payload contains the read-only PaymentID or BankAmount.
+// Monetary fields below are exact minor units of the named currency.
+@derive(Eq, Show, std.Json)
+priv struct BookRun {
+    tenant: u64, approval: u64, generation: u64, organisation: u64, bank: u64
+    base: RunUnit, currency: RunUnit, first: BookBill, second: BookBill
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum RunUnit { GBP, EUR, USD }
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum RunKind { Bill, Invoice, CreditNote, Advance }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct BookBill {
+    invoice: u64, supplier: u64, kind: RunKind, currency: RunUnit, amount: u64, bank_amount: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum RunMembers { Verify, Duplicate, Incompatible, Payables }
+
+priv fn BookRun.members(m: BookRun, state: RunMembers)
+    -> flatline.state.Transition<RunMembers, BookRun> {
+    if state != .Verify { return flatline.state.ignore(state, "run already checked") }
+    if m.tenant == 0 || m.approval == 0 || m.generation == 0 || m.organisation == 0 || m.bank == 0 {
+        return flatline.state.reject(state, "missing run binding")
+    }
+    for bill in [m.first, m.second] {
+        if bill.kind != .Bill { return flatline.state.accept_quiet(RunMembers.Incompatible) }
+        if bill.invoice == 0 || bill.supplier == 0 || bill.amount == 0 || bill.bank_amount == 0 ||
+            bill.currency == m.currency && bill.bank_amount != bill.amount {
+            return flatline.state.reject(state, "invalid bill or same-currency amount")
+        }
+    }
+    if m.first.invoice == m.second.invoice { return flatline.state.accept_quiet(RunMembers.Duplicate) }
+    flatline.state.accept(RunMembers.Payables, [m.clone()])
+}
+
+priv fn book_run() -> BookRun {
+    BookRun {
+        tenant: 4, approval: 71, generation: 3, organisation: 8, bank: 23, base: .GBP, currency: .GBP,
+        first: BookBill { invoice: 43, supplier: 175, kind: .Bill, currency: .EUR, amount: 9500, bank_amount: 8000 },
+        second: BookBill { invoice: 44, supplier: 176, kind: .Bill, currency: .USD, amount: 12500, bank_amount: 10000 },
+    }
+}
+
+test "BookRun separates bills from receivables and prevents repeat allocations" {
+    let p = book_run()
+    assert p.members(.Verify) == flatline.state.accept(RunMembers.Payables, [p.clone()])
+    for kind in [RunKind.CreditNote, RunKind.Advance, RunKind.Invoice] {
+        p.second.kind = kind
+        assert p.members(.Verify).state_cloned() == .Incompatible
+    }
+    p.second = p.first
+    assert p.members(.Verify).state_cloned() == .Duplicate
+    p.tenant = 0
+    assert p.members(.Verify).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum BookCurrency { Inspect, ForeignAccount, ForeignInvoice, BaseOnly }
+
+priv fn BookCurrency.classify(s: BookCurrency, p: BookRun) -> flatline.state.Transition<BookCurrency, BookRun> {
+    if s != .Inspect { return flatline.state.ignore(s, "currency route already set") }
+    if p.currency != p.base { return flatline.state.accept_quiet(BookCurrency.ForeignAccount) }
+    if p.first.currency != p.base || p.second.currency != p.base {
+        return flatline.state.accept_quiet(BookCurrency.ForeignInvoice)
+    }
+    flatline.state.accept(BookCurrency.BaseOnly, [p.clone()])
+}
+
+priv fn book_domestic() -> BookRun {
+    let p = book_run()
+    p.first.currency = .GBP
+    p.second.currency = .GBP
+    p.first.amount = p.first.bank_amount
+    p.second.amount = p.second.bank_amount
+    move p
+}
+
+test "BookCurrency forbids creating any batch with a foreign account or a foreign invoice" {
+    let s = BookCurrency.Inspect
+    let p = book_domestic()
+    assert s.classify(p) == flatline.state.accept(BookCurrency.BaseOnly, [p.clone()])
+    p.currency = .USD
+    assert s.classify(p).state_cloned() == .ForeignAccount
+    p.currency = .GBP
+    p.second = book_run().second
+    assert s.classify(p).state_cloned() == .ForeignInvoice
+    assert s.classify(book_run()).state_cloned() == .ForeignInvoice
+}
+
+@derive(Copy, Eq, Show)
+priv enum BillCapacity { Open, NotAuthorised, Insufficient, Admissible }
+
+@derive(Copy, Eq, Show)
+priv struct RunBalance { organisation: u64, bill: BookBill, authorised: bool, due: u64 }
+
+priv fn BillCapacity.check(s: BillCapacity, org: u64, expected: BookBill, current: RunBalance)
+    -> flatline.state.Transition<BillCapacity, BookBill> {
+    if s != .Open { return flatline.state.ignore(s, "invoice snapshot consumed") }
+    if org == 0 || org != current.organisation || expected != current.bill || expected.kind != .Bill || expected.amount == 0 {
+        return flatline.state.reject(s, "unrelated payable")
+    }
+    if !current.authorised { return flatline.state.accept_quiet(BillCapacity.NotAuthorised) }
+    if expected.amount > current.due { return flatline.state.accept_quiet(BillCapacity.Insufficient) }
+    flatline.state.accept(BillCapacity.Admissible, [expected])
+}
+
+test "BillCapacity checks each remaining invoice amount in its own currency" {
+    let bill = book_run().first
+    let row = RunBalance { organisation: 8, bill, authorised: true, due: 9500 }
+    let s = BillCapacity.Open
+    assert s.check(8, bill, row) == flatline.state.accept(BillCapacity.Admissible, [bill])
+    assert s.check(9, bill, row).is_rejected()
+    row.due -= 1
+    assert s.check(8, bill, row).state_cloned() == .Insufficient
+    row.authorised = false
+    assert s.check(8, bill, row).state_cloned() == .NotAuthorised
+    row.bill.supplier += 1
+    assert s.check(8, bill, row).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum BookRoute { Proposed, Excluded, ImportOnly, StaleBills, ReadyForApproval }
+
+@derive(Eq, Show)
+priv enum BookEligibility { Observe(BookRun), Propose(BookRun) }
+
+priv fn BookRoute.step(s: BookRoute, p: BookRun, a: RunBalance, b: RunBalance)
+    -> flatline.state.Transition<BookRoute, BookEligibility> {
+    if s != .Proposed { return flatline.state.ignore(s, "route sealed") }
+    let .Accepted(members) = p.members(.Verify) else { return flatline.state.reject(s, "invalid proposal") }
+    if members.next != .Payables { return flatline.state.accept_quiet(BookRoute.Excluded) }
+    let route = BookCurrency.Inspect.classify(p).state_cloned()
+    if route != .BaseOnly { return flatline.state.accept(BookRoute.ImportOnly, [BookEligibility.Observe(p.clone())]) }
+    let .Accepted(x) = BillCapacity.Open.check(p.organisation, p.first, a) else {
+        return flatline.state.reject(s, "wrong first snapshot")
+    }
+    let .Accepted(y) = BillCapacity.Open.check(p.organisation, p.second, b) else {
+        return flatline.state.reject(s, "wrong second snapshot")
+    }
+    if x.next != .Admissible || y.next != .Admissible { return flatline.state.accept_quiet(BookRoute.StaleBills) }
+    flatline.state.accept(BookRoute.ReadyForApproval, [BookEligibility.Propose(p.clone())])
+}
+
+priv fn verify_book_route(p: BookRun) -> BookEligibility needs { std.test.Asserts } {
+    let a = RunBalance { organisation: 8, bill: p.first, authorised: true, due: p.first.amount }
+    let b = RunBalance { organisation: 8, bill: p.second, authorised: true, due: p.second.amount }
+    let .Accepted(d) = BookRoute.Proposed.step(p, a, b) else {
+        assert false
+        return .Observe(p.clone())
+    }
+    assert d.commands.len() == 1
+    d.commands[0].clone()
+}
+
+test "BookRoute preserves a foreign import without proposing an unsupported API write" {
+    assert verify_book_route(book_run()) == .Observe(book_run())
+    let p = book_domestic()
+    assert verify_book_route(p) == .Propose(p.clone())
+    let a = RunBalance { organisation: 8, bill: p.first, authorised: true, due: p.first.amount }
+    let b = RunBalance { organisation: 8, bill: p.second, authorised: true, due: p.second.amount - 1 }
+    let s = BookRoute.Proposed
+    assert s.step(p, a, b).state_cloned() == .StaleBills
+    assert s.step(p, b, a).is_rejected()
+    p.second.kind = .CreditNote
+    assert s.step(p, a, b).state_cloned() == .Excluded
+}
+
+
+@derive(Copy, Eq, Show)
+priv enum BatchFooting { Compare, BadPayments, NotAllocated, BadTotal, Exact }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct AppliedBill { bill: BookBill, payment: u64 }
+
+@derive(Eq, Show, std.Json)
+priv struct BookLink {
+    run: BookRun, batch: u64, first_payment: u64, second_payment: u64, total: u64
+}
+
+priv fn BatchFooting.compare(s: BatchFooting, link: BookLink, rows: Vec<AppliedBill>, total: u64)
+    -> flatline.state.Transition<BatchFooting, BookLink> {
+    if s != .Compare { return flatline.state.ignore(s, "footing closed") }
+    if link.batch == 0 || link.first_payment == 0 || link.second_payment == 0 ||
+        link.first_payment == link.second_payment || link.run.members(.Verify).state_cloned() != .Payables {
+        return flatline.state.reject(s, "invalid approved payment links")
+    }
+    if rows.len() != 2 || rows[0].payment == rows[1].payment {
+        return flatline.state.accept_quiet(BatchFooting.BadPayments)
+    }
+    let a = AppliedBill { bill: link.run.first, payment: link.first_payment }
+    let b = AppliedBill { bill: link.run.second, payment: link.second_payment }
+    if !rows.contains(a) || !rows.contains(b) {
+        return flatline.state.accept_quiet(BatchFooting.NotAllocated)
+    }
+    let .Ok(sum) = (try std.u64.checked_add(a.bill.bank_amount, b.bill.bank_amount)) else {
+        return flatline.state.reject(s, "account total overflow")
+    }
+    if total != sum || sum != link.total { return flatline.state.accept_quiet(BatchFooting.BadTotal) }
+    flatline.state.accept(BatchFooting.Exact, [link.clone()])
+}
+
+priv fn book_link(p: BookRun) -> BookLink {
+    BookLink { run: p.clone(), batch: 91, first_payment: 610, second_payment: 611, total: 18000 }
+}
+
+priv fn book_rows(p: BookRun) -> Vec<AppliedBill> {
+    [AppliedBill { bill: p.second, payment: 611 }, AppliedBill { bill: p.first, payment: 610 }]
+}
+
+test "BatchFooting compares exact invoice and account amounts by ID independently of order" {
+    let p = book_link(book_run())
+    let rows = book_rows(p.run)
+    let s = BatchFooting.Compare
+    assert s.compare(p, rows, 18000) == flatline.state.accept(BatchFooting.Exact, [p.clone()])
+    assert s.compare(p, [rows[1], rows[0]], 18000).state_cloned() == .Exact
+    assert s.compare(p, rows, 22000).state_cloned() == .BadTotal
+    assert s.compare(p, [rows[0]], 18000).state_cloned() == .BadPayments
+    assert s.compare(p, [rows[1], rows[1]], 18000).state_cloned() == .BadPayments
+    rows[0].bill.bank_amount -= 1
+    rows[1].bill.bank_amount += 1
+    assert s.compare(p, rows, 18000).state_cloned() == .NotAllocated
+    rows = book_rows(p.run)
+    rows[0].bill.currency = .EUR
+    assert s.compare(p, rows, 18000).state_cloned() == .NotAllocated
+    p.run.first.bank_amount = std.u64.MAX
+    assert s.compare(p, book_rows(p.run), 18000).is_rejected()
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum BookMarker { Unseen, Authorised, Reconciled, Withdrawn }
+
+priv fn BookMarker.observe(s: BookMarker, deleted: bool, reconciled: bool)
+    -> flatline.state.Transition<BookMarker, bool> {
+    if s == .Withdrawn { return flatline.state.ignore(s, "review locked") }
+    if deleted || (s == .Reconciled && !reconciled) {
+        return flatline.state.accept_quiet(BookMarker.Withdrawn)
+    }
+    let next = if reconciled { BookMarker.Reconciled } else { BookMarker.Authorised }
+    if s == next { return flatline.state.ignore(s, "status unchanged") }
+    flatline.state.accept(next, [reconciled])
+}
+
+test "BookMarker observes IsReconciled and later deletion without writing a statement line" {
+    let s = BookMarker.Unseen
+    assert s.observe(false, false) == flatline.state.accept(BookMarker.Authorised, [false])
+    for before in [s, BookMarker.Authorised] {
+        assert before.observe(false, true) == flatline.state.accept(BookMarker.Reconciled, [true])
+    }
+    for before in [s, BookMarker.Authorised, BookMarker.Reconciled] {
+        let after = before.observe(true, false).state_cloned()
+        assert after == .Withdrawn && after.observe(false, true).is_ignored()
+    }
+    assert BookMarker.Reconciled.observe(false, false).state_cloned() == .Withdrawn
+}
+
+@derive(Eq, Show, std.Json)
+priv struct BatchRead { link: BookLink, marker: BookMarker = .Unseen, serial: u64 = 0 }
+
+@derive(Eq, Show)
+priv struct BatchSnapshot {
+    organisation: u64, batch: u64, bank: u64, currency: RunUnit, pay_batch: bool
+    rows: Vec<AppliedBill>, total: u64, deleted: bool, reconciled: bool, serial: u64
+}
+
+priv fn BatchRead.step(s: BatchRead, observed: BatchSnapshot)
+    -> flatline.state.Transition<BatchRead, BatchRead> {
+    let p = s.link.run
+    if !p.members(.Verify).is_accepted() || observed.organisation != p.organisation || observed.batch == 0 ||
+        observed.batch != s.link.batch || observed.serial == 0 {
+        return flatline.state.reject(s.clone(), "another batch")
+    }
+    if s.marker == .Withdrawn || observed.serial < s.serial {
+        return flatline.state.ignore(s.clone(), "held or stale read")
+    }
+    let fields = observed.pay_batch && p.bank == observed.bank && p.currency == observed.currency
+    let money = BatchFooting.Compare.compare(s.link, observed.rows, observed.total).state_cloned() == .Exact
+    let next = s.clone()
+    next.marker = s.marker.observe(observed.deleted || !fields || !money, observed.reconciled).state_cloned()
+    if observed.serial == s.serial {
+        if s.marker == next.marker { return flatline.state.ignore(s.clone(), "same read") }
+        next.marker = .Withdrawn
+    }
+    next.serial = observed.serial
+    flatline.state.accept(next.clone(), [move next])
+}
+
+priv fn book_snapshot(p: BookRun) -> BatchSnapshot {
+    BatchSnapshot { organisation: 8, batch: 91, bank: 23, currency: .GBP, pay_batch: true,
+        rows: book_rows(p), total: 18000, deleted: false, reconciled: false, serial: 1 }
+}
+
+priv fn verify_book_reads(p: BookRun) -> (BatchRead, BatchRead, BatchRead) needs { std.test.Asserts } {
+    let begin = BatchRead { link: book_link(p) }
+    let r = book_snapshot(p)
+    let .Accepted(a) = begin.step(r) else {
+        assert false
+        return (begin.clone(), begin.clone(), move begin)
+    }
+    r.serial = 2
+    r.reconciled = true
+    let .Accepted(b) = a.next.step(r) else {
+        assert false
+        return (begin.clone(), begin.clone(), move begin)
+    }
+    r.serial = 3
+    r.deleted = true
+    let .Accepted(c) = b.next.step(r) else {
+        assert false
+        return (begin.clone(), begin.clone(), move begin)
+    }
+    assert c.next.step(r).is_ignored()
+    (a.commands[0].clone(), b.commands[0].clone(), c.commands[0].clone())
+}
+
+test "BatchRead pairs a complete PAYBATCH response with its monotonically fenced observation" {
+    let p = book_run()
+    let (a, b, c) = verify_book_reads(p)
+    assert a.marker == .Authorised && b.marker == .Reconciled && c.marker == .Withdrawn
+    let r = book_snapshot(p)
+    assert a.step(r).is_ignored() && b.step(r).is_ignored()
+    let start = BatchRead { link: book_link(p) }
+    r.reconciled = true
+    assert start.step(r).state_cloned().marker == .Reconciled
+    assert a.step(r).state_cloned().marker == .Withdrawn
+    r.bank += 1
+    assert start.step(r).state_cloned().marker == .Withdrawn
+    r = book_snapshot(p)
+    r.pay_batch = false
+    assert start.step(r).state_cloned().marker == .Withdrawn
+    r.organisation += 1
+    assert start.step(r).is_rejected()
+    r = book_snapshot(p)
+    r.serial = 3
+    assert b.step(r).state_cloned().marker == .Withdrawn
+    r.rows = []
+    assert a.step(r).state_cloned().marker == .Withdrawn
+}
+
+@derive(Eq, Show)
+priv struct BookRegister { link: BookLink, stage: RegisterPhase = .Routing, serial: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+priv enum RegisterPhase { Routing, External, Eligible, Recorded, Confirmed, Review }
+
+@derive(Eq, Show)
+priv enum RegisterInput { Route(BookEligibility), Report(BatchRead) }
+
+priv fn BookRegister.step(s: BookRegister, e: RegisterInput)
+    -> flatline.state.Transition<BookRegister, RegisterPhase> {
+    if s.stage == .Review { return flatline.state.ignore(s.clone(), "manual review") }
+    let n = s.clone()
+    match e {
+        .Route(route) if s.stage == .Routing => {
+            let allowed = BookCurrency.Inspect.classify(s.link.run).state_cloned() == .BaseOnly
+            match route {
+                .Observe(p) if p == s.link.run && !allowed => n.stage = .External
+                .Propose(p) if p == s.link.run && allowed => n.stage = .Eligible
+                _ => return flatline.state.reject(s.clone(), "wrong currency route")
+            }
+        }
+        .Report(r) if r.link == s.link && s.stage != .Routing && r.serial > 0 => {
+            if r.serial < s.serial { return flatline.state.ignore(s.clone(), "stale observation") }
+            n.stage = match r.marker {
+                .Withdrawn => RegisterPhase.Review
+                .Reconciled => RegisterPhase.Confirmed
+                .Authorised if s.stage == .Confirmed => RegisterPhase.Review
+                .Authorised => RegisterPhase.Recorded
+                .Unseen => return flatline.state.reject(s.clone(), "unverified batch")
+            }
+            if r.serial == s.serial && n.stage != s.stage { n.stage = .Review }
+            n.serial = r.serial
+        }
+        _ => return flatline.state.reject(s.clone(), "unbound input")
+    }
+    if n.stage == s.stage {
+        if s.serial == n.serial { return flatline.state.ignore(s.clone(), "same receipt") }
+        return flatline.state.accept_quiet(move n)
+    }
+    let result = n.stage
+    flatline.state.accept(move n, [result])
+}
+
+test "BookRegister integration distinguishes base currency proposals from imported foreign payments" {
+    for p in [book_run(), book_domestic()] {
+        let s = BookRegister { link: book_link(p) }
+        let (a, b, c) = verify_book_reads(p)
+        assert s.step(.Report(b.clone())).is_rejected()
+        let route = s.step(.Route(verify_book_route(p))).state_cloned()
+        if p == book_run() {
+            assert route.stage == .External
+            assert s.step(.Route(.Propose(p.clone()))).is_rejected()
+        } else { assert route.stage == .Eligible }
+        let recorded = route.step(.Report(a.clone())).state_cloned()
+        assert recorded.stage == .Recorded
+        let done = recorded.step(.Report(b.clone())).state_cloned()
+        assert done.stage == .Confirmed && done.step(.Report(a.clone())).is_ignored()
+        assert route.step(.Report(b.clone())).state_cloned().stage == .Confirmed
+        let changed = b.clone()
+        changed.link.second_payment += 1
+        assert done.step(.Report(move changed)).is_rejected()
+        for stage in [route.clone(), recorded.clone(), done.clone()] {
+            let hold = stage.step(.Report(c.clone())).state_cloned()
+            assert hold.stage == .Review && hold.step(.Report(b.clone())).is_ignored()
+        }
+    }
+}

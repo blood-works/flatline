@@ -1,0 +1,430 @@
+namespace flatline.example.demo
+
+// Local tokens stand for immutable records under one authenticated account.
+// Clock values are normalised to the same UTC scale. Rates never use floats.
+@derive(Copy, Eq, Show)
+priv enum FxWindow { Waiting(u64, u64, u64), Usable, Expired }
+
+priv fn FxWindow.step(s: FxWindow, quote: u64, now: u64)
+    -> flatline.state.Transition<FxWindow, (u64, u64, u64)> {
+    let .Waiting(id, start, end) = s else { return flatline.state.ignore(s, "window closed") }
+    if id == 0 || quote != id || end <= start { return flatline.state.reject(s, "invalid quote or window") }
+    if now < start { return flatline.state.ignore(s, "not effective yet") }
+    if now >= end { return flatline.state.accept_quiet(FxWindow.Expired) }
+    flatline.state.accept(FxWindow.Usable, [(id, start, end)])
+}
+
+test "FxWindow admits the effective instant and excludes the expiry instant" {
+    let s = FxWindow.Waiting(15, 100, 160)
+    assert s.step(15, 99).is_ignored()
+    assert s.step(16, 100).is_rejected()
+    assert FxWindow.Waiting(15, 100, 100).step(15, 100).is_rejected()
+    assert s.step(15, 100) == flatline.state.accept(FxWindow.Usable, [(15, 100, 160)])
+    assert s.step(15, 159).state_cloned() == FxWindow.Usable
+    let expired = s.step(15, 160)
+    assert expired == flatline.state.accept_quiet(FxWindow.Expired)
+    assert expired.state_cloned().step(15, 120).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FxSubmission { Sent(u64, u64), Investigating(u64, u64), Located(u64), Refused }
+
+@derive(Copy, Eq, Show)
+priv enum FxReply { Created(u64, u64), ExpiredQuote, Lost, Inconclusive, Verified(u64, u64) }
+
+@derive(Copy, Eq, Show)
+priv enum FxReplyNotice { Inspect(u64), Bind(u64, u64, u64), Declined(u64) }
+
+// Once Lost has been observed, a response is only evidence for an explicit
+// reconciliation. No path in this reducer can initiate a second conversion.
+priv fn FxSubmission.step(s: FxSubmission, request: u64, e: FxReply)
+    -> flatline.state.Transition<FxSubmission, FxReplyNotice> {
+    let (key, quote) = match s {
+        .Sent(k, q) | .Investigating(k, q) => (k, q)
+        _ => return flatline.state.ignore(s, "response classified")
+    }
+    if key == 0 || quote == 0 || request != key { return flatline.state.reject(s, "unknown attempt") }
+    match (s, e) {
+        (.Sent(_, _), .Lost) =>
+            flatline.state.accept(FxSubmission.Investigating(key, quote), [FxReplyNotice.Inspect(key)])
+        (.Sent(_, _), .ExpiredQuote) => flatline.state.accept(FxSubmission.Refused, [FxReplyNotice.Declined(key)])
+        (.Investigating(_, _), .Inconclusive) => flatline.state.ignore(s, "no definitive evidence")
+        (.Sent(_, _), .Created(q, id)) | (.Investigating(_, _), .Verified(q, id)) if q == quote && id > 0 =>
+            flatline.state.accept(FxSubmission.Located(id), [FxReplyNotice.Bind(key, q, id)])
+        _ => flatline.state.reject(s, "wrong quote, missing conversion or unreviewed response")
+    }
+}
+
+test "FxSubmission binds the original request and a recovered conversion without rebooking" {
+    let s = FxSubmission.Sent(52, 15)
+    assert s.step(51, .Lost).is_rejected()
+    assert s.step(52, .Created(16, 410)).is_rejected()
+    assert s.step(52, .Created(15, 0)).is_rejected()
+    assert s.step(52, .Verified(15, 410)).is_rejected()
+    assert s.step(52, .ExpiredQuote) == flatline.state.accept(FxSubmission.Refused, [FxReplyNotice.Declined(52)])
+    let ok = s.step(52, .Created(15, 410))
+    assert ok == flatline.state.accept(FxSubmission.Located(410), [FxReplyNotice.Bind(52, 15, 410)])
+    let lost = s.step(52, .Lost)
+    assert lost == flatline.state.accept(FxSubmission.Investigating(52, 15), [FxReplyNotice.Inspect(52)])
+    let pending = lost.state_cloned()
+    assert pending.step(52, .Inconclusive).is_ignored()
+    assert pending.step(52, .Created(15, 410)).is_rejected()
+    assert pending.step(52, .ExpiredQuote).is_rejected()
+    assert pending.step(52, .Verified(16, 410)).is_rejected()
+    assert pending.step(52, .Verified(15, 410)) == ok
+    assert ok.state_cloned().step(52, .Created(15, 410)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FxProgress { Tracking(u64), Scheduled(u64, u64), Overdue(u64, u64), Settled, Cancelled, Review }
+
+@derive(Copy, Eq, Show)
+priv enum FxStatus { Scheduled, Overdue, Settled, Cancelled }
+
+@derive(Copy, Eq, Show)
+priv enum FxStatusNotice { FundingAlert(u64), CheckTerms(u64, u64), Stop(u64) }
+
+// updated is the provider's updated_at, not webhook delivery order.
+priv fn FxProgress.step(s: FxProgress, conversion: u64, updated: u64, status: FxStatus)
+    -> flatline.state.Transition<FxProgress, FxStatusNotice> {
+    let zero: u64 = 0
+    let (id, prior) = match s {
+        .Tracking(k) => (k, zero)
+        .Scheduled(k, at) | .Overdue(k, at) => (k, at)
+        _ => return flatline.state.ignore(s, "observation complete")
+    }
+    if conversion == 0 || conversion != id || updated == 0 { return flatline.state.reject(s, "unbound report") }
+    if updated < prior { return flatline.state.ignore(s, "older snapshot") }
+    let same = (s is .Scheduled(_, _) && status == .Scheduled) || (s is .Overdue(_, _) && status == .Overdue)
+    if updated == prior && same { return flatline.state.ignore(s, "replay") }
+    if updated == prior || (s is .Overdue(_, _) && status == .Scheduled) {
+        return flatline.state.accept(FxProgress.Review, [FxStatusNotice.Stop(id)])
+    }
+    match status {
+        .Scheduled => flatline.state.accept_quiet(FxProgress.Scheduled(id, updated))
+        .Overdue if same => flatline.state.accept_quiet(FxProgress.Overdue(id, updated))
+        .Overdue => flatline.state.accept(FxProgress.Overdue(id, updated), [FxStatusNotice.FundingAlert(id)])
+        .Settled => flatline.state.accept(FxProgress.Settled, [FxStatusNotice.CheckTerms(id, updated)])
+        .Cancelled => flatline.state.accept(FxProgress.Cancelled, [FxStatusNotice.Stop(id)])
+    }
+}
+
+test "FxProgress separates booking, overdue funding, cancellation and actual wallet settlement" {
+    let s = FxProgress.Tracking(410)
+    assert s.step(411, 1, .Settled).is_rejected()
+    assert s.step(410, 0, .Settled).is_rejected()
+    let booked = s.step(410, 1, .Scheduled).state_cloned()
+    assert booked.step(410, 1, .Scheduled).is_ignored()
+    assert booked.step(410, 1, .Settled).state_cloned() == FxProgress.Review
+    assert booked.step(410, 2, .Scheduled).state_cloned() == FxProgress.Scheduled(410, 2)
+    let overdue = booked.step(410, 3, .Overdue)
+    assert overdue == flatline.state.accept(FxProgress.Overdue(410, 3), [FxStatusNotice.FundingAlert(410)])
+    assert s.step(410, 3, .Overdue) == overdue
+    let waiting = overdue.state_cloned()
+    assert waiting.step(410, 2, .Settled).is_ignored()
+    assert waiting.step(410, 4, .Scheduled).state_cloned() == FxProgress.Review
+    assert waiting.step(410, 4, .Overdue) == flatline.state.accept_quiet(FxProgress.Overdue(410, 4))
+    assert waiting.step(410, 3, .Overdue).is_ignored()
+    for state in [s, booked, waiting] {
+        let ok = state.step(410, 5, .Settled)
+        assert ok == flatline.state.accept(FxProgress.Settled, [FxStatusNotice.CheckTerms(410, 5)])
+        assert ok.state_cloned().step(410, 5, .Settled).is_ignored()
+        assert state.step(410, 5, .Cancelled) == flatline.state.accept(FxProgress.Cancelled, [FxStatusNotice.Stop(410)])
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum FxTerms { Checking(FxLegs), Matched, Disputed }
+
+@derive(Copy, Eq, Show)
+priv enum FxCurrency { Gbp, Eur, Usd }
+
+@derive(Copy, Eq, Show)
+priv struct FxLegs {
+    request: u64
+    quote: u64
+    conversion: u64
+    updated: u64
+    value_date: u64
+    sell: FxCurrency
+    sold: u64
+    buy: FxCurrency
+    bought: u64
+}
+
+// A separate mandate supplies the exact allowed amounts in currency-specific
+// minor units. Quote amounts alone are indicative. Require one fixed sell leg.
+priv fn FxTerms.step(s: FxTerms, actual: FxLegs)
+    -> flatline.state.Transition<FxTerms, FxLegs> {
+    let .Checking(expected) = s else { return flatline.state.ignore(s, "comparison closed") }
+    if expected.request == 0 || expected.quote == 0 || expected.conversion == 0 || expected.updated == 0 ||
+        expected.value_date == 0 || expected.sell == expected.buy || expected.sold == 0 || expected.bought == 0 ||
+        actual.conversion != expected.conversion || actual.updated != expected.updated {
+        return flatline.state.reject(s, "need one complete conversion snapshot")
+    }
+    if actual != expected { return flatline.state.accept_quiet(FxTerms.Disputed) }
+    flatline.state.accept(FxTerms.Matched, [actual])
+}
+
+test "FxTerms compares directed currencies, fixed and contra amounts, identifiers and value date exactly" {
+    let approved = FxLegs { request: 52, quote: 15, conversion: 410, updated: 8, value_date: 27,
+        sell: .Gbp, sold: 8000, buy: .Eur, bought: 9500 }
+    let s = FxTerms.Checking(approved)
+    assert s.step(approved) == flatline.state.accept(FxTerms.Matched, [approved])
+    let wrong = approved
+    wrong.bought = 9499
+    assert s.step(wrong) == flatline.state.accept_quiet(FxTerms.Disputed)
+    wrong = approved
+    wrong.sold = 8001
+    assert s.step(wrong).state_cloned() == FxTerms.Disputed
+    wrong = approved
+    wrong.sell = .Eur
+    wrong.buy = .Gbp
+    assert s.step(wrong).state_cloned() == FxTerms.Disputed
+    wrong = approved
+    wrong.buy = .Usd
+    assert s.step(wrong).state_cloned() == FxTerms.Disputed
+    wrong = approved
+    wrong.quote = 16
+    assert s.step(wrong).state_cloned() == FxTerms.Disputed
+    wrong = approved
+    wrong.value_date = 28
+    assert s.step(wrong).state_cloned() == FxTerms.Disputed
+    wrong = approved
+    wrong.request = 99
+    assert s.step(wrong).state_cloned() == FxTerms.Disputed
+    wrong = approved
+    wrong.updated = 7
+    assert s.step(wrong).is_rejected()
+    wrong = approved
+    wrong.conversion = 411
+    assert s.step(wrong).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FxQuoteBooking { Preparing, Awaiting, Reconciling, Booked, Blocked }
+
+@derive(Copy, Eq, Show)
+priv struct FxOrder { key: u64, request: u64, quote: u64, start: u64, end: u64, gbp_minor: u64, eur_minor: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum FxBookingInput { Permit(u64, u64, u64), Report(FxReplyNotice) }
+
+@derive(Copy, Eq, Show)
+priv enum FxBookingNotice { Submit(FxOrder), Inspect(u64), Track(FxOrder, u64) }
+
+// Pin this order in the durable snapshot. A Submit is a proposal for one
+// fenced intent. The executor must recheck the deadline before sending.
+priv fn FxQuoteBooking.step(s: FxQuoteBooking, order: FxOrder, now: u64, e: FxBookingInput)
+    -> flatline.state.Transition<FxQuoteBooking, FxBookingNotice> {
+    if order.key == 0 || order.request == 0 || order.quote == 0 || order.end <= order.start ||
+        order.gbp_minor == 0 || order.eur_minor == 0 {
+        return flatline.state.reject(s, "incomplete mandate")
+    }
+    match (s, e) {
+        (.Preparing, .Permit(q, start, end)) if q == order.quote && start == order.start && end == order.end && now >= start => {
+            if now >= end { return flatline.state.accept_quiet(FxQuoteBooking.Blocked) }
+            flatline.state.accept(FxQuoteBooking.Awaiting, [FxBookingNotice.Submit(order)])
+        }
+        (.Awaiting, .Report(.Inspect(r))) if r == order.request =>
+            flatline.state.accept(FxQuoteBooking.Reconciling, [FxBookingNotice.Inspect(r)])
+        (.Awaiting, .Report(.Declined(r))) if r == order.request => flatline.state.accept_quiet(FxQuoteBooking.Blocked)
+        (.Awaiting, .Report(.Bind(r, q, id))) | (.Reconciling, .Report(.Bind(r, q, id)))
+            if r == order.request && q == order.quote && id > 0 =>
+            flatline.state.accept(FxQuoteBooking.Booked, [FxBookingNotice.Track(order, id)])
+        _ => flatline.state.reject(s, "unmatched receipt or submission already consumed")
+    }
+}
+
+priv fn verify_fx_booking() -> (FxOrder, u64) needs { std.test.Asserts } {
+    let order = FxOrder { key: 71, request: 52, quote: 15, start: 100, end: 160, gbp_minor: 8000, eur_minor: 9500 }
+    let .Accepted(window) = FxWindow.Waiting(15, 100, 160).step(15, 110) else {
+        assert false
+        return (order, 0)
+    }
+    assert window.commands.len() == 1
+    let (q, start, end) = window.commands[0]
+    let .Accepted(attempt) = FxQuoteBooking.Preparing.step(order, 120, .Permit(q, start, end)) else {
+        assert false
+        return (order, 0)
+    }
+    assert attempt.commands.len() == 1
+    let .Submit(outbound) = attempt.commands[0] else {
+        assert false
+        return (order, 0)
+    }
+    let .Accepted(lost) = FxSubmission.Sent(outbound.request, outbound.quote).step(52, .Lost) else {
+        assert false
+        return (order, 0)
+    }
+    assert lost.commands.len() == 1
+    let pending = attempt.next.step(order, 140, .Report(lost.commands[0]))
+    assert pending == flatline.state.accept(FxQuoteBooking.Reconciling, [FxBookingNotice.Inspect(52)])
+    let .Accepted(found) = lost.next.step(52, .Verified(15, 410)) else {
+        assert false
+        return (order, 0)
+    }
+    assert found.commands.len() == 1
+    let .Accepted(booked) = pending.state_cloned().step(order, 190, .Report(found.commands[0])) else {
+        assert false
+        return (order, 0)
+    }
+    assert booked.commands.len() == 1
+    let .Track(bound, id) = booked.commands[0] else {
+        assert false
+        return (order, 0)
+    }
+    (bound, id)
+}
+
+test "FxQuoteBooking admits one instruction and accepts explicit recovery after quote expiry" {
+    let (order, id) = verify_fx_booking()
+    assert order.key == 71 && id == 410
+    let permit = FxBookingInput.Permit(15, 100, 160)
+    let ready = FxQuoteBooking.Preparing
+    assert ready.step(order, 99, permit).is_rejected()
+    assert ready.step(order, 121, .Permit(15, 100, 161)).is_rejected()
+    assert ready.step(order, 160, permit) == flatline.state.accept_quiet(FxQuoteBooking.Blocked)
+    let sent = ready.step(order, 150, permit).state_cloned()
+    assert sent.step(order, 151, permit).is_rejected()
+    assert sent.step(order, 160, .Report(.Declined(52))).state_cloned() == FxQuoteBooking.Blocked
+    assert sent.step(order, 161, .Report(.Bind(52, 15, 410))).state_cloned() == FxQuoteBooking.Booked
+    assert FxQuoteBooking.Reconciling.step(order, 151, permit).is_rejected()
+    assert FxQuoteBooking.Reconciling.step(order, 152, .Report(.Bind(53, 15, 410))).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FxSettlement { Monitoring, Comparing(u64), Released, Held }
+
+@derive(Copy, Eq, Show)
+priv enum FxEvidence { Status(FxStatusNotice), Matched(FxLegs), Dispute(u64, u64) }
+
+// This local policy represents one immutable GBP sale and EUR purchase.
+// Both amounts are exact minor units. The term check runs on the very same
+// conversion revision as the SETTLED status.
+priv fn FxSettlement.step(s: FxSettlement, key: u64, mandate: FxLegs, e: FxEvidence)
+    -> flatline.state.Transition<FxSettlement, (u64, u64, u64, u64)> {
+    let id = mandate.conversion
+    if key == 0 || id == 0 || mandate.request == 0 || mandate.quote == 0 || mandate.value_date == 0 ||
+        mandate.sell != .Gbp || mandate.buy != .Eur || mandate.sold == 0 || mandate.bought == 0 {
+        return flatline.state.reject(s, "invalid GBP to EUR mandate")
+    }
+    match (s, e) {
+        (.Monitoring, .Status(.FundingAlert(c))) if c == id => flatline.state.ignore(s, "await funding resolution")
+        (.Monitoring, .Status(.Stop(c))) if c == id => flatline.state.accept_quiet(FxSettlement.Held)
+        (.Monitoring, .Status(.CheckTerms(c, at))) if c == id && at > 0 =>
+            flatline.state.accept_quiet(FxSettlement.Comparing(at))
+        (.Comparing(at), .Dispute(c, t)) if id == c && t == at => flatline.state.accept_quiet(FxSettlement.Held)
+        (.Comparing(at), .Matched(legs)) => {
+            let expected = mandate
+            expected.updated = at
+            if legs != expected { return flatline.state.reject(s, "mismatched snapshot") }
+            flatline.state.accept(FxSettlement.Released, [(key, legs.conversion, legs.sold, legs.bought)])
+        }
+        _ => flatline.state.reject(s, "missing, duplicate or out-of-order proof")
+    }
+}
+
+priv fn verify_fx_settlement(key: u64, request: u64, quote: u64, conversion: u64)
+    -> (u64, u64, u64, u64) needs { std.test.Asserts } {
+    let empty: (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let mandate = FxLegs { request, quote, conversion, updated: 0, value_date: 27,
+        sell: .Gbp, sold: 8000, buy: .Eur, bought: 9500 }
+    let observed = FxLegs { request: 52, quote: 15, conversion: 410, updated: 205, value_date: 27,
+        sell: .Gbp, sold: 8000, buy: .Eur, bought: 9500 }
+    let tracking = FxProgress.Tracking(conversion).step(410, 190, .Scheduled).state_cloned()
+    let .Accepted(confirmation) = tracking.step(observed.conversion, observed.updated, .Settled) else {
+        assert false
+        return empty
+    }
+    assert confirmation.commands.len() == 1
+    let waiting = FxSettlement.Monitoring.step(key, mandate, .Status(confirmation.commands[0])).state_cloned()
+    let .Comparing(revision) = waiting else {
+        assert false
+        return empty
+    }
+    let expected = mandate
+    expected.updated = revision
+    let .Accepted(terms) = FxTerms.Checking(expected).step(observed) else {
+        assert false
+        return empty
+    }
+    assert terms.commands.len() == 1
+    let .Accepted(release) = waiting.step(key, mandate, .Matched(terms.commands[0])) else {
+        assert false
+        return empty
+    }
+    assert release.next == FxSettlement.Released && release.commands.len() == 1
+    release.commands[0]
+}
+
+priv fn verify_fx_receipt() -> (u64, u64, u64, u64) needs { std.test.Asserts } {
+    verify_fx_settlement(71, 52, 15, 410)
+}
+
+test "FxSettlement joins matching wallet state and two exact legs for the settled revision" {
+    assert verify_fx_receipt() == (71, 410, 8000, 9500)
+    let m = FxLegs { request: 52, quote: 15, conversion: 410, updated: 0, value_date: 27,
+        sell: .Gbp, sold: 8000, buy: .Eur, bought: 9500 }
+    let s = FxSettlement.Monitoring
+    assert s.step(71, m, .Status(.FundingAlert(410))).is_ignored()
+    assert s.step(71, m, .Status(.Stop(410))).state_cloned() == FxSettlement.Held
+    assert s.step(71, m, .Status(.CheckTerms(411, 205))).is_rejected()
+    assert s.step(71, m, .Matched(m)).is_rejected()
+    let pending = s.step(71, m, .Status(.CheckTerms(410, 205))).state_cloned()
+    assert pending.step(71, m, .Dispute(410, 205)) == flatline.state.accept_quiet(FxSettlement.Held)
+    assert pending.step(71, m, .Matched(m)).is_rejected()
+    let altered = m
+    altered.updated = 205
+    altered.bought = 9501
+    assert pending.step(71, m, .Matched(altered)).is_rejected()
+    altered.bought = 9500
+    let released = pending.step(71, m, .Matched(altered)).state_cloned()
+    assert released.step(71, m, .Matched(altered)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FxWalletExchange { Booking(FxOrder), Observing(FxOrder, u64), Complete, Held }
+
+@derive(Copy, Eq, Show)
+priv enum FxWalletEvent { Booked(FxOrder, u64), Receipt(u64, u64, u64), Hold }
+
+priv fn FxWalletExchange.step(s: FxWalletExchange, key: u64, e: FxWalletEvent)
+    -> flatline.state.Transition<FxWalletExchange, (u64, u64, u64, u64)> {
+    let order = match s {
+        .Booking(o) | .Observing(o, _) => o
+        _ => return flatline.state.ignore(s, "exchange closed")
+    }
+    if key == 0 || key != order.key { return flatline.state.reject(s, "wrong case") }
+    match (s, e) {
+        (_, .Hold) => flatline.state.accept_quiet(FxWalletExchange.Held)
+        (.Booking(_), .Booked(bound, id)) if id > 0 && bound == order =>
+            flatline.state.accept_quiet(FxWalletExchange.Observing(order, id))
+        (.Observing(_, id), .Receipt(c, sold, bought)) if c == id && sold > 0 && bought > 0 &&
+            sold == order.gbp_minor && bought == order.eur_minor =>
+            flatline.state.accept(FxWalletExchange.Complete, [(key, c, sold, bought)])
+        _ => flatline.state.reject(s, "unmatched exchange evidence")
+    }
+}
+
+test "FxWalletExchange integration follows a lost booking through explicit reconciliation and wallet settlement" {
+    let (bound, conversion) = verify_fx_booking()
+    let mandate = FxOrder { key: 71, request: 52, quote: 15, start: 100, end: 160, gbp_minor: 8000, eur_minor: 9500 }
+    let initial = FxWalletExchange.Booking(mandate)
+    assert initial.step(71, .Receipt(410, 8000, 9500)).is_rejected()
+    assert initial.step(71, .Hold).state_cloned() == FxWalletExchange.Held
+    let active = initial.step(bound.key, .Booked(bound, conversion)).state_cloned()
+    let .Observing(order, id) = active else {
+        assert false
+        return
+    }
+    assert active.step(71, .Hold).state_cloned() == FxWalletExchange.Held
+    assert active.step(72, .Receipt(410, 8000, 9500)).is_rejected()
+    assert active.step(71, .Receipt(411, 8000, 9500)).is_rejected()
+    assert active.step(71, .Receipt(410, 8000, 9499)).is_rejected()
+    assert active.step(71, .Receipt(410, 8001, 9500)).is_rejected()
+    let (key, actual, sold, bought) = verify_fx_settlement(order.key, order.request, order.quote, id)
+    let done = active.step(key, .Receipt(actual, sold, bought))
+    assert done == flatline.state.accept(FxWalletExchange.Complete, [(71, 410, 8000, 9500)])
+    assert done.state_cloned().step(key, .Receipt(actual, sold, bought)).is_ignored()
+}

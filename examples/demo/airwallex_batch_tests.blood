@@ -1,0 +1,557 @@
+namespace flatline.example.demo
+
+@derive(Eq, Show, std.Json)
+priv struct AwBatchPlan {
+    tenant: u64, approval: u64, generation: u64, account: u64
+    batch: u64, day: u64, total_gbp: u64, eur: AwBatchLeg, usd: AwBatchLeg
+}
+
+// Synthetic identifiers refer to immutable records. Each payment item includes
+// the amount the payer actually pays, already inclusive of the GBP fee.
+@derive(Copy, Eq, Show, std.Json)
+priv enum AwBatchUnit { GBP, EUR, USD }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct AwBatchLeg {
+    item: u64, payee: u64, source: AwBatchUnit, target: AwBatchUnit
+    payer_gbp: u64, fee_gbp: u64, receives: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum AwPartition { Missing, SplitSource, Duplicate, Denomination, AmountBreak, Approved }
+
+priv fn AwBatchPlan.partition(p: AwBatchPlan) -> flatline.state.Transition<AwPartition, AwBatchPlan> {
+    if p.tenant == 0 || p.approval == 0 || p.generation == 0 || p.account == 0 || p.batch == 0 || p.day == 0 ||
+        p.eur.item == 0 || p.usd.item == 0 || p.eur.payee == 0 || p.usd.payee == 0 {
+        return flatline.state.accept_quiet(AwPartition.Missing)
+    }
+    if p.eur.item == p.usd.item { return flatline.state.accept_quiet(AwPartition.Duplicate) }
+    if p.eur.source != .GBP || p.usd.source != .GBP { return flatline.state.accept_quiet(AwPartition.SplitSource) }
+    if p.eur.target != .EUR || p.usd.target != .USD { return flatline.state.accept_quiet(AwPartition.Denomination) }
+    let .Ok(total) = (try std.u64.checked_add(p.eur.payer_gbp, p.usd.payer_gbp)) else {
+        return flatline.state.accept_quiet(AwPartition.AmountBreak)
+    }
+    if total != p.total_gbp || p.eur.receives == 0 || p.usd.receives == 0 ||
+        p.eur.payer_gbp <= p.eur.fee_gbp || p.usd.payer_gbp <= p.usd.fee_gbp {
+        return flatline.state.accept_quiet(AwPartition.AmountBreak)
+    }
+    flatline.state.accept(AwPartition.Approved, [p.clone()])
+}
+
+priv fn aw_batch_plan() -> AwBatchPlan {
+    AwBatchPlan {
+        tenant: 4, approval: 71, generation: 3, account: 21, batch: 700, day: 42, total_gbp: 18300,
+        eur: AwBatchLeg { item: 701, payee: 75, source: .GBP, target: .EUR, payer_gbp: 8100, fee_gbp: 100, receives: 9500 },
+        usd: AwBatchLeg { item: 702, payee: 76, source: .GBP, target: .USD, payer_gbp: 10200, fee_gbp: 200, receives: 12500 },
+    }
+}
+
+test "AwBatchPlan keeps EUR and USD amounts separate and checks GBP funding once" {
+    let p = aw_batch_plan()
+    assert p.partition() == flatline.state.accept(AwPartition.Approved, [p.clone()])
+    let bad = p.clone()
+    bad.day = 0
+    assert bad.partition().state_cloned() == .Missing
+    bad = p.clone()
+    bad.usd.item = p.eur.item
+    assert bad.partition().state_cloned() == .Duplicate
+    bad = p.clone()
+    bad.usd.source = .EUR
+    assert bad.partition().state_cloned() == .SplitSource
+    bad = p.clone()
+    bad.eur.target = .USD
+    assert bad.partition().state_cloned() == .Denomination
+    bad = p.clone()
+    bad.total_gbp += 300
+    assert bad.partition().state_cloned() == .AmountBreak
+    bad = p.clone()
+    bad.usd.payer_gbp = std.u64.MAX
+    assert bad.partition().state_cloned() == .AmountBreak
+}
+
+@derive(Copy, Eq, Show)
+priv enum AwBatchPreview { Open, MissingRows, InvalidRows, ChangedItems, Complete }
+
+priv fn AwBatchPreview.read(s: AwBatchPreview, p: AwBatchPlan, rows: AwBatchPlan, total: u64, valid: u64)
+    -> flatline.state.Transition<AwBatchPreview, AwBatchPlan> {
+    if s != .Open { return flatline.state.ignore(s, "preview already evaluated") }
+    if p.partition().state_cloned() != .Approved || p.tenant != rows.tenant || p.generation != rows.generation ||
+        p.batch != rows.batch || p.approval != rows.approval {
+        return flatline.state.reject(s, "different approved batch")
+    }
+    if total != 2 { return flatline.state.accept_quiet(AwBatchPreview.MissingRows) }
+    if valid != total { return flatline.state.accept_quiet(AwBatchPreview.InvalidRows) }
+    if p != rows { return flatline.state.accept_quiet(AwBatchPreview.ChangedItems) }
+    flatline.state.accept(AwBatchPreview.Complete, [rows.clone()])
+}
+
+test "AwBatchPreview refuses a valid subset or a different beneficiary at the same price" {
+    let p = aw_batch_plan()
+    let s = AwBatchPreview.Open
+    assert s.read(p, p, 2, 2) == flatline.state.accept(AwBatchPreview.Complete, [p.clone()])
+    assert s.read(p, p, 1, 1).state_cloned() == .MissingRows
+    assert s.read(p, p, 2, 1).state_cloned() == .InvalidRows
+    let other = p.clone()
+    other.usd.payee += 1
+    assert s.read(p, other, 2, 2).state_cloned() == .ChangedItems
+    other.generation += 1
+    assert s.read(p, other, 2, 2).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum AwRateCheck { Preview, Expired, Changed, Eligible, Locked }
+
+priv fn AwRateCheck.read(s: AwRateCheck, p: AwBatchPlan, received: AwBatchPlan, now: u64, expires: u64)
+    -> flatline.state.Transition<AwRateCheck, AwBatchPlan> {
+    if s != .Preview && s != .Eligible { return flatline.state.ignore(s, "price review finished") }
+    if p.tenant != received.tenant || p.approval != received.approval || p.batch != received.batch ||
+        p.generation != received.generation { return flatline.state.reject(s, "foreign quote") }
+    if p != received { return flatline.state.accept_quiet(AwRateCheck.Changed) }
+    if s == .Eligible { return flatline.state.accept(AwRateCheck.Locked, [received.clone()]) }
+    if now >= expires { return flatline.state.accept_quiet(AwRateCheck.Expired) }
+    flatline.state.accept(AwRateCheck.Eligible, [received.clone()])
+}
+
+test "AwRateCheck tests expiry at dispatch and rechecks the final terms at scheduling" {
+    let p = aw_batch_plan()
+    let s = AwRateCheck.Preview
+    assert s.read(p, p, 12, 12).state_cloned() == .Expired
+    let quote = s.read(p, p, 11, 12).state_cloned()
+    assert quote == .Eligible
+    assert quote.read(p, p, 13, 12).state_cloned() == .Locked
+    let changed = p.clone()
+    changed.eur.fee_gbp += 1
+    assert s.read(p, changed, 11, 12).state_cloned() == .Changed
+    assert quote.read(p, changed, 13, 12).state_cloned() == .Changed
+    changed = p.clone()
+    changed.day += 1
+    assert quote.read(p, changed, 13, 12).state_cloned() == .Changed
+}
+
+@derive(Eq, Show)
+priv struct AwBatchSubmission { plan: AwBatchPlan, phase: AwSubmissionPhase = .Draft }
+
+@derive(Copy, Eq, Show)
+priv enum AwSubmissionPhase { Draft, Pending, Uncertain, InApproval, Scheduled, Held }
+
+@derive(Copy, Eq, Show)
+priv enum AwSubmitEvent {
+    Reviewed(u64, u64, u64, u64), Lost, LookupPending, ApprovalRequired, ConfirmScheduled, Stopped
+}
+
+@derive(Eq, Show)
+priv enum AwSubmitResult { RecordIntent(AwBatchPlan), Scheduled(AwBatchPlan), Hold(AwBatchPlan) }
+
+priv fn AwBatchSubmission.step(s: AwBatchSubmission, obs: AwBatchPlan, e: AwSubmitEvent)
+    -> flatline.state.Transition<AwBatchSubmission, AwSubmitResult> {
+    let p = s.plan.clone()
+    if p.tenant != obs.tenant || p.batch != obs.batch || p.approval != obs.approval || p.generation != obs.generation {
+        return flatline.state.reject(s.clone(), "unrelated submit receipt")
+    }
+    let n = s.clone()
+    match (s.phase, e) {
+        (.Draft, .Reviewed(total, valid, now, expiry)) => {
+            let .Accepted(preview) = AwBatchPreview.Open.read(p, obs, total, valid) else {
+                return flatline.state.reject(s.clone(), "unbound batch")
+            }
+            if preview.next == .Complete {
+                let rate = AwRateCheck.Preview.read(p, preview.commands[0], now, expiry)
+                if rate.state_cloned() == .Eligible {
+                    n.phase = .Pending
+                    return flatline.state.accept(move n, [AwSubmitResult.RecordIntent(p.clone())])
+                }
+            }
+            n.phase = .Held
+        }
+        (.Pending, .Lost) => n.phase = .Uncertain
+        (.Uncertain, .LookupPending) => return flatline.state.ignore(s.clone(), "submission unresolved")
+        (.Pending, .ApprovalRequired) | (.Uncertain, .ApprovalRequired) => n.phase = .InApproval
+        (.Pending, .ConfirmScheduled) | (.Uncertain, .ConfirmScheduled) | (.InApproval, .ConfirmScheduled) => {
+            let final_rate = AwRateCheck.Eligible.read(p, obs, 0, 0)
+            if final_rate.state_cloned() == .Locked {
+                n.phase = .Scheduled
+                return flatline.state.accept(move n, [AwSubmitResult.Scheduled(p.clone())])
+            }
+            n.phase = .Held
+        }
+        (.Pending, .Stopped) | (.Uncertain, .Stopped) | (.InApproval, .Stopped) => n.phase = .Held
+        (.Held, _) | (.Scheduled, _) => return flatline.state.ignore(s.clone(), "submission closed")
+        _ => return flatline.state.reject(s.clone(), "no repeated dispatch")
+    }
+    if n.phase == .Held { return flatline.state.accept(move n, [AwSubmitResult.Hold(p.clone())]) }
+    flatline.state.accept_quiet(move n)
+}
+
+priv fn verify_aw_submission() -> AwSubmitResult needs { std.test.Asserts } {
+    let p = aw_batch_plan()
+    let s = AwBatchSubmission { plan: p.clone() }
+    let open = AwSubmitEvent.Reviewed(2, 2, 11, 12)
+    let .Accepted(sent) = s.step(p, open) else {
+        assert false
+        return .Hold(p.clone())
+    }
+    assert sent.commands == [AwSubmitResult.RecordIntent(p.clone())]
+    let lost = sent.next.step(p, .Lost).state_cloned()
+    assert lost.phase == .Uncertain && lost.step(p, open).is_rejected()
+    assert lost.step(p, .LookupPending).is_ignored()
+    let approval = lost.step(p, .ApprovalRequired).state_cloned()
+    assert approval.phase == .InApproval
+    let different = p.clone()
+    different.usd.receives += 1
+    for state in [sent.next.clone(), lost.clone(), approval.clone()] {
+        assert state.step(p, .ConfirmScheduled).state_cloned().phase == .Scheduled
+        assert state.step(different, .ConfirmScheduled).state_cloned().phase == .Held
+        assert state.step(p, .Stopped).state_cloned().phase == .Held
+    }
+    let .Accepted(done) = approval.step(p, .ConfirmScheduled) else {
+        assert false
+        return .Hold(p.clone())
+    }
+    assert done.next.step(p, open).is_ignored()
+    done.commands[0].clone()
+}
+
+test "AwBatchSubmission can prepare one submit intent and reconcile an uncertain approval" {
+    let p = aw_batch_plan()
+    assert verify_aw_submission() == .Scheduled(p.clone())
+    let s = AwBatchSubmission { plan: p.clone() }
+    assert s.step(p, .Reviewed(2, 1, 11, 12)).state_cloned().phase == .Held
+    assert s.step(p, .Reviewed(2, 2, 12, 12)).state_cloned().phase == .Held
+    let pending = s.step(p, .Reviewed(2, 2, 11, 12)).state_cloned()
+    assert pending.step(p, .ApprovalRequired).state_cloned().phase == .InApproval
+    let other = p.clone()
+    other.tenant += 1
+    assert pending.step(other, .ConfirmScheduled).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum AwBatchFunding { Waiting, Funded, Suspended }
+
+@derive(Copy, Eq, Show)
+priv enum AwFundingRead { Pending, Funded, Failed, Cancelled, Reversed }
+
+priv fn AwBatchFunding.step(s: AwBatchFunding, p: AwBatchPlan, account: u64, e: AwFundingRead)
+    -> flatline.state.Transition<AwBatchFunding, AwBatchPlan> {
+    if account == 0 || account != p.account { return flatline.state.reject(s, "wrong linked account") }
+    match (s, e) {
+        (.Suspended, _) => flatline.state.ignore(s, "funding held")
+        (_, .Reversed) | (_, .Failed) | (_, .Cancelled) => flatline.state.accept(AwBatchFunding.Suspended, [p.clone()])
+        (.Waiting, .Funded) => flatline.state.accept(AwBatchFunding.Funded, [p.clone()])
+        _ => flatline.state.ignore(s, "no fresh funding decision")
+    }
+}
+
+test "AwBatchFunding suspends an earlier deposit on direct debit reversal" {
+    let p = aw_batch_plan()
+    let s = AwBatchFunding.Waiting
+    assert s.step(p, 22, .Funded).is_rejected()
+    assert s.step(p, 21, .Pending).is_ignored()
+    assert s.step(p, 21, .Failed).state_cloned() == .Suspended
+    assert s.step(p, 21, .Cancelled).state_cloned() == .Suspended
+    let funded = s.step(p, 21, .Funded).state_cloned()
+    assert funded == .Funded && funded.step(p, 21, .Funded).is_ignored()
+    assert funded.step(p, 21, .Cancelled) == flatline.state.accept(AwBatchFunding.Suspended, [p.clone()])
+    let hold = funded.step(p, 21, .Reversed)
+    assert hold == flatline.state.accept(AwBatchFunding.Suspended, [p.clone()])
+    assert hold.state_cloned().step(p, 21, .Funded).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum AwBatchBooking { Polling, TwoBooked, Partial, Refused, Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum AwBatchBooked { Booking, Booked, PartiallyBooked, Failed }
+
+// A nonzero ID denotes a BOOKED row with a transfer ID. The adapter
+// maps a final BOOKING_FAILED item to zero, never an unread or missing row.
+@derive(Copy, Eq, Show)
+priv struct AwBookedPair { eur_transfer: u64, usd_transfer: u64 }
+
+priv fn AwBatchBooking.read(s: AwBatchBooking, status: AwBatchBooked, pair: AwBookedPair)
+    -> flatline.state.Transition<AwBatchBooking, AwBookedPair> {
+    if s != .Polling { return flatline.state.ignore(s, "booking already evaluated") }
+    let a = pair.eur_transfer
+    let b = pair.usd_transfer
+    match status {
+        .Booking => flatline.state.ignore(s, "await final item mapping")
+        .Booked if a > 0 && b > 0 && a != b => flatline.state.accept(AwBatchBooking.TwoBooked, [pair])
+        .PartiallyBooked if (a == 0) != (b == 0) => flatline.state.accept(AwBatchBooking.Partial, [pair])
+        .Failed if a == 0 && b == 0 => flatline.state.accept_quiet(AwBatchBooking.Refused)
+        _ => flatline.state.accept_quiet(AwBatchBooking.Conflict)
+    }
+}
+
+test "AwBatchBooking a batch status cannot stand in for two distinct transfer IDs" {
+    let s = AwBatchBooking.Polling
+    let pair = AwBookedPair { eur_transfer: 710, usd_transfer: 711 }
+    assert s.read(.Booking, pair).is_ignored()
+    assert s.read(.Booked, pair) == flatline.state.accept(AwBatchBooking.TwoBooked, [pair])
+    pair.usd_transfer = pair.eur_transfer
+    assert s.read(.Booked, pair).state_cloned() == .Conflict
+    pair.usd_transfer = 0
+    assert s.read(.Booked, pair).state_cloned() == .Conflict
+    assert s.read(.PartiallyBooked, pair) == flatline.state.accept(AwBatchBooking.Partial, [pair])
+    pair.eur_transfer = 0
+    assert s.read(.Failed, pair).state_cloned() == .Refused
+    assert s.read(.PartiallyBooked, pair).state_cloned() == .Conflict
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum AwBatchItem { Awaiting, Sent, Paid, Disputed }
+
+@derive(Copy, Eq, Show)
+priv enum AwDeliveryRead { Sent, Paid, Failed, Cancelled }
+
+priv fn AwBatchItem.step(s: AwBatchItem, expected: AwBatchLeg, found: AwBatchLeg,
+    transfer: u64, observed: u64, e: AwDeliveryRead)
+    -> flatline.state.Transition<AwBatchItem, u64> {
+    if transfer == 0 || transfer != observed || expected.item != found.item {
+        return flatline.state.reject(s, "unrelated payout")
+    }
+    if s == .Disputed { return flatline.state.ignore(s, "already disputed") }
+    if found != expected || e == .Failed || e == .Cancelled {
+        return flatline.state.accept(AwBatchItem.Disputed, [transfer])
+    }
+    match (s, e) {
+        (.Awaiting, .Sent) => flatline.state.accept_quiet(AwBatchItem.Sent)
+        (.Awaiting, .Paid) | (.Sent, .Paid) => flatline.state.accept(AwBatchItem.Paid, [transfer])
+        _ => flatline.state.ignore(s, "duplicate or older payout")
+    }
+}
+
+test "AwBatchItem partner payment remains revocable and bound to the exact transfer" {
+    let a = aw_batch_plan().eur
+    let s = AwBatchItem.Awaiting
+    assert s.step(a, a, 710, 711, .Paid).is_rejected()
+    let sent = s.step(a, a, 710, 710, .Sent).state_cloned()
+    assert sent == .Sent
+    let paid = sent.step(a, a, 710, 710, .Paid).state_cloned()
+    assert paid == .Paid && paid.step(a, a, 710, 710, .Sent).is_ignored()
+    let altered = a
+    altered.payee += 1
+    for state in [s, sent, paid] {
+        assert state.step(a, a, 710, 710, .Failed) == flatline.state.accept(AwBatchItem.Disputed, [710])
+        assert state.step(a, altered, 710, 710, .Paid).state_cloned() == .Disputed
+    }
+    assert s.step(a, a, 710, 710, .Paid).state_cloned() == .Paid
+}
+
+@derive(Eq, Show, std.Json)
+priv struct AwBatchProof {
+    plan: AwBatchPlan
+    eur_transfer: u64 = 0, usd_transfer: u64 = 0
+    eur_status: AwBatchItem = .Awaiting, usd_status: AwBatchItem = .Awaiting
+    funded: bool = false, review: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum AwBatchRead {
+    Funding(u64, AwFundingRead), Bookings(AwBatchBooked, AwBookedPair), Delivery(AwBatchLeg, u64, AwDeliveryRead)
+}
+
+priv fn AwBatchProof.paid(s: AwBatchProof) -> bool {
+    s.funded && !s.review && s.eur_transfer != 0 && s.usd_transfer != 0 && s.eur_transfer != s.usd_transfer &&
+        s.eur_status == .Paid && s.usd_status == .Paid
+}
+
+priv fn AwBatchProof.step(s: AwBatchProof, observed: AwBatchPlan, e: AwBatchRead)
+    -> flatline.state.Transition<AwBatchProof, AwBatchProof> {
+    let p = s.plan.clone()
+    if p.partition().state_cloned() != .Approved || p.tenant != observed.tenant || p.batch != observed.batch ||
+        p.generation != observed.generation || p.approval != observed.approval {
+        return flatline.state.reject(s.clone(), "different batch generation")
+    }
+    if s.review { return flatline.state.ignore(s.clone(), "case is on hold") }
+    let n = s.clone()
+    if p != observed {
+        n.review = true
+    } else {
+        match e {
+            .Funding(account, signal) => {
+                let state = if s.funded { AwBatchFunding.Funded } else { AwBatchFunding.Waiting }
+                let decision = state.step(p, account, signal)
+                if decision.is_rejected() { return flatline.state.reject(s.clone(), "wrong funding account") }
+                if decision.is_ignored() { return flatline.state.ignore(s.clone(), "same funding status") }
+                if decision.state_cloned() == .Suspended { n.review = true } else { n.funded = true }
+            }
+            .Bookings(status, pair) => {
+                if !s.funded { return flatline.state.reject(s.clone(), "stage until funding is known") }
+                if s.eur_transfer != 0 {
+                    if status == .Booked && pair.eur_transfer == s.eur_transfer && pair.usd_transfer == s.usd_transfer {
+                        return flatline.state.ignore(s.clone(), "same booking map")
+                    }
+                    n.review = true
+                } else {
+                    let decision = AwBatchBooking.Polling.read(status, pair)
+                    if decision.is_ignored() { return flatline.state.ignore(s.clone(), "waiting for booked rows") }
+                    n.eur_transfer = pair.eur_transfer
+                    n.usd_transfer = pair.usd_transfer
+                    n.review = decision.state_cloned() != .TwoBooked
+                }
+            }
+            .Delivery(leg, transfer, signal) => {
+                let eur = leg.item == p.eur.item
+                let target = if eur { p.eur } else { p.usd }
+                let id = if eur { s.eur_transfer } else { s.usd_transfer }
+                let phase = if eur { s.eur_status } else { s.usd_status }
+                let decision = phase.step(target, leg, id, transfer, signal)
+                if decision.is_rejected() { return flatline.state.reject(s.clone(), "unknown transfer link") }
+                if decision.is_ignored() { return flatline.state.ignore(s.clone(), "same item state") }
+                if eur { n.eur_status = decision.state_cloned() } else { n.usd_status = decision.state_cloned() }
+                n.review = decision.state_cloned() == .Disputed
+            }
+        }
+    }
+    if n.review || n.paid() { return flatline.state.accept(n.clone(), [move n]) }
+    flatline.state.accept_quiet(move n)
+}
+
+priv fn verify_aw_batch() -> (AwBatchProof, AwBatchProof) needs { std.test.Asserts } {
+    let p = aw_batch_plan()
+    let s = AwBatchProof { plan: p.clone() }
+    let fund = AwBatchRead.Funding(21, .Funded)
+    let pair = AwBookedPair { eur_transfer: 710, usd_transfer: 711 }
+    let book = AwBatchRead.Bookings(.Booked, pair)
+    assert s.step(p, book).is_rejected()
+    let funded = s.step(p, fund).state_cloned()
+    assert funded.funded && funded.step(p, fund).is_ignored()
+    let booked = funded.step(p, book).state_cloned()
+    assert booked.step(p, book).is_ignored()
+    let first = AwBatchRead.Delivery(p.eur, 710, .Paid)
+    let second = AwBatchRead.Delivery(p.usd, 711, .Paid)
+    assert booked.step(p, .Delivery(p.usd, 710, .Paid)).is_rejected()
+    let eur = booked.step(p, first).state_cloned()
+    let usd = booked.step(p, second).state_cloned()
+    assert !eur.paid() && !usd.paid()
+    let .Accepted(done) = eur.step(p, second) else {
+        assert false
+        return (s.clone(), s.clone())
+    }
+    assert done.next.paid() && done.commands == [done.next.clone()]
+    assert done.next == usd.step(p, first).state_cloned()
+    assert done.next.step(p, second).is_ignored()
+    for state in [s.clone(), funded.clone(), booked.clone(), eur.clone(), usd.clone(), done.next.clone()] {
+        let hold = state.step(p, .Funding(21, .Reversed)).state_cloned()
+        assert hold.review && !hold.paid() && hold.step(p, fund).is_ignored()
+    }
+    let .Accepted(failed) = done.next.step(p, .Delivery(p.usd, 711, .Failed)) else {
+        assert false
+        return (s.clone(), s.clone())
+    }
+    assert failed.next.review && !failed.next.paid() && failed.next.eur_status == .Paid && failed.next.usd_status == .Disputed
+    assert failed.next.step(p, second).is_ignored()
+    (done.commands[0].clone(), failed.commands[0].clone())
+}
+
+test "AwBatchProof reconciles each funded booking once and isolates partial and late failure" {
+    let (ok, late) = verify_aw_batch()
+    assert ok.paid() && late.review
+    let p = aw_batch_plan()
+    let s = AwBatchProof { plan: p.clone() }
+    let funded = s.step(p, .Funding(21, .Funded)).state_cloned()
+    let pair = AwBookedPair { eur_transfer: 710, usd_transfer: 0 }
+    let partial = funded.step(p, .Bookings(.PartiallyBooked, pair)).state_cloned()
+    assert partial.review && partial.eur_transfer == 710 && partial.usd_transfer == 0 && !partial.paid()
+    let changed = p.clone()
+    changed.usd.payee += 1
+    assert ok.step(changed, .Funding(21, .Funded)).state_cloned().review
+    changed.generation += 1
+    assert ok.step(changed, .Funding(21, .Funded)).is_rejected()
+    pair.usd_transfer = 712
+    assert ok.step(p, .Bookings(.Booked, pair)).state_cloned().review
+}
+
+@derive(Eq, Show)
+priv struct AwBatchDesk {
+    plan: AwBatchPlan
+    scheduled: bool = false
+    delivery: Option<AwBatchProof> = .None
+    dispute: Option<AwBatchProof> = .None
+    held: bool = false
+}
+
+@derive(Eq, Show)
+priv enum AwBatchEvent { Submission(AwSubmitResult), Result(AwBatchProof) }
+
+@derive(Eq, Show)
+priv enum AwBatchReport { Matched(AwBatchProof), Review(AwBatchPlan) }
+
+priv fn AwBatchDesk.step(s: AwBatchDesk, e: AwBatchEvent)
+    -> flatline.state.Transition<AwBatchDesk, AwBatchReport> {
+    if s.held { return flatline.state.ignore(s.clone(), "batch on hold") }
+    let received = match e {
+        .Submission(.RecordIntent(_)) => return flatline.state.reject(s.clone(), "intent cannot prove submission")
+        .Submission(.Scheduled(p)) | .Submission(.Hold(p)) => p.clone()
+        .Result(r) => r.plan.clone()
+    }
+    if s.plan.partition().state_cloned() != .Approved || s.plan.tenant != received.tenant ||
+        s.plan.approval != received.approval || s.plan.generation != received.generation || s.plan.batch != received.batch {
+        return flatline.state.reject(s.clone(), "wrong batch generation")
+    }
+    let next = s.clone()
+    next.held = s.plan != received
+    match e {
+        .Submission(.Scheduled(_)) => {
+            if !next.held && s.scheduled { return flatline.state.ignore(s.clone(), "already scheduled") }
+            if !next.held { next.scheduled = true }
+        }
+        .Result(r) => {
+            if !next.held && !r.review && !r.paid() {
+                return flatline.state.reject(s.clone(), "unresolved delivery")
+            }
+            if !next.held && !r.review && s.delivery == .Some(r.clone()) {
+                return flatline.state.ignore(s.clone(), "same delivery")
+            }
+            if next.held || r.review || s.delivery.is_some() {
+                next.held = true
+                next.dispute = .Some(r.clone())
+            } else { next.delivery = .Some(r.clone()) }
+        }
+        _ => next.held = true
+    }
+    if next.held { return flatline.state.accept(move next, [AwBatchReport.Review(s.plan.clone())]) }
+    if next.scheduled && next.delivery is .Some(proof) {
+        let notice = AwBatchReport.Matched(proof.clone())
+        return flatline.state.accept(move next, [move notice])
+    }
+    flatline.state.accept_quiet(move next)
+}
+
+test "AwBatchDesk integration joins scheduling to both partner payments and holds a return without replaying the batch" {
+    let p = aw_batch_plan()
+    let start = AwBatchDesk { plan: p.clone() }
+    let scheduled = AwBatchEvent.Submission(verify_aw_submission())
+    let (paid, withdrawn) = verify_aw_batch()
+    let cleared = AwBatchEvent.Result(paid.clone())
+    let late = AwBatchEvent.Result(withdrawn.clone())
+    let first = start.step(scheduled)
+    let second = start.step(cleared)
+    assert first == flatline.state.accept_quiet(AwBatchDesk { plan: p.clone(), scheduled: true })
+    assert second == flatline.state.accept_quiet(AwBatchDesk { plan: p.clone(), delivery: .Some(paid.clone()) })
+    let .Accepted(done) = first.state_cloned().step(cleared) else {
+        assert false
+        return
+    }
+    assert done.commands == [AwBatchReport.Matched(paid.clone())]
+    assert second.state_cloned().step(scheduled).state_cloned() == done.next
+    assert done.next.step(cleared).is_ignored() && done.next.step(scheduled).is_ignored()
+    for s in [start.clone(), first.state_cloned(), second.state_cloned(), done.next.clone()] {
+        let .Accepted(hold) = s.step(late) else {
+            assert false
+            return
+        }
+        assert hold.next.held && hold.next.dispute == .Some(withdrawn.clone())
+        assert hold.next.delivery == s.delivery && hold.commands == [AwBatchReport.Review(p.clone())]
+        assert hold.next.step(cleared).is_ignored() && hold.next.step(scheduled).is_ignored()
+        assert s.step(.Submission(.Hold(p.clone()))).state_cloned().held
+    }
+    let wrong = paid.clone()
+    wrong.usd_transfer = 719
+    assert done.next.step(.Result(wrong.clone())).state_cloned().held
+    wrong.plan.eur.payee += 1
+    assert start.step(.Result(wrong.clone())).state_cloned().held
+    wrong.plan.tenant += 1
+    assert start.step(.Result(wrong.clone())).is_rejected()
+    assert start.step(.Submission(.RecordIntent(p.clone()))).is_rejected()
+    assert start.step(.Result(AwBatchProof { plan: p.clone() })).is_rejected()
+}

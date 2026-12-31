@@ -1,0 +1,162 @@
+namespace flatline.example.demo
+
+// The PostgreSQL transcript and the final business-key lookup are synthetic.
+// The separate application intent, observation journals and outboxes use SQLite.
+// No generated catalogue reducer dispatches a database write.
+@derive(Copy, Eq, Show)
+priv struct DbCommitRecovery { key: u64, generation: u64 }
+
+impl flatline.state.Machine<DbJournal, DbReceipt, DbReceipt> for DbCommitRecovery {
+    fn initial(m: DbCommitRecovery) -> DbJournal {
+        db_open(m.key, m.generation, "fixture.commit", "Ready")
+    }
+    fn step(m: DbCommitRecovery, s: DbJournal, e: DbReceipt) -> flatline.state.Transition<DbJournal, DbReceipt> {
+        if db_guard(m.initial(), s, e) is .Some(prior) { return prior }
+        if s.phase != "Ready" || e.origin != "db.pg-abort-kind" || e.code != "WorkCompleted" {
+            return flatline.state.reject(s.clone(), "missing successful transaction body")
+        }
+        db_record(s, e, "Issued", true)
+    }
+    fn events(m: DbCommitRecovery, s: DbJournal, mut out: Vec<DbReceipt>) {
+        if db_bound(m.initial(), s) && !s.closed {
+            out.push(db_receipt(s, "db.pg-abort-kind", "WorkCompleted"))
+        }
+    }
+    fn event_name(_m: DbCommitRecovery, e: DbReceipt) -> str { e.code.clone() }
+}
+
+priv fn commit_decode(_schema: u32, json: str) -> str { json.clone() }
+
+priv fn commit_encode(receipt: DbReceipt) -> flatline.workflow.CommandSpec {
+    let queue = if receipt.origin == "fixture.commit" { "commit-attempt" } else { "audit-receipts" }
+    flatline.workflow.CommandSpec {
+        queue, activity_name: receipt.origin.clone(), payload_json: std.json.encode(receipt),
+    }
+}
+
+priv fn commit_observe<M: flatline.state.Machine<DbJournal, DbReceipt, DbReceipt>>(m: M, id: str, event: DbReceipt)
+    -> flatline.workflow.AppliedTransition<DbJournal, DbReceipt>
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.apply_event<M, DbJournal, DbReceipt, DbReceipt>(
+        m, id, 1, event, flatline.workflow.ApplyEventOptions {}, commit_decode, commit_encode,
+    )?
+}
+
+priv fn commit_not_claimable()
+    needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError } {
+    let result = flatline.workflow.claim_next_activity("commit-attempt", "replacement-owner", 5_000_000_000)?
+    match move result {
+        .None => {}
+        .Some(ticket) => {
+            let _ = flatline.workflow.mark_unknown_outcome(move ticket, "unexpected duplicate claim")?
+            assert false
+        }
+    }
+}
+
+test "DbCommitRecovery retains a lost COMMIT verdict across SQLite reopen without redispatch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("db-commit-recovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("evidence.db")?
+        let body = DbPgAbortKind { key: 42, generation: 3 }
+        let writer = DbCommitRecovery { key: 42, generation: 3 }
+        let reply = DbPgCommitReply { key: 42, generation: 3 }
+        let verdict = DbPgWriteVerdict { key: 42, generation: 3 }
+        let body_id = "tenant-7/request-42/gen-3/body"
+        let write_id = "tenant-7/request-42/gen-3/attempt"
+        let reply_id = "tenant-7/request-42/gen-3/reply"
+        let verdict_id = "tenant-7/request-42/gen-3/verdict"
+        let attempt = flatline.workflow.new_idempotency_key(write_id, 1, 0, "fixture.commit")?
+        let reply_key = flatline.workflow.new_idempotency_key(reply_id, 1, 0, "db.pg-commit-reply")?
+        let stop_key = flatline.workflow.new_idempotency_key(verdict_id, 2, 0, "db.pg-write-verdict")?
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let _ = flatline.workflow.init_workflow<DbPgAbortKind, DbJournal, DbReceipt, DbReceipt>(body, body_id, 1)?
+                let _ = flatline.workflow.init_workflow<DbCommitRecovery, DbJournal, DbReceipt, DbReceipt>(writer, write_id, 1)?
+                let _ = flatline.workflow.init_workflow<DbPgCommitReply, DbJournal, DbReceipt, DbReceipt>(reply, reply_id, 1)?
+                let _ = flatline.workflow.init_workflow<DbPgWriteVerdict, DbJournal, DbReceipt, DbReceipt>(verdict, verdict_id, 1)?
+                let body_input = db_receipt(body.initial(), "input.pg-abort-kind", "WorkCompleted")
+                let logged = commit_observe(body, body_id, body_input)?
+                assert logged.scheduled_keys.len() == 1
+                let notice = flatline.workflow.Store.load_intent(logged.scheduled_keys[0])?
+                let ready = std.json.decode<DbReceipt>(notice.payload_json)?
+                let pending = commit_observe(verdict, verdict_id, ready)?
+                assert pending.revision == 1 && pending.scheduled_keys.is_empty()
+                let issued = commit_observe(writer, write_id, ready)?
+                assert issued.scheduled_keys == [attempt.clone()]
+                let ticket = flatline.workflow.begin_activity(attempt, "first-owner", 5_000_000_000)?
+                let lost = flatline.workflow.mark_unknown_outcome(move ticket, "connection lost after COMMIT")?
+                assert lost.status == .UnknownOutcome && lost.attempt == 1
+                let unknown = db_receipt(reply.initial(), "input.pg-commit-reply", "CommitUnknown")
+                let classified = commit_observe(reply, reply_id, unknown)?
+                assert classified.scheduled_keys == [reply_key.clone()]
+                // Stop before the parent receives the persisted classification.
+            }
+        }
+        {
+            let db = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move db)
+            provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+                let (revision, pending) = flatline.workflow.load_state<DbJournal>(verdict_id, 1, commit_decode)?
+                assert revision == 1 && !pending.closed && pending.phase == "CheckPgCommitReply"
+                assert pending.accepted == [db_receipt(pending, "db.pg-abort-kind", "WorkCompleted")]
+                let duplicate = commit_observe(writer, write_id, pending.accepted[0])?
+                assert duplicate.transition.is_ignored() && duplicate.scheduled_keys.is_empty()
+                commit_not_claimable()?
+                let result = flatline.workflow.Store.load_intent(reply_key)?
+                let unknown = std.json.decode<DbReceipt>(result.payload_json)?
+                assert unknown == db_receipt(pending, "db.pg-commit-reply", "CommitUnknown")
+                let old = unknown.clone()
+                old.generation = 2
+                let stale = commit_observe(verdict, verdict_id, old)?
+                assert stale.transition.is_rejected() && stale.scheduled_keys.is_empty()
+                let stopped = commit_observe(verdict, verdict_id, unknown)?
+                assert stopped.revision == 2 && stopped.scheduled_keys == [stop_key.clone()]
+            }
+        }
+        let db = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move db)
+        provide { flatline.store.sqlite.Store.Sqlite(db.handle()) } {
+            let (revision, saved) = flatline.workflow.load_state<DbJournal>(verdict_id, 1, commit_decode)?
+            assert revision == 2 && saved.closed && saved.phase == "StoppedAtPgCommitReply"
+            let unknown = db_receipt(saved, "db.pg-commit-reply", "CommitUnknown")
+            assert saved.accepted.len() == 2 && saved.accepted[1] == unknown
+            let stop = flatline.workflow.Store.load_intent(stop_key)?
+            assert stop.queue == "audit-receipts"
+            assert std.json.decode<DbReceipt>(stop.payload_json)? == db_receipt(saved, saved.owner, saved.phase)
+            let replay = commit_observe(verdict, verdict_id, unknown)?
+            assert replay.transition.is_ignored() && replay.scheduled_keys.is_empty()
+            let conflict = commit_observe(verdict, verdict_id, db_receipt(saved, unknown.origin, "CommitAcknowledged"))?
+            assert conflict.transition.is_rejected() && conflict.scheduled_keys.is_empty()
+            let changed = db_receipt(saved, "input.pg-commit-reply", "CommitAborted")
+            let rewrite = commit_observe(reply, reply_id, changed)?
+            assert rewrite.transition.is_rejected() && rewrite.scheduled_keys.is_empty()
+            let original = flatline.workflow.Store.load_intent(attempt)?
+            assert original.status == .UnknownOutcome && original.attempt == 1
+            commit_not_claimable()?
+            // Exclusive reconciliation uses independent proof of a single
+            // committed row for the tenant, command and request digest.
+            let lookup = DbPgResultIdentity { key: 42, generation: 3 }
+            let evidence = db_receipt(lookup.initial(), "input.pg-result-identity", "StoredResultMatches")
+            let .Accepted(proof) = lookup.step(lookup.initial(), evidence) else {
+                assert false
+                return
+            }
+            assert proof.commands == [db_receipt(saved, "db.pg-result-identity", "StoredResultMatches")]
+            let resolved = flatline.workflow.reconcile_intent(attempt, .ConfirmedSucceeded {
+                output_json: std.json.encode(proof.commands[0]),
+            })?
+            assert resolved.status == .Succeeded && resolved.attempt == 1
+            assert std.json.decode<DbReceipt>(resolved.output_json)? == proof.commands[0]
+            commit_not_claimable()?
+            assert flatline.workflow.Store.list_intents(write_id)?.len() == 1
+            assert flatline.workflow.Store.list_intents(reply_id)?.len() == 1
+            assert flatline.workflow.Store.list_intents(verdict_id)?.len() == 1
+            let (final_revision, history) = flatline.workflow.load_state<DbJournal>(verdict_id, 1, commit_decode)?
+            assert final_revision == revision && history == saved
+        }
+    }
+}

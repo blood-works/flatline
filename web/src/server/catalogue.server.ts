@@ -1,5 +1,7 @@
 import { checkpoint, validStep } from "../features/replay/trace.ts";
 import { agentBrief, briefPath, guidesFor, labPath, replayPath, trace } from "../catalogue/brief.ts";
+import { financeIndex } from "../catalogue/finance.ts";
+import { databaseIndex } from "../catalogue/dbCatalogue.ts";
 import { bundle, counts, entry, index, markdown, publications, totalScenarios, version } from "../catalogue/library.ts";
 import { ofbizReference } from "../catalogue/ofbizReference.ts";
 import { lifecycleIndex } from "../catalogue/lifecycleStack.ts";
@@ -33,6 +35,8 @@ const manifest = {
   coverage: resource + "coverage.json",
   publications: resource + "publications.json",
   ofbiz: resource + "ofbiz.json",
+  finance: resource + "finance.json",
+  databases: resource + "databases.json",
   lifecycles: resource + "lifecycles.json",
   integrationGuide: resource + "sync.md",
   architecture: resource + "{id}.architecture.mmd",
@@ -78,18 +82,38 @@ function suffix(query: ReturnType<typeof readQuery>, offset: number) {
   return params.size ? "?" + params : "";
 }
 
+// The filtered database view can show engine and edition in the space
+// otherwise used for a repeated industry and pattern.
+const dbContexts = new Map<string, {engine:string; edition:string; system:string}>();
+for (const {id,engine,edition,title,workflows} of databaseIndex.systems) {
+  const context = {engine,edition,system:title};
+  dbContexts.set(id,context);
+  for (const workflow of workflows) {
+    dbContexts.set(workflow.id,context);
+    for (const machine of workflow.machines) dbContexts.set(machine.id,context);
+  }
+}
+const dbSummary = {
+  engines: new Set(databaseIndex.systems.map(s=>s.engine)).size,
+  systems: databaseIndex.counts.systems,
+};
+
 export function cataloguePage(request: Request) {
   const query = readQuery(request);
   const {results, offset, total, limit} = search(query);
   const current = suffix(query, offset);
-  const typeLinks = ["", ...levels].map(level=>({
+  const databases = query.industry === databaseIndex.industry ? dbSummary : null;
+  const typeLinks = ["", ...levels].filter(level=>!databases || !["Contract","Design"].includes(level) || level===query.level).map(level=>({
     title: level ? ({System:"Systems",Workflow:"Workflows",Machine:"Machines",Contract:"API contracts",Design:"Designs"} as Record<string,string>)[level] : "All",
     count: search({...query,level,offset:0,limit:1}).total.toLocaleString("en-GB"),
     href: root + suffix({...query,level},0),
     current: query.level === level ? "page" as const : "false" as const,
   }));
   const filters = (["industry","pattern","evidence"] as const).map((field, i) => ({
-    field, label: ["All industries","All patterns","All references"][i], value: query[field], options: choices[field],
+    field, label: ["All industries",databases ? "All database systems" : "All patterns","All references"][i],
+    value: query[field], options: databases && field === "pattern"
+      ? choices.pattern.filter(name => name === query.pattern || databaseIndex.systems.some(s=>name===s.engine+" · "+s.title))
+      : choices[field],
   }));
   const machineLinks = query.level === "Machine" && !query.evidence
     ? Object.entries({Specification:"Dedicated to a specification", "Blood machine":"Pure examples",
@@ -101,10 +125,10 @@ export function cataloguePage(request: Request) {
     : [];
   const suggestions = ["retry backoff", "defence", "aerospace", "SCIM", "Shopify"].map(term =>
     ({term, href: "?q=" + encodeURIComponent(term)}));
-  return { query, typeLinks, machineLinks, filters, suggestions, total, count: index.length.toLocaleString("en-GB"), industries: industries.length,
+  return { query, databases, typeLinks, machineLinks, filters, suggestions, total, count: index.length.toLocaleString("en-GB"), industries: industries.length,
     specifications: counts.specifications, waiters: counts.waiters, pagination:counts.pagination.toLocaleString("en-GB"), contracts: counts.contracts.toLocaleString("en-GB"),
     scenarios: totalScenarios.toLocaleString("en-GB"),
-    results: results.map(row => ({...row, href: root + "/" + row.id + current})),
+    results: results.map(row => ({...row, database:databases ? dbContexts.get(row.id) ?? null : null, href: root + "/" + row.id + current})),
     prev: offset ? root + suffix(query, Math.max(0, offset - limit)) : null,
     next: offset + limit < total ? root + suffix(query, offset + limit) : null,
     json: resource + "search" + current,
@@ -143,6 +167,8 @@ export async function catalogueResponse(request: Request, name: string) {
   if (name === "manifest.json") return Response.json(manifest);
   if (name === "publications.json") return Response.json(publications());
   if (name === "ofbiz.json") return Response.json(ofbizReference);
+  if (name === "finance.json") return Response.json(financeIndex);
+  if (name === "databases.json") return Response.json(databaseIndex);
   if (name === "lifecycles.json") return Response.json(lifecycleIndex);
   if (name === "coverage.json") {
     return Response.json({

@@ -3,13 +3,14 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { compatibility } from "../src/content/model.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const read = (file) => readFileSync(root + file, "utf8");
 const blood = (...args) => execFileSync("blood", args, {
   cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
 });
-const pinned = "0.0.28";
+const pinned = compatibility.blood;
 assert.equal(blood("--version").split(" ")[1], pinned);
 assert.equal(read(".agents/skills/blood/.version").trim(), pinned);
 const workspace = read("workspace.blood");
@@ -22,7 +23,7 @@ const api = packages.map((folder) => {
   const name = manifest.match(/name: "([^"]+)"/)[1];
   const caps = manifest.match(/^    caps: (\[[^\]]*\])/m)?.[1];
   assert.ok(caps, "Missing capabilities for " + name);
-  assert.match(manifest, /version: "0\.1\.0"/);
+  assert.equal(manifest.match(/^    version: "([^"]+)"/m)?.[1], compatibility.flatline, folder);
   const entries = map.sigs.filter((s) => s.module === folder && s.visibility === "pub" &&
       s.kind !== "impl" && s.name.startsWith(name + "."))
     .map(({ name, kind, sig, file, doc }) => {

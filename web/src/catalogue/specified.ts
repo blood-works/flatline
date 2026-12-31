@@ -1,3 +1,5 @@
+import { financeMachines, financeStack } from "./finance.ts";
+import { databaseMachines, databaseStack } from "./dbCatalogue.ts";
 import { repositoryMachines, repositoryStack } from "./repositoryStack.ts";
 import { printingMachines, printingStack } from "./printingStack.ts";
 import { freightMachines, freightStack } from "./freightStack.ts";
@@ -69,7 +71,8 @@ export const specified: Workflow[] = [...standards, ...connectivity, ...checkout
   ...ecaMachines,
   ...lifecycleMachines, ...lendingMachines, ...imagingMachines, ...cloudMachines,
   ...freightMachines,
-  ...repositoryMachines, ...printingMachines];
+  ...repositoryMachines, ...printingMachines, ...databaseMachines,
+  ...financeMachines];
 export const compositions: Workflow[] = [...syncStack, ...serviceStack, ...fulfilmentStack,
   ...procurementStack, ...directoryStack, ...requisitionStack,
   ...bankingStack, ...healthcareStack, ...factoryStack, ...staffStack, ...circularStack, ...mirrorStack, ...settlementStack,
@@ -84,4 +87,5 @@ export const compositions: Workflow[] = [...syncStack, ...serviceStack, ...fulfi
   ...ecaStack,
   ...lifecycleStack, ...lendingStack, ...imagingStack, ...cloudStack,
   ...freightStack,
-  ...repositoryStack, ...printingStack];
+  ...repositoryStack, ...printingStack, ...databaseStack,
+  ...financeStack];

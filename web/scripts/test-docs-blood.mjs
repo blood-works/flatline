@@ -18,7 +18,7 @@ function collect(raw, required = false) {
   const line = raw.replace(/^BLOOD_NO_VERDICT_CACHE=1 /, "");
   if (line.startsWith("blood --frozen test ") && !line.endsWith("--skip-tag pg")) {
     // Catalogue references may quote a filter with single or double quotes.
-    const match = /^blood --frozen test ((?:--engine vm )?(?:--seeds 0:20 )?)([\w/-]+_tests\.blood)(?: -k (?:'([^']+)'|"([^"]+)"|(\w+)))?$/.exec(line);
+    const match = /^blood --frozen test ((?:--engine (?:vm|native) )?(?:--seeds 0:20 )?)([\w/-]+_tests\.blood)(?: -k (?:'([^']+)'|"([^"]+)"|(\w+)))?$/.exec(line);
     assert.ok(match, "Unsupported Blood test command " + line);
     const [, flags, file, single, double, bare] = match;
     const filter = single ?? double ?? bare;
@@ -41,7 +41,15 @@ for (const { id } of index) {
   if (item.durability) collect(item.durability.command, true);
 }
 assert.ok(commands.size > 30);
-for (const command of commands) {
+// CI divides the same deduplicated list across runners. Local runs select all.
+const options = process.argv.slice(2);
+assert.ok(options.length === 0 || options.length === 2, "Expected shard number and total");
+const [shard = 1, total = 1] = options.map(Number);
+assert.ok(Number.isInteger(shard) && Number.isInteger(total) &&
+  1 <= shard && shard <= total && total <= commands.size, "Invalid handbook shard");
+const selected = [...commands].sort().filter((_, i) => i % total === shard - 1);
+console.log(`Handbook ${shard}/${total}: ${selected.length} of ${commands.size} commands`);
+for (const command of selected) {
   const args = JSON.parse(command);
   const result = run(...args);
   if (args.includes("test")) {
@@ -53,4 +61,4 @@ for (const command of commands) {
   }
   console.log("PASS blood", ...args);
 }
-console.log("Verified", commands.size, "distinct Blood test selectors and queries.");
+console.log("Verified", selected.length, "distinct Blood test selectors and queries.");

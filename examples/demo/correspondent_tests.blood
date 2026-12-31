@@ -1,0 +1,369 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum RecallWindow { Assess(CorrespondentTrade), Open(CorrespondentTrade, u64), Exposed }
+
+// Compact IDs are assigned by a collision-free registry. Do not truncate
+// provider IDs or wrap generations. Pin both currency legs in minor units.
+@derive(Copy, Eq, Show)
+priv struct CorrespondentTrade {
+    tenant: u32, trade: u32, generation: u32
+    nostro: u32, instruction: u32, counterparty: u32, value_day: u32
+    sold_currency: u16, currency: u16, sold_minor: u64, minor: u64
+}
+
+priv fn CorrespondentTrade.complete(t: CorrespondentTrade) -> bool {
+    t.tenant > 0 && t.trade > 0 && t.generation > 0 && t.nostro > 0 && t.instruction > 0 &&
+        t.counterparty > 0 && t.value_day > 0 && t.sold_currency > 0 && t.currency > 0 &&
+        t.sold_currency != t.currency && t.sold_minor > 0 && t.minor > 0
+}
+
+priv fn correspondent_example() -> CorrespondentTrade {
+    CorrespondentTrade {
+        tenant: 4, trade: 8, generation: 3, nostro: 12, instruction: 76, counterparty: 9, value_day: 32,
+        sold_currency: 826, sold_minor: 8000, currency: 978, minor: 9500,
+    }
+}
+
+// BCBS RMA20.27-29. The adapter normalises holidays, time zones and desk
+// lead time to absolute instants on the same clock. Zero means no guarantee.
+priv fn RecallWindow.step(s: RecallWindow, now: u64, bank: u64, desk: u64)
+    -> flatline.state.Transition<RecallWindow, CorrespondentTrade> {
+    let trade = match s {
+        .Assess(t) | .Open(t, _) => t
+        .Exposed => return flatline.state.ignore(s, "exposure already raised")
+    }
+    if !trade.complete() { return flatline.state.reject(s, "missing trade identity") }
+    let cutoff = std.num.min(bank, desk)
+    if s is .Open(_, previous) { cutoff = std.num.min(previous, cutoff) }
+    if cutoff == 0 || now >= cutoff {
+        return flatline.state.accept(RecallWindow.Exposed, [trade])
+    }
+    if s == .Open(trade, cutoff) { return flatline.state.ignore(s, "pinned deadline unchanged") }
+    flatline.state.accept_quiet(RecallWindow.Open(trade, cutoff))
+}
+
+test "RecallWindow tightens but never extends the reliable cancellation deadline" {
+    let t = correspondent_example()
+    let s = RecallWindow.Assess(t)
+    assert s.step(20, 0, 26) == flatline.state.accept(RecallWindow.Exposed, [t])
+    assert s.step(20, 20, 26).state_cloned() == .Exposed
+    let open = s.step(18, 27, 20).state_cloned()
+    assert open == .Open(t, 20)
+    assert open.step(19, 27, 20).is_ignored()
+    assert open.step(19, 27, 28).is_ignored()
+    assert open.step(20, 27, 28) == flatline.state.accept(RecallWindow.Exposed, [t])
+    assert open.step(18, 0, 26) == flatline.state.accept(RecallWindow.Exposed, [t])
+    assert open.step(18, 17, 26) == flatline.state.accept(RecallWindow.Exposed, [t])
+    let earlier = open.step(18, 26, 19).state_cloned()
+    assert earlier == .Open(t, 19)
+    assert earlier.step(19, 27, 28) == flatline.state.accept(RecallWindow.Exposed, [t])
+    assert RecallWindow.Exposed.step(18, 27, 20).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum RecallControl { Unchecked(CorrespondentTrade), IndividuallyStoppable(CorrespondentTrade), Unprotected }
+
+priv fn RecallControl.observe(s: RecallControl, instruction: CorrespondentTrade, available: bool)
+    -> flatline.state.Transition<RecallControl, CorrespondentTrade> {
+    let key = match s {
+        .Unchecked(k) | .IndividuallyStoppable(k) => k
+        .Unprotected => return flatline.state.ignore(s, "do not reinstate automatically")
+    }
+    if !key.complete() || instruction != key { return flatline.state.reject(s, "wrong instruction revision") }
+    if !available { return flatline.state.accept(RecallControl.Unprotected, [key]) }
+    if s is .IndividuallyStoppable(_) { return flatline.state.ignore(s, "same control") }
+    flatline.state.accept_quiet(RecallControl.IndividuallyStoppable(key))
+}
+
+test "RecallControl requires a working stop on the individual instruction" {
+    let t = correspondent_example()
+    let s = RecallControl.Unchecked(t)
+    let other = t
+    other.instruction = 77
+    assert s.observe(other, true).is_rejected()
+    assert s.observe(t, false).state_cloned() == .Unprotected
+    let ready = s.observe(t, true).state_cloned()
+    assert ready == .IndividuallyStoppable(t)
+    assert ready.observe(t, true).is_ignored()
+    assert ready.observe(t, false) == flatline.state.accept(RecallControl.Unprotected, [t])
+    assert RecallControl.Unprotected.observe(t, true).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum NostroCredit { Awaiting(CorrespondentTrade), Provisional(CorrespondentTrade), Failed(CorrespondentTrade), Final }
+
+@derive(Copy, Eq, Show)
+priv struct NostroReceipt { binding: CorrespondentTrade, statement: u64, credit: u64 }
+
+priv fn NostroReceipt.valid(r: NostroReceipt) -> bool {
+    r.binding.complete() && r.statement > 0 && r.credit > 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum NostroNotice { Advice, Failure, Irrevocable(u64, u64) }
+
+// The source adapter verifies the actual account and all immutable trade
+// details. An advice or fail can never serve as a final nostro credit.
+priv fn NostroCredit.observe(s: NostroCredit, source: CorrespondentTrade, e: NostroNotice)
+    -> flatline.state.Transition<NostroCredit, NostroReceipt> {
+    let t = match s {
+        .Awaiting(key) | .Provisional(key) | .Failed(key) => key
+        .Final => return flatline.state.ignore(s, "credited")
+    }
+    if !t.complete() || source != t { return flatline.state.reject(s, "wrong account or mandate") }
+    match e {
+        .Advice if s is .Awaiting(_) => flatline.state.accept_quiet(NostroCredit.Provisional(t))
+        .Failure if !(s is .Failed(_)) => flatline.state.accept_quiet(NostroCredit.Failed(t))
+        .Irrevocable(statement, credit) if statement > 0 && credit > 0 =>
+            flatline.state.accept(NostroCredit.Final, [NostroReceipt { binding: source, statement, credit }])
+        .Irrevocable(_, _) => flatline.state.reject(s, "missing statement or credit reference")
+        _ => flatline.state.ignore(s, "no change in finality")
+    }
+}
+
+test "NostroCredit keeps a failed settlement open for a late final receipt" {
+    let t = correspondent_example()
+    let other = t
+    other.nostro = 14
+    let s = NostroCredit.Awaiting(t)
+    assert s.observe(other, .Irrevocable(66, 5)).is_rejected()
+    assert s.observe(t, .Irrevocable(66, 0)).is_rejected()
+    assert s.observe(t, .Irrevocable(0, 5)).is_rejected()
+    let seen = s.observe(t, .Advice).state_cloned()
+    assert seen == .Provisional(t)
+    let failed = seen.observe(t, .Failure).state_cloned()
+    assert failed == .Failed(t) && s.observe(t, .Failure).state_cloned() == .Failed(t)
+    assert failed.observe(t, .Advice).is_ignored()
+    let r = NostroReceipt { binding: t, statement: 66, credit: 5 }
+    for from in [s, seen, failed] {
+        assert from.observe(t, .Irrevocable(66, 5)) == flatline.state.accept(NostroCredit.Final, [r])
+    }
+    assert NostroCredit.Final.observe(t, .Irrevocable(66, 5)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum NostroAllocation { Unassigned(CorrespondentTrade), Assigned, Break }
+
+@derive(Copy, Eq, Show)
+priv struct TradeLeg { counterparty: u32, value_day: u32, currency: u16, minor: u64 }
+
+// The independently observed leg comes from the identified statement row.
+// The caller enforces global uniqueness for (tenant, nostro, statement, credit).
+priv fn NostroAllocation.match_credit(s: NostroAllocation, observed: TradeLeg, candidates: u64, receipt: NostroReceipt)
+    -> flatline.state.Transition<NostroAllocation, NostroReceipt> {
+    let .Unassigned(t) = s else { return flatline.state.ignore(s, "allocation closed") }
+    if !receipt.valid() || receipt.binding != t { return flatline.state.reject(s, "unrelated credit") }
+    let expected = TradeLeg { counterparty: t.counterparty, value_day: t.value_day, currency: t.currency, minor: t.minor }
+    if candidates != 1 || expected != observed { return flatline.state.accept_quiet(NostroAllocation.Break) }
+    flatline.state.accept(NostroAllocation.Assigned, [receipt])
+}
+
+test "NostroAllocation separates exact attribution from amount-only matching" {
+    let t = correspondent_example()
+    let r = NostroReceipt { binding: t, statement: 66, credit: 5 }
+    let leg = TradeLeg { counterparty: 9, value_day: 32, currency: 978, minor: 9500 }
+    let s = NostroAllocation.Unassigned(t)
+    let foreign = r
+    foreign.binding.nostro = 13
+    assert s.match_credit(leg, 1, foreign).is_rejected()
+    assert s.match_credit(leg, 1, r) == flatline.state.accept(NostroAllocation.Assigned, [r])
+    let counts: Vec<u64> = [0, 2]
+    for n in counts { assert s.match_credit(leg, n, r) == flatline.state.accept_quiet(NostroAllocation.Break) }
+    let other = leg
+    other.currency = 826
+    assert s.match_credit(other, 1, r).state_cloned() == .Break
+    other = leg
+    other.minor = 9499
+    assert s.match_credit(other, 1, r).state_cloned() == .Break
+    other = leg
+    other.counterparty = 10
+    assert s.match_credit(other, 1, r).state_cloned() == .Break
+    other = leg
+    other.value_day = 33
+    assert s.match_credit(other, 1, r).state_cloned() == .Break
+}
+
+@derive(Copy, Eq, Show)
+priv enum PrincipalWatch { Monitoring(CorrespondentTrade), AtRisk }
+
+priv fn PrincipalWatch.observe(s: PrincipalWatch, now: u64, window: RecallWindow, control: RecallControl)
+    -> flatline.state.Transition<PrincipalWatch, CorrespondentTrade> {
+    let .Monitoring(t) = s else { return flatline.state.ignore(s, "already counted") }
+    if !t.complete() { return flatline.state.reject(s, "missing binding") }
+    if window is .Open(owner, cutoff) {
+        if owner == t && now < cutoff && control == .IndividuallyStoppable(t) {
+            return flatline.state.ignore(s, "both controls remain effective")
+        }
+    }
+    flatline.state.accept(PrincipalWatch.AtRisk, [t])
+}
+
+test "PrincipalWatch counts a loss of either recall guarantee once" {
+    let t = correspondent_example()
+    let open = RecallWindow.Assess(t).step(18, 22, 20).state_cloned()
+    let ready = RecallControl.Unchecked(t).observe(t, true).state_cloned()
+    let s = PrincipalWatch.Monitoring(t)
+    assert s.observe(19, open, ready).is_ignored()
+    assert s.observe(20, open, ready) == flatline.state.accept(PrincipalWatch.AtRisk, [t])
+    assert s.observe(19, open, .Unprotected).state_cloned() == .AtRisk
+    assert s.observe(19, .Assess(t), ready).state_cloned() == .AtRisk
+    let missing = open.step(18, 0, 26).state_cloned()
+    assert s.observe(18, missing, ready).state_cloned() == .AtRisk
+    let stale = t
+    stale.generation -= 1
+    assert s.observe(19, open, .IndividuallyStoppable(stale)).state_cloned() == .AtRisk
+    assert s.observe(19, .Open(stale, 21), ready).state_cloned() == .AtRisk
+    assert PrincipalWatch.AtRisk.observe(21, open, ready).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptPair { Neither(CorrespondentTrade), HaveCredit(NostroReceipt), HaveAllocation(NostroReceipt), Reconciled, Conflict }
+@derive(Copy, Eq, Show)
+priv enum ReceiptPiece { FinalCredit(NostroReceipt), Allocation(NostroReceipt) }
+
+priv fn ReceiptPair.add(s: ReceiptPair, e: ReceiptPiece) -> flatline.state.Transition<ReceiptPair, NostroReceipt> {
+    let receipt = match e { .FinalCredit(r) | .Allocation(r) => r }
+    let pinned = match s {
+        .Neither(t) => t
+        .HaveCredit(r) | .HaveAllocation(r) => r.binding
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if !receipt.valid() || receipt.binding != pinned { return flatline.state.reject(s, "different trade, account or generation") }
+    match (s, e) {
+        (.Neither(_), .FinalCredit(r)) => flatline.state.accept_quiet(ReceiptPair.HaveCredit(r))
+        (.Neither(_), .Allocation(r)) => flatline.state.accept_quiet(ReceiptPair.HaveAllocation(r))
+        (.HaveCredit(previous), _) | (.HaveAllocation(previous), _) if receipt != previous =>
+            flatline.state.accept_quiet(ReceiptPair.Conflict)
+        (.HaveCredit(_), .Allocation(_)) | (.HaveAllocation(_), .FinalCredit(_)) =>
+            flatline.state.accept(ReceiptPair.Reconciled, [receipt])
+        _ => flatline.state.ignore(s, "duplicate or closed")
+    }
+}
+
+test "ReceiptPair joins only identical scoped finality and allocation receipts in either order" {
+    let t = correspondent_example()
+    let r = NostroReceipt { binding: t, statement: 66, credit: 5 }
+    let leg = TradeLeg { counterparty: 9, value_day: 32, currency: 978, minor: 9500 }
+    let .Accepted(c) = NostroCredit.Awaiting(t).observe(t, .Irrevocable(66, 5)) else {
+        assert false
+        return
+    }
+    let .Accepted(a) = NostroAllocation.Unassigned(t).match_credit(leg, 1, r) else {
+        assert false
+        return
+    }
+    let credit = ReceiptPiece.FinalCredit(c.commands[0])
+    let allocation = ReceiptPiece.Allocation(a.commands[0])
+    let left = ReceiptPair.Neither(t).add(credit).state_cloned()
+    let right = ReceiptPair.Neither(t).add(allocation).state_cloned()
+    assert left.add(allocation) == flatline.state.accept(ReceiptPair.Reconciled, [r])
+    assert right.add(credit) == flatline.state.accept(ReceiptPair.Reconciled, [r])
+    assert left.add(credit).is_ignored() && right.add(allocation).is_ignored()
+    let foreign = r
+    foreign.binding.trade += 1
+    assert ReceiptPair.Neither(t).add(.Allocation(foreign)).is_rejected()
+    foreign = r
+    foreign.binding.nostro += 1
+    assert left.add(.Allocation(foreign)).is_rejected()
+    assert right.add(.FinalCredit(foreign)).is_rejected()
+    foreign = r
+    foreign.binding.generation -= 1
+    assert left.add(.Allocation(foreign)).is_rejected()
+    assert right.add(.FinalCredit(foreign)).is_rejected()
+    foreign = r
+    foreign.binding.tenant += 1
+    assert left.add(.Allocation(foreign)).is_rejected()
+    foreign = r
+    foreign.statement += 1
+    assert left.add(.Allocation(foreign)).state_cloned() == .Conflict
+    assert right.add(.FinalCredit(foreign)).state_cloned() == .Conflict
+    foreign = r
+    foreign.credit += 1
+    assert left.add(.Allocation(foreign)).state_cloned() == .Conflict
+    assert right.add(.FinalCredit(foreign)).state_cloned() == .Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv enum PrincipalRegister { Tracking(CorrespondentTrade), Exposed(CorrespondentTrade), Closed(NostroReceipt) }
+@derive(Copy, Eq, Show)
+priv enum PrincipalSignal { Exposure(CorrespondentTrade), Receipt(NostroReceipt) }
+@derive(Copy, Eq, Show)
+priv enum PrincipalChange { Reserve(CorrespondentTrade), Release(NostroReceipt), ClearUnexposed(NostroReceipt) }
+
+priv fn PrincipalRegister.apply(s: PrincipalRegister, e: PrincipalSignal)
+    -> flatline.state.Transition<PrincipalRegister, PrincipalChange> {
+    let trade = match s {
+        .Tracking(t) | .Exposed(t) => t
+        .Closed(receipt) => receipt.binding
+    }
+    let key = match e {
+        .Exposure(t) => t
+        .Receipt(r) if r.valid() => r.binding
+        .Receipt(_) => return flatline.state.reject(s, "invalid settlement receipt")
+    }
+    if !trade.complete() || key != trade { return flatline.state.reject(s, "different mandate revision") }
+    match (s, e) {
+        (.Tracking(_), .Exposure(_)) => flatline.state.accept(PrincipalRegister.Exposed(trade), [PrincipalChange.Reserve(trade)])
+        (.Tracking(_), .Receipt(r)) => flatline.state.accept(PrincipalRegister.Closed(r), [PrincipalChange.ClearUnexposed(r)])
+        (.Exposed(_), .Receipt(r)) => flatline.state.accept(PrincipalRegister.Closed(r), [PrincipalChange.Release(r)])
+        (.Closed(prior), .Receipt(r)) if r != prior => flatline.state.reject(s, "conflicting closure evidence")
+        _ => flatline.state.ignore(s, "already accounted for")
+    }
+}
+
+test "PrincipalRegister integration requires matched final receipt before removing measured exposure" {
+    let t = correspondent_example()
+    let r = NostroReceipt { binding: t, statement: 66, credit: 5 }
+    let open = PrincipalRegister.Tracking(t)
+    let edge = RecallWindow.Assess(t).step(20, 20, 21).state_cloned()
+    let control = RecallControl.Unchecked(t).observe(t, true).state_cloned()
+    let .Accepted(at_risk) = PrincipalWatch.Monitoring(t).observe(20, edge, control) else {
+        assert false
+        return
+    }
+    let signal = PrincipalSignal.Exposure(at_risk.commands[0])
+    let reserve = open.apply(signal)
+    assert reserve == flatline.state.accept(PrincipalRegister.Exposed(t), [PrincipalChange.Reserve(t)])
+    let live = reserve.state_cloned()
+    assert live.apply(signal).is_ignored()
+    let stale = r
+    stale.binding.generation -= 1
+    assert open.apply(.Exposure(stale.binding)).is_rejected()
+    assert open.apply(.Receipt(stale)).is_rejected()
+    assert live.apply(.Receipt(stale)).is_rejected()
+    stale = r
+    stale.binding.nostro += 1
+    assert live.apply(.Receipt(stale)).is_rejected()
+    stale = r
+    stale.binding.sold_minor += 1
+    assert live.apply(.Receipt(stale)).is_rejected()
+    stale = r
+    stale.binding.instruction += 1
+    assert live.apply(.Receipt(stale)).is_rejected()
+    stale = r
+    stale.credit = 0
+    assert live.apply(.Receipt(stale)).is_rejected()
+    let leg = TradeLeg { counterparty: 9, value_day: 32, currency: 978, minor: 9500 }
+    let .Accepted(c) = NostroCredit.Failed(t).observe(t, .Irrevocable(66, 5)) else {
+        assert false
+        return
+    }
+    let .Accepted(a) = NostroAllocation.Unassigned(t).match_credit(leg, 1, r) else {
+        assert false
+        return
+    }
+    let one = ReceiptPair.Neither(t).add(.Allocation(a.commands[0])).state_cloned()
+    let .Accepted(done) = one.add(.FinalCredit(c.commands[0])) else {
+        assert false
+        return
+    }
+    let receipt = PrincipalSignal.Receipt(done.commands[0])
+    assert live.apply(receipt) == flatline.state.accept(PrincipalRegister.Closed(r), [PrincipalChange.Release(r)])
+    assert open.apply(receipt) == flatline.state.accept(PrincipalRegister.Closed(r), [PrincipalChange.ClearUnexposed(r)])
+    assert PrincipalRegister.Closed(r).apply(signal).is_ignored()
+    assert PrincipalRegister.Closed(r).apply(receipt).is_ignored()
+    let other = r
+    other.statement += 1
+    assert PrincipalRegister.Closed(r).apply(.Receipt(other)).is_rejected()
+}

@@ -1,0 +1,230 @@
+namespace flatline.example.demo
+
+// Local assignment from a verified run crosswalk, not amount-based pairing.
+// Bank account, linked account and Xero bank have independent identifiers.
+@derive(Eq, Show, std.Json)
+priv struct FundingMap {
+    tenant: u64, approval: u64, generation: u64
+    linked: u64, account: u64, line: u64, debit: u64
+    organisation: u64, bank: u64, expense: u64, fee: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum DebitIdentity { Checking, Pending, Manual, Assigned }
+
+priv fn FundingMap.valid(p: FundingMap) -> bool {
+    p.tenant > 0 && p.approval > 0 && p.generation > 0 && p.linked > 0 && p.account > 0 &&
+        p.line > 0 && p.debit > p.fee && p.organisation > 0 && p.bank > 0 && p.expense > 0 && p.fee > 0
+}
+
+priv fn FundingMap.identify(p: FundingMap, s: DebitIdentity, account: u64, normalised: Option<u64>, posted: bool)
+    -> flatline.state.Transition<DebitIdentity, FundingMap> {
+    if !p.valid() || p.account != account { return flatline.state.reject(s, "unmapped bank account") }
+    if s == .Assigned || s == .Manual { return flatline.state.ignore(s, "identity decision closed") }
+    if !posted { return flatline.state.accept_quiet(DebitIdentity.Pending) }
+    let .Some(id) = normalised else { return flatline.state.accept_quiet(DebitIdentity.Manual) }
+    if id != p.line { return flatline.state.reject(s, "unassigned bank line") }
+    flatline.state.accept(DebitIdentity.Assigned, [p.clone()])
+}
+
+priv fn funding_map() -> FundingMap {
+    FundingMap { tenant: 4, approval: 71, generation: 3, linked: 21, account: 52, line: 510,
+        debit: 18300, organisation: 8, bank: 23, expense: 620, fee: 300 }
+}
+
+test "FundingMap requires the assigned stable ID on a posted account transaction" {
+    let m = funding_map()
+    let start = DebitIdentity.Checking
+    let pending = m.identify(start, 52, .None, false).state_cloned()
+    assert pending == .Pending && m.identify(pending, 52, .Some(510), false).state_cloned() == .Pending
+    for s in [start, pending] {
+        assert m.identify(s, 52, .Some(510), true) == flatline.state.accept(DebitIdentity.Assigned, [m.clone()])
+        assert m.identify(s, 52, .None, true).state_cloned() == .Manual
+        assert m.identify(s, 52, .Some(511), true).is_rejected()
+        assert m.identify(s, 53, .Some(510), true).is_rejected()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DebitValue { Inspect, WrongUnit, WrongDirection, Changed, Booked }
+
+priv fn DebitValue.check(s: DebitValue, p: FundingMap, currency: str, debit: bool, signed_pence: i64)
+    -> flatline.state.Transition<DebitValue, FundingMap> {
+    if s != .Inspect { return flatline.state.ignore(s, "amount checked") }
+    if !p.valid() { return flatline.state.reject(s, "invalid funding map") }
+    if currency != "GBP" { return flatline.state.accept_quiet(DebitValue.WrongUnit) }
+    if !debit || signed_pence >= 0 { return flatline.state.accept_quiet(DebitValue.WrongDirection) }
+    let .Ok(amount) = (try std.i64.checked_neg(signed_pence)) else {
+        return flatline.state.reject(s, "magnitude unsupported")
+    }
+    if amount.to_u64() != p.debit { return flatline.state.accept_quiet(DebitValue.Changed) }
+    flatline.state.accept(DebitValue.Booked, [p.clone()])
+}
+
+test "DebitValue treats current-account debits as negative and rejects ambiguous magnitudes" {
+    let s = DebitValue.Inspect
+    let m = funding_map()
+    assert s.check(m, "GBP", true, -18300) == flatline.state.accept(DebitValue.Booked, [m.clone()])
+    assert s.check(m, "EUR", true, -18300).state_cloned() == .WrongUnit
+    assert s.check(m, "GBP", true, 18300).state_cloned() == .WrongDirection
+    assert s.check(m, "GBP", false, -18300).state_cloned() == .WrongDirection
+    assert s.check(m, "GBP", true, -18000).state_cloned() == .Changed
+    assert s.check(m, "GBP", true, std.i64.MIN).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FeePosting { Inspect, AwaitingMatch, Confirmed, Unsupported, Withdrawn }
+
+@derive(Copy, Eq, Show)
+priv struct SpendRead {
+    organisation: u64, bank: u64, expense: u64, amount: u64
+    gbp: bool = true, spend: bool = true, authorised: bool = true, reconciled: bool = false
+}
+
+priv fn FeePosting.step(s: FeePosting, p: FundingMap, r: SpendRead)
+    -> flatline.state.Transition<FeePosting, bool> {
+    if !p.valid() || p.organisation != r.organisation || p.expense != r.expense {
+        return flatline.state.reject(s, "another spend transaction")
+    }
+    if s == .Unsupported || s == .Withdrawn { return flatline.state.ignore(s, "review locked") }
+    if !r.authorised || !r.spend || !r.gbp || r.bank != p.bank || r.amount != p.fee {
+        let next = if s == .Inspect { FeePosting.Unsupported } else { FeePosting.Withdrawn }
+        return flatline.state.accept_quiet(next)
+    }
+    if !r.reconciled && s == .Confirmed { return flatline.state.accept_quiet(FeePosting.Withdrawn) }
+    let next = if r.reconciled { FeePosting.Confirmed } else { FeePosting.AwaitingMatch }
+    if s == next { return flatline.state.ignore(s, "unchanged fee status") }
+    flatline.state.accept(next, [r.reconciled])
+}
+
+priv fn spend_read() -> SpendRead { SpendRead { organisation: 8, bank: 23, expense: 620, amount: 300 } }
+
+test "FeePosting excludes a deleted fee and a later loss of reconciliation" {
+    let m = funding_map()
+    let r = spend_read()
+    let s = FeePosting.Inspect
+    assert s.step(m, r) == flatline.state.accept(FeePosting.AwaitingMatch, [false])
+    r.reconciled = true
+    for candidate in [s, FeePosting.AwaitingMatch] {
+        assert candidate.step(m, r) == flatline.state.accept(FeePosting.Confirmed, [true])
+    }
+    assert FeePosting.Confirmed.step(m, spend_read()).state_cloned() == .Withdrawn
+    r.authorised = false
+    assert FeePosting.AwaitingMatch.step(m, r).state_cloned() == .Withdrawn
+    assert FeePosting.Confirmed.step(m, r).state_cloned() == .Withdrawn
+    assert s.step(m, r).state_cloned() == .Unsupported
+    r = spend_read()
+    r.spend = false
+    assert s.step(m, r).state_cloned() == .Unsupported
+    r.expense += 1
+    assert s.step(m, r).is_rejected()
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DebitJournal {
+    mapping: FundingMap, stage: FundingStage = .Locating
+    bank_version: u64 = 0, fee_version: u64 = 0
+    serial: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum FundingStage { Locating, Posted, OpenFee, Agreed, Investigate }
+
+@derive(Copy, Eq, Show)
+priv enum DebitObservation { Posted(u64, u64, bool, bool, i64), Fee(SpendRead), Disputed(u64, u64) }
+
+priv fn DebitJournal.step(s: DebitJournal, mapping: FundingMap, serial: u64, e: DebitObservation)
+    -> flatline.state.Transition<DebitJournal, DebitJournal> {
+    if !mapping.valid() || mapping != s.mapping || serial == 0 {
+        return flatline.state.reject(s.clone(), "wrong generation or funding map")
+    }
+    // Observation numbers are local to their source. The join produces its own
+    // revision, so a newer fee read cannot suppress a bank reversal.
+    let prior_version = if e is .Fee(_) { s.fee_version } else { s.bank_version }
+    if s.stage == .Investigate || serial < prior_version { return flatline.state.ignore(s.clone(), "stale or held") }
+    let n = s.clone()
+    if e is .Fee(_) { n.fee_version = serial } else { n.bank_version = serial }
+    match e {
+        .Posted(account, id, gbp, debit, cents) => {
+            let .Accepted(bound) = mapping.identify(.Checking, account, .Some(id), true) else {
+                return flatline.state.reject(s.clone(), "unrelated posted transaction")
+            }
+            if bound.commands != [mapping.clone()] { return flatline.state.reject(s.clone(), "missing bank assignment") }
+            let currency = if gbp { "GBP" } else { "unsupported" }
+            let value = DebitValue.Inspect.check(bound.commands[0], currency, debit, cents)
+            if value.state_cloned() != .Booked { n.stage = .Investigate }
+            else if s.stage == .Locating { n.stage = .Posted }
+        }
+        .Fee(r) if s.stage != .Locating => {
+            let prior = match s.stage {
+                .Agreed => FeePosting.Confirmed
+                .OpenFee => FeePosting.AwaitingMatch
+                _ => FeePosting.Inspect
+            }
+            let receipt = prior.step(mapping, r)
+            if receipt.is_rejected() { return flatline.state.reject(s.clone(), "unrelated fee") }
+            n.stage = match receipt.state_cloned() {
+                .Confirmed => FundingStage.Agreed
+                .AwaitingMatch => FundingStage.OpenFee
+                _ => FundingStage.Investigate
+            }
+        }
+        .Disputed(account, line) if account == mapping.account && line == mapping.line => n.stage = .Investigate
+        _ => return flatline.state.reject(s.clone(), "missing or foreign posted debit")
+    }
+    if serial == prior_version {
+        if n.stage == s.stage { return flatline.state.ignore(s.clone(), "repeat evidence") }
+        n.stage = .Investigate
+    }
+    let .Ok(version) = (try std.u64.checked_add(s.serial, 1)) else {
+        return flatline.state.reject(s.clone(), "local revision exhausted")
+    }
+    n.serial = version
+    if n.stage == .Posted { return flatline.state.accept_quiet(move n) }
+    flatline.state.accept(n.clone(), [move n])
+}
+
+priv fn verify_run_debit() -> (DebitJournal, DebitJournal, DebitJournal) needs { std.test.Asserts } {
+    let m = funding_map()
+    let s = DebitJournal { mapping: m.clone() }
+    let line = DebitObservation.Posted(52, 510, true, true, -18300)
+    let r = spend_read()
+    assert s.step(m, 1, .Fee(r)).is_rejected()
+    let posted = s.step(m, 1, line).state_cloned()
+    let .Accepted(a) = posted.step(m, 2, .Fee(r)) else {
+        assert false
+        return (s.clone(), s.clone(), move s)
+    }
+    r.reconciled = true
+    let .Accepted(b) = a.next.step(m, 3, .Fee(r)) else {
+        assert false
+        return (s.clone(), s.clone(), move s)
+    }
+    assert posted.step(m, 2, .Fee(r)).state_cloned().stage == .Agreed
+    let .Accepted(c) = b.next.step(m, 2, .Disputed(52, 510)) else {
+        assert false
+        return (s.clone(), s.clone(), move s)
+    }
+    for state in [s.clone(), posted.clone(), a.next.clone(), b.next.clone()] {
+        assert state.step(m, 5, .Disputed(52, 510)).state_cloned().stage == .Investigate
+    }
+    (a.commands[0].clone(), b.commands[0].clone(), c.commands[0].clone())
+}
+
+test "DebitJournal matches a separate spend record against a posted direct debit" {
+    let (a, b, c) = verify_run_debit()
+    assert a.stage == .OpenFee && b.stage == .Agreed && c.stage == .Investigate
+    let m = funding_map()
+    assert b.bank_version == 1 && b.fee_version == 3
+    assert c.bank_version == 2 && c.fee_version == 3 && c.serial == 4
+    let advance = a.step(m, 50, .Posted(52, 510, true, true, -18300)).state_cloned()
+    let deleted = spend_read()
+    deleted.authorised = false
+    assert advance.step(m, 3, .Fee(deleted)).state_cloned().stage == .Investigate
+    assert b.step(m, 2, .Fee(spend_read())).is_ignored()
+    assert b.step(m, 4, .Fee(spend_read())).state_cloned().stage == .Investigate
+    assert b.step(m, 4, .Posted(52, 510, true, true, -18299)).state_cloned().stage == .Investigate
+    assert b.step(m, 4, .Disputed(52, 999)).is_rejected()
+    m.generation += 1
+    assert b.step(m, 4, .Fee(spend_read())).is_rejected()
+}

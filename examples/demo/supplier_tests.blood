@@ -1,0 +1,434 @@
+namespace flatline.example.demo
+
+// The approval and risk review sit outside these observers. Never issue a
+// transfer or funding instruction from a status callback.
+@derive(Copy, Eq, Show)
+priv enum PayoutFunding { Waiting(u64), Funded(u64), Blocked }
+@derive(Copy, Eq, Show)
+priv enum FundingUpdate { Pending, Funded, Failed, Cancelled, Reversed }
+@derive(Copy, Eq, Show)
+priv enum FundingDecision { Confirmed(u64), Withdraw(u64) }
+
+priv fn PayoutFunding.observe(s: PayoutFunding, transfer: u64, e: FundingUpdate, linked: bool)
+    -> flatline.state.Transition<PayoutFunding, FundingDecision> {
+    let expected = match s {
+        .Waiting(id) | .Funded(id) => id
+        .Blocked => return flatline.state.ignore(s, "exception already recorded")
+    }
+    if transfer == 0 || expected != transfer { return flatline.state.reject(s, "foreign transfer") }
+    if e == .Reversed && !linked { return flatline.state.reject(s, "not a linked-account reversal") }
+    match e {
+        .Funded if s is .Waiting(_) => flatline.state.accept(PayoutFunding.Funded(transfer), [FundingDecision.Confirmed(transfer)])
+        .Funded | .Pending => flatline.state.ignore(s, "no new funding evidence")
+        .Failed | .Cancelled | .Reversed => flatline.state.accept(PayoutFunding.Blocked, [FundingDecision.Withdraw(transfer)])
+    }
+}
+
+test "PayoutFunding requires actual funding and handles a linked account reversal" {
+    let s = PayoutFunding.Waiting(710)
+    assert s.observe(710, .Pending, false).is_ignored()
+    assert s.observe(711, .Funded, false).is_rejected()
+    assert s.observe(710, .Failed, false).state_cloned() == .Blocked
+    assert s.observe(710, .Cancelled, false).state_cloned() == .Blocked
+    assert s.observe(710, .Reversed, true).state_cloned() == .Blocked
+    let yes = s.observe(710, .Funded, true)
+    assert yes == flatline.state.accept(PayoutFunding.Funded(710), [FundingDecision.Confirmed(710)])
+    let current = yes.state_cloned()
+    assert current.observe(710, .Funded, true).is_ignored()
+    assert current.observe(710, .Reversed, false).is_rejected()
+    assert current.observe(710, .Reversed, true) == flatline.state.accept(PayoutFunding.Blocked, [FundingDecision.Withdraw(710)])
+    assert current.observe(710, .Failed, true).state_cloned() == .Blocked
+    assert current.observe(710, .Cancelled, true).state_cloned() == .Blocked
+}
+
+@derive(Copy, Eq, Show)
+priv enum PayoutDelivery { Processing(u64), Sent(u64), Paid(u64), Exception }
+@derive(Copy, Eq, Show)
+priv enum DeliveryUpdate { Sent, Paid, Failed, Cancelled }
+@derive(Copy, Eq, Show)
+priv enum DeliveryDecision { PartnerPaid(u64), Investigate(u64) }
+
+priv fn PayoutDelivery.observe(s: PayoutDelivery, transfer: u64, e: DeliveryUpdate)
+    -> flatline.state.Transition<PayoutDelivery, DeliveryDecision> {
+    let expected = match s {
+        .Processing(id) | .Sent(id) | .Paid(id) => id
+        .Exception => return flatline.state.ignore(s, "hold for review")
+    }
+    if transfer == 0 || transfer != expected { return flatline.state.reject(s, "foreign transfer") }
+    match e {
+        .Failed | .Cancelled => flatline.state.accept(PayoutDelivery.Exception, [DeliveryDecision.Investigate(transfer)])
+        .Sent if s is .Processing(_) => flatline.state.accept_quiet(PayoutDelivery.Sent(transfer))
+        .Paid if !(s is .Paid(_)) => flatline.state.accept(PayoutDelivery.Paid(transfer), [DeliveryDecision.PartnerPaid(transfer)])
+        _ => flatline.state.ignore(s, "earlier or duplicate observation")
+    }
+}
+
+test "PayoutDelivery treats partner payment as revocable evidence" {
+    let s = PayoutDelivery.Processing(710)
+    assert s.observe(711, .Paid).is_rejected()
+    let sent = s.observe(710, .Sent)
+    assert sent == flatline.state.accept_quiet(PayoutDelivery.Sent(710))
+    let result = s.observe(710, .Paid)
+    assert result == sent.state_cloned().observe(710, .Paid)
+    assert result == flatline.state.accept(PayoutDelivery.Paid(710), [DeliveryDecision.PartnerPaid(710)])
+    let paid = result.state_cloned()
+    assert paid.observe(710, .Sent).is_ignored() && paid.observe(710, .Paid).is_ignored()
+    for from in [s, sent.state_cloned(), paid] {
+        for e in [DeliveryUpdate.Failed, DeliveryUpdate.Cancelled] {
+            assert from.observe(710, e) == flatline.state.accept(PayoutDelivery.Exception, [DeliveryDecision.Investigate(710)])
+        }
+    }
+    assert PayoutDelivery.Exception.observe(710, .Paid).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum PayoutTerms { Inspect(u64), Verified, Mismatch }
+
+@derive(Copy, Eq, Show)
+priv struct TransferRecord {
+    transfer: u64, payee: u64, source_currency: u64, transfer_currency: u64
+    payer_minor: u64, beneficiary_minor: u64
+}
+
+priv fn PayoutTerms.validate(s: PayoutTerms, payee: u64, eur: u64, observed: TransferRecord)
+    -> flatline.state.Transition<PayoutTerms, TransferRecord> {
+    let .Inspect(id) = s else { return flatline.state.ignore(s, "one record per version") }
+    if id == 0 || payee == 0 || eur == 0 || observed.transfer != id { return flatline.state.reject(s, "wrong mandate") }
+    if observed.source_currency != 978 || observed.transfer_currency != 978 ||
+        observed.payee != payee || observed.payer_minor != eur || observed.beneficiary_minor != eur {
+        return flatline.state.accept_quiet(PayoutTerms.Mismatch)
+    }
+    flatline.state.accept(PayoutTerms.Verified, [observed])
+}
+
+test "PayoutTerms compares the actual payer and beneficiary amounts against the EUR mandate" {
+    let s = PayoutTerms.Inspect(710)
+    let record = TransferRecord { transfer: 710, payee: 75, source_currency: 978, transfer_currency: 978,
+        payer_minor: 9500, beneficiary_minor: 9500 }
+    assert s.validate(75, 9500, record) == flatline.state.accept(PayoutTerms.Verified, [record])
+    assert s.validate(74, 9500, record) == flatline.state.accept_quiet(PayoutTerms.Mismatch)
+    assert PayoutTerms.Inspect(711).validate(75, 9500, record).is_rejected()
+    let other = record
+    other.source_currency = 826
+    assert s.validate(75, 9500, other).state_cloned() == .Mismatch
+    other = record
+    other.transfer_currency = 826
+    assert s.validate(75, 9500, other).state_cloned() == .Mismatch
+    other = record
+    other.payer_minor += 1
+    assert s.validate(75, 9500, other).state_cloned() == .Mismatch
+    other = record
+    other.beneficiary_minor -= 1
+    assert s.validate(75, 9500, other).state_cloned() == .Mismatch
+}
+
+@derive(Copy, Eq, Show)
+priv enum PayoutMatch { Unverified(u64), Waiting(u64), Funded(u64), PartnerPaid(u64), Matched(u64), Review }
+@derive(Copy, Eq, Show)
+priv enum PayoutFact { Terms(TransferRecord), Funding(FundingDecision), Delivery(DeliveryDecision) }
+@derive(Copy, Eq, Show)
+priv enum PayoutNotice { Candidate(u64), Disputed(u64) }
+
+priv fn PayoutMatch.apply(s: PayoutMatch, e: PayoutFact) -> flatline.state.Transition<PayoutMatch, PayoutNotice> {
+    let key = match s {
+        .Unverified(id) | .Waiting(id) | .Funded(id) | .PartnerPaid(id) | .Matched(id) => id
+        .Review => return flatline.state.ignore(s, "exception already opened")
+    }
+    let actual = match e {
+        .Terms(record) => record.transfer
+        .Funding(.Confirmed(id)) | .Funding(.Withdraw(id)) | .Delivery(.PartnerPaid(id)) | .Delivery(.Investigate(id)) => id
+    }
+    if actual == 0 || actual != key { return flatline.state.reject(s, "different payout") }
+    match (s, e) {
+        (_, .Funding(.Withdraw(_))) | (_, .Delivery(.Investigate(_))) =>
+            flatline.state.accept(PayoutMatch.Review, [PayoutNotice.Disputed(key)])
+        (.Unverified(_), .Terms(_)) => flatline.state.accept_quiet(PayoutMatch.Waiting(key))
+        (.Unverified(_), _) => flatline.state.reject(s, "verify the transfer record before joining observations")
+        (.Waiting(_), .Funding(_)) => flatline.state.accept_quiet(PayoutMatch.Funded(key))
+        (.Waiting(_), .Delivery(_)) => flatline.state.accept_quiet(PayoutMatch.PartnerPaid(key))
+        (.Funded(_), .Delivery(_)) | (.PartnerPaid(_), .Funding(_)) =>
+            flatline.state.accept(PayoutMatch.Matched(key), [PayoutNotice.Candidate(key)])
+        _ => flatline.state.ignore(s, "already observed")
+    }
+}
+
+priv fn verify_payout() -> (TransferRecord, u64) needs { std.test.Asserts } {
+    let raw = TransferRecord { transfer: 710, payee: 75, source_currency: 978, transfer_currency: 978,
+        payer_minor: 9500, beneficiary_minor: 9500 }
+    let .Accepted(terms) = PayoutTerms.Inspect(710).validate(75, 9500, raw) else {
+        assert false
+        return (raw, 0)
+    }
+    let verified = terms.commands[0]
+    let .Accepted(f) = PayoutFunding.Waiting(710).observe(710, .Funded, false) else {
+        assert false
+        return (raw, 0)
+    }
+    let .Accepted(d) = PayoutDelivery.Sent(710).observe(710, .Paid) else {
+        assert false
+        return (raw, 0)
+    }
+    let fresh = PayoutMatch.Unverified(710)
+    assert fresh.apply(.Funding(f.commands[0])).is_rejected()
+    let open = fresh.apply(.Terms(verified)).state_cloned()
+    assert open == .Waiting(710)
+    let funding = PayoutFact.Funding(f.commands[0])
+    let payment = PayoutFact.Delivery(d.commands[0])
+    let first = open.apply(funding).state_cloned()
+    let other = open.apply(payment).state_cloned()
+    let receipt = first.apply(payment)
+    assert receipt == other.apply(funding)
+    let .Accepted(matched) = receipt else {
+        assert false
+        return (raw, 0)
+    }
+    let .Candidate(id) = matched.commands[0] else {
+        assert false
+        return (raw, 0)
+    }
+    let .Accepted(fail_notice) = d.next.observe(710, .Failed) else {
+        assert false
+        return (raw, 0)
+    }
+    let revoked = PayoutFact.Delivery(fail_notice.commands[0])
+    for state in [fresh, open, first, other, matched.next] {
+        assert state.apply(revoked) == flatline.state.accept(PayoutMatch.Review, [PayoutNotice.Disputed(id)])
+        assert state.apply(.Funding(.Withdraw(710))).state_cloned() == .Review
+        assert state.apply(.Funding(.Confirmed(711))).is_rejected()
+    }
+    assert matched.next.apply(funding).is_ignored()
+    let .Accepted(change) = matched.next.apply(revoked) else {
+        assert false
+        return (raw, 0)
+    }
+    let .Disputed(recalled) = change.commands[0] else {
+        assert false
+        return (raw, 0)
+    }
+    assert id == verified.transfer
+    (verified, recalled)
+}
+
+test "PayoutMatch joins both observers in either order and revokes a paid candidate" {
+    let (record, recalled) = verify_payout()
+    assert record.transfer == 710 && recalled == 710
+}
+
+// A treasury case is a reviewed one-to-one allocation. No amount-based
+// joins, floating point conversion, dispatch or automatic journal reversal.
+@derive(Eq, Show, std.Json)
+priv struct SupplierMatch {
+    tenant: u64, allocation: u64, generation: u64
+    debit: u64, conversion: u64, transfer: u64, posting: u64
+    gbp: u64, eur: u64, payee: u64
+    bill: XeroAllocation
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum SupplierOrigin { Bank, Conversion, Transfer, Accounts }
+@derive(Eq, Show, std.Json)
+priv struct SupplierEvidence {
+    tenant: u64, allocation: u64, generation: u64
+    origin: SupplierOrigin, source_id: u64
+    sold_gbp: u64, bought_eur: u64
+    payee: u64 = 0
+    bill: Option<XeroAllocation> = .None
+    revoked: bool = false
+}
+@derive(Eq, Show, std.Json)
+priv struct SupplierJournal {
+    binding: SupplierMatch
+    bank: bool = false
+    fx: bool = false
+    payout: bool = false
+    books: bool = false
+    exception: Option<SupplierEvidence> = .None
+}
+@derive(Copy, Eq, Show, std.Json)
+priv enum SupplierNotice { Matched(u64, u64, u64), Investigate(u64, u64, u64, SupplierOrigin) }
+
+priv fn SupplierMatch.disputed(m: SupplierMatch, e: SupplierEvidence) -> bool {
+    if e.revoked { return true }
+    match e.origin {
+        .Bank => e.sold_gbp != m.gbp || e.bought_eur != 0 || e.payee != 0
+        .Conversion => e.sold_gbp != m.gbp || e.bought_eur != m.eur || e.payee != 0
+        .Transfer => e.sold_gbp != 0 || e.bought_eur != m.eur || e.payee != m.payee
+        .Accounts => e.sold_gbp != 0 || e.bought_eur != m.eur || e.payee != 0
+    }
+}
+
+impl flatline.state.Machine<SupplierJournal, SupplierEvidence, SupplierNotice> for SupplierMatch {
+    fn initial(m: SupplierMatch) -> SupplierJournal { SupplierJournal { binding: m.clone() } }
+
+    fn step(m: SupplierMatch, s: SupplierJournal, e: SupplierEvidence)
+        -> flatline.state.Transition<SupplierJournal, SupplierNotice> {
+        if m != s.binding || m.tenant == 0 || m.generation == 0 || m.allocation == 0 ||
+            m.debit == 0 || m.conversion == 0 || m.transfer == 0 || m.posting == 0 ||
+            m.bill.tenant == 0 || m.bill.bill == 0 || m.bill.account == 0 || m.bill.payload == 0 ||
+            m.bill.key != m.allocation || m.bill.cents != m.eur || m.payee == 0 || m.gbp == 0 || m.eur == 0 || m.tenant != e.tenant || m.allocation != e.allocation || m.generation != e.generation {
+            return flatline.state.reject(s.clone(), "different or incomplete case binding")
+        }
+        if s.exception is .Some(_) { return flatline.state.ignore(s.clone(), "case held for correction") }
+        let (source, seen) = match e.origin {
+            .Bank => (m.debit, s.bank)
+            .Conversion => (m.conversion, s.fx)
+            .Transfer => (m.transfer, s.payout)
+            .Accounts => (m.posting, s.books)
+        }
+        if source != e.source_id { return flatline.state.reject(s.clone(), "unrelated resource") }
+        let bill: Option<XeroAllocation> = if e.origin == .Accounts { .Some(m.bill) } else { .None }
+        if e.bill != bill { return flatline.state.reject(s.clone(), "different Xero organisation or allocation") }
+        if seen && !m.disputed(e) { return flatline.state.ignore(s.clone(), "same evidence") }
+        let next = s.clone()
+        if m.disputed(e) {
+            next.exception = .Some(e.clone())
+            return flatline.state.accept(move next, [SupplierNotice.Investigate(m.tenant, m.allocation, m.generation, e.origin)])
+        }
+        match e.origin {
+            .Bank => next.bank = true
+            .Conversion => next.fx = true
+            .Transfer => next.payout = true
+            .Accounts => next.books = true
+        }
+        if next.bank && next.fx && next.payout && next.books {
+            return flatline.state.accept(move next, [SupplierNotice.Matched(m.tenant, m.allocation, m.generation)])
+        }
+        flatline.state.accept_quiet(move next)
+    }
+
+    fn event_name(m: SupplierMatch, e: SupplierEvidence) -> str {
+        if m.disputed(e) { return "Dispute" }
+        match e.origin {
+            .Bank => "BankDebit"
+            .Conversion => "WalletSettled"
+            .Transfer => "PayoutPaid"
+            .Accounts => "BillApplied"
+        }
+    }
+
+    fn events(m: SupplierMatch, s: SupplierJournal, mut out: Vec<SupplierEvidence>) {
+        if m != s.binding || s.exception is .Some(_) { return }
+        for e in m.inputs() {
+            let cancel = e.clone()
+            cancel.revoked = true
+            out.push(move cancel)
+            out.push(e.clone())
+        }
+    }
+}
+
+priv fn SupplierMatch.inputs(m: SupplierMatch) -> Vec<SupplierEvidence> {
+    let base = SupplierEvidence { tenant: m.tenant, allocation: m.allocation, generation: m.generation,
+        origin: .Bank, source_id: m.debit, sold_gbp: m.gbp, bought_eur: 0 }
+    let exchange = base.clone()
+    exchange.origin = .Conversion
+    exchange.source_id = m.conversion
+    exchange.bought_eur = m.eur
+    let transfer = exchange.clone()
+    transfer.origin = .Transfer
+    transfer.source_id = m.transfer
+    transfer.sold_gbp = 0
+    transfer.payee = m.payee
+    let payment = transfer.clone()
+    payment.origin = .Accounts
+    payment.source_id = m.posting
+    payment.payee = 0
+    payment.bill = .Some(m.bill)
+    [move base, move exchange, move transfer, move payment]
+}
+
+priv fn verify_supplier_case() -> (SupplierMatch, Vec<SupplierEvidence>, SupplierEvidence) needs { std.test.Asserts } {
+    let (bank_case, debit, paid) = verify_bank_debit()
+    let (fx_case, conversion, sold, bought) = verify_fx_receipt()
+    let (bound, posting) = verify_xero_receipt()
+    let (transfer, withdrawn) = verify_payout()
+    let m = SupplierMatch { tenant: 4, allocation: 71, generation: 3, debit: 510, conversion: 410,
+        transfer: 710, posting: 610, gbp: 8000, eur: 9500, payee: 75,
+        bill: XeroAllocation { key: 71, tenant: 8, bill: 43, account: 23, cents: 9500, payload: 81 } }
+    let observations = m.inputs()
+    observations[0].allocation = bank_case
+    observations[0].source_id = debit
+    observations[0].sold_gbp = paid
+    observations[1].allocation = fx_case
+    observations[1].source_id = conversion
+    observations[1].sold_gbp = sold
+    observations[1].bought_eur = bought
+    // The transfer amount and beneficiary come from a separately approved
+    // EUR payout record. Funding and delivery prove status for its ID.
+    observations[2].source_id = transfer.transfer
+    observations[2].bought_eur = transfer.beneficiary_minor
+    observations[2].payee = transfer.payee
+    observations[3].bill = .Some(bound)
+    observations[3].allocation = bound.key
+    observations[3].source_id = posting
+    observations[3].bought_eur = bound.cents
+    let correction = observations[2].clone()
+    correction.source_id = withdrawn
+    correction.revoked = true
+    (move m, move observations, move correction)
+}
+
+test "SupplierMatch integration checks all 24 arrival orders, replay, mismatches and late failure" {
+    let (m, inputs, correction) = verify_supplier_case()
+    let other = m.bill
+    other.tenant += 1
+    let cross_tenant = inputs[3].clone()
+    cross_tenant.bill = .Some(other)
+    assert m.step(m.initial(), cross_tenant).is_rejected()
+    let wrong_payee = inputs[2].clone()
+    wrong_payee.payee += 1
+    assert m.event_name(wrong_payee) == "Dispute"
+    assert m.step(m.initial(), wrong_payee).state_cloned().exception == .Some(wrong_payee.clone())
+    let permutations: u64 = 0
+    for i in 0..4 {
+        for j in 0..4 {
+            if i == j { continue }
+            for k in 0..4 {
+                if k == i || k == j { continue }
+                let last: u64 = 6 - (i + j + k)
+                let s = m.initial()
+                let n: u64 = 0
+                for index in [i, j, k, last] {
+                    let row = inputs[index]
+                    let wrong = row.clone()
+                    wrong.tenant += 1
+                    assert m.step(s, wrong).is_rejected()
+                    wrong = row.clone()
+                    wrong.generation -= 1
+                    assert m.step(s, wrong).is_rejected()
+                    wrong = row.clone()
+                    wrong.allocation += 1
+                    assert m.step(s, wrong).is_rejected()
+                    wrong = row.clone()
+                    wrong.source_id += 1
+                    assert m.step(s, wrong).is_rejected()
+                    wrong = row.clone()
+                    wrong.bought_eur += 1
+                    assert m.event_name(wrong) == "Dispute"
+                    let bad = m.step(s, wrong)
+                    assert bad.is_accepted() && bad.state_cloned().exception == .Some(wrong.clone())
+                    let .Accepted(step) = m.step(s, row) else {
+                        assert false
+                        return
+                    }
+                    n += 1
+                    if n == 4 { assert step.commands == [SupplierNotice.Matched(4, 71, 3)] }
+                    else { assert step.commands.is_empty() }
+                    s = step.next.clone()
+                    assert m.step(s, row) == flatline.state.ignore(s.clone(), "same evidence")
+                    assert m.step(s, wrong).state_cloned().exception == .Some(wrong.clone())
+                }
+                let .Accepted(hold) = m.step(s, correction) else {
+                    assert false
+                    return
+                }
+                assert hold.commands == [SupplierNotice.Investigate(4, 71, 3, .Transfer)]
+                assert hold.next.exception == .Some(correction.clone())
+                for input in inputs { assert m.step(hold.next, input).is_ignored() }
+                assert m.step(hold.next, correction).is_ignored()
+                permutations += 1
+            }
+        }
+    }
+    assert permutations == 24
+}

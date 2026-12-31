@@ -1,0 +1,413 @@
+namespace flatline.example.demo
+
+// Synthetic single-currency card authorisation, using TigerBeetle two-phase transfers.
+// Local slots identify immutable full IDs in one tenant. Amounts are bounded minor units.
+@derive(Copy, Eq, Show, std.Json)
+priv struct TbHold {
+    pending: u64, customer: u32, merchant: u32, ledger: u32, seconds: u32, amount: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbTerms { Draft, InvalidPair, InvalidLimit, Timed }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct TbBalances {
+    funding: u64, debits_pending: u64, credits_pending: u64, debits_posted: u64, credits_posted: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TbReservation { terms: TbHold, before: TbBalances }
+
+priv fn TbHold.validate(h: TbHold, s: TbTerms) -> flatline.state.Transition<TbTerms, TbHold> {
+    if s != .Draft { return flatline.state.ignore(s, "terms already checked") }
+    if h.pending == 0 || h.ledger == 0 || h.customer == 0 || h.merchant == 0 || h.customer == h.merchant {
+        return flatline.state.accept_quiet(TbTerms.InvalidPair)
+    }
+    if h.amount == 0 || h.seconds == 0 { return flatline.state.accept_quiet(TbTerms.InvalidLimit) }
+    flatline.state.accept(TbTerms.Timed, [h])
+}
+
+priv fn tb_hold() -> TbHold {
+    TbHold { pending: 18, customer: 11, merchant: 12, ledger: 1, seconds: 300, amount: 80 }
+}
+
+priv fn tb_opening() -> TbBalances {
+    TbBalances { funding: 120, debits_pending: 10, credits_pending: 5, debits_posted: 30, credits_posted: 16 }
+}
+
+test "TbHold accepts a timed positive reservation on distinct accounts" {
+    let h = tb_hold()
+    assert h.validate(.Draft) == flatline.state.accept(TbTerms.Timed, [h])
+    h.customer = h.merchant
+    assert h.validate(.Draft).state_cloned() == .InvalidPair
+    h = tb_hold()
+    h.seconds = 0
+    assert h.validate(.Draft).state_cloned() == .InvalidLimit
+    h = tb_hold()
+    h.amount = 0
+    assert h.validate(.Draft).state_cloned() == .InvalidLimit
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbCapacity { Assess, Inconsistent, Shortfall, Fits }
+
+priv fn TbCapacity.check(s: TbCapacity, h: TbHold, b: TbBalances)
+    -> flatline.state.Transition<TbCapacity, TbReservation> {
+    if s != .Assess { return flatline.state.ignore(s, "assessment complete") }
+    if b.debits_posted > b.funding || b.debits_pending > b.funding - b.debits_posted {
+        return flatline.state.accept_quiet(TbCapacity.Inconsistent)
+    }
+    if h.amount > b.funding - b.debits_posted - b.debits_pending {
+        return flatline.state.accept_quiet(TbCapacity.Shortfall)
+    }
+    flatline.state.accept(TbCapacity.Fits, [TbReservation { terms: h, before: b }])
+}
+
+test "TbCapacity counts existing pending debits without wrapping" {
+    let b = tb_opening()
+    let s = TbCapacity.Assess
+    assert s.check(tb_hold(), b).state_cloned() == .Fits
+    b.debits_pending += 1
+    assert s.check(tb_hold(), b).state_cloned() == .Shortfall
+    b.debits_pending = 18446744073709551615
+    assert s.check(tb_hold(), b).state_cloned() == .Inconsistent
+    b.funding = 0
+    assert s.check(tb_hold(), b).state_cloned() == .Inconsistent
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbPending { Inspect, Unconfirmed, Drift, Reserved }
+
+// An authenticated creation record plus an isolated account change, never a raw poll across concurrent writes.
+@derive(Eq, Show)
+priv struct TbCreation { terms: TbHold, after: TbBalances }
+
+priv fn TbPending.check(s: TbPending, r: TbReservation, observation: Option<TbCreation>)
+    -> flatline.state.Transition<TbPending, TbReservation> {
+    if s != .Inspect { return flatline.state.ignore(s, "inspection complete") }
+    let .Some(c) = observation else { return flatline.state.accept_quiet(TbPending.Unconfirmed) }
+    if c.terms != r.terms { return flatline.state.reject(s, "different pending transfer") }
+    let b = r.before
+    let a = c.after
+    if a.funding != b.funding || a.debits_posted != b.debits_posted || a.credits_posted != b.credits_posted ||
+        a.debits_pending < b.debits_pending || a.debits_pending - b.debits_pending != r.terms.amount ||
+        a.credits_pending < b.credits_pending || a.credits_pending - b.credits_pending != r.terms.amount {
+        return flatline.state.accept_quiet(TbPending.Drift)
+    }
+    flatline.state.accept(TbPending.Reserved, [r.clone()])
+}
+
+priv fn tb_created() -> TbCreation {
+    TbCreation { terms: tb_hold(), after: TbBalances {
+        funding: 120, debits_pending: 90, credits_pending: 85, debits_posted: 30, credits_posted: 16 } }
+}
+
+test "TbPending requires the reserved amount on both pending counters only" {
+    let r = TbReservation { terms: tb_hold(), before: tb_opening() }
+    let s = TbPending.Inspect
+    let c = tb_created()
+    assert s.check(r, .None).state_cloned() == .Unconfirmed
+    assert s.check(r, .Some(c.clone())) == flatline.state.accept(TbPending.Reserved, [r.clone()])
+    c.after.credits_pending -= 1
+    assert s.check(r, .Some(c.clone())).state_cloned() == .Drift
+    c = tb_created()
+    c.after.debits_posted += 1
+    assert s.check(r, .Some(c.clone())).state_cloned() == .Drift
+    c.terms.ledger += 1
+    assert s.check(r, .Some(move c)).is_rejected()
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct TbResolution { id: u64, pending: u64, action: TbAction }
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum TbAction { Post(u64), Void }
+
+@derive(Copy, Eq, Show)
+priv enum TbProposal { Review, Excess, Full, Partial, Cancel }
+
+priv fn TbResolution.check(q: TbResolution, s: TbProposal, h: TbHold)
+    -> flatline.state.Transition<TbProposal, TbResolution> {
+    if s != .Review { return flatline.state.ignore(s, "resolution already decided") }
+    if q.id == 0 || q.id == h.pending || q.pending != h.pending {
+        return flatline.state.reject(s, "missing or switched transfer reference")
+    }
+    match q.action {
+        .Void => flatline.state.accept(TbProposal.Cancel, [q]),
+        .Post(n) => {
+            if n == 0 { return flatline.state.reject(s, "use explicit void") }
+            if n > h.amount { return flatline.state.accept_quiet(TbProposal.Excess) }
+            if n == h.amount { return flatline.state.accept(TbProposal.Full, [q]) }
+            flatline.state.accept(TbProposal.Partial, [q])
+        },
+    }
+}
+
+priv fn tb_capture() -> TbResolution {
+    TbResolution { id: 19, pending: 18, action: .Post(60) }
+}
+
+test "TbResolution accepts one exact or partial post or an explicit void" {
+    let q = tb_capture()
+    let h = tb_hold()
+    assert q.check(.Review, h).state_cloned() == .Partial
+    q.action = .Post(80)
+    assert q.check(.Review, h).state_cloned() == .Full
+    q.action = .Post(81)
+    assert q.check(.Review, h).state_cloned() == .Excess
+    q.action = .Post(0)
+    assert q.check(.Review, h).is_rejected()
+    q.action = .Void
+    assert q.check(.Review, h).state_cloned() == .Cancel
+    q.id = h.pending
+    assert q.check(.Review, h).is_rejected()
+    q.id = 77
+    q.pending += 1
+    assert q.check(.Review, h).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbOutcome { Awaiting, Investigate, Posted, Voided, Expired }
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum TbEvidence {
+    LostReply, LocalTimeout, AlreadyResolved, Recorded(TbResolution), ClusterExpired(TbResolution)
+}
+
+@derive(Copy, Eq, Show)
+priv struct TbEffect { pending: u64, posted: u64 }
+
+priv fn TbOutcome.read(s: TbOutcome, q: TbResolution, evidence: TbEvidence)
+    -> flatline.state.Transition<TbOutcome, TbEffect> {
+    if s != .Awaiting { return flatline.state.ignore(s, "review already evaluated") }
+    let empty = TbEffect { pending: q.pending, posted: 0 }
+    match evidence {
+        .LostReply | .LocalTimeout | .AlreadyResolved => flatline.state.accept_quiet(TbOutcome.Investigate),
+        .ClusterExpired(attempt) => {
+            if attempt != q { return flatline.state.reject(s, "expiry from another attempt") }
+            flatline.state.accept(TbOutcome.Expired, [empty])
+        },
+        .Recorded(winner) => {
+            if winner != q { return flatline.state.reject(s, "identify and audit the winning instruction") }
+            match winner.action {
+                .Post(n) => flatline.state.accept(TbOutcome.Posted, [TbEffect { pending: q.pending, posted: n }]),
+                .Void => flatline.state.accept(TbOutcome.Voided, [empty]),
+            }
+        },
+    }
+}
+
+test "TbOutcome requires authoritative expiry or exact evidence of the winning instruction" {
+    let s = TbOutcome.Awaiting
+    let q = tb_capture()
+    for e in [TbEvidence.LostReply, TbEvidence.LocalTimeout, TbEvidence.AlreadyResolved] {
+        assert s.read(q, e) == flatline.state.accept_quiet(TbOutcome.Investigate)
+    }
+    assert s.read(q, .Recorded(q)).state_cloned() == .Posted
+    assert s.read(q, .ClusterExpired(q)).state_cloned() == .Expired
+    let other = q
+    other.action = .Void
+    assert s.read(q, .Recorded(other)).is_rejected()
+    other.id += 1
+    assert s.read(q, .ClusterExpired(other)).is_rejected()
+    assert s.read(other, .Recorded(other)).state_cloned() == .Voided
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbRelease { Compare, Outstanding, Mismatch, Balanced }
+
+@derive(Copy, Eq, Show)
+priv struct TbReceipt { pending: u64, captured: u64, released: u64 }
+
+priv fn TbRelease.check(s: TbRelease, r: TbReservation, effect: TbEffect, a: TbBalances)
+    -> flatline.state.Transition<TbRelease, TbReceipt> {
+    if s != .Compare { return flatline.state.ignore(s, "comparison finished") }
+    if effect.pending != r.terms.pending || effect.posted > r.terms.amount {
+        return flatline.state.reject(s, "invalid resolution binding")
+    }
+    let b = r.before
+    if a.funding != b.funding || a.debits_posted < b.debits_posted || a.credits_posted < b.credits_posted ||
+        a.debits_posted - b.debits_posted != effect.posted || a.credits_posted - b.credits_posted != effect.posted {
+        return flatline.state.accept_quiet(TbRelease.Mismatch)
+    }
+    if a.debits_pending != b.debits_pending || a.credits_pending != b.credits_pending {
+        return flatline.state.accept_quiet(TbRelease.Outstanding)
+    }
+    flatline.state.accept(TbRelease.Balanced, [TbReceipt {
+        pending: effect.pending, captured: effect.posted, released: r.terms.amount - effect.posted }])
+}
+
+priv fn tb_settled(n: u64) -> TbBalances {
+    let a = tb_opening()
+    a.debits_posted += n
+    a.credits_posted += n
+    a
+}
+
+test "TbRelease proves conservation for every capture amount and checks both sides" {
+    let r = TbReservation { terms: tb_hold(), before: tb_opening() }
+    let s = TbRelease.Compare
+    for n in 0u64..81u64 {
+        let effect = TbEffect { pending: 18, posted: n }
+        let a = tb_settled(n)
+        assert s.check(r, effect, a) == flatline.state.accept(TbRelease.Balanced, [
+            TbReceipt { pending: 18, captured: n, released: 80 - n }])
+        a.debits_pending += 1
+        assert s.check(r, effect, a).state_cloned() == .Outstanding
+        a.credits_posted -= 1
+        assert s.check(r, effect, a).state_cloned() == .Mismatch
+    }
+    assert s.check(r, TbEffect { pending: 18, posted: 81 }, tb_opening()).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbPlacement { Evaluate, Declined, Investigate, Held }
+
+@derive(Eq, Show)
+priv enum TbDispatch { NeverSent, Uncertain, Confirmed(TbCreation) }
+
+// Evaluate a persisted preflight and its original creation record together.
+// The opening snapshot is immutable. The ledger remains the final authority.
+priv fn TbPlacement.evaluate(s: TbPlacement, h: TbHold, b: TbBalances, observation: TbDispatch)
+    -> flatline.state.Transition<TbPlacement, TbReservation> {
+    if s != .Evaluate { return flatline.state.ignore(s, "placement already evaluated") }
+    let .Accepted(t) = h.validate(.Draft) else { return flatline.state.reject(s, "invalid terms") }
+    if t.next != .Timed { return flatline.state.reject(s, "timed hold required") }
+    let .Accepted(c) = TbCapacity.Assess.check(t.commands[0], b) else {
+        return flatline.state.reject(s, "capacity unavailable")
+    }
+    if c.next != .Fits {
+        if c.next == .Shortfall && observation == .NeverSent { return flatline.state.accept_quiet(TbPlacement.Declined) }
+        return flatline.state.accept_quiet(TbPlacement.Investigate)
+    }
+    let .Confirmed(row) = observation else { return flatline.state.accept_quiet(TbPlacement.Investigate) }
+    let .Accepted(p) = TbPending.Inspect.check(c.commands[0], .Some(row.clone())) else {
+        return flatline.state.reject(s, "foreign evidence")
+    }
+    if p.next != .Reserved { return flatline.state.accept_quiet(TbPlacement.Investigate) }
+    flatline.state.accept(TbPlacement.Held, [p.commands[0].clone()])
+}
+
+test "TbPlacement distinguishes a preflight refusal from uncertain or inconsistent execution" {
+    let s = TbPlacement.Evaluate
+    let h = tb_hold()
+    let b = tb_opening()
+    assert s.evaluate(h, b, .Confirmed(tb_created())) ==
+        flatline.state.accept(TbPlacement.Held, [TbReservation { terms: h, before: b }])
+    assert s.evaluate(h, b, .Uncertain).state_cloned() == .Investigate
+    b.funding -= 1
+    assert s.evaluate(h, b, .Uncertain) == flatline.state.accept_quiet(TbPlacement.Investigate)
+    assert s.evaluate(h, b, .NeverSent).state_cloned() == .Declined
+    assert s.evaluate(h, b, .Confirmed(tb_created())).state_cloned() == .Investigate
+    h.seconds = 0
+    assert s.evaluate(h, b, .Uncertain).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TbSettlement { Review, OverLimit, Unresolved, CheckBalances, Captured, Released }
+
+priv fn TbSettlement.review(s: TbSettlement, r: TbReservation, q: TbResolution, evidence: TbEvidence, after: TbBalances)
+    -> flatline.state.Transition<TbSettlement, TbReceipt> {
+    if s != .Review { return flatline.state.ignore(s, "review complete") }
+    if r.terms.validate(.Draft).state_cloned() != .Timed { return flatline.state.reject(s, "invalid reservation") }
+    let .Accepted(p) = q.check(.Review, r.terms) else { return flatline.state.reject(s, "invalid resolution") }
+    if p.next == .Excess { return flatline.state.accept_quiet(TbSettlement.OverLimit) }
+    let .Accepted(o) = TbOutcome.Awaiting.read(p.commands[0], evidence) else {
+        return flatline.state.reject(s, "mismatched result")
+    }
+    if o.next == .Investigate { return flatline.state.accept_quiet(TbSettlement.Unresolved) }
+    let .Accepted(b) = TbRelease.Compare.check(r, o.commands[0], after) else {
+        return flatline.state.reject(s, "unrelated posting")
+    }
+    if b.next != .Balanced { return flatline.state.accept_quiet(TbSettlement.CheckBalances) }
+    if o.next == .Posted { return flatline.state.accept(TbSettlement.Captured, [b.commands[0]]) }
+    flatline.state.accept(TbSettlement.Released, [b.commands[0]])
+}
+
+test "TbSettlement blocks publication on expiry lag, uncertain execution and over-capture" {
+    let r = TbReservation { terms: tb_hold(), before: tb_opening() }
+    let q = tb_capture()
+    let s = TbSettlement.Review
+    assert s.review(r, q, .Recorded(q), tb_settled(60)).state_cloned() == .Captured
+    assert s.review(r, q, .LostReply, tb_settled(60)).state_cloned() == .Unresolved
+    assert s.review(r, q, .ClusterExpired(q), tb_settled(0)).state_cloned() == .Released
+    let lag = tb_opening()
+    lag.debits_pending += 80
+    lag.credits_pending += 80
+    assert s.review(r, q, .ClusterExpired(q), lag).state_cloned() == .CheckBalances
+    q.action = .Post(81)
+    assert s.review(r, q, .Recorded(q), tb_settled(81)).state_cloned() == .OverLimit
+}
+
+@derive(Eq, Show, std.Json)
+priv enum TbCardDesk { Opening, Declined, Investigate, Held(TbReservation), AwaitBalances(TbReservation, TbEvidence), Captured, Released }
+
+priv fn TbCardDesk.open(s: TbCardDesk, h: TbHold, b: TbBalances, observation: TbDispatch)
+    -> flatline.state.Transition<TbCardDesk, TbReceipt> {
+    if s != .Opening { return flatline.state.ignore(s.clone(), "already opened") }
+    let .Accepted(p) = TbPlacement.Evaluate.evaluate(h, b, observation) else {
+        return flatline.state.reject(s.clone(), "invalid authorisation")
+    }
+    if p.next == .Declined { return flatline.state.accept_quiet(TbCardDesk.Declined) }
+    if p.next != .Held { return flatline.state.accept_quiet(TbCardDesk.Investigate) }
+    flatline.state.accept_quiet(TbCardDesk.Held(p.commands[0].clone()))
+}
+
+priv fn TbCardDesk.close(s: TbCardDesk, q: TbResolution, proof: TbEvidence, after: TbBalances)
+    -> flatline.state.Transition<TbCardDesk, TbReceipt> {
+    let r = match s {
+        .Held(hold) => hold.clone()
+        .AwaitBalances(hold, saved) => {
+            if saved != proof { return flatline.state.reject(s.clone(), "authoritative outcome already fixed") }
+            hold.clone()
+        }
+        _ => return flatline.state.ignore(s.clone(), "no open hold")
+    }
+    let .Accepted(x) = TbSettlement.Review.review(r, q, proof, after) else {
+        return flatline.state.reject(s.clone(), "check winning instruction")
+    }
+    if x.next == .CheckBalances { return flatline.state.accept_quiet(TbCardDesk.AwaitBalances(move r, proof)) }
+    if x.next == .Captured { return flatline.state.accept(TbCardDesk.Captured, [x.commands[0]]) }
+    if x.next == .Released { return flatline.state.accept(TbCardDesk.Released, [x.commands[0]]) }
+    flatline.state.accept_quiet(s.clone())
+}
+
+test "TbCardDesk integration carries the original hold through capture, expiry and a competing void" {
+    let s = TbCardDesk.Opening
+    let b = tb_opening()
+    let h = tb_hold()
+    assert s.open(h, b, .Uncertain).state_cloned() == .Investigate
+    let a = s.open(h, b, .Confirmed(tb_created())).state_cloned()
+    assert a is .Held(_)
+    let q = tb_capture()
+    let result = a.close(q, .Recorded(q), tb_settled(60))
+    assert result == flatline.state.accept(TbCardDesk.Captured, [TbReceipt { pending: 18, captured: 60, released: 20 }])
+    let cancel = TbResolution { id: 20, pending: 18, action: .Void }
+    assert result.state_cloned().close(cancel, .Recorded(cancel), b).is_ignored()
+    assert a.close(q, .Recorded(cancel), b).is_rejected()
+    assert a.close(q, .AlreadyResolved, b) == flatline.state.accept_quiet(a.clone())
+    let release: flatline.state.Transition<TbCardDesk, TbReceipt> = flatline.state.accept(TbCardDesk.Released, [TbReceipt { pending: 18, captured: 0, released: 80 }])
+    assert a.close(cancel, .Recorded(cancel), b) == release
+    assert a.close(q, .LocalTimeout, b) == flatline.state.accept_quiet(a.clone())
+    let lag = a.close(q, .ClusterExpired(q), tb_created().after).state_cloned()
+    assert lag is .AwaitBalances(_, _)
+    let restored = std.json.decode<TbCardDesk>(std.json.encode(lag))?
+    assert restored == lag
+    assert restored.close(q, .Recorded(q), tb_settled(60)).is_rejected()
+    assert restored.close(cancel, .Recorded(cancel), b).is_rejected()
+    assert restored.close(cancel, .ClusterExpired(q), b).is_rejected()
+    assert restored.close(q, .ClusterExpired(q), tb_created().after) == flatline.state.accept_quiet(lag.clone())
+    assert restored.close(q, .ClusterExpired(q), b) == release
+    let posted = a.close(q, .Recorded(q), tb_created().after).state_cloned()
+    assert posted is .AwaitBalances(_, _)
+    assert posted.close(q, .ClusterExpired(q), b).is_rejected()
+    assert posted.close(cancel, .Recorded(cancel), b).is_rejected()
+    assert posted.close(q, .Recorded(q), tb_settled(60)) == result
+    assert a.close(q, .ClusterExpired(q), b) == release
+    q.action = .Post(80)
+    assert a.close(q, .Recorded(q), tb_settled(80)) ==
+        flatline.state.accept(TbCardDesk.Captured, [TbReceipt { pending: 18, captured: 80, released: 0 }])
+    b.funding -= 1
+    assert s.open(h, b, .Uncertain) == flatline.state.accept_quiet(TbCardDesk.Investigate)
+    assert s.open(h, b, .NeverSent).state_cloned() == .Declined
+}

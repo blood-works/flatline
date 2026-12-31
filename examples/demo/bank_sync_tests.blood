@@ -1,0 +1,438 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv struct PlaidSweep {
+    scope: u64
+    origin: u64
+    cursor: u64
+    restarted: bool = false
+    pages: u64 = 0
+    closed: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum PlaidResponse { More(u64), Last(u64, u64), Interrupted, NoChange }
+
+@derive(Copy, Eq, Show)
+priv enum PlaidScanNotice { Continue(u64), ResetTo(u64), Seal(u64, u64), Abandon, Idle }
+
+// Tokens represent opaque cursors. Zero represents the initial omitted cursor.
+// A scope pins tenant, Item, optional account filter and this pull's fence.
+// The adapter stages each page before delivering it, including all tombstones.
+priv fn PlaidSweep.step(s: PlaidSweep, scope: u64, restarted: bool, requested: u64, e: PlaidResponse)
+    -> flatline.state.Transition<PlaidSweep, PlaidScanNotice> {
+    if scope == 0 || scope != s.scope || restarted != s.restarted || requested != s.cursor {
+        return flatline.state.reject(s, "stale page or wrong account stream")
+    }
+    if s.closed { return flatline.state.ignore(s, "sweep closed") }
+    let n = s
+    match e {
+        .NoChange if s.pages == 0 && s.origin == s.cursor => {
+            n.closed = true
+            flatline.state.accept(n, [PlaidScanNotice.Idle])
+        }
+        .Interrupted if !s.restarted => {
+            n.restarted = true
+            n.cursor = s.origin
+            n.pages = 0
+            flatline.state.accept(n, [PlaidScanNotice.ResetTo(n.cursor)])
+        }
+        .More(next) if next > 0 && next != s.cursor && next != s.origin && s.pages < 31 => {
+            n.cursor = next
+            n.pages += 1
+            flatline.state.accept(n, [PlaidScanNotice.Continue(next)])
+        }
+        .Last(next, digest) if next > 0 && digest > 0 && next != s.origin && next != s.cursor => {
+            n.cursor = next
+            n.closed = true
+            flatline.state.accept(n, [PlaidScanNotice.Seal(next, digest)])
+        }
+        _ => {
+            n.closed = true
+            flatline.state.accept(n, [PlaidScanNotice.Abandon])
+        }
+    }
+}
+
+test "PlaidSweep restarts at the original cursor and fences old responses" {
+    let s = PlaidSweep { scope: 71, origin: 8, cursor: 8 }
+    let idle = s
+    idle.closed = true
+    assert s.step(71, false, 8, .NoChange) == flatline.state.accept(idle, [PlaidScanNotice.Idle])
+    assert s.step(72, false, 8, .More(12)).is_rejected()
+    assert s.step(71, false, 8, .Last(8, 101)).state_cloned().closed
+    assert s.step(71, false, 8, .Last(12, 0)).state_cloned().closed
+    let page = s.step(71, false, 8, .More(10)).state_cloned()
+    assert page.cursor == 10 && page.pages == 1
+    assert page.step(71, false, 8, .Last(12, 101)).is_rejected()
+    let reset = page.step(71, false, 10, .Interrupted)
+    let again = PlaidSweep { scope: 71, origin: 8, cursor: 8, restarted: true }
+    assert reset == flatline.state.accept(again, [PlaidScanNotice.ResetTo(8)])
+    assert again.step(71, false, 8, .Last(12, 101)).is_rejected()
+    let .Accepted(done) = again.step(71, true, 8, .Last(12, 101)) else {
+        assert false
+        return
+    }
+    assert done.commands == [PlaidScanNotice.Seal(12, 101)] && done.next.closed
+    assert done.next.step(71, true, 12, .Interrupted).is_ignored()
+    let .Accepted(failed) = again.step(71, true, 8, .Interrupted) else {
+        assert false
+        return
+    }
+    assert failed.commands == [PlaidScanNotice.Abandon] && failed.next.closed
+    let bounded = s
+    bounded.pages = 31
+    assert bounded.step(71, false, 8, .More(10)).state_cloned().closed
+}
+
+@derive(Copy, Eq, Show)
+priv enum PlaidPublish { Ready, Published, Superseded, Quarantined }
+
+@derive(Copy, Eq, Show)
+priv struct PlaidBatch { scope: u64, origin: u64, revision: u64, cursor: u64, digest: u64 }
+
+// Run in one transaction with the projection, cursor and outbox. Compare the
+// previous revision as well as the cursor so a reused cursor cannot beat a fence.
+priv fn PlaidPublish.step(s: PlaidPublish, batch: PlaidBatch, scope: u64, epoch: u64, cursor: u64, digest: u64)
+    -> flatline.state.Transition<PlaidPublish, PlaidBatch> {
+    if scope == 0 || scope != batch.scope || batch.cursor == 0 || batch.cursor == batch.origin || batch.revision == 0 || batch.digest == 0 {
+        return flatline.state.reject(s, "unbound publication")
+    }
+    if s != .Ready { return flatline.state.ignore(s, "publication closed") }
+    if epoch != batch.revision - 1 || cursor != batch.origin {
+        return flatline.state.accept_quiet(PlaidPublish.Superseded)
+    }
+    if digest != batch.digest {
+        return flatline.state.accept_quiet(PlaidPublish.Quarantined)
+    }
+    flatline.state.accept(PlaidPublish.Published, [batch])
+}
+
+test "PlaidPublish fences both cursor and revision and rejects changed staged content" {
+    let b = PlaidBatch { scope: 71, origin: 8, revision: 4, cursor: 12, digest: 101 }
+    let p = PlaidPublish.Ready
+    assert p.step(b, 72, 3, 8, 101).is_rejected()
+    assert p.step(b, 71, 4, 8, 101) == flatline.state.accept_quiet(PlaidPublish.Superseded)
+    assert p.step(b, 71, 3, 9, 101) == flatline.state.accept_quiet(PlaidPublish.Superseded)
+    assert p.step(b, 71, 3, 8, 102) == flatline.state.accept_quiet(PlaidPublish.Quarantined)
+    assert p.step(b, 71, 3, 8, 101) == flatline.state.accept(PlaidPublish.Published, [b])
+    assert PlaidPublish.Published.step(b, 71, 3, 8, 101).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum SyncWindow { Reading(PlaidSweep, u64), Staged(PlaidBatch), Live, Held, Quiet }
+
+@derive(Copy, Eq, Show)
+priv enum WindowInput { Page(bool, u64, PlaidResponse), Apply(u64, u64, u64) }
+
+priv fn SyncWindow.step(s: SyncWindow, scope: u64, e: WindowInput)
+    -> flatline.state.Transition<SyncWindow, PlaidBatch> {
+    match (s, e) {
+        (.Reading(scan, rev), .Page(attempt, requested, response)) if rev > 0 => {
+            let .Accepted(page) = scan.step(scope, attempt, requested, response) else {
+                return flatline.state.reject(s, "unbound response")
+            }
+            match page.commands[0] {
+                .Continue(_) | .ResetTo(_) => flatline.state.accept_quiet(SyncWindow.Reading(page.next, rev))
+                .Seal(cursor, digest) => flatline.state.accept_quiet(SyncWindow.Staged(PlaidBatch {
+                    scope, origin: scan.origin, revision: rev, cursor, digest,
+                }))
+                .Abandon => flatline.state.accept_quiet(SyncWindow.Held)
+                .Idle => flatline.state.accept_quiet(SyncWindow.Quiet)
+            }
+        }
+        (.Staged(batch), .Apply(epoch, cursor, digest)) => {
+            let .Accepted(release) = PlaidPublish.Ready.step(batch, scope, epoch, cursor, digest) else {
+                return flatline.state.reject(s, "scope changed")
+            }
+            if release.next == .Published {
+                return flatline.state.accept(SyncWindow.Live, [release.commands[0]])
+            }
+            flatline.state.accept_quiet(SyncWindow.Held)
+        }
+        _ => flatline.state.reject(s, "out of order")
+    }
+}
+
+test "SyncWindow publishes only a complete replacement batch from one generation" {
+    let start = SyncWindow.Reading(PlaidSweep { scope: 71, origin: 8, cursor: 8 }, 4)
+    assert start.step(71, .Page(false, 8, .NoChange)) == flatline.state.accept_quiet(SyncWindow.Quiet)
+    assert start.step(71, .Apply(3, 8, 101)).is_rejected()
+    let partial = start.step(71, .Page(false, 8, .More(10))).state_cloned()
+    let reset = partial.step(71, .Page(false, 10, .Interrupted)).state_cloned()
+    assert reset.step(71, .Page(true, 8, .Interrupted)) == flatline.state.accept_quiet(SyncWindow.Held)
+    assert reset.step(71, .Page(false, 8, .Last(12, 100))).is_rejected()
+    let staged = reset.step(71, .Page(true, 8, .Last(12, 101))).state_cloned()
+    assert staged.step(71, .Apply(3, 8, 100)) == flatline.state.accept_quiet(SyncWindow.Held)
+    assert staged.step(71, .Apply(4, 8, 101)) == flatline.state.accept_quiet(SyncWindow.Held)
+    assert staged.step(72, .Apply(3, 8, 101)).is_rejected()
+    let batch = PlaidBatch { scope: 71, origin: 8, revision: 4, cursor: 12, digest: 101 }
+    assert staged.step(71, .Apply(3, 8, 101)) == flatline.state.accept(SyncWindow.Live, [batch])
+}
+
+@derive(Copy, Eq, Show)
+priv enum PlaidPair { Tracking(u64), Replaced, Dropped, Investigate }
+
+// Evaluate only once all pages of the batch are present. Zero denotes absence.
+// A real match uses pending_transaction_id, never the old amount or date.
+priv fn PlaidPair.step(s: PlaidPair, removed: u64, added: u64, link: u64)
+    -> flatline.state.Transition<PlaidPair, u64> {
+    let .Tracking(prior) = s else { return flatline.state.ignore(s, "pending lineage closed") }
+    if prior == 0 || (removed != 0 && removed != prior) || (added == 0 && link != 0) {
+        return flatline.state.reject(s, "unrelated lineage")
+    }
+    if added == 0 {
+        if removed == 0 { return flatline.state.ignore(s, "still waiting") }
+        return flatline.state.accept_quiet(PlaidPair.Dropped)
+    }
+    if removed != prior || link != prior || added == prior {
+        return flatline.state.accept_quiet(PlaidPair.Investigate)
+    }
+    flatline.state.accept(PlaidPair.Replaced, [added])
+}
+
+test "PlaidPair correlates separate removal and addition pages without guessing an unmatched link" {
+    let p = PlaidPair.Tracking(509)
+    assert p.step(0, 0, 0).is_ignored()
+    assert p.step(508, 510, 509).is_rejected()
+    assert p.step(509, 0, 0) == flatline.state.accept_quiet(PlaidPair.Dropped)
+    assert p.step(509, 510, 0) == flatline.state.accept_quiet(PlaidPair.Investigate)
+    assert p.step(0, 510, 509) == flatline.state.accept_quiet(PlaidPair.Investigate)
+    assert p.step(509, 509, 509) == flatline.state.accept_quiet(PlaidPair.Investigate)
+    assert p.step(509, 510, 509) == flatline.state.accept(PlaidPair.Replaced, [510])
+}
+
+@derive(Copy, Eq, Show)
+priv enum PlaidDebit { Checking(u64, i64), Outflow, Inflow, Variance, Unposted }
+
+@derive(Copy, Eq, Show)
+priv struct PlaidAmount { id: u64, pending: bool, iso: u64, minor: i64 }
+
+// The adapter decodes official GBP as 826 and converts decimal amounts to exact
+// pence before the reducer. No floats, sign stripping or implicit FX conversion.
+priv fn PlaidDebit.step(s: PlaidDebit, row: PlaidAmount)
+    -> flatline.state.Transition<PlaidDebit, (u64, u64)> {
+    let .Checking(id, expected) = s else { return flatline.state.ignore(s, "amount checked") }
+    if id == 0 || id != row.id || expected <= 0 { return flatline.state.reject(s, "wrong target") }
+    if row.pending { return flatline.state.accept_quiet(PlaidDebit.Unposted) }
+    if row.minor < 0 { return flatline.state.accept_quiet(PlaidDebit.Inflow) }
+    if row.iso != 826 || row.minor != expected { return flatline.state.accept_quiet(PlaidDebit.Variance) }
+    flatline.state.accept(PlaidDebit.Outflow, [(id, row.minor.to_u64())])
+}
+
+test "PlaidDebit checks the positive outflow convention and exact GBP pence" {
+    let target = PlaidDebit.Checking(510, 8000)
+    let row = PlaidAmount { id: 510, pending: true, iso: 826, minor: 8000 }
+    assert target.step(row) == flatline.state.accept_quiet(PlaidDebit.Unposted)
+    row.pending = false
+    row.minor = -8000
+    assert target.step(row) == flatline.state.accept_quiet(PlaidDebit.Inflow)
+    row.minor = 7999
+    assert target.step(row) == flatline.state.accept_quiet(PlaidDebit.Variance)
+    row.minor = 8000
+    row.iso = 978
+    assert target.step(row) == flatline.state.accept_quiet(PlaidDebit.Variance)
+    row.iso = 826
+    assert target.step(row) == flatline.state.accept(PlaidDebit.Outflow, [(510, 8000)])
+    row.id = 511
+    assert target.step(row).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum PlaidWatch { Watching(u64, u64), Changed, Removed }
+
+@derive(Copy, Eq, Show)
+priv enum PlaidDelta { Modified, Deleted }
+
+// Local per-account revision from the atomic projection. Opaque Plaid cursors
+// are never compared numerically. Every later edit invalidates the old candidate.
+priv fn PlaidWatch.step(s: PlaidWatch, id: u64, revision: u64, change: PlaidDelta)
+    -> flatline.state.Transition<PlaidWatch, u64> {
+    let .Watching(key, seen) = s else { return flatline.state.ignore(s, "candidate invalid") }
+    if id == 0 || id != key || revision == 0 || seen == 0 {
+        return flatline.state.reject(s, "unrelated edit")
+    }
+    if revision < seen { return flatline.state.ignore(s, "earlier window") }
+    if revision == seen { return flatline.state.reject(s, "conflicting version") }
+    match change {
+        .Modified => flatline.state.accept(PlaidWatch.Changed, [id])
+        .Deleted => flatline.state.accept(PlaidWatch.Removed, [id])
+    }
+}
+
+test "PlaidWatch revokes the candidate once on later modification or removal" {
+    let s = PlaidWatch.Watching(510, 4)
+    assert s.step(511, 5, .Deleted).is_rejected()
+    assert s.step(510, 3, .Deleted).is_ignored()
+    assert s.step(510, 4, .Modified).is_rejected()
+    assert s.step(510, 5, .Modified) == flatline.state.accept(PlaidWatch.Changed, [510])
+    assert s.step(510, 6, .Deleted) == flatline.state.accept(PlaidWatch.Removed, [510])
+    assert PlaidWatch.Removed.step(510, 6, .Deleted).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum PostedEntry { Following(u64), Pricing(u64), Candidate(u64), Held, Revoked }
+
+@derive(Copy, Eq, Show)
+priv struct PlaidTarget { scope: u64, revision: u64, digest: u64, expected: i64 }
+
+@derive(Copy, Eq, Show)
+priv enum PostedInput { Pair(u64, u64, u64), Value(PlaidAmount), Edit(u64, u64, PlaidDelta) }
+
+@derive(Copy, Eq, Show)
+priv enum PostedSignal { Offer(PlaidTarget, u64, u64), Withdraw(u64, u64, u64) }
+
+// The target is immutable configuration for this workflow instance.
+// Route every event by the original case, revision and sealed payload digest.
+priv fn PostedEntry.step(s: PostedEntry, target: PlaidTarget, source: PlaidTarget, e: PostedInput)
+    -> flatline.state.Transition<PostedEntry, PostedSignal> {
+    if target != source || target.scope == 0 || target.revision == 0 || target.digest == 0 || target.expected <= 0 {
+        return flatline.state.reject(s, "wrong publication")
+    }
+    match (s, e) {
+        (.Following(pending), .Pair(removed, added, link)) => {
+            match PlaidPair.Tracking(pending).step(removed, added, link) {
+                .Accepted(pair) if pair.next == .Replaced => flatline.state.accept_quiet(PostedEntry.Pricing(pair.commands[0]))
+                .Accepted(_) => flatline.state.accept_quiet(PostedEntry.Held)
+                .Ignored { .. } => flatline.state.ignore(s, "waiting for posting")
+                .Rejected { .. } => flatline.state.reject(s, "wrong lineage")
+            }
+        }
+        (.Pricing(id), .Value(row)) => {
+            let .Accepted(result) = PlaidDebit.Checking(id, target.expected).step(row) else {
+                return flatline.state.reject(s, "amount for a different entry")
+            }
+            if result.next != .Outflow { return flatline.state.accept_quiet(PostedEntry.Held) }
+            let (posted, minor) = result.commands[0]
+            flatline.state.accept(PostedEntry.Candidate(posted), [PostedSignal.Offer(target, posted, minor)])
+        }
+        (.Candidate(id), .Edit(key, rev, change)) => {
+            match PlaidWatch.Watching(id, target.revision).step(key, rev, change) {
+                .Accepted(stop) => flatline.state.accept(PostedEntry.Revoked, [PostedSignal.Withdraw(target.scope, stop.commands[0], rev)])
+                .Ignored { .. } => flatline.state.ignore(s, "earlier edit")
+                .Rejected { .. } => flatline.state.reject(s, "foreign or conflicting edit")
+            }
+        }
+        _ => flatline.state.reject(s, "wrong phase")
+    }
+}
+
+priv fn verify_bank_debit() -> (u64, u64, u64) needs { std.test.Asserts } {
+    let t = PlaidTarget { scope: 71, revision: 4, digest: 101, expected: 8000 }
+    let pair = PostedEntry.Following(509).step(t, t, .Pair(509, 510, 509)).state_cloned()
+    let row = PlaidAmount { id: 510, pending: false, iso: 826, minor: 8000 }
+    let .Accepted(candidate) = pair.step(t, t, .Value(row)) else {
+        assert false
+        return (0, 0, 0)
+    }
+    assert candidate.commands.len() == 1
+    let .Offer(observation, id, amount) = candidate.commands[0] else {
+        assert false
+        return (0, 0, 0)
+    }
+    assert observation == t && candidate.next == .Candidate(id)
+    (observation.scope, id, amount)
+}
+
+test "PostedEntry joins pending removal to the final debit and revokes stale evidence" {
+    assert verify_bank_debit() == (71, 510, 8000)
+    let t = PlaidTarget { scope: 71, revision: 4, digest: 101, expected: 8000 }
+    let first = PostedEntry.Following(509)
+    assert first.step(t, t, .Pair(0, 0, 0)).is_ignored()
+    assert first.step(t, t, .Pair(509, 510, 0)).state_cloned() == PostedEntry.Held
+    let other = t
+    other.digest = 100
+    assert first.step(t, other, .Pair(509, 510, 509)).is_rejected()
+    let stage = first.step(t, t, .Pair(509, 510, 509)).state_cloned()
+    let wrong = PlaidAmount { id: 510, pending: false, iso: 978, minor: 8000 }
+    assert stage.step(t, t, .Value(wrong)) == flatline.state.accept_quiet(PostedEntry.Held)
+    let linked = PostedEntry.Candidate(510)
+    assert linked.step(t, t, .Edit(510, 3, .Deleted)).is_ignored()
+    assert linked.step(t, t, .Edit(510, 5, .Modified)) == flatline.state.accept(PostedEntry.Revoked, [PostedSignal.Withdraw(71, 510, 5)])
+    assert linked.step(t, t, .Edit(510, 6, .Deleted)) == flatline.state.accept(PostedEntry.Revoked, [PostedSignal.Withdraw(71, 510, 6)])
+}
+
+
+@derive(Copy, Eq, Show)
+priv enum FeedReconciliation { Syncing, Checking(PlaidBatch), Observed(PlaidBatch, u64), Review }
+
+@derive(Copy, Eq, Show)
+priv enum FeedObservation { Publication(PlaidBatch), Decision(PostedSignal), Exception }
+
+@derive(Copy, Eq, Show)
+priv enum FeedNotice { Inspect(PlaidTarget), Candidate(u64, u64, u64), Reopen(u64) }
+
+// A candidate is a reference for downstream reconciliation. Nothing here
+// authorises an accounting entry, another debit or a compensating payment.
+priv fn FeedReconciliation.step(s: FeedReconciliation, scope: u64, pence: i64, e: FeedObservation)
+    -> flatline.state.Transition<FeedReconciliation, FeedNotice> {
+    if scope == 0 || pence <= 0 { return flatline.state.reject(s, "invalid mandate") }
+    let required = pence.to_u64()
+    match (s, e) {
+        (.Syncing, .Publication(b)) if b.scope == scope && b.revision > 0 && b.digest > 0 && b.cursor > 0 && b.cursor != b.origin =>
+            flatline.state.accept(FeedReconciliation.Checking(b), [FeedNotice.Inspect(PlaidTarget {
+                scope, expected: pence, revision: b.revision, digest: b.digest,
+            })])
+        (.Checking(b), .Decision(.Offer(t, id, minor))) if t.scope == scope && b.scope == scope && id > 0 &&
+            b.revision == t.revision && b.digest == t.digest && pence == t.expected && minor == required =>
+            flatline.state.accept(FeedReconciliation.Observed(b, id), [FeedNotice.Candidate(scope, id, minor)])
+        (.Observed(b, id), .Decision(.Withdraw(key, row, rev))) if key == scope && key == b.scope && row == id && rev > b.revision =>
+            flatline.state.accept(FeedReconciliation.Review, [FeedNotice.Reopen(id)])
+        (.Checking(b), .Decision(.Withdraw(key, _, rev))) if key == scope && key == b.scope && rev > b.revision =>
+            flatline.state.accept_quiet(FeedReconciliation.Review)
+        (.Syncing, .Exception) | (.Checking(_), .Exception) => flatline.state.accept_quiet(FeedReconciliation.Review)
+        _ => flatline.state.reject(s, "stale or unrelated observation")
+    }
+}
+
+test "FeedReconciliation integration releases a single posted debit candidate and reopens on correction" {
+    let scan = SyncWindow.Reading(PlaidSweep { scope: 71, origin: 8, cursor: 8 }, 4)
+    let partial = scan.step(71, .Page(false, 8, .More(10))).state_cloned()
+    let staged = partial.step(71, .Page(false, 10, .Last(12, 101))).state_cloned()
+    let .Accepted(published) = staged.step(71, .Apply(3, 8, 101)) else {
+        assert false
+        return
+    }
+    assert published.commands.len() == 1
+    let receipt = FeedObservation.Publication(published.commands[0])
+    let m = FeedReconciliation.Syncing
+    assert m.step(72, 8000, receipt).is_rejected()
+    assert m.step(71, 8000, .Exception).state_cloned() == FeedReconciliation.Review
+    let .Accepted(reading) = m.step(71, 8000, receipt) else {
+        assert false
+        return
+    }
+    let .Inspect(t) = reading.commands[0] else {
+        assert false
+        return
+    }
+    assert reading.next.step(71, 8000, .Exception).state_cloned() == FeedReconciliation.Review
+    let stage = PostedEntry.Following(509).step(t, t, .Pair(509, 510, 509)).state_cloned()
+    let .Accepted(row) = stage.step(t, t, .Value(PlaidAmount { id: 510, pending: false, iso: 826, minor: 8000 })) else {
+        assert false
+        return
+    }
+    let offer = FeedObservation.Decision(row.commands[0])
+    assert reading.next.step(71, 8001, offer).is_rejected()
+    let other = t
+    other.revision = 3
+    assert reading.next.step(71, 8000, .Decision(.Offer(other, 510, 8000))).is_rejected()
+    let .Accepted(linked) = reading.next.step(71, 8000, offer) else {
+        assert false
+        return
+    }
+    assert linked.commands == [FeedNotice.Candidate(71, 510, 8000)]
+    assert linked.next.step(71, 8000, offer).is_rejected()
+    let .Accepted(edit) = row.next.step(t, t, .Edit(510, 5, .Deleted)) else {
+        assert false
+        return
+    }
+    let revoke = FeedObservation.Decision(edit.commands[0])
+    let early = reading.next.step(71, 8000, revoke)
+    assert early == flatline.state.accept_quiet(FeedReconciliation.Review)
+    assert early.state_cloned().step(71, 8000, offer).is_rejected()
+    assert linked.next.step(71, 8000, .Decision(.Withdraw(71, 511, 5))).is_rejected()
+    let late = linked.next.step(71, 8000, revoke)
+    assert late == flatline.state.accept(FeedReconciliation.Review, [FeedNotice.Reopen(510)])
+    assert late.state_cloned().step(71, 8000, revoke).is_rejected()
+}

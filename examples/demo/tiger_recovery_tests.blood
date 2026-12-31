@@ -1,0 +1,443 @@
+namespace flatline.example.demo
+
+@derive(Eq, Show, std.Json)
+priv struct TigerBinding {
+    cluster: TigerWide, tenant: u64, payment: u64, generation: u64
+    transfer: TigerEntry
+}
+
+// Preserve every bit of the unsigned 128-bit fields. This profile consumes
+// integers only. Scaling each asset to its ledger unit belongs to intake.
+@derive(Copy, Eq, Show, std.Json)
+priv struct TigerWide { high: u64, low: u64 }
+
+@derive(Eq, Show, std.Json)
+priv struct TigerEntry {
+    id: TigerWide, debit: TigerWide, credit: TigerWide, amount: TigerWide
+    pending_id: TigerWide, user_data_128: TigerWide, user_data_64: u64, user_data_32: u32
+    timeout: u32, ledger: u32, code: u16, flags: u16
+}
+
+@derive(Copy, Eq, Show)
+priv enum TigerTerms { Proposed, InvalidId, InvalidTerms, Bound }
+
+priv fn tiger_zero() -> TigerWide { TigerWide { high: 0, low: 0 } }
+
+priv fn tiger_order() -> TigerBinding {
+    TigerBinding {
+        cluster: tiger_zero(), tenant: 19, payment: 123, generation: 2,
+        transfer: TigerEntry {
+            id: TigerWide { high: 7, low: 17 }, debit: TigerWide { high: 0, low: 101 },
+            credit: TigerWide { high: 0, low: 102 }, amount: TigerWide { high: 0, low: 8750 },
+            pending_id: tiger_zero(), user_data_128: TigerWide { high: 19, low: 123 },
+            user_data_64: 2, user_data_32: 5, timeout: 0, ledger: 826, code: 7, flags: 0,
+        },
+    }
+}
+
+priv fn tiger_bind(s: TigerTerms, p: TigerBinding) -> flatline.state.Transition<TigerTerms, TigerBinding> {
+    if s != .Proposed { return flatline.state.ignore(s, "terms already checked") }
+    let t = p.transfer
+    let reserved = TigerWide { high: std.u64.MAX, low: std.u64.MAX }
+    for id in [t.id, t.debit, t.credit] {
+        if id == tiger_zero() || id == reserved { return flatline.state.accept_quiet(TigerTerms.InvalidId) }
+    }
+    if p.tenant == 0 || p.payment == 0 || p.generation == 0 || t.debit == t.credit ||
+        t.amount == tiger_zero() || t.code == 0 || t.ledger == 0 || t.flags != 0 ||
+        t.timeout != 0 || t.pending_id != tiger_zero() || t.user_data_128.high != p.tenant ||
+        t.user_data_128.low != p.payment || t.user_data_64 != p.generation {
+        return flatline.state.accept_quiet(TigerTerms.InvalidTerms)
+    }
+    flatline.state.accept(TigerTerms.Bound, [p.clone()])
+}
+
+test "TigerBinding checks full width identifiers and single phase payment terms" {
+    let p = tiger_order()
+    assert tiger_bind(.Proposed, p) == flatline.state.accept(TigerTerms.Bound, [p.clone()])
+    p.transfer.id = tiger_zero()
+    assert tiger_bind(.Proposed, p).state_cloned() == .InvalidId
+    p.transfer.id = TigerWide { high: std.u64.MAX, low: std.u64.MAX }
+    assert tiger_bind(.Proposed, p).state_cloned() == .InvalidId
+    p.transfer.id.low = 0
+    p.transfer.amount = TigerWide { high: 1, low: 0 }
+    assert tiger_bind(.Proposed, p).state_cloned() == .Bound
+    p.transfer.pending_id.low = 9
+    assert tiger_bind(.Proposed, p).state_cloned() == .InvalidTerms
+    p = tiger_order()
+    p.tenant = 20
+    assert tiger_bind(.Proposed, p).state_cloned() == .InvalidTerms
+    p = tiger_order()
+    p.transfer.debit = p.transfer.credit
+    assert tiger_bind(.Proposed, p).state_cloned() == .InvalidTerms
+}
+
+@derive(Copy, Eq, Show)
+priv enum TigerRoute { Check, ForeignAccount, WrongLedger, Eligible }
+
+@derive(Copy, Eq, Show)
+priv struct TigerEndpoints {
+    cluster: TigerWide, debit: TigerWide, credit: TigerWide, debit_ledger: u32, credit_ledger: u32
+}
+
+priv fn tiger_accounts() -> TigerEndpoints {
+    let t = tiger_order().transfer
+    TigerEndpoints { cluster: tiger_zero(), debit: t.debit, credit: t.credit, debit_ledger: 826, credit_ledger: 826 }
+}
+
+priv fn tiger_route(s: TigerRoute, p: TigerBinding, a: TigerEndpoints)
+    -> flatline.state.Transition<TigerRoute, TigerBinding> {
+    if s != .Check { return flatline.state.ignore(s, "route already checked") }
+    if a.cluster != p.cluster || a.debit != p.transfer.debit || a.credit != p.transfer.credit {
+        return flatline.state.accept_quiet(TigerRoute.ForeignAccount)
+    }
+    if a.debit_ledger != p.transfer.ledger || a.credit_ledger != p.transfer.ledger {
+        return flatline.state.accept_quiet(TigerRoute.WrongLedger)
+    }
+    flatline.state.accept(TigerRoute.Eligible, [p.clone()])
+}
+
+test "TigerRoute requires the exact ordered accounts in one ledger and cluster" {
+    let p = tiger_order()
+    let a = tiger_accounts()
+    assert tiger_route(.Check, p, a).state_cloned() == .Eligible
+    a.cluster.high = 1
+    assert tiger_route(.Check, p, a).state_cloned() == .ForeignAccount
+    a = tiger_accounts()
+    a.credit = a.debit
+    assert tiger_route(.Check, p, a).state_cloned() == .ForeignAccount
+    a = tiger_accounts()
+    a.debit_ledger = 840
+    assert tiger_route(.Check, p, a).state_cloned() == .WrongLedger
+    a.credit_ledger = 840
+    assert tiger_route(.Check, p, a).state_cloned() == .WrongLedger
+}
+
+@derive(Copy, Eq, Show)
+priv enum TigerReservation { Unreserved, Conflict, Replay, Reserve }
+
+// Input is the union of matches for (tenant, payment) OR (cluster, transfer ID).
+// The query and insert require serialisation and both uniqueness constraints.
+priv fn tiger_reserve(s: TigerReservation, p: TigerBinding, matches: Vec<TigerBinding>)
+    -> flatline.state.Transition<TigerReservation, TigerBinding> {
+    if s != .Unreserved { return flatline.state.ignore(s, "reservation decided") }
+    if matches.is_empty() { return flatline.state.accept(TigerReservation.Reserve, [p.clone()]) }
+    if matches.len() == 1 && matches[0] == p { return flatline.state.accept_quiet(TigerReservation.Replay) }
+    flatline.state.accept_quiet(TigerReservation.Conflict)
+}
+
+test "TigerReservation prevents an ID collision and a second ID for one payment" {
+    let p = tiger_order()
+    assert tiger_reserve(.Unreserved, p, []) == flatline.state.accept(TigerReservation.Reserve, [p.clone()])
+    assert tiger_reserve(.Unreserved, p, [p.clone()]) == flatline.state.accept_quiet(TigerReservation.Replay)
+    let other = p.clone()
+    other.transfer.id.high = 8
+    assert tiger_reserve(.Unreserved, other, [p.clone()]).state_cloned() == .Conflict
+    other = p.clone()
+    other.transfer.amount.low = 8751
+    assert tiger_reserve(.Unreserved, other, [p.clone()]).state_cloned() == .Conflict
+    assert tiger_reserve(.Unreserved, p, [p.clone(), other.clone()]).state_cloned() == .Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv enum TigerIntake { Draft, Blocked, Existing, Journal }
+
+priv fn tiger_intake(s: TigerIntake, approved: TigerBinding, submitted: TigerBinding,
+    accounts: TigerEndpoints, matches: Vec<TigerBinding>) -> flatline.state.Transition<TigerIntake, TigerBinding> {
+    if s != .Draft { return flatline.state.ignore(s, "intake closed") }
+    if approved != submitted { return flatline.state.reject(s, "request differs from approval") }
+    let .Accepted(bound) = tiger_bind(.Proposed, submitted) else { return flatline.state.reject(s, "invalid binding") }
+    if bound.next != .Bound { return flatline.state.accept_quiet(TigerIntake.Blocked) }
+    let .Accepted(route) = tiger_route(.Check, bound.commands[0], accounts) else {
+        return flatline.state.reject(s, "invalid route")
+    }
+    if route.next != .Eligible { return flatline.state.accept_quiet(TigerIntake.Blocked) }
+    let .Accepted(slot) = tiger_reserve(.Unreserved, route.commands[0], matches) else {
+        return flatline.state.reject(s, "invalid reservation")
+    }
+    if slot.next == .Replay { return flatline.state.accept_quiet(TigerIntake.Existing) }
+    if slot.next != .Reserve { return flatline.state.accept_quiet(TigerIntake.Blocked) }
+    flatline.state.accept(TigerIntake.Journal, slot.commands.clone())
+}
+
+test "TigerIntake passes a new approved binding once and withholds every conflicting payment" {
+    let p = tiger_order()
+    let a = tiger_accounts()
+    assert tiger_intake(.Draft, p, p, a, []) == flatline.state.accept(TigerIntake.Journal, [p.clone()])
+    assert tiger_intake(.Draft, p, p, a, [p.clone()]) == flatline.state.accept_quiet(TigerIntake.Existing)
+    let q = p.clone()
+    q.transfer.user_data_32 = 6
+    assert tiger_intake(.Draft, p, q, a, []).is_rejected()
+    assert tiger_intake(.Draft, q, q, a, [p.clone()]).state_cloned() == .Blocked
+    a.credit_ledger = 978
+    assert tiger_intake(.Draft, p, p, a, []).state_cloned() == .Blocked
+}
+
+@derive(Copy, Eq, Show)
+priv enum TigerReply { Sent, ReadBack, Uncertain, Conflict, Refused }
+
+// Normalised, single-event create_transfers response for clients >= 0.17.
+// A missing reply has no timestamp. Unsupported or malformed statuses fail closed.
+@derive(Copy, Eq, Show)
+priv enum TigerStatus { Created, Exists, DifferentFields, IdAlreadyFailed, ExceedsCredits, Lost }
+
+@derive(Copy, Eq, Show)
+priv struct TigerResult { status: TigerStatus, timestamp: u64 }
+
+priv fn tiger_reply(s: TigerReply, result: TigerResult) -> flatline.state.Transition<TigerReply, u64> {
+    if s != .Sent { return flatline.state.ignore(s, "already classified") }
+    if result.status == .Lost && result.timestamp == 0 { return flatline.state.accept_quiet(TigerReply.Uncertain) }
+    if result.timestamp == 0 || result.status == .Lost { return flatline.state.reject(s, "inconsistent timestamp") }
+    match result.status {
+        .Created | .Exists => flatline.state.accept(TigerReply.ReadBack, [result.timestamp])
+        .DifferentFields => flatline.state.accept_quiet(TigerReply.Conflict)
+        .IdAlreadyFailed | .ExceedsCredits => flatline.state.accept_quiet(TigerReply.Refused)
+        .Lost => flatline.state.reject(s, "lost result has no server time")
+    }
+}
+
+test "TigerReply separates an existing object from a failed ID and a lost result" {
+    for status in [TigerStatus.Created, TigerStatus.Exists] {
+        assert tiger_reply(.Sent, TigerResult { status, timestamp: 28 }) == flatline.state.accept(TigerReply.ReadBack, [28])
+        assert tiger_reply(.Sent, TigerResult { status, timestamp: 0 }).is_rejected()
+    }
+    for status in [TigerStatus.ExceedsCredits, TigerStatus.IdAlreadyFailed] {
+        assert tiger_reply(.Sent, TigerResult { status, timestamp: 31 }).state_cloned() == .Refused
+    }
+    assert tiger_reply(.Sent, TigerResult { status: .DifferentFields, timestamp: 31 }).state_cloned() == .Conflict
+    assert tiger_reply(.Sent, TigerResult { status: .Lost, timestamp: 0 }).state_cloned() == .Uncertain
+}
+
+@derive(Copy, Eq, Show)
+priv enum TigerLookup { Requested, Absent, Mismatch, Exact }
+
+@derive(Eq, Show, std.Json)
+priv struct TigerRecord { transfer: TigerEntry, timestamp: u64 }
+
+priv fn tiger_record() -> TigerRecord { TigerRecord { transfer: tiger_order().transfer.clone(), timestamp: 28 } }
+
+priv fn tiger_lookup(s: TigerLookup, p: TigerBinding, cluster: TigerWide, rows: Vec<TigerRecord>, expected_time: u64)
+    -> flatline.state.Transition<TigerLookup, TigerRecord> {
+    if s != .Requested { return flatline.state.ignore(s, "lookup already consumed") }
+    if cluster != p.cluster { return flatline.state.reject(s, "different ledger cluster") }
+    if rows.is_empty() { return flatline.state.accept_quiet(TigerLookup.Absent) }
+    if rows.len() != 1 || rows[0].transfer != p.transfer || rows[0].timestamp == 0 ||
+        expected_time != 0 && rows[0].timestamp != expected_time {
+        return flatline.state.accept_quiet(TigerLookup.Mismatch)
+    }
+    flatline.state.accept(TigerLookup.Exact, [rows[0].clone()])
+}
+
+test "TigerLookup verifies every immutable field including both halves of wide values" {
+    let p = tiger_order()
+    let c = p.cluster
+    assert tiger_lookup(.Requested, p, c, [], 0).state_cloned() == .Absent
+    assert tiger_lookup(.Requested, p, c, [tiger_record()], 28) == flatline.state.accept(TigerLookup.Exact, [tiger_record()])
+    assert tiger_lookup(.Requested, p, c, [tiger_record(), tiger_record()], 0).state_cloned() == .Mismatch
+    assert tiger_lookup(.Requested, p, c, [tiger_record()], 29).state_cloned() == .Mismatch
+    for field in 0..16 {
+        let r = tiger_record()
+        match field {
+            0 => { r.transfer.id.high = 2 }
+            1 => { r.transfer.debit.high = 2 }
+            2 => { r.transfer.credit.low = 101 }
+            3 => { r.transfer.amount.low = 8751 }
+            4 => { r.transfer.amount.high = 1 }
+            5 => { r.transfer.pending_id.low = 1 }
+            6 => { r.transfer.flags = 1 }
+            7 => { r.transfer.timeout = 10 }
+            8 => { r.transfer.ledger = 840 }
+            9 => { r.transfer.code = 8 }
+            10 => { r.transfer.user_data_128.high = 20 }
+            11 => { r.transfer.user_data_128.low = 1 }
+            12 => { r.transfer.user_data_64 = 3 }
+            13 => { r.transfer.user_data_32 = 6 }
+            14 => { r.transfer.id.low = 18 }
+            _ => { r.timestamp = 0 }
+        }
+        assert tiger_lookup(.Requested, p, c, [move r], 0) == flatline.state.accept_quiet(TigerLookup.Mismatch)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TigerProof { Awaiting, Inconclusive, Review, Declined, Verified }
+
+@derive(Eq, Show)
+priv struct TigerEvidence {
+    request: TigerBinding, attempt: u64, result: TigerResult, read_cluster: TigerWide, rows: Vec<TigerRecord>
+}
+
+priv fn tiger_lost() -> TigerEvidence {
+    TigerEvidence {
+        request: tiger_order(), attempt: 1, result: TigerResult { status: .Lost, timestamp: 0 },
+        read_cluster: tiger_zero(), rows: [],
+    }
+}
+
+priv fn tiger_prove(s: TigerProof, saved: TigerBinding, attempt: u64, e: TigerEvidence)
+    -> flatline.state.Transition<TigerProof, TigerRecord> {
+    if s != .Awaiting && s != .Inconclusive { return flatline.state.ignore(s, "proof closed") }
+    if attempt == 0 || e.attempt != attempt || e.request != saved || e.read_cluster != saved.cluster ||
+        s == .Inconclusive && e.result.status != .Lost ||
+        tiger_bind(.Proposed, saved).state_cloned() != .Bound {
+        return flatline.state.reject(s, "stale or unrelated receipt")
+    }
+    let .Accepted(reply) = tiger_reply(.Sent, e.result) else { return flatline.state.reject(s, "malformed result") }
+    if reply.next == .Conflict { return flatline.state.accept_quiet(TigerProof.Review) }
+    if reply.next == .Refused {
+        if !e.rows.is_empty() { return flatline.state.accept_quiet(TigerProof.Review) }
+        return flatline.state.accept_quiet(TigerProof.Declined)
+    }
+    let stamp: u64 = if reply.next == .ReadBack { reply.commands[0] } else { 0 }
+    let .Accepted(found) = tiger_lookup(.Requested, saved, e.read_cluster, e.rows, stamp) else {
+        return flatline.state.reject(s, "wrong readback scope")
+    }
+    if found.next == .Absent && reply.next == .Uncertain { return flatline.state.accept_quiet(TigerProof.Inconclusive) }
+    if found.next != .Exact { return flatline.state.accept_quiet(TigerProof.Review) }
+    flatline.state.accept(TigerProof.Verified, found.commands.clone())
+}
+
+test "TigerProof refuses stale evidence and distinguishes refusal from an inconclusive lookup" {
+    let p = tiger_order()
+    let e = tiger_lost()
+    assert tiger_prove(.Awaiting, p, 1, e).state_cloned() == .Inconclusive
+    e.result = TigerResult { status: .Created, timestamp: 28 }
+    assert tiger_prove(.Awaiting, p, 1, e).state_cloned() == .Review
+    assert tiger_prove(.Inconclusive, p, 1, e).is_rejected()
+    e = tiger_lost()
+    e.rows.push(tiger_record())
+    assert tiger_prove(.Inconclusive, p, 1, e) == flatline.state.accept(TigerProof.Verified, [tiger_record()])
+    assert tiger_prove(.Awaiting, p, 2, e).is_rejected()
+    e.read_cluster.low = 1
+    assert tiger_prove(.Awaiting, p, 1, e).is_rejected()
+    e = tiger_lost()
+    e.result = TigerResult { status: .IdAlreadyFailed, timestamp: 72 }
+    assert tiger_prove(.Awaiting, p, 1, e).state_cloned() == .Declined
+    e.rows.push(tiger_record())
+    assert tiger_prove(.Awaiting, p, 1, e).state_cloned() == .Review
+    e.result = TigerResult { status: .Exists, timestamp: 27 }
+    assert tiger_prove(.Awaiting, p, 1, e).state_cloned() == .Review
+    e.result.timestamp = 28
+    assert tiger_prove(.Awaiting, p, 1, e).state_cloned() == .Verified
+}
+
+@derive(Eq, Show)
+priv struct TigerBook { approval: TigerBinding }
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum TigerPhase { Draft, Blocked, Existing, Issued, Parked, Declined, Review, Recorded }
+
+@derive(Eq, Show, std.Json)
+priv struct TigerSnapshot {
+    order: TigerBinding, phase: TigerPhase, attempt: u64, receipt: Option<TigerRecord>
+}
+
+@derive(Eq, Show)
+priv enum TigerEvent {
+    Submit(TigerBinding, TigerEndpoints, Vec<TigerBinding>)
+    Response(TigerEvidence)
+    Reconcile(TigerEvidence)
+}
+
+impl flatline.state.Machine<TigerSnapshot, TigerEvent, TigerBinding> for TigerBook {
+    fn initial(m: TigerBook) -> TigerSnapshot {
+        TigerSnapshot { order: m.approval.clone(), phase: .Draft, attempt: 0, receipt: .None }
+    }
+    fn step(m: TigerBook, s: TigerSnapshot, e: TigerEvent)
+        -> flatline.state.Transition<TigerSnapshot, TigerBinding> {
+        if m.approval != s.order { return flatline.state.reject(s.clone(), "approval changed") }
+        let next = s.clone()
+        if e is .Submit(request, accounts, matches) {
+            if request != s.order { return flatline.state.reject(s.clone(), "payment changed") }
+            if s.phase != .Draft { return flatline.state.ignore(s.clone(), "duplicate submission") }
+            let .Accepted(plan) = tiger_intake(.Draft, s.order, request, accounts, matches) else {
+                return flatline.state.reject(s.clone(), "invalid submission")
+            }
+            if plan.next == .Journal {
+                next.phase = .Issued
+                next.attempt = 1
+                return flatline.state.accept(move next, plan.commands.clone())
+            }
+            next.phase = if plan.next == .Existing { TigerPhase.Existing } else { TigerPhase.Blocked }
+            return flatline.state.accept_quiet(move next)
+        }
+        let outcome = match e {
+            .Submit(_, _, _) => { return flatline.state.reject(s.clone(), "unexpected event") }
+            .Response(r) => {
+                if s.phase != .Issued || r.result.status == .Lost && !r.rows.is_empty() {
+                    return flatline.state.reject(s.clone(), "need explicit reconciliation")
+                }
+                tiger_prove(.Awaiting, s.order, s.attempt, r)
+            }
+            .Reconcile(r) => {
+                if s.phase != .Parked { return flatline.state.reject(s.clone(), "no parked transfer") }
+                tiger_prove(.Inconclusive, s.order, s.attempt, r)
+            }
+        }
+        let .Accepted(proof) = outcome else { return flatline.state.reject(s.clone(), "unbound evidence") }
+        if proof.next == .Verified {
+            next.phase = .Recorded
+            next.receipt = .Some(proof.commands[0].clone())
+        } else if proof.next == .Inconclusive {
+            if s.phase == .Parked { return flatline.state.ignore(s.clone(), "still inconclusive") }
+            next.phase = .Parked
+        } else if proof.next == .Declined { next.phase = .Declined }
+        else { next.phase = .Review }
+        flatline.state.accept_quiet(move next)
+    }
+    fn events(m: TigerBook, s: TigerSnapshot, mut out: Vec<TigerEvent>) {
+        if s.phase == .Draft { out.push(.Submit(m.approval.clone(), tiger_accounts(), [])) }
+        let evidence = tiger_lost()
+        evidence.request = m.approval.clone()
+        evidence.read_cluster = m.approval.cluster
+        if s.phase == .Issued { out.push(.Response(evidence.clone())) }
+        if s.phase == .Parked {
+            evidence.rows.push(TigerRecord { transfer: m.approval.transfer.clone(), timestamp: 28 })
+            out.push(.Reconcile(move evidence))
+        }
+    }
+    fn event_name(_m: TigerBook, e: TigerEvent) -> str {
+        match e {
+            .Submit(_, _, _) => "Submit"
+            .Response(_) => "Response"
+            .Reconcile(_) => "Reconcile"
+        }
+    }
+}
+
+test "TigerBook integration parks lost results until exact explicit reconciliation" {
+    let m = TigerBook { approval: tiger_order() }
+    let submit = TigerEvent.Submit(tiger_order(), tiger_accounts(), [])
+    let .Accepted(plan) = m.step(m.initial(), submit) else {
+        assert false
+        return
+    }
+    assert plan.commands == [tiger_order()] && plan.next.phase == .Issued
+    let paid = tiger_lost()
+    paid.request = plan.commands[0].clone()
+    paid.rows.push(tiger_record())
+    assert m.step(plan.next, .Response(paid.clone())).is_rejected()
+    assert m.step(plan.next, .Reconcile(paid.clone())).is_rejected()
+    let waiting = m.step(plan.next, .Response(tiger_lost())).state_cloned()
+    assert waiting.phase == .Parked && m.step(waiting, submit).is_ignored()
+    assert m.step(waiting, .Reconcile(tiger_lost())).is_ignored()
+    let altered = paid.clone()
+    altered.rows[0].transfer.credit.high = 9
+    let review = m.step(waiting, .Reconcile(move altered)).state_cloned()
+    assert review.phase == .Review && m.step(review, .Reconcile(paid.clone())).is_rejected()
+    let booked = m.step(waiting, .Reconcile(paid.clone())).state_cloned()
+    assert booked.phase == .Recorded && booked.receipt == .Some(tiger_record())
+    assert m.step(booked, submit).is_ignored() && m.step(booked, .Reconcile(paid.clone())).is_rejected()
+    paid.result = TigerResult { status: .Exists, timestamp: 28 }
+    assert m.step(plan.next, .Response(paid.clone())).state_cloned() == booked
+    paid.result = TigerResult { status: .Created, timestamp: 29 }
+    assert m.step(plan.next, .Response(paid.clone())).state_cloned().phase == .Review
+    let denied = tiger_lost()
+    denied.result = TigerResult { status: .ExceedsCredits, timestamp: 31 }
+    assert m.step(plan.next, .Response(denied.clone())).state_cloned().phase == .Declined
+    assert m.step(waiting, .Response(denied.clone())).is_rejected()
+    assert m.step(waiting, .Reconcile(denied.clone())).is_rejected()
+    assert m.step(m.initial(), .Submit(tiger_order(), tiger_accounts(), [tiger_order()])).state_cloned().phase == .Existing
+    let changed = tiger_order()
+    changed.transfer.code = 5
+    assert m.step(m.initial(), .Submit(tiger_order(), tiger_accounts(), [move changed])).state_cloned().phase == .Blocked
+}

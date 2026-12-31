@@ -45,7 +45,7 @@ export default function WorkflowPage({data}: PageProps<typeof load>) {
             <ol className="lib-parts">
               {item.components.map(part=><li key={part.id}>
                 <a className="line" href={root + "/" + part.id}>{part.title}</a>
-                <p>{part.role}</p>
+                {part.role !== part.title && <p>{part.role}</p>}
                 <p>{part.contract}</p>
                 {part.machines.length > 0 && <div className="lib-children">
                   <span>Machines</span>
@@ -116,6 +116,10 @@ export default function WorkflowPage({data}: PageProps<typeof load>) {
             </details>}
             <p><a className="line" href={source + reference.file}>{reference.symbol}</a> in <code>{reference.file}</code></p>
             <p>{reference.scope}</p>
+            {item.support && <details>
+              <summary>Shared Blood receipt journal</summary>
+              <pre tabIndex={0}><code>{item.support.code}</code></pre>
+            </details>}
             {item.excerpt && <details>
               <summary>{item.evidence === "Simulation" ? "Event handler" : data.binding ? "Shared Blood implementation" : "Transition code and test"}</summary>
               <pre tabIndex={0}><code>{item.excerpt}</code></pre>

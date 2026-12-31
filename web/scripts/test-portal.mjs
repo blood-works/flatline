@@ -9,6 +9,7 @@ import { fullHandbook, markdownFor } from "../src/content/markdown.ts";
 import { experiment } from "../src/content/experiments.ts";
 import { course, history } from "../src/content/academy.ts";
 import { buildLlmsTxt, guides } from "../src/content/docs.ts";
+import { compatibility, releaseGuidance } from "../src/content/model.ts";
 import { parse, verify } from "../src/features/lab/model.ts";
 import { lessons } from "../src/catalogue/brief.ts";
 import { flowLinks, paymentBrief } from "../src/content/flowLinks.ts";
@@ -233,7 +234,65 @@ try {
   assert.equal(inventory.records.find(item=>item.id === "pages.google-bigquery-v2-tables-list").pagination.items,"tables");
   assert.ok(inventory.sources.some(({code})=>code.includes("InventoryPageReader")));
   assert.match(await (await get("/catalogue/v1/sync.md")).text(), /DriveChangeMachine/);
-  for (const [from,to] of [["?level=System","sync-stack.drawing-release"],
+  // Growing catalogues move the original sync example beyond page one.
+  const systemPage = await (await get(catalogue + "?level=System")).text();
+  const firstSystem = (await (await get("/catalogue/v1/search?level=System")).json()).results[0];
+  assert.ok(systemPage.includes('href="'+catalogue+'/'+firstSystem.id));
+  assert.ok(systemPage.includes("/catalogue/v1/databases.json"));
+  const treasury = await (await get("/catalogue/v1/finance.json")).json();
+  const collection = await (await get(catalogue + "?q=treasury&level=System")).text();
+  assert.match(collection, /<h1>FX, banking and ERP<\/h1>/);
+  for (const system of treasury.systems) assert.ok(collection.includes(system.id),system.id);
+  assert.ok(collection.includes("/docs/catalogue#payment-runs"));
+  assert.ok(collection.includes("?q=TigerBeetle"));
+  const ledger = await (await get(catalogue + "?q=TigerBeetle&level=System")).text();
+  assert.match(ledger, /<h1>TigerBeetle banking patterns<\/h1>/);
+  assert.ok(ledger.includes("/docs/catalogue#ledger"));
+  const provider = treasury.providers.find(p=>p.publisher==="TigerBeetle");
+  assert.ok(provider.systems.length >= 4);
+  for (const id of provider.systems) assert.ok(ledger.includes(id), id);
+  const transfer = await (await get("/catalogue/v1/tigerbeetle.transfer-recovery.bundle.json")).json();
+  assert.match(transfer.records[0].durability.excerpt,/TigerRecovery/);
+  const lostReply = await (await get("/catalogue/v1/tigerbeetle.transfer-recovery.brief.json?scenario=Lost%20reply%20after%20dispatch")).json();
+  assert.deepEqual(lostReply.scenario.steps.map(s=>s.to),["Issued","Parked","Parked","Recorded"]);
+  const run = await (await get("/catalogue/v1/finance.batch-reconciliation.bundle.json")).json();
+  assert.match(run.records[0].durability.excerpt,/BatchRecovery/);
+  const returnCase = await (await get("/catalogue/v1/finance.batch-reconciliation.brief.json?scenario=Late%20payout%20return")).json();
+  assert.equal(returnCase.scenario.steps.at(-1).to,"Review");
+  const receipt = await (await get("/catalogue/v1/erpnext.receivable-sync.bundle.json")).json();
+  assert.match(receipt.records[0].durability.excerpt,/ReceiptRecovery/);
+  const receiptGuide = await (await get("/docs/catalogue")).text();
+  for (const id of ["airwallex.batch-payments","fx.postfunded-settlement","finance.batch-reconciliation","xero.contact-sync","xero.batch-register",
+    "erpnext.receivable-sync","erp.business-central-sync","banking.stripe-reconciliation","wise.multi-currency-transfer"]) {
+    assert.ok(receiptGuide.includes(id),id);
+  }
+  const supplier = await (await get(treasury.example)).json();
+  assert.equal(supplier.root, "finance.supplier-settlement");
+  assert.equal(supplier.records.filter(r=>r.level==="Workflow").length,4);
+  assert.match(supplier.records[0].durability.excerpt,/SupplierRecovery/);
+  const failed = await (await get("/catalogue/v1/finance.supplier-settlement.brief.json?scenario=Late%20payout%20failure")).json();
+  assert.equal(failed.scenario.steps.at(-1).to,"Review");
+  assert.ok((await (await get("/docs/catalogue")).text()).includes("finance.supplier-settlement"));
+  const db = await (await get("/catalogue/v1/databases.json")).json();
+  assert.ok(db.counts.systems >= 30);
+  const dbPage=await (await get(catalogue + "?industry=Database+operations&level=System")).text();
+  assert.match(dbPage, /<title>Database operations \| Flatline<\/title>/);
+  assert.match(dbPage, /<h1>Database operations<\/h1>/);
+  assert.match(dbPage, /<span>Engine<\/span><span>Edition<\/span>/);
+  assert.match(dbPage, /db\.pg-write-service --format bundle/);
+  const commitBundle = await (await get(db.example)).json();
+  assert.match(commitBundle.support.code,/db_guard/);
+  assert.ok(commitBundle.records.some(r=>r.id==="db.pg-commit-reply"));
+  for (const [from,to] of [["?level=System&q=sync-stack.drawing-release","sync-stack.drawing-release"],
+    ["?level=System&industry=Database+operations&q=serializable","db.pg-write-service"],
+    ["?q=treasury&level=System","finance.supplier-settlement"],
+    ["/finance.supplier-settlement","accounting.payment-readback"],
+    ["/finance.supplier-settlement","banking.posted-entry"],
+    ["/finance.supplier-settlement","fx.payout-evidence"],
+    ["/finance.supplier-settlement","fx.conversion-settlement"],
+    ["/db.pg-write-service","db.pg-write-verdict"],
+    ["/db.pg-write-verdict","db.pg-commit-reply"],
+    ["/db.pg-commit-reply","db.pg-write-verdict"],
     ["/sync-stack.drawing-release","sync-stack.drawing-intake"],
     ["/sync-stack.drawing-intake","resilience.backoff"],
     ["/resilience.backoff","sync-stack.drawing-intake"]]) {
@@ -371,6 +430,13 @@ try {
   const directory = await indexResponse.json();
   assert.equal(directory.schema, 1);
   assert.match(directory.version, /Blood 0\.0\.28/);
+  assert.deepEqual(directory.compatibility, compatibility);
+  assert.equal(compatibility.stable, false);
+  assert.equal(sample.flatline, compatibility.flatline);
+  assert.equal(sample.blood, compatibility.blood);
+  assert.ok(sample.limits.includes(releaseGuidance));
+  assert.ok(buildLlmsTxt().includes(releaseGuidance));
+  assert.ok((await (await get("/markdown/docs/agents")).text()).includes(releaseGuidance));
   assert.equal(directory.guides.length, guides.length);
   assert.ok(directory.verification.blocked.includes("zero selected tests"));
   assert.ok(directory.verification.performance.compare.includes("cost per completed order"));
@@ -382,6 +448,7 @@ try {
   assert.deepEqual(directory.portal.map((p) => p.html), portal.map((p) => p.path));
   const handbook = await (await get("/llms-full.txt")).text();
   assert.equal(handbook, fullHandbook());
+  assert.ok(handbook.includes(releaseGuidance));
   for (const { path } of portal) {
     const url = markdownPath(path);
     const page = await prerendered(path);

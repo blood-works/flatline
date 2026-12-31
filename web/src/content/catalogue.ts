@@ -70,6 +70,55 @@ export const catalogue: DocPage = {
       "Suppose two warehouse messages share a request. The response lists message 2 first and reports that it failed. Message 1 succeeded. Retrying the whole batch would submit message 1 twice.",
       "Read the [API contract catalogue](/statecharts/catalogue?level=Contract) for examples of what a provider response establishes. The dedicated two-message machine below goes further and decides which entry needs attention. Before applying it, check the source boundary and test your adapter’s receipt storage.",
     ], "Use the message ID even when the provider changes the order", "let sent = SqsPair.Sending", "assert mixed == flatline.state.accept"),
+    chapter("ledger", "The worker loses the receipt for an £87.50 transfer", [
+      "The payment service has one approved instruction and a TigerBeetle transfer ID. The worker stops after dispatch. The replacement worker looks up that ID and finds no row. The first request could still arrive, so the [recovery system](/statecharts/catalogue/tigerbeetle.transfer-recovery) leaves the debit parked.",
+      "Follow [intake](/statecharts/catalogue/tigerbeetle.transfer-intake) to see how a second ID for the same payment is blocked. Then open [posting proof](/statecharts/catalogue/tigerbeetle.posting-proof). A receipt with the same amount and a different credit account must trigger review. Only an exact match can resolve the original attempt.",
+      "The SQLite test reopens the journal after the claim, after the empty lookup and after explicit reconciliation. Compare the other [TigerBeetle systems](/statecharts/catalogue?q=TigerBeetle&level=System) for [partial capture](/statecharts/catalogue/tigerbeetle.card-authorisation), [linked FX settlement](/statecharts/catalogue/tigerbeetle.fx-settlement) and [deposit sweeps](/statecharts/catalogue/tigerbeetle.liquidity-sweep).",
+    ], "Change the destination account during recovery", "let waiting = m.step(plan.next", "assert booked.phase == .Recorded"),
+    {
+      id: "treasury", heading: "A payout fails after the books match",
+      paragraphs: [
+        "A supplier bill shows €95 paid. The bank feed shows £80 leaving the funding account. The wallet shows the corresponding conversion and the payout provider reports partner payment. Then the recipient bank rejects the transfer.",
+        "The [supplier reconciliation system](/statecharts/catalogue/finance.supplier-settlement) checks an approved allocation across four independent records. Its [late failure trace](/catalogue/v1/finance.supplier-settlement.brief.json?scenario=Late%20payout%20failure) preserves the original match and opens a review. The SQLite restart test checks that an older match arriving afterwards cannot remove the hold.",
+        "Browse [FX, banking and accounting integrations](/statecharts/catalogue?q=treasury&level=System). The [correspondent FX register](/statecharts/catalogue/fx.correspondent-settlement) follows a different boundary. It tracks principal exposure until final credit is allocated to the trade.",
+      ],
+      examples: [shell("Read the full integration offline", "flatline catalogue show finance.supplier-settlement --format bundle")],
+    },
+    {
+      id: "payment-runs", heading: "One debit funds two payments in different currencies",
+      paragraphs: [
+        "The [Airwallex batch](/statecharts/catalogue/airwallex.batch-payments) sends €95 and US$125. The payer spends £81 and £102, including fees of £1 and £2. Check the final terms after approval and follow each booked transfer separately. If one payout fails, keep the other transfer ID.",
+        "The [combined reconciliation](/statecharts/catalogue/finance.batch-reconciliation) links a posted £183 debit to an existing [Xero batch](/statecharts/catalogue/xero.batch-register) for £180 and a £3 expense. Both Xero markers must be current. The [late return](/catalogue/v1/finance.batch-reconciliation.brief.json?scenario=Late%20payout%20return) shows why earlier notices expire when a payout fails.",
+        "For a different provider, check the [finance index](/catalogue/v1/finance.json) for each machine’s source rule and limits. Verify whether the API can create the proposed currencies, how it identifies a posted bank line and where reconciliation can happen. Change the adapter and rerun the disputed cases before changing the workflow.",
+      ],
+      table: {
+        caption: "Evidence required for the example payment run",
+        columns: ["Record", "Check", "What remains open"],
+        rows: [
+          ["Two transfers", "Each beneficiary, transfer ID, target amount and fee", "A booked transfer can still fail."],
+          ["Bank debit", "Stable account transaction ID and −£183.00", "A matching amount cannot identify the batch."],
+          ["Batch payments", "£80 and £100 in the bank currency", "The two original invoice amounts stay in EUR and USD."],
+          ["Fee expense", "One authorised £3.00 spend record", "Both Xero reconciliation flags must still be checked."],
+        ],
+      },
+    },
+    {
+      id: "provider-sync", heading: "When two systems can change the same record",
+      paragraphs: [
+        "In the [two-way contact sync](/statecharts/catalogue/xero.contact-sync), compare the last shared email with both current values. Import a Xero-only edit. Export an ERP-only edit once and verify it on readback. If the webhook echoes the same email, advance the checkpoint without sending another update.",
+        "Keep [both edits for review](/catalogue/v1/xero.contact-sync.brief.json?scenario=Concurrent%20edits) when the values diverge. Process intervening webhook ranges for unrelated contacts so their events do not look like a gap.",
+        "Money requires different evidence. For [post-funded FX settlement](/statecharts/catalogue/fx.postfunded-settlement), wait for the exact conversion status and both wallet postings. Restoring the available balance only addresses the funding shortfall.",
+      ],
+    },
+    {
+      id: "receipts", heading: "A reconciled receipt can leave an invoice open",
+      paragraphs: [
+        "A customer sends €100 for two invoices of €70 and €50. In the [ERPNext receipt](/statecharts/catalogue/erpnext.receivable-sync), the first invoice closes and the second still has €20 due. A customer total alone would miss an allocation to the wrong invoice.",
+        "The two slices have a combined carrying value of $110. The bank converts the payment to $112 and takes a $1.50 fee. The statement should show $110.50. The [exchange check](/statecharts/catalogue/erpnext.realised-fx) keeps the $2 gain separate from the fee.",
+        "The bank and ERP readbacks may arrive in either order. Follow the [late cancellation](/catalogue/v1/erpnext.receivable-sync.brief.json?scenario=Cancellation%20after%20reconciliation) to see why a delayed notice cannot release the hold after a restart.",
+        "Use [Wise](/statecharts/catalogue/wise.multi-currency-transfer) for a partial Swift return, [Stripe](/statecharts/catalogue/banking.stripe-reconciliation) for a net payout and [Business Central](/statecharts/catalogue/erp.business-central-sync) for a conditional invoice edit followed by posting and balance changes.",
+      ],
+    },
     {
       id: "handoff", heading: "Give the agent a case it can disprove",
       paragraphs: [

@@ -1,0 +1,251 @@
+namespace flatline.example.demo
+
+// One explicitly reviewed mapping. Nothing here writes to a provider.
+// Amounts or free-text references alone can never create this association.
+@derive(Eq, Show, std.Json)
+priv struct BatchBridge {
+    transfers: AwBatchPlan, eur_id: u64, usd_id: u64
+    books: BookLink, debit: FundingMap
+}
+
+priv fn BatchBridge.valid(m: BatchBridge) -> bool {
+    let p = m.transfers
+    let b = m.books.run
+    let d = m.debit
+    if p.tenant == 0 || p.tenant != d.tenant || p.tenant != b.tenant ||
+        p.generation == 0 || p.generation != d.generation || p.generation != b.generation ||
+        p.approval == 0 || p.approval != d.approval || p.approval != b.approval ||
+        p.account == 0 || p.account != d.linked || d.account == 0 || d.line == 0 || d.expense == 0 ||
+        b.organisation == 0 || b.organisation != d.organisation || b.bank == 0 || b.bank != d.bank ||
+        p.batch == 0 || p.day == 0 || m.books.batch == 0 || m.eur_id == 0 || m.usd_id == 0 || m.eur_id == m.usd_id ||
+        m.books.first_payment == 0 || m.books.second_payment == 0 || m.books.first_payment == m.books.second_payment ||
+        p.eur.item == 0 || p.usd.item == 0 || p.eur.item == p.usd.item || p.eur.payee == 0 || p.usd.payee == 0 ||
+        b.first.invoice == 0 || b.second.invoice == 0 || b.first.invoice == b.second.invoice ||
+        b.first.supplier == 0 || b.second.supplier == 0 || b.first.kind != .Bill || b.second.kind != .Bill {
+        return false
+    }
+    if b.currency != .GBP || b.base != .GBP || p.eur.source != .GBP || p.usd.source != .GBP ||
+        p.eur.target != .EUR || p.usd.target != .USD || b.first.currency != .EUR || b.second.currency != .USD ||
+        p.eur.receives == 0 || p.usd.receives == 0 || b.first.amount != p.eur.receives || b.second.amount != p.usd.receives ||
+        p.eur.payer_gbp <= p.eur.fee_gbp || p.usd.payer_gbp <= p.usd.fee_gbp ||
+        p.eur.payer_gbp - p.eur.fee_gbp != b.first.bank_amount ||
+        p.usd.payer_gbp - p.usd.fee_gbp != b.second.bank_amount { return false }
+    let .Ok(fees) = (try std.u64.checked_add(p.eur.fee_gbp, p.usd.fee_gbp)) else { return false }
+    let .Ok(total) = (try std.u64.checked_add(p.eur.payer_gbp, p.usd.payer_gbp)) else { return false }
+    fees > 0 && d.fee == fees && d.debit == total && p.total_gbp == total && total - fees == m.books.total
+}
+
+@derive(Eq, Show, std.Json)
+priv enum BridgeInput {
+    Payouts(AwBatchProof)
+    Ledger(BatchRead)
+    Funding(DebitJournal)
+    Confirm(BridgeNotice, u64, u64)
+}
+
+@derive(Eq, Show, std.Json)
+priv struct BridgeJournal {
+    binding: BatchBridge
+    payouts: bool = false
+    ledger: u64 = 0, funding: u64 = 0
+    batch_matched: bool = false, fee_matched: bool = false
+    proposed: bool = false, confirmed: bool = false
+    hold: Option<BridgeInput> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum BridgeStage { Candidate, Reconciled, Review }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct BridgeNotice { tenant: u64, approval: u64, generation: u64, stage: BridgeStage }
+
+priv fn bridge_notice(m: BatchBridge, stage: BridgeStage) -> BridgeNotice {
+    BridgeNotice { tenant: m.transfers.tenant, approval: m.transfers.approval, generation: m.transfers.generation, stage }
+}
+
+priv fn bridge_current(s: BridgeJournal, notice: BridgeNotice) -> bool {
+    if !s.proposed && s.hold.is_none() { return false }
+    let stage = if s.hold.is_some() { BridgeStage.Review }
+        else if s.confirmed { BridgeStage.Reconciled } else { BridgeStage.Candidate }
+    notice == bridge_notice(s.binding, stage)
+}
+
+impl flatline.state.Machine<BridgeJournal, BridgeInput, BridgeNotice> for BatchBridge {
+    fn initial(m: BatchBridge) -> BridgeJournal { BridgeJournal { binding: m.clone() } }
+
+    fn step(m: BatchBridge, s: BridgeJournal, e: BridgeInput)
+        -> flatline.state.Transition<BridgeJournal, BridgeNotice> {
+        if m != s.binding || !m.valid() { return flatline.state.reject(s.clone(), "invalid bank to batch mapping") }
+        if s.hold.is_some() { return flatline.state.ignore(s.clone(), "finance hold") }
+        let next = s.clone()
+        match e {
+            .Payouts(r) if r.plan == m.transfers => {
+                if r.review || r.eur_transfer != m.eur_id || r.usd_transfer != m.usd_id {
+                    next.hold = .Some(e.clone())
+                } else if !r.funded || r.eur_status != .Paid || r.usd_status != .Paid {
+                    return flatline.state.reject(s.clone(), "incomplete funding or payout evidence")
+                } else if s.payouts { return flatline.state.ignore(s.clone(), "same payouts") }
+                else { next.payouts = true }
+            }
+            .Ledger(r) if r.link == m.books && r.serial > 0 && r.marker != .Unseen => {
+                if r.serial < s.ledger { return flatline.state.ignore(s.clone(), "stale book read") }
+                let matched = r.marker == .Reconciled
+                if r.marker == .Withdrawn || (s.batch_matched && !matched) ||
+                    (r.serial == s.ledger && s.batch_matched != matched) {
+                    next.hold = .Some(e.clone())
+                } else if r.serial == s.ledger { return flatline.state.ignore(s.clone(), "same books") }
+                else {
+                    next.ledger = r.serial
+                    next.batch_matched = matched
+                }
+            }
+            .Funding(r) if r.mapping == m.debit && r.serial > 0 && r.stage != .Locating && r.stage != .Posted => {
+                if r.serial < s.funding { return flatline.state.ignore(s.clone(), "stale debit read") }
+                let matched = r.stage == .Agreed
+                if r.stage == .Investigate || (s.fee_matched && !matched) ||
+                    (r.serial == s.funding && s.fee_matched != matched) {
+                    next.hold = .Some(e.clone())
+                } else if r.serial == s.funding { return flatline.state.ignore(s.clone(), "same debit") }
+                else {
+                    next.funding = r.serial
+                    next.fee_matched = matched
+                }
+            }
+            // A confirmation is only a fence over already processed observations.
+            // Withdrawals always enter through the independent source events.
+            .Confirm(key, books, bank) if key == bridge_notice(m, .Candidate) && s.proposed => {
+                if books < s.ledger || bank < s.funding {
+                    return flatline.state.ignore(s.clone(), "superseded confirmation")
+                }
+                if books != s.ledger || bank != s.funding {
+                    return flatline.state.reject(s.clone(), "apply newer individual readings first")
+                }
+                if s.confirmed || !s.batch_matched || !s.fee_matched {
+                    return flatline.state.ignore(s.clone(), "waiting for both flags or already confirmed")
+                }
+                next.confirmed = true
+                return flatline.state.accept(move next, [bridge_notice(m, .Reconciled)])
+            }
+            _ => return flatline.state.reject(s.clone(), "unrelated or premature evidence")
+        }
+        if next.hold.is_some() { return flatline.state.accept(move next, [bridge_notice(m, .Review)]) }
+        if next.payouts && next.ledger > 0 && next.funding > 0 && !s.proposed {
+            next.proposed = true
+            return flatline.state.accept(move next, [bridge_notice(m, .Candidate)])
+        }
+        flatline.state.accept_quiet(move next)
+    }
+
+    fn event_name(m: BatchBridge, e: BridgeInput) -> str {
+        match e {
+            .Payouts(r) if r.review => "Exception"
+            .Ledger(r) if r.marker == .Withdrawn => "Exception"
+            .Funding(r) if r.stage == .Investigate => "Exception"
+            .Payouts(_) => "PartnerPaid"
+            .Ledger(_) => "BookBatch"
+            .Funding(_) => "DebitAndFee"
+            .Confirm(_, _, _) => "BothReconciled"
+        }
+    }
+
+    fn events(m: BatchBridge, s: BridgeJournal, mut out: Vec<BridgeInput>) {
+        if s.hold.is_some() { return }
+        let t = AwBatchProof { plan: m.transfers.clone(), funded: true, eur_transfer: m.eur_id, usd_transfer: m.usd_id,
+            eur_status: .Paid, usd_status: .Paid }
+        if !s.payouts { out.push(.Payouts(t.clone())) }
+        t.review = true
+        out.push(.Payouts(move t))
+        let b = BatchRead { link: m.books.clone(), serial: 2, marker: .Reconciled }
+        let d = DebitJournal { mapping: m.debit.clone(), serial: 3, stage: .Agreed }
+        if !s.batch_matched { out.push(.Ledger(b.clone())) }
+        if !s.fee_matched { out.push(.Funding(d.clone())) }
+        if s.proposed && !s.confirmed {
+            out.push(.Confirm(bridge_notice(m, .Candidate), s.ledger, s.funding))
+        }
+    }
+}
+
+priv fn verify_bridge_inputs() -> (BatchBridge, Vec<BridgeInput>) needs { std.test.Asserts } {
+    let (paid, failed) = verify_aw_batch()
+    let (ledger, settled, deleted) = verify_book_reads(book_run())
+    let (bank, fee, returned) = verify_run_debit()
+    let m = BatchBridge { transfers: aw_batch_plan(), eur_id: 710, usd_id: 711,
+        books: book_link(book_run()), debit: funding_map() }
+    assert m.valid()
+    let events: Vec<BridgeInput> = [
+        .Payouts(move paid), .Ledger(ledger.clone()), .Funding(bank.clone()), .Confirm(bridge_notice(m, .Candidate), ledger.serial, bank.serial),
+        .Ledger(settled.clone()), .Funding(fee.clone()), .Confirm(bridge_notice(m, .Candidate), settled.serial, fee.serial),
+        .Payouts(move failed), .Ledger(move deleted), .Funding(move returned),
+    ]
+    (move m, move events)
+}
+
+test "BatchBridge integration tests all six arrival orders and each subsequent withdrawal" {
+    let (m, e) = verify_bridge_inputs()
+    let bad = m.clone()
+    bad.books.run.first.bank_amount += 1
+    bad.books.run.second.bank_amount -= 1
+    assert !bad.valid()
+    bad = m.clone()
+    bad.transfers.eur.payee += 1
+    assert bad.step(bad.initial(), e[0]).is_rejected()
+    bad = m.clone()
+    bad.debit.line += 1
+    assert bad.step(bad.initial(), e[2]).is_rejected()
+    bad = m.clone()
+    bad.books.run.organisation += 1
+    assert !bad.valid()
+    let count: u64 = 0
+    for i in 0..3 {
+        for j in 0..3 {
+            if i == j { continue }
+            let k = 3 - (i + j)
+            let first = m.step(m.initial(), e[i])
+            let pair = m.step(first.state_cloned(), e[j])
+            let .Accepted(one) = first else {
+                assert false
+                return
+            }
+            let .Accepted(two) = pair else {
+                assert false
+                return
+            }
+            assert one.commands.is_empty() && two.commands.is_empty()
+            assert m.step(two.next, e[6]).is_rejected()
+            let .Accepted(candidate) = m.step(two.next, e[k]) else {
+                assert false
+                return
+            }
+            assert candidate.commands == [bridge_notice(m, .Candidate)]
+            assert m.step(candidate.next, e[3]).is_ignored()
+            assert m.step(candidate.next, e[6]).is_rejected()
+            let a = m.step(candidate.next, e[4]).state_cloned()
+            assert !a.confirmed && m.step(a, e[3]).is_ignored()
+            let b = m.step(a, e[5]).state_cloned()
+            assert !b.confirmed && m.step(b, e[1]).is_ignored()
+            let wrong = bridge_notice(m, .Candidate)
+            wrong.tenant += 1
+            assert m.step(b, .Confirm(wrong, b.ledger, b.funding)).is_rejected()
+            let .Accepted(done) = m.step(b, e[6]) else {
+                assert false
+                return
+            }
+            assert done.commands == [bridge_notice(m, .Reconciled)]
+            assert bridge_current(done.next, done.commands[0]) && !bridge_current(done.next, candidate.commands[0])
+            assert m.step(done.next, e[6]).is_ignored()
+            for state in [m.initial(), one.next.clone(), two.next.clone(), candidate.next.clone(), done.next.clone()] {
+                for index in 7..10 {
+                    let .Accepted(hold) = m.step(state, e[index]) else {
+                        assert false
+                        return
+                    }
+                    assert hold.commands == [bridge_notice(m, .Review)]
+                    assert bridge_current(hold.next, hold.commands[0]) && !bridge_current(hold.next, done.commands[0])
+                    for event in e { assert m.step(hold.next, event).is_ignored() }
+                }
+            }
+            count += 1
+        }
+    }
+    assert count == 6
+}
