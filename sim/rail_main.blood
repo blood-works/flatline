@@ -8,6 +8,7 @@ priv fn number(key: str, fallback: u64) -> u64 needs { std.sys.Env } {
 priv fn settings() -> Info needs { std.sys.Env, std.sys.Clock } {
     Info {
         role: std.sys.Env.var("ERP_ROLE") ?? (std.sys.Env.var("RAILWAY_SERVICE_NAME") ?? "")
+        sha: std.sys.Env.var("RAILWAY_GIT_COMMIT_SHA") ?? (std.sys.Env.var("FLATLINE_RELEASE_SHA") ?? "0000000000000000000000000000000000000000")
         project: std.sys.Env.var("RAILWAY_PROJECT_ID") ?? ""
         environment: std.sys.Env.var("RAILWAY_ENVIRONMENT_ID") ?? ""
         id: std.sys.Env.var("RAILWAY_DEPLOYMENT_ID") ?? ""
@@ -20,12 +21,15 @@ priv fn restore(info: Info) -> Option<Runtime> needs { flatline.workflow.Store, 
     let .Ok(journal) = try open_journal(info.role) else { return .None }
     if journal.payload.is_empty() && journal.revision == 0 {
         let initial = Ledger { role: info.role.clone(), started: info.boot }
-        let .Ok(revision) = try commit(info.role, 0, std.json.encode(initial), "Started") else { return .None }
+        let boot = observation(info, 1, info.boot, initial, initial, "boot", .None)
+        let .Ok(revision) = try commit(info.role, 0, std.json.encode(initial), std.json.encode(boot)) else { return .None }
         return .Some(Runtime { info: info.clone(), ledger: move initial, revision })
     }
     let .Ok(ledger) = try std.json.decode<Ledger>(journal.payload) else { return .None }
     if ledger.role != info.role || ledger.started == 0 || ledger.d.bins.len() != 6 { return .None }
-    .Some(Runtime { info: info.clone(), ledger: move ledger, revision: journal.revision })
+    let boot = observation(info, journal.revision + 1, info.boot, ledger, ledger, "boot", .None)
+    let .Ok(revision) = try commit(info.role, journal.revision, journal.payload, std.json.encode(boot)) else { return .None }
+    .Some(Runtime { info: info.clone(), ledger: move ledger, revision })
 }
 
 priv fn listener(port: u64, public: bool, h: std.sync.Shared<std.sync.Mutex<Runtime>>)
@@ -66,7 +70,7 @@ priv fn maintain(store: flatline.store.sqlite.Store, h: std.sync.Shared<std.sync
         // Revisions can advance several times between maintenance ticks.
         let boundary = rev - rev % 64
         if boundary > cleaned {
-            compact(store, info.role, boundary) catch {
+            compact_feed(store, info.role, boundary) catch {
                 _ => std.sys.Stdio.eprintln("Rail audit retention failed")
             }
             cleaned = boundary
@@ -84,7 +88,7 @@ pub fn main() -> u8 {
         let limit = number("FLATLINE_LIMIT", 0)
         let ceiling = number("FLATLINE_JOURNAL_BYTES", 2147483648)
         let interval = number("FLATLINE_INTERVAL_MS", 360)
-        if address(info.role).is_empty() || port == 0 || port > 65535 || viewer == 0 || viewer > 65535 || interval == 0 {
+        if (info.role != "auditor" && address(info.role).is_empty()) || port == 0 || port > 65535 || viewer == 0 || viewer > 65535 || interval == 0 {
             std.sys.Stdio.eprintln("Invalid Blood service settings")
             return 2
         }
@@ -94,7 +98,7 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("Refusing ephemeral workflow storage, mount /data")
                 return 2
             }
-            "/data/flatline.sqlite"
+            if info.role == "auditor" { "/data/history.sqlite" } else { "/data/flatline.sqlite" }
         } else {
             std.sys.Env.var("FLATLINE_DB") ?? ""
         }
@@ -107,6 +111,13 @@ pub fn main() -> u8 {
         }
         defer flatline.store.sqlite.Store.close(move store)
         provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            if info.role == "auditor" {
+                return run_auditor(store, nodes, port.to_u16(), path, ceiling)
+            }
+            let .Ok(_) = try init_feed(store) else {
+                std.sys.Stdio.eprintln("Cannot initialise evidence journal")
+                return 1
+            }
             let .Some(rt) = restore(info) else {
                 std.sys.Stdio.eprintln("Cannot restore the workflow journal")
                 return 1
@@ -116,6 +127,7 @@ pub fn main() -> u8 {
             let h = std.sync.Shared.new_mutex(move rt)
             defer std.sync.Shared.release_mutex(move h)
             provide {
+                EvidenceReader(store.handle(), info.role.clone())
                 Routes.Live(h.share())
             } {
                 std.sys.Stdio.eprintln("Flatline ${info.role} serving durable workflows")
@@ -141,8 +153,18 @@ pub fn main() -> u8 {
     }
 }
 priv layer Routes.Live(move h: std.sync.Shared<std.sync.Mutex<Runtime>>): Routes
-    needs { flatline.workflow.Store, std.sys.Clock } {
+    needs { flatline.workflow.Store, std.sys.Clock, Evidence } {
     fn handle(method: str, path: str, body: str, viewer: bool) -> Response {
+        let prefix = "/evidence?after="
+        if !viewer && method == "GET" && path.starts_with(prefix) {
+            let parsed: Option<u64> = try std.num.parse_u64(path[prefix.len()..path.len()])
+            let .Some(after) = parsed else { return Response { status: 400 } }
+            let (started, head) = std.sync.Shared.with_mutex(h) { mut rt => (rt.ledger.started, rt.revision) }
+            let .Some(page) = Evidence.read(after) else { return Response { status: 503 } }
+            page.started = started
+            page.head = head
+            return Response { body: std.json.encode(page) }
+        }
         std.sync.Shared.with_mutex(h) { mut rt => route(mut rt, method, path, body, viewer) }
     }
 }

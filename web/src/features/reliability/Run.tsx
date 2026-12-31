@@ -1,6 +1,7 @@
 import { memo, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { MotionState, useAnimation } from "../site/useAnimation";
 import { Icon } from "../site/Icon";
+import { AuditHistory } from "./AuditHistory";
 import { Throughput } from "./Throughput";
 import { useFeed, type Feed } from "./useFeed";
 import { digits, drill, duration, location, orderCapacity, service, utc } from "./metrics";
@@ -434,6 +435,7 @@ export function Run() {
       <div className="reliability" data-feed={feed.status}>
         <Topology feed={feed} />
         <History feed={feed} />
+        <AuditHistory durable={!!f?.durable} />
         <Stock feed={feed} key={f?.started_ms} />
         <Decisions feed={feed} />
         <DeploymentNumbers live={feed.live} durable={!!f?.durable} />

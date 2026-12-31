@@ -16,10 +16,11 @@ priv fn wall_ms() -> u64 needs { std.sys.Clock } {
 
 // Publish only committed revisions. If the store itself fails, stop serving
 // until the supervisor has reopened the last durable revision.
-priv fn save(mut rt: Runtime, move candidate: Ledger, event: str) -> bool
+priv fn save(mut rt: Runtime, move candidate: Ledger, op: str, batch: Option<Batch>) -> bool
     needs { flatline.workflow.Store, std.sys.Clock } {
     if rt.failed || rt.paused { return false }
-    let .Ok(revision) = try commit(rt.info.role, rt.revision, std.json.encode(candidate), event) else {
+    let fact = observation(rt.info, rt.revision + 1, wall_ms(), rt.ledger, candidate, op, batch)
+    let .Ok(revision) = try commit(rt.info.role, rt.revision, std.json.encode(candidate), std.json.encode(fact)) else {
         rt.failed = true
         return false
     }
@@ -78,7 +79,7 @@ priv fn route(mut rt: Runtime, method: str, path: str, body: str, viewer: bool) 
     let state = ingest(mut candidate, packet, wall_ms(), lose_reply || path == "/ingress?retry=1")
     if state == "busy" { return result("busy") }
     if state != "committed" { return Response { status: 409 } }
-    if !save(mut rt, move candidate, "Received/${packet.send.action}") { return Response { status: 503 } }
+    if !save(mut rt, move candidate, packet.send.action, .Some(packet.send.batch.clone())) { return Response { status: 503 } }
     // Deterministic fault after COMMIT. The next attempt must use /receipt.
     if lose_reply { return Response { status: 503 } }
     result("accepted")
@@ -136,7 +137,8 @@ priv fn producer_tick(mut rt: Runtime, now: u64, limit: u64, interval: u64) -> (
     if order_source(rt.info.role) && rt.ledger.outbox.is_empty() && rt.ledger.next_order <= now {
         let candidate = rt.ledger.clone()
         if produce(mut candidate, now, limit, interval) {
-            let _ = save(mut rt, move candidate, "OrdersPlaced")
+            let placed = candidate.outbox[0].packet.send.batch.clone()
+            let _ = save(mut rt, move candidate, "source", .Some(move placed))
         }
     }
     let .Some(p) = due(rt.ledger, now) else { return (.None, false) }
@@ -163,7 +165,12 @@ priv fn sender(nodes: Vec<Endpoint>, h: std.sync.Shared<std.sync.Mutex<Runtime>>
             if rt.paused {
                 // Resume by checking the immutable receipt on the next pass.
             } else if record_delivery(mut candidate, p, outcome, wall_ms()) {
-                let _ = save(mut rt, move candidate, "Delivery/${p.send.action}/$outcome")
+                if candidate.completed != rt.ledger.completed {
+                    let closed = candidate.latest.clone()
+                    let _ = save(mut rt, move candidate, "complete", closed)
+                } else {
+                    let _ = save(mut rt, move candidate, "delivery", .None)
+                }
             } else {
                 rt.failed = true
             }

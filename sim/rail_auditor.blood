@@ -1,0 +1,141 @@
+namespace flatline.sim.rail
+
+priv struct Published {
+    book: Book = Book {}
+    failed: bool = false
+}
+
+priv layer AuditRoutes(move h: std.sync.Shared<std.sync.Mutex<Published>>): Routes {
+    fn handle(method: str, path: str, _body: str, _viewer: bool) -> Response {
+        if method != "GET" { return Response { status: 405 } }
+        let prefix = "/history?before="
+        let before = std.u64.MAX
+        if path.starts_with(prefix) {
+            let parsed: Option<u64> = try std.num.parse_u64(path[prefix.len()..path.len()])
+            let .Some(cursor) = parsed else { return Response { status: 400 } }
+            before = cursor
+        } else if path != "/health" && path != "/history" && path != "/ready" { return Response { status: 404 } }
+        std.sync.Shared.with_mutex(h) { mut state =>
+            if state.failed { return Response { status: 503 } }
+            if path == "/health" || path == "/ready" { return result("ok") }
+            if state.book.started_ms == 0 { return Response { status: 503 } }
+            Response { body: std.json.encode(report(state.book, before)) }
+        }
+    }
+}
+
+priv fn cursor_for(book: Book, role: str) -> Option<u64> {
+    for i in 0..book.cursors.len() {
+        if book.cursors[i].role == role { return .Some(i) }
+    }
+    .None
+}
+
+priv fn poll_facts(node: Endpoint, after: u64) -> Option<FeedPage> needs { http.Client } {
+    let .Some(raw) = request(node.url, "/evidence?after=$after", "") else { return .None }
+    let .Ok(page) = try std.json.decode<FeedPage>(raw) else { return .None }
+    .Some(move page)
+}
+
+// The first audit window starts only once every producer can record facts.
+// Earlier orders contribute to lifetime counts, never to verified coverage.
+priv fn bootstrap(nodes: Vec<Endpoint>) -> Option<Book> needs { http.Client } {
+    let book = Book {}
+    for node in nodes {
+        let .Some(page) = poll_facts(node, 0) else { return .None }
+        if page.facts.is_empty() || page.facts[0].role != node.role { return .None }
+        book.audit_started_ms = std.num.max(book.audit_started_ms, page.facts[0].at)
+        book.cursors.push(AuditCursor { role: node.role.clone() })
+    }
+    .Some(move book)
+}
+
+priv fn sweep(mut book: Book, nodes: Vec<Endpoint>) -> bool needs { http.Client, std.sys.Clock } {
+    book.reporting = 0
+    let catching_up = false
+    for node in nodes {
+        let .Some(i) = cursor_for(book, node.role) else { continue }
+        if book.cursors[i].gap { continue }
+        let .Some(page) = poll_facts(node, book.cursors[i].revision) else { continue }
+        let n = page.facts.len()
+        if (book.cursors[i].started != 0 && page.started != book.cursors[i].started) ||
+            page.head < book.cursors[i].revision || (n == 0 && page.head > book.cursors[i].revision) {
+            book.cursors[i].gap = true
+            continue
+        }
+        for fact in page.facts {
+            if !consume_fact(mut book, i, fact) {
+                book.cursors[i].gap = true
+                break
+            }
+        }
+        if !book.cursors[i].gap {
+            book.reporting += 1
+            if n == 128 { catching_up = true }
+        }
+    }
+    book.sampled_ms = wall_ms()
+    catching_up
+}
+
+priv fn audit_loop(
+    store: flatline.store.sqlite.Store, nodes: Vec<Endpoint>, h: std.sync.Shared<std.sync.Mutex<Published>>,
+    path: str, ceiling: u64,
+) needs { std.sys.Fs, flatline.workflow.Store, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let .Ok(old) = try open_journal("auditor") else { return }
+    let revision = old.revision
+    let book = Book {}
+    if !old.payload.is_empty() {
+        let .Ok(previous) = try std.json.decode<Book>(old.payload) else { return }
+        if previous.cursors.len() != nodes.len() { return }
+        for node in nodes {
+            if cursor_for(previous, node.role).is_none() { return }
+        }
+        book = move previous
+        std.sync.Shared.with_mutex(h) { mut state => state.book = book.clone() }
+    } else if revision != 0 { return }
+    std.sys.Stdio.eprintln("Flatline auditor reading private workflow evidence")
+    while true {
+        if (std.sync.Shared.with_mutex(h) { mut state => state.failed }) { break }
+        if journal_pressure(store, path, ceiling) { break }
+        if book.cursors.is_empty() {
+            let .Some(initial) = bootstrap(nodes) else {
+                std.time.sleep(std.time.millis(1000))
+                continue
+            }
+            book = move initial
+        }
+        let catching_up = sweep(mut book, nodes)
+        let .Ok(saved) = try commit("auditor", revision, std.json.encode(book), "AuditCheckpoint") else { break }
+        revision = saved
+        // Never serve a delta or advance an externally visible cursor before
+        // the entire snapshot is durable. Releases survive audit-log pruning.
+        std.sync.Shared.with_mutex(h) { mut state => state.book = book.clone() }
+        compact(store, "auditor", revision) catch {
+            _ => std.sys.Stdio.eprintln("Auditor diagnostic retention failed")
+        }
+        std.time.sleep(std.time.millis(if catching_up { 25 } else { 800 }))
+    }
+}
+
+priv fn run_auditor(store: flatline.store.sqlite.Store, nodes: Vec<Endpoint>, port: u16, path: str, ceiling: u64) -> u8
+    needs { flatline.workflow.Store, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random,
+            std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
+    let h = std.sync.Shared.new_mutex(Published {})
+    defer std.sync.Shared.release_mutex(move h)
+    provide { AuditRoutes(h.share()), http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        scope {
+            let server = fork {
+                serve(port, false) catch {
+                    std.sys.IoError { kind, path: _ } => std.sys.Stdio.eprintln("Audit listener failed: ${std.text.show(kind)}")
+                    conflict => std.sys.Stdio.eprintln("Invalid audit route: ${std.text.show(conflict)}")
+                }
+                std.sync.Shared.with_mutex(h) { mut state => state.failed = true }
+            }
+            audit_loop(store, nodes, h, path, ceiling)
+            std.tasks.Task.cancel(move server)
+        }
+    }
+    std.sys.Stdio.eprintln("Audit listener or checkpoint failed")
+    1
+}
