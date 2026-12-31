@@ -29,7 +29,7 @@ function chapter(id: string, heading: string, paragraphs: string[], label: strin
 export const catalogue: DocPage = {
   slug: "catalogue", shortTitle: "Using the catalogue",
   title: "The van has gone. Where is parcel 64?",
-  summary: "Order 42 is paid. The depot printed label 22 and called the carrier. Then the scanner went offline. A customer wants a refund. Before an agent changes the retry code, find the event that tells you who has the parcel.",
+  summary: "Order 42 is paid. The depot printed label 22 and called the carrier. Then the scanner went offline. A customer wants a refund. Your agent needs to know which event establishes who has the parcel before it changes the refund rule.",
   diagram: { caption: "One parcel, two possible outcomes", paths: [
     ["Missing scan", "Carrier proves collection", "Publish tracking"],
     ["Missing scan", "Collection ruled out", "Verify depot custody", "Start reversal"],
@@ -39,9 +39,9 @@ export const catalogue: DocPage = {
       id: "map", heading: "Start with the decision you cannot undo",
       paragraphs: [
         "A refund would move money. Releasing the stock would let another customer buy a parcel that might be in the van. The safe first change is a test that blocks both actions while custody is unknown.",
-        "Open the [order system](/statecharts/catalogue/retail.order-system#components). Follow dispatch into [the parcel workflow](/statecharts/catalogue/retail.parcel-dispatch#components), then into [carrier handover](/statecharts/catalogue/retail.carrier-handover#scenarios). Each page answers a narrower question. Follow Used by to see what depends on the answer.",
-        "In the [interactive parcel chart](/replay/retail.parcel-dispatch?scenario=Missing%20scan), pack the parcel, accept the label and lose the scan. Compare a verified scan with a verified refusal. Open Agent brief at the fork to share exactly what the warehouse knows so far.",
-        "Run the commands below from the [prepared checkout](/docs/quickstart#prerequisites). The Blood blocks are excerpts from the linked tests. This exercise uses synthetic receipts and makes no carrier requests.",
+        "The agent traces the [order system](/statecharts/catalogue/retail.order-system#components) into [parcel dispatch](/statecharts/catalogue/retail.parcel-dispatch#components), then into [carrier handover](/statecharts/catalogue/retail.carrier-handover#scenarios). The catalogue also points back to the workflows that a changed rule would affect.",
+        "At the [missing scan](/replay/retail.parcel-dispatch?scenario=Missing%20scan), a label exists but the carrier has yet to confirm collection. A verified scan would allow tracking. A verified refusal would still leave the depot to confirm possession.",
+        "The linked Blood tests use synthetic receipts. They let agents explore both outcomes without contacting a carrier.",
       ],
       table: { caption: "Where to start in the catalogue", columns: ["Level", "Question", "Evidence to inspect"], rows: [
         ["System", "Can tracking and reversal both happen?", "Outcomes from the child workflows"],
@@ -73,8 +73,8 @@ export const catalogue: DocPage = {
     {
       id: "handoff", heading: "Give the agent a case it can disprove",
       paragraphs: [
-        "In any catalogue entry, open a scenario and choose its agent brief. Each brief includes one ordered trace, the decision owner, test command, source and limits. The [missing scan brief](/catalogue/v1/retail.parcel-dispatch.brief.json?scenario=Missing%20scan) is small enough to use on its own.",
-        "Choose either command. The first reads a [local portal](/docs/quickstart#live-cluster) on port 3000. The second uses Node 22.24+ from the checkout root with no server. In both results, find the last step in `scenario.steps` and compare its guard with the test in `reference.test`.",
+        "A scenario brief gives the agent one ordered trace, the decision owner, test command, source and limits. The [missing scan brief](/catalogue/v1/retail.parcel-dispatch.brief.json?scenario=Missing%20scan) is small enough to use on its own.",
+        "An agent can fetch the brief from the [portal](/docs/quickstart#live-cluster) or read it offline. It can then compare the last guard in `scenario.steps` with the assertion in `reference.test`.",
         "A design can cite a related test. An API contract can share a reducer with other operations. Require the agent to identify which part of your proposed change is still untested. For the next step, [trace the callers with Blood](/docs/agents#inspect).",
       ],
       examples: [

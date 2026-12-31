@@ -2,6 +2,7 @@ import { checkpoint, validStep } from "../features/replay/trace.ts";
 import { agentBrief, briefPath, guidesFor, labPath, replayPath, trace } from "../catalogue/brief.ts";
 import { bundle, counts, entry, index, markdown, publications, totalScenarios, version } from "../catalogue/library.ts";
 import { ofbizReference } from "../catalogue/ofbizReference.ts";
+import { lifecycleIndex } from "../catalogue/lifecycleStack.ts";
 import { evidence, industries, levels, patterns, search } from "../catalogue/search.ts";
 import { syncGuide, syncMarkdown } from "../catalogue/syncGuide.ts";
 
@@ -32,6 +33,7 @@ const manifest = {
   coverage: resource + "coverage.json",
   publications: resource + "publications.json",
   ofbiz: resource + "ofbiz.json",
+  lifecycles: resource + "lifecycles.json",
   integrationGuide: resource + "sync.md",
   architecture: resource + "{id}.architecture.mmd",
   bundle: resource + "{id}.bundle.json",
@@ -126,7 +128,7 @@ export function catalogueItem(id: string, request: Request) {
       [{event, to, href: "#edge-" + i, terminal: item.terminals.includes(to)}] : []),
   }));
   const { edges, scenarios, mermaid: _chart, ofbiz: _sourceIndex, ...record } = item;
-  return {item: record, hasOfbizIndex: id.startsWith("ofbiz.") || id.startsWith("eca."), replay: replayPath(id,current), guides: guidesFor(item), groups, terminals: item.terminals.join(", "),
+  return {item: record, hasOfbizIndex: id.startsWith("ofbiz.") || id.startsWith("eca."), replay: replayPath(id,current), guides: guidesFor(item), groups, terminals: item.terminals.join(", ") || "None · continuous lifecycle",
     binding: item.contract || item.waiter || item.pagination ? JSON.stringify(item.contract ?? item.waiter ?? item.pagination,null,2) : "",
     transitions: edges.map(([from,event,guard,to,action]) => ({from,event,guard,to,action})),
     scenarios: scenarios.map(({name,expect}, i) => ({name,expect,path:paths[i],lab:labPath(id,name),replay:replayPath(id,name),brief:briefPath(id, name),open:name === current})),
@@ -141,6 +143,7 @@ export async function catalogueResponse(request: Request, name: string) {
   if (name === "manifest.json") return Response.json(manifest);
   if (name === "publications.json") return Response.json(publications());
   if (name === "ofbiz.json") return Response.json(ofbizReference);
+  if (name === "lifecycles.json") return Response.json(lifecycleIndex);
   if (name === "coverage.json") {
     return Response.json({
       ...version, ...breakdown(index), evidenceGuide:manifest.evidenceGuide,

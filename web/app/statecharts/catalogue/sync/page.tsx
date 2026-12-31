@@ -3,6 +3,8 @@ import { syncGuide } from "../../../../src/catalogue/syncGuide";
 import "../catalogue.css";
 import "./sync.css";
 
+export const prerender = true;
+
 export function load() {
   return syncGuide();
 }

@@ -1,0 +1,643 @@
+namespace flatline.example.demo
+
+// Read-only projections of Apache Fineract LOS 7720361. No financial commands.
+// A key denotes a tenant-scoped, versioned evidence request in the caller's journal.
+@derive(Copy, Eq, Show)
+priv enum LosLifecycle { Draft, Submitted, UnderReview, Referred, Approved, Rejected, Disbursed }
+
+priv fn LosLifecycle.step(s: LosLifecycle, revision: u64, expected: u64, target: LosLifecycle)
+    -> flatline.state.Transition<LosLifecycle, LosLifecycle> {
+    if revision != expected { return flatline.state.reject(s, "obsolete application version") }
+    let permitted = match s {
+        .Draft => target == .Submitted
+        .Submitted => target == .UnderReview
+        .UnderReview => target == .Approved || target == .Rejected || target == .Referred
+        .Referred => target == .Submitted || target == .UnderReview
+        .Approved => target == .Disbursed
+        .Rejected | .Disbursed => false
+    }
+    if !permitted { return flatline.state.reject(s, "outside transition map") }
+    flatline.state.accept(target, [target])
+}
+
+test "LosLifecycle validates every ordered pair including both referral exits" {
+    let states = [LosLifecycle.Draft, LosLifecycle.Submitted, LosLifecycle.UnderReview, LosLifecycle.Referred,
+        LosLifecycle.Approved, LosLifecycle.Rejected, LosLifecycle.Disbursed]
+    // Independent target-indexed oracle. Every target except the draft has a predecessor.
+    let count: u64 = 0
+    for start in states {
+        for target in states {
+            let allowed = match target {
+                .Draft => false
+                .Submitted => start == .Draft || start == .Referred
+                .UnderReview => start == .Submitted || start == .Referred
+                .Referred | .Approved | .Rejected => start == .UnderReview
+                .Disbursed => start == .Approved
+            }
+            assert start.step(2, 1, target).is_rejected()
+            let result = start.step(2, 2, target)
+            if allowed {
+                count += 1
+                assert result == flatline.state.accept(target, [target])
+                assert target.step(3, 3, target).is_rejected()
+            } else { assert result.is_rejected() }
+        }
+    }
+    assert count == 8
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosScoreCache { Lookup(u64), Missing(u64), Attached(u64), Incomplete }
+
+@derive(Copy, Eq, Show)
+priv enum LosScoreRead { Existing(u64), Absent, Saved(u64), NoProfile }
+
+priv fn LosScoreCache.step(s: LosScoreCache, key: u64, read: LosScoreRead)
+    -> flatline.state.Transition<LosScoreCache, u64> {
+    let expected = match s {
+        .Lookup(id) | .Missing(id) => id
+        _ => return flatline.state.ignore(s, "lookup closed")
+    }
+    if key == 0 || key != expected { return flatline.state.reject(s, "wrong review") }
+    match read {
+        .Existing(id) if s is .Lookup(_) && id > 0 => flatline.state.accept(LosScoreCache.Attached(id), [id])
+        .Absent if s is .Lookup(_) => flatline.state.accept(LosScoreCache.Missing(key), [])
+        .NoProfile if s is .Missing(_) => flatline.state.accept(LosScoreCache.Incomplete, [])
+        .Saved(id) if s is .Missing(_) && id > 0 => flatline.state.accept(LosScoreCache.Attached(id), [id])
+        _ => flatline.state.reject(s, "score record out of order")
+    }
+}
+
+test "LosScoreCache prefers the existing record on re-entry" {
+    let start = LosScoreCache.Lookup(17)
+    assert start.step(16, .Existing(9)).is_rejected()
+    assert start.step(17, .Saved(9)).is_rejected()
+    let found = start.step(17, .Existing(9))
+    assert found == flatline.state.accept(LosScoreCache.Attached(9), [9u64])
+    assert found.state_cloned().step(17, .Existing(9)).is_ignored()
+    let miss = start.step(17, .Absent).state_cloned()
+    assert miss.step(17, .NoProfile).state_cloned() == LosScoreCache.Incomplete
+    assert miss.step(17, .Saved(9)) == found
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosOfficer { Checking(u64), Admitted(u64), Refused }
+
+@derive(Copy, Eq, Show)
+priv struct LosOfficerFacts {
+    key: u64, approvals: u64, role_index: u64, reviewing: bool, comments: bool, prior_non_referral: bool
+}
+
+priv fn LosOfficer.step(s: LosOfficer, f: LosOfficerFacts) -> flatline.state.Transition<LosOfficer, u64> {
+    let .Checking(key) = s else { return flatline.state.ignore(s, "decision checked") }
+    if key == 0 || key != f.key { return flatline.state.reject(s, "wrong decision") }
+    if !f.reviewing || !f.comments || f.approvals >= 3 || f.approvals != f.role_index || f.prior_non_referral {
+        return flatline.state.accept(LosOfficer.Refused, [])
+    }
+    flatline.state.accept(LosOfficer.Admitted(f.approvals), [f.approvals])
+}
+
+test "LosOfficer excludes prior referrals from the same stage duplicate guard" {
+    let start = LosOfficer.Checking(12)
+    let f = LosOfficerFacts { key: 11, approvals: 1, role_index: 1, reviewing: true, comments: true, prior_non_referral: false }
+    assert start.step(f).is_rejected()
+    f.key = 12
+    let pass = start.step(f)
+    assert pass == flatline.state.accept(LosOfficer.Admitted(1), [1u64])
+    assert pass.state_cloned().step(f).is_ignored()
+    f.prior_non_referral = true
+    assert start.step(f).state_cloned() == LosOfficer.Refused
+    f.prior_non_referral = false
+    f.role_index = 2
+    assert start.step(f).state_cloned() == LosOfficer.Refused
+    f.approvals = 2
+    f.comments = false
+    assert start.step(f).state_cloned() == LosOfficer.Refused
+    f.comments = true
+    f.reviewing = false
+    assert start.step(f).state_cloned() == LosOfficer.Refused
+    f.reviewing = true
+    f.approvals = 3
+    f.role_index = 3
+    assert start.step(f).state_cloned() == LosOfficer.Refused
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosDecision { Pending(u64, u64), Advance(u64), Final, Referral, Rejection }
+
+@derive(Copy, Eq, Show)
+priv enum LosVote { Approve, Reject, Refer }
+
+priv fn LosDecision.step(s: LosDecision, key: u64, stage: u64, vote: LosVote, dated: bool)
+    -> flatline.state.Transition<LosDecision, LosDecision> {
+    let .Pending(id, index) = s else { return flatline.state.ignore(s, "decision recorded") }
+    if key == 0 || key != id || stage != index || stage >= 3 { return flatline.state.reject(s, "wrong stage") }
+    let result = match vote {
+        .Refer => LosDecision.Referral
+        .Reject => LosDecision.Rejection
+        .Approve if stage < 2 => LosDecision.Advance(stage + 1)
+        .Approve if dated => LosDecision.Final
+        .Approve => return flatline.state.reject(s, "missing decision time")
+    }
+    flatline.state.accept(result, [result])
+}
+
+test "LosDecision requires a timestamp on the final approval and tolerates duplicates" {
+    let start = LosDecision.Pending(14, 2)
+    assert start.step(13, 2, .Approve, true).is_rejected()
+    assert start.step(14, 1, .Approve, true).is_rejected()
+    assert start.step(14, 2, .Approve, false).is_rejected()
+    assert start.step(14, 2, .Refer, true).state_cloned() == LosDecision.Referral
+    assert start.step(14, 2, .Reject, true).state_cloned() == LosDecision.Rejection
+    assert LosDecision.Pending(14, 1).step(14, 1, .Approve, true).state_cloned() == LosDecision.Advance(2)
+    let done = start.step(14, 2, .Approve, true).state_cloned()
+    assert done == LosDecision.Final
+    assert done.step(14, 2, .Approve, true).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosIntake { Application(u64), Record(u64), Ready(u64, u64), Held }
+
+@derive(Copy, Eq, Show)
+priv enum LosIntakeRead { Reviewing, Score(u64), MissingProfile }
+
+priv fn LosIntake.step(s: LosIntake, key: u64, read: LosIntakeRead) -> flatline.state.Transition<LosIntake, u64> {
+    if s is .Ready(_, _) || s == .Held { return flatline.state.ignore(s, "intake complete") }
+    if key == 0 { return flatline.state.reject(s, "empty review key") }
+    match read {
+        .Reviewing if s == .Application(key) => flatline.state.accept(LosIntake.Record(key), [])
+        .MissingProfile if s == .Record(key) => flatline.state.accept(LosIntake.Held, [])
+        .Score(id) if s == .Record(key) && id > 0 => flatline.state.accept(LosIntake.Ready(key, id), [key])
+        _ => flatline.state.reject(s, "need matching review and record")
+    }
+}
+
+test "LosIntake does not attach an older score observation before review" {
+    let intake = LosIntake.Application(14)
+    assert intake.step(14, .Score(4)).is_rejected()
+    let record = intake.step(14, .Reviewing).state_cloned()
+    assert record.step(13, .Score(4)).is_rejected()
+    assert record.step(14, .MissingProfile).state_cloned() == LosIntake.Held
+    let ready = record.step(14, .Score(4)).state_cloned()
+    assert ready == LosIntake.Ready(14, 4)
+    assert ready.step(14, .Score(4)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosPanel { Officer(u64, u64), Voting(u64, u64), Next(u64), Passed, Returned, Declined, Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum LosPanelInput { Eligible(u64), Denied, Advance(u64), Final, Refer, Reject }
+
+priv fn LosPanel.step(s: LosPanel, key: u64, e: LosPanelInput) -> flatline.state.Transition<LosPanel, LosPanel> {
+    let (expected, stage) = match s {
+        .Officer(id, n) | .Voting(id, n) => (id, n)
+        _ => return flatline.state.ignore(s, "panel closed")
+    }
+    if key == 0 || key != expected || stage > 2 { return flatline.state.reject(s, "stale panel") }
+    let result = match e {
+        .Eligible(n) if n == stage && s is .Officer(_, _) => LosPanel.Voting(key, stage)
+        .Denied if s is .Officer(_, _) => LosPanel.Blocked
+        .Advance(n) if s is .Voting(_, _) && stage < 2 && n == stage + 1 => LosPanel.Next(n)
+        .Final if s is .Voting(_, _) && stage == 2 => LosPanel.Passed
+        .Refer if s is .Voting(_, _) => LosPanel.Returned
+        .Reject if s is .Voting(_, _) => LosPanel.Declined
+        _ => return flatline.state.reject(s, "invalid panel progression")
+    }
+    flatline.state.accept(result, [result])
+}
+
+test "LosPanel distinguishes a rejected application from a refused officer" {
+    let initial = LosPanel.Officer(14, 0)
+    assert initial.step(14, .Denied).state_cloned() == LosPanel.Blocked
+    assert initial.step(14, .Final).is_rejected()
+    assert initial.step(14, .Eligible(1)).is_rejected()
+    let voting = initial.step(14, .Eligible(0)).state_cloned()
+    assert voting.step(13, .Reject).is_rejected()
+    assert voting.step(14, .Final).is_rejected()
+    assert voting.step(14, .Advance(2)).is_rejected()
+    assert voting.step(14, .Advance(1)).state_cloned() == LosPanel.Next(1)
+    assert voting.step(14, .Reject).state_cloned() == LosPanel.Declined
+    let returned = voting.step(14, .Refer).state_cloned()
+    assert returned == LosPanel.Returned
+    assert returned.step(14, .Refer).is_ignored()
+    assert LosPanel.Voting(14, 2).step(14, .Final).state_cloned() == LosPanel.Passed
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosReviewDesk { Intake(u64, u64), Panel(u64, u64), AwaitingReturn(u64, u64), Approved, Rejected, Held }
+
+@derive(Copy, Eq, Show)
+priv enum LosReviewEvent { Ready, Resume(u64), Progress(u64, u64), Refer, Approve, Reject, Hold }
+
+priv fn LosReviewDesk.step(s: LosReviewDesk, key: u64, e: LosReviewEvent)
+    -> flatline.state.Transition<LosReviewDesk, LosReviewDesk> {
+    let (id, n) = match s {
+        .Intake(k, i) | .Panel(k, i) | .AwaitingReturn(k, i) => (k, i)
+        _ => return flatline.state.ignore(s, "review closed")
+    }
+    if key == 0 || id != key || n > 2 { return flatline.state.reject(s, "old review") }
+    let next = match e {
+        .Ready if s is .Intake(_, _) => LosReviewDesk.Panel(key, n)
+        .Resume(k) if s is .AwaitingReturn(_, _) && k > key => LosReviewDesk.Intake(k, n)
+        .Progress(k, i) if s is .Panel(_, _) && n < 2 && i == n + 1 && k > key => LosReviewDesk.Panel(k, i)
+        .Refer if s is .Panel(_, _) => LosReviewDesk.AwaitingReturn(key, n)
+        .Reject if s is .Panel(_, _) => LosReviewDesk.Rejected
+        .Approve if s is .Panel(_, _) && n == 2 => LosReviewDesk.Approved
+        .Hold if !(s is .AwaitingReturn(_, _)) => LosReviewDesk.Held
+        _ => return flatline.state.reject(s, "unexpected disposition")
+    }
+    flatline.state.accept(next, [next])
+}
+
+test "LosReviewDesk integration resumes the original stage and fences the earlier referral" {
+    // First committee pass requests new information. Preserve the approval count.
+    let panel = LosReviewDesk.Panel(14, 1)
+    assert panel.step(14, .Approve).is_rejected()
+    let original = LosOfficerFacts { key: 14, approvals: 1, role_index: 1, reviewing: true,
+        comments: true, prior_non_referral: false }
+    let .Admitted(first) = LosOfficer.Checking(14).step(original).state_cloned() else {
+        assert false
+        return
+    }
+    let voting = LosPanel.Officer(14, 1).step(14, .Eligible(first)).state_cloned()
+    let .Referral = LosDecision.Pending(14, first).step(14, first, .Refer, true).state_cloned() else {
+        assert false
+        return
+    }
+    let .Returned = voting.step(14, .Refer).state_cloned() else {
+        assert false
+        return
+    }
+    let referred = panel.step(14, .Refer).state_cloned()
+    let application = LosLifecycle.UnderReview.step(2, 2, .Referred).state_cloned()
+    assert referred.step(14, .Resume(14)).is_rejected()
+
+    // Direct staff re-entry uses a new generation and the existing score identity.
+    let review = application.step(3, 3, .UnderReview).state_cloned()
+    let .UnderReview = review else {
+        assert false
+        return
+    }
+    let again = referred.step(14, .Resume(15)).state_cloned()
+    assert again == LosReviewDesk.Intake(15, 1)
+    assert again.step(14, .Ready).is_rejected()
+    let intake = LosIntake.Application(15).step(15, .Reviewing).state_cloned()
+    let .Attached(record) = LosScoreCache.Lookup(15).step(15, .Existing(4)).state_cloned() else {
+        assert false
+        return
+    }
+    let .Ready(key, _) = intake.step(15, .Score(record)).state_cloned() else {
+        assert false
+        return
+    }
+    let active = again.step(key, .Ready).state_cloned()
+    let officer = LosOfficerFacts { key, approvals: 1, role_index: 1, reviewing: review == .UnderReview,
+        comments: true, prior_non_referral: false }
+    let .Admitted(stage) = LosOfficer.Checking(key).step(officer).state_cloned() else {
+        assert false
+        return
+    }
+    let ballot = LosPanel.Officer(key, 1).step(key, .Eligible(stage)).state_cloned()
+    let .Advance(n) = LosDecision.Pending(key, stage).step(key, stage, .Approve, true).state_cloned() else {
+        assert false
+        return
+    }
+    let .Next(index) = ballot.step(key, .Advance(n)).state_cloned() else {
+        assert false
+        return
+    }
+    let last = active.step(key, .Progress(16, index)).state_cloned()
+    assert last == LosReviewDesk.Panel(16, 2)
+    assert last.step(15, .Refer).is_rejected()
+    assert last.step(16, .Reject).state_cloned() == LosReviewDesk.Rejected
+    assert last.step(16, .Hold).state_cloned() == LosReviewDesk.Held
+    assert again.step(key, .Hold).state_cloned() == LosReviewDesk.Held
+    // A manager must pass a distinct role check and supply a dated final decision.
+    let manager = LosOfficerFacts { key: 16, approvals: index, role_index: 2, reviewing: true,
+        comments: true, prior_non_referral: false }
+    let .Admitted(final_stage) = LosOfficer.Checking(16).step(manager).state_cloned() else {
+        assert false
+        return
+    }
+    let last_vote = LosPanel.Officer(16, index).step(16, .Eligible(final_stage)).state_cloned()
+    let decision = LosDecision.Pending(16, final_stage)
+    assert decision.step(16, final_stage, .Approve, false).is_rejected()
+    let .Final = decision.step(16, final_stage, .Approve, true).state_cloned() else {
+        assert false
+        return
+    }
+    let .Passed = last_vote.step(16, .Final).state_cloned() else {
+        assert false
+        return
+    }
+    assert review.step(4, 4, .Approved).state_cloned() == LosLifecycle.Approved
+    let closed = last.step(16, .Approve).state_cloned()
+    assert closed == LosReviewDesk.Approved
+    assert closed.step(16, .Approve).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosCreate { Searching(u64), Comparing(u64, u64), Linked(u64), Escalated }
+
+@derive(Copy, Eq, Show)
+priv enum LosCreateRead { Candidates(u64, u64), Terms(u64, bool, bool, bool) }
+
+priv fn LosCreate.step(s: LosCreate, key: u64, read: LosCreateRead) -> flatline.state.Transition<LosCreate, u64> {
+    let expected = match s {
+        .Searching(id) | .Comparing(id, _) => id
+        _ => return flatline.state.ignore(s, "lookup resolved")
+    }
+    if key == 0 || key != expected { return flatline.state.reject(s, "stale lookup") }
+    match read {
+        .Candidates(count, id) if s is .Searching(_) => {
+            if count != 1 || id == 0 { return flatline.state.accept(LosCreate.Escalated, []) }
+            flatline.state.accept(LosCreate.Comparing(key, id), [])
+        }
+        .Terms(id, reference, client, terms) if s == .Comparing(key, id) => {
+            if !reference || !client || !terms { return flatline.state.accept(LosCreate.Escalated, []) }
+            flatline.state.accept(LosCreate.Linked(id), [id])
+        }
+        _ => flatline.state.reject(s, "wrong candidate")
+    }
+}
+
+test "LosCreate isolates missing, ambiguous and conflicting external references" {
+    let start = LosCreate.Searching(7)
+    assert start.step(6, .Candidates(1, 31)).is_rejected()
+    for n in [0u64, 2u64] { assert start.step(7, .Candidates(n, 31)).state_cloned() == LosCreate.Escalated }
+    let check = start.step(7, .Candidates(1, 31)).state_cloned()
+    assert check.step(7, .Terms(32, true, true, true)).is_rejected()
+    assert check.step(7, .Terms(31, true, true, false)).state_cloned() == LosCreate.Escalated
+    assert check.step(7, .Terms(31, false, true, true)).state_cloned() == LosCreate.Escalated
+    assert check.step(7, .Terms(31, true, false, true)).state_cloned() == LosCreate.Escalated
+    let done = check.step(7, .Terms(31, true, true, true)).state_cloned()
+    assert done == LosCreate.Linked(31)
+    assert done.step(7, .Candidates(1, 31)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosApproval { Reading(u64, u64), Confirmed(u64), Investigate }
+
+priv fn LosApproval.step(s: LosApproval, key: u64, loan: u64, status: bool, approved_code: bool, waiting: bool)
+    -> flatline.state.Transition<LosApproval, u64> {
+    if !(s is .Reading(_, _)) { return flatline.state.ignore(s, "status checked") }
+    if key == 0 || loan == 0 || s != .Reading(key, loan) { return flatline.state.reject(s, "unrelated approval") }
+    if status && (approved_code || waiting) { return flatline.state.accept(LosApproval.Confirmed(loan), [loan]) }
+    flatline.state.accept(LosApproval.Investigate, [])
+}
+
+test "LosApproval requires a status object and either approval indicator" {
+    let start = LosApproval.Reading(7, 31)
+    assert start.step(6, 31, true, true, true).is_rejected()
+    assert start.step(7, 32, true, true, true).is_rejected()
+    assert start.step(7, 31, false, true, true).state_cloned() == LosApproval.Investigate
+    assert start.step(7, 31, true, false, false).state_cloned() == LosApproval.Investigate
+    let done = start.step(7, 31, true, false, true).state_cloned()
+    assert done == LosApproval.Confirmed(31)
+    assert done == start.step(7, 31, true, true, false).state_cloned()
+    assert done.step(7, 31, true, true, true).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosReceipt { Loan(u64, u64), Transaction(u64, u64), Candidate(u64), Conflict }
+
+@derive(Copy, Eq, Show)
+priv struct LosTransfer {
+    id: u64, reference: bool, disbursement: bool, amount: bool, date: bool,
+    manual: bool, reversal_id: bool, reversal_date: bool, net_present: bool
+}
+
+priv fn LosReceipt.open(s: LosReceipt, key: u64, loan: u64, terms: bool, active: bool, external_id: bool) -> LosReceipt {
+    if s != .Loan(key, loan) || key == 0 || loan == 0 { return s }
+    if terms && active && external_id { return .Transaction(key, loan) }
+    .Conflict
+}
+
+priv fn LosReceipt.check(s: LosReceipt, key: u64, loan: u64, t: LosTransfer) -> LosReceipt {
+    if s != .Transaction(key, loan) || key == 0 || loan == 0 { return s }
+    if t.id == 0 || !t.reference || !t.disbursement || !t.amount || !t.date
+        || t.manual || t.reversal_id || t.reversal_date || t.net_present { return .Conflict }
+    .Candidate(t.id)
+}
+
+test "LosReceipt checks all reversal markers and rejects separate net disbursal amounts" {
+    let start = LosReceipt.Loan(7, 31)
+    assert start.open(7, 31, true, false, true) == LosReceipt.Conflict
+    assert start.open(7, 31, false, true, true) == LosReceipt.Conflict
+    assert start.open(7, 31, true, true, false) == LosReceipt.Conflict
+    let checking = start.open(7, 31, true, true, true)
+    let t = LosTransfer { id: 9, reference: true, disbursement: true, amount: true, date: true,
+        manual: false, reversal_id: false, reversal_date: false, net_present: false }
+    assert checking.check(6, 31, t) == checking
+    let candidate = checking.check(7, 31, t)
+    assert candidate == LosReceipt.Candidate(9)
+    assert candidate.check(7, 31, t) == candidate
+    t.id = 0
+    assert checking.check(7, 31, t) == LosReceipt.Conflict
+    t.id = 9
+    t.reference = false
+    assert checking.check(7, 31, t) == LosReceipt.Conflict
+    t.reference = true
+    t.disbursement = false
+    assert checking.check(7, 31, t) == LosReceipt.Conflict
+    t.disbursement = true
+    t.manual = true
+    assert checking.check(7, 31, t) == LosReceipt.Conflict
+    t.manual = false
+    t.reversal_id = true
+    assert checking.check(7, 31, t) == LosReceipt.Conflict
+    t.reversal_id = false
+    t.reversal_date = true
+    assert checking.check(7, 31, t) == LosReceipt.Conflict
+    t.reversal_date = false
+    t.net_present = true
+    assert checking.check(7, 31, t) == LosReceipt.Conflict
+    t.net_present = false
+    t.date = false
+    assert checking.check(7, 31, t) == LosReceipt.Conflict
+    t.date = true
+    t.amount = false
+    assert checking.check(7, 31, t) == LosReceipt.Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosHistory { Reading(u64, u64), Verified(u64), Ambiguous, Mismatch }
+
+priv fn LosHistory.step(s: LosHistory, key: u64, count: u64, associated: u64, external_matches: bool) -> LosHistory {
+    let .Reading(id, transaction) = s else { return s }
+    if id != key || key == 0 { return s }
+    if count != 1 { return .Ambiguous }
+    if transaction == 0 || associated != transaction || !external_matches { return .Mismatch }
+    .Verified(transaction)
+}
+
+test "LosHistory counts even reversed disbursement rows before comparing both identifiers" {
+    let start = LosHistory.Reading(7, 9)
+    assert start.step(6, 1, 9, true) == start
+    assert start.step(7, 0, 0, false) == LosHistory.Ambiguous
+    assert start.step(7, 2, 9, true) == LosHistory.Ambiguous
+    assert start.step(7, 1, 10, true) == LosHistory.Mismatch
+    assert start.step(7, 1, 9, false) == LosHistory.Mismatch
+    let done = start.step(7, 1, 9, true)
+    assert done == LosHistory.Verified(9)
+    assert done.step(7, 1, 9, true) == done
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosLink { Locate(u64), Approval(u64, u64), Identified(u64), Unlinked, Unconfirmed }
+
+@derive(Copy, Eq, Show)
+priv enum LosLinkRead { Found(u64), NoMatch, Confirmed(u64), NotApproved(u64) }
+
+priv fn LosLink.step(s: LosLink, key: u64, e: LosLinkRead) -> LosLink {
+    if key == 0 { return s }
+    match e {
+        .Found(id) if id > 0 && s == .Locate(key) => LosLink.Approval(key, id)
+        .NoMatch if s == .Locate(key) => LosLink.Unlinked
+        .Confirmed(id) if id > 0 && s == .Approval(key, id) => LosLink.Identified(id)
+        .NotApproved(id) if s == .Approval(key, id) => LosLink.Unconfirmed
+        _ => s
+    }
+}
+
+test "LosLink cannot substitute an approval for another remote loan" {
+    let start = LosLink.Locate(7)
+    assert start.step(7, .NoMatch) == LosLink.Unlinked
+    assert start.step(7, .Confirmed(31)) == start
+    let linked = start.step(7, .Found(31))
+    assert linked.step(6, .Confirmed(31)) == linked
+    assert linked.step(7, .Confirmed(30)) == linked
+    assert linked.step(7, .NotApproved(31)) == LosLink.Unconfirmed
+    let done = linked.step(7, .Confirmed(31))
+    assert done == LosLink.Identified(31)
+    assert done.step(7, .Found(32)) == done
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosPayout { Read(u64, u64), Compare(u64, u64, u64), Matched(u64, u64), Investigate }
+
+@derive(Copy, Eq, Show)
+priv enum LosPayoutRead { Candidate(u64), History(u64), Conflict }
+
+priv fn LosPayout.step(s: LosPayout, key: u64, loan: u64, e: LosPayoutRead) -> LosPayout {
+    if key == 0 || loan == 0 { return s }
+    match s {
+        .Read(k, l) if k == key && l == loan => match e {
+            .Candidate(id) if id > 0 => LosPayout.Compare(key, loan, id)
+            .Conflict => LosPayout.Investigate
+            _ => s
+        }
+        .Compare(k, l, id) if k == key && l == loan => match e {
+            .History(other) if id == other => LosPayout.Matched(loan, id)
+            .Conflict => LosPayout.Investigate
+            _ => s
+        }
+        _ => s
+    }
+}
+
+test "LosPayout keeps history tied to the original receipt" {
+    let start = LosPayout.Read(8, 31)
+    assert start.step(8, 31, .Conflict) == LosPayout.Investigate
+    assert start.step(8, 31, .History(9)) == start
+    let compare = start.step(8, 31, .Candidate(9))
+    assert compare.step(7, 31, .History(9)) == compare
+    assert compare.step(8, 30, .History(9)) == compare
+    assert compare.step(8, 31, .History(10)) == compare
+    assert compare.step(8, 31, .Conflict) == LosPayout.Investigate
+    let done = compare.step(8, 31, .History(9))
+    assert done == LosPayout.Matched(31, 9)
+    assert done.step(8, 31, .History(9)) == done
+}
+
+@derive(Copy, Eq, Show)
+priv enum LosRecoveryDesk { Link(u64), AwaitIntent(u64, u64), Payout(u64, u64), Evidence(u64, u64), Operator }
+
+@derive(Copy, Eq, Show)
+priv enum LosRecoveryRead { Approval(u64), Intent(u64, u64), Proof(u64, u64), Conflict }
+
+priv fn LosRecoveryDesk.step(s: LosRecoveryDesk, key: u64, live: bool, e: LosRecoveryRead)
+    -> flatline.state.Transition<LosRecoveryDesk, u64> {
+    let id = match s {
+        .Link(k) | .AwaitIntent(k, _) | .Payout(k, _) => k
+        _ => return flatline.state.ignore(s, "case closed")
+    }
+    if key == 0 || key != id || !live { return flatline.state.reject(s, "lost evidence fence") }
+    match e {
+        .Approval(loan) if loan > 0 && s == .Link(key) => flatline.state.accept(LosRecoveryDesk.AwaitIntent(key, loan), [])
+        .Intent(loan, generation) if s == .AwaitIntent(key, loan) && generation > key =>
+            flatline.state.accept(LosRecoveryDesk.Payout(generation, loan), [])
+        .Proof(loan, tx) if s == .Payout(key, loan) && tx > 0 =>
+            flatline.state.accept(LosRecoveryDesk.Evidence(loan, tx), [tx])
+        .Conflict => flatline.state.accept(LosRecoveryDesk.Operator, [])
+        _ => flatline.state.reject(s, "missing intent or unrelated loan")
+    }
+}
+
+test "LosRecoveryDesk integration joins distinct approval and disbursement observations without replay" {
+    let lookup = LosCreate.Searching(7).step(7, .Candidates(1, 31)).state_cloned()
+    let .Linked(id) = lookup.step(7, .Terms(31, true, true, true)).state_cloned() else {
+        assert false
+        return
+    }
+    let awaiting = LosLink.Locate(7).step(7, .Found(id))
+    let .Confirmed(loan) = LosApproval.Reading(7, id).step(7, id, true, true, false).state_cloned() else {
+        assert false
+        return
+    }
+    let .Identified(link) = awaiting.step(7, .Confirmed(loan)) else {
+        assert false
+        return
+    }
+    let start = LosRecoveryDesk.Link(7)
+    assert start.step(7, true, .Conflict).state_cloned() == LosRecoveryDesk.Operator
+    let checkpoint = start.step(7, true, .Approval(link)).state_cloned()
+    assert checkpoint.step(7, true, .Proof(31, 9)).is_rejected()
+    assert checkpoint.step(7, true, .Intent(31, 7)).is_rejected()
+    assert checkpoint.step(7, true, .Conflict).state_cloned() == LosRecoveryDesk.Operator
+    let payout = checkpoint.step(7, true, .Intent(31, 8)).state_cloned()
+    let .Payout(key, remote) = payout else {
+        assert false
+        return
+    }
+    let receipt = LosReceipt.Loan(key, remote).open(key, remote, true, true, true)
+    let t = LosTransfer { id: 9, reference: true, disbursement: true, amount: true, date: true,
+        manual: false, reversal_id: false, reversal_date: false, net_present: false }
+    let .Candidate(tx) = receipt.check(key, remote, t) else {
+        assert false
+        return
+    }
+    let compare = LosPayout.Read(key, remote).step(key, remote, .Candidate(tx))
+    let history = LosHistory.Reading(key, tx)
+    // A second association, even a reversed one, forces an operator handoff.
+    let .Ambiguous = history.step(key, 2, 9, true) else {
+        assert false
+        return
+    }
+    let .Investigate = compare.step(key, remote, .Conflict) else {
+        assert false
+        return
+    }
+    let operator = payout.step(key, true, .Conflict).state_cloned()
+    assert operator == LosRecoveryDesk.Operator
+    assert operator.step(key, true, .Proof(31, 9)).is_ignored()
+
+    // Independent positive branch from the same uncommitted evidence snapshot.
+    let .Verified(proof) = history.step(key, 1, 9, true) else {
+        assert false
+        return
+    }
+    let .Matched(account, transaction) = compare.step(key, remote, .History(proof)) else {
+        assert false
+        return
+    }
+    let event = LosRecoveryRead.Proof(account, transaction)
+    assert payout.step(7, true, event).is_rejected()
+    assert payout.step(8, false, event).is_rejected()
+    assert payout.step(8, true, .Proof(30, 9)).is_rejected()
+    assert payout.step(8, true, .Conflict).state_cloned() == LosRecoveryDesk.Operator
+    let result = payout.step(8, true, event)
+    assert result == flatline.state.accept(LosRecoveryDesk.Evidence(31, 9), [9u64])
+    assert result.state_cloned().step(8, true, event).is_ignored()
+}

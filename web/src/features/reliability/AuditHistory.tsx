@@ -1,8 +1,8 @@
-import { memo, useEffect, useRef, useState } from "react";
-import { AnimatedNumber, AnimatedReading, FittedCount } from "./AnimatedNumber";
-import { auditWarnings, type Audit, type Release, type Totals } from "./history";
+import { useHistory } from "./state/useHistory";
+import { memo, useRef, useState } from "react";
+import { AnimatedNumber, AnimatedReading, FittedCount } from "../../components/AnimatedNumber";
+import { auditWarnings, type Release, type Totals } from "./history";
 import { digits, utc } from "./metrics";
-import "./history.css";
 
 const columns = [
   ["received", "Received"],
@@ -23,54 +23,6 @@ const date = new Intl.DateTimeFormat("en-GB", {
 
 function at(ms: number) {
   return date.format(ms) + " · " + utc(ms) + "\u00a0UTC";
-}
-
-type Result = { data?: Audit | null; offline: boolean; page: number; now: number };
-
-// The auditor continues to report when the ERP is unreachable. Its freshness,
-// history cursor and polling lifecycle are independent of the live chart.
-function useHistory(before: number | undefined) {
-  const page = before ?? 0;
-  const path = before ? "/api/history?before=" + before : "/api/history";
-  const [read, set] = useState<Result>({ offline: false, page, now: 0 });
-  useEffect(() => {
-    const abort = new AbortController();
-    let pending = false;
-    let timer = 0;
-    async function poll() {
-      if (document.hidden || pending || abort.signal.aborted) return;
-      pending = true;
-      try {
-        const response = await fetch(path, {
-          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4000)]),
-          cache: "no-store",
-        });
-        if (!response.ok) throw Error("History unavailable");
-        const data: Audit | null = await response.json();
-        if (abort.signal.aborted) return;
-        set({ data, offline: false, page, now: Date.now() });
-        if (!data) return;
-      } catch {
-        if (abort.signal.aborted) return;
-        set((last) => ({ data: last.page === page ? last.data : undefined, offline: true, page, now: Date.now() }));
-      } finally {
-        pending = false;
-      }
-      timer = window.setTimeout(poll, 5000);
-    }
-    function resume() {
-      window.clearTimeout(timer);
-      if (!document.hidden) void poll();
-    }
-    document.addEventListener("visibilitychange", resume);
-    void poll();
-    return () => {
-      abort.abort();
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", resume);
-    };
-  }, [page, path]);
-  return { ...read, path, changing: read.page !== page };
 }
 
 function ReleaseName({ release }: { release: Release }) {
@@ -112,7 +64,7 @@ export const AuditHistory = memo(function AuditHistory({ durable }: { durable: b
     heading.current?.scrollIntoView({ block: "start" });
   }
   return (
-    <section className="size auditHistory" id="history" aria-labelledby="audit-heading">
+    <section className="size auditHistory" aria-labelledby="audit-heading" aria-busy={data === undefined && !offline}>
       <div className="row">
         <h2 id="audit-heading">Independent audit</h2>
         {data && <p>Last check · {date.format(data.sampled_ms)} · <AnimatedReading value={utc(data.sampled_ms)} instant={offline} /> UTC</p>}
@@ -131,8 +83,9 @@ export const AuditHistory = memo(function AuditHistory({ durable }: { durable: b
       ) : (
         <>
           <p className="auditIntro">
-            A separate service compares each batch of orders with the warehouse records, bank
-            authorisation, carrier booking and ERP confirmation.
+            A separate service compares each order batch with the warehouse records, bank
+            authorisation, carrier booking and ERP confirmation. Each mismatch counts as one
+            failed audit check, even if it affects several orders.
           </p>
           <p role="status" className="exception">{warnings.join(" ")}</p>
           <dl className="auditFigures">
@@ -145,8 +98,8 @@ export const AuditHistory = memo(function AuditHistory({ durable }: { durable: b
               <dd><FittedCount label="Awaiting evidence" value={data.pending} /></dd>
             </div>
             <div className={data.lifetime.mismatches ? "exception" : undefined}>
-              <dt>Audit exceptions</dt>
-              <dd><FittedCount label="Audit exceptions" value={data.lifetime.mismatches} /></dd>
+              <dt>Failed audit checks</dt>
+              <dd><FittedCount label="Failed audit checks" value={data.lifetime.mismatches} /></dd>
             </div>
             <div>
               <dt>Services reporting</dt>

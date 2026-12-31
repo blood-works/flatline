@@ -1,4 +1,5 @@
-import { previewUrl, useRailwayPreview } from "./railwayPreview.server.ts";
+import { snapshotUrl } from "./railway/config.server.ts";
+import { feedResponse, fetchFeed, invalidCursor, readFeed } from "./railway/feed.server.ts";
 import { readFrame, type Frame } from "../features/reliability/types.ts";
 
 // Shared by the private relay and the public read-only Vessel route.
@@ -37,28 +38,8 @@ export function cursor(url: URL): number | null {
   return Number(since);
 }
 
-// Bound the decoded response too, including a chunked or compressed response.
 export async function readWindow(response: Response): Promise<Frame[]> {
-  if (!response.ok || !response.body || Number(response.headers.get("content-length")) > MAX_BYTES) {
-    await response.body?.cancel();
-    throw new Error("Snapshot unavailable");
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let size = 0;
-  let text = "";
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_BYTES) throw new Error("Snapshot too large");
-      text += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    await reader.cancel();
-  }
-  const raw = JSON.parse(text + decoder.decode()).frames;
+  const { frames: raw } = await readFeed(response, MAX_BYTES);
   if (!Array.isArray(raw) || !raw.length || raw.length > WINDOW) throw new Error("Invalid window");
   const frames = raw.map(readFrame);
   const latest = frames[frames.length - 1];
@@ -73,35 +54,16 @@ export async function readWindow(response: Response): Promise<Frame[]> {
 }
 
 export async function reliabilitySnapshot(request: Request): Promise<Response> {
-  const headers = { "cache-control": "no-store" };
   let since;
   try {
     since = cursor(new URL(request.url));
   } catch {
-    return Response.json({ error: "invalid_cursor" }, { status: 400, headers });
+    return invalidCursor();
   }
-  try {
-    // Only use the configured origin. Never forward cookies, query strings or writes.
-    const preview = useRailwayPreview();
-    const url = preview ? previewUrl("reliability") : new URL(process.env.FLATLINE_ERP_URL ?? "");
-    if (
-      !["http:", "https:"].includes(url.protocol) ||
-      url.username ||
-      url.password ||
-      (!preview && url.pathname !== "/") ||
-      url.search ||
-      url.hash
-    )
-      throw new Error("Invalid origin");
-    if (!preview) url.pathname = "/snapshot";
+  return feedResponse("feed_unavailable", async () => {
+    const url = snapshotUrl();
     if (since !== null) url.searchParams.set("since", String(since));
-    const response = await fetch(url, {
-      redirect: "error",
-      cache: "no-store",
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(1_500)]),
-    });
-    return Response.json({ frames: await readWindow(response) }, { headers });
-  } catch {
-    return Response.json({ error: "feed_unavailable" }, { status: 503, headers });
-  }
+    const response = await fetchFeed(request, url, 1_500);
+    return { frames: await readWindow(response) };
+  });
 }

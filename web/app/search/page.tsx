@@ -5,6 +5,8 @@ import { search } from "../../src/catalogue/search";
 import { lessons, linksFor } from "../../src/catalogue/brief";
 import "./search.css";
 
+export const prerender = true;
+
 export function load({ request }: LoadContext) {
   const params = new URL(request.url).searchParams;
   const query = Array.from(params.get("q")?.trim() ?? "").slice(0, 64).join("");
@@ -62,6 +64,7 @@ export default function Search({ data }: PageProps<typeof load>) {
   return (
     <div className="size docs guide-search">
       <title>Search developer guides | Flatline</title>
+      <meta name="description" content="Find Flatline developer guides, API references, statecharts and worked recovery examples." />
       <meta name="robots" content="noindex" />
       <div className="search-title">
         <h1>Search Flatline</h1>

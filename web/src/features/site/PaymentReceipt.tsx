@@ -1,6 +1,6 @@
 import { useMemo, useRef } from "react";
-import { Icon } from "./Icon";
-import { useAnimation } from "./useAnimation";
+import { Icon } from "../../components/Icon";
+import { useAnimation } from "../../global/useAnimation";
 import "./paymentReceipt.css";
 
 // The local guide follows the operator-confirmed branch of demo-crash-1.

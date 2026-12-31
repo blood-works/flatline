@@ -1,3 +1,4 @@
+import { StationGate } from "../../../src/features/academy/StationGate";
 import type { PageProps } from "vessel-react";
 import { originLead, history, course } from "../../../src/content/academy";
 
@@ -18,6 +19,7 @@ export default function Origins({ data }: PageProps<typeof load>) {
         <section className="course-date" key={entry.date}>
           <span>{entry.date}</span>
           <div><h2>{entry.title}</h2><p>{entry.text}</p>
+            {entry.date === "1956–59" && <StationGate />}
             <a className="line" href={entry.url}>{entry.source}</a>
             {entry.more && <a className="line" href={entry.more}>{entry.further}</a>}
           </div>

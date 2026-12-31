@@ -1,6 +1,8 @@
+import { PortalApp } from "../src/components/PortalApp";
 import { Link } from "vessel-react";
-import { Icon } from "../src/features/site/Icon";
+import { Icon } from "../src/components/Icon";
 import { Artwork, MotionPage, PauseAnimations } from "../src/features/site/Motion";
+import { river } from "../src/features/site/river";
 import { FlowSections } from "../src/features/flows/FlowSections";
 import { PaymentReceipt } from "../src/features/site/PaymentReceipt";
 import { HomeRun, HomeSimulation } from "../src/features/reliability/HomeRun";
@@ -10,6 +12,7 @@ export const prerender = true;
 export default function HomePage() {
   return (
     <MotionPage page="index">
+      <PortalApp />
       <link rel="alternate" type="text/markdown" href="/markdown/home" />
       <title>Flatline | State machines and durable workflows for Blood</title>
       <meta
@@ -38,7 +41,7 @@ export default function HomePage() {
             </div>
           </div>
           <div className="sculpture">
-            <Artwork kind="river" />
+            <Artwork kind="river" paint={river} />
           </div>
           <PauseAnimations />
         </div>
@@ -85,12 +88,12 @@ export default function HomePage() {
           <h2 id="payment-title">Did the payment go through?</h2>
           <p>
             The bank took the payment, but the worker crashed before it saved the reply.
-            In the local demo, <Link className="line" href="/docs/agents#inspect">trace the rule</Link>{" "}
-            that blocks another charge until you check the bank’s record.
+            Your agent can <Link className="line" href="/docs/agents#inspect">trace the rule</Link>{" "}
+            that blocks a second charge while the shop waits for confirmation.
           </p>
           <div className="links">
             <Link className="action" href="/docs/payment-recovery#demo">
-              Run the demo <Icon name="book-open" />
+              How payment recovery works <Icon name="book-open" />
             </Link>
           </div>
           <small>Flatline 0.1.0 · Blood 0.0.28 (pre-alpha)</small>

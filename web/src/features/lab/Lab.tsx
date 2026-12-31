@@ -1,7 +1,8 @@
 import { useRef, useState } from "react";
 import { useHydrated } from "vessel-react";
 import { Copy } from "../replay/Inspector";
-import { InvalidRule, limit, parse, verify, type Model, type Result } from "./model";
+import { InvalidRule, limit, parse, type Model, type Result } from "./model";
+import { runBlood } from "./run";
 import { cases, lesson } from "./lesson";
 
 type Props = {chart:Model; index:number; cursor:number; academy:{href:string; number:number}|null};
@@ -106,21 +107,8 @@ export function Lab({chart:m, index, cursor, academy}:Props) {
     setError("");
     setBusy(true);
     try {
-      parse(m,source);
-      const signal = AbortSignal.timeout(70000);
-      let body;
-      for (;;) {
-        const response = await fetch(m.endpoint,{method:"POST",headers:{"content-type":"application/json"},
-          body:JSON.stringify({source}),signal});
-        if (!response.headers.get("content-type")?.includes("application/json")) throw Error("Compiler unavailable. Try again shortly.");
-        body = await response.json();
-        if (!response.ok) throw Error(body.error ?? "Compiler unavailable.");
-        if (response.status !== 202) break;
-        await new Promise(resolve => setTimeout(resolve,500));
-      }
-      if (!body.version?.startsWith("blood " + m.blood + " ")) throw Error("Wrong compiler version.");
-      const result = await verify(m,Uint8Array.from(atob(body.wasm), c => c.charCodeAt(0)));
-      setReport({...result,version:body.version});
+      const result = await runBlood(m,source);
+      setReport(result);
       const first = result.differences[0];
       if (first) find(first.from,first.event);
     } catch (err) {
@@ -138,6 +126,7 @@ export function Lab({chart:m, index, cursor, academy}:Props) {
   const selectedExtra = rest.some(c => c.i===scenario);
   return <article className="size lab">
     <title>{title + " | Flatline"}</title>
+    <meta name="description" content={`Explore ${title} in the Flatline Blood editor. Step through events, change a decision and test the result.`} />
     <nav>{academy ? <a href={academy.href}>State Academy · Lesson {academy.number}</a> : <a href="/docs">Developer guides</a>} / <a href={"/statecharts/catalogue/"+m.id}>Statechart catalogue</a></nav>
     <h1>{title}</h1>
     <p className="lab-intro">{payment

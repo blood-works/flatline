@@ -1,4 +1,4 @@
-import { compactCount, rollDirection } from "./counts.ts";
+import { compactCount, rollDirection } from "../../utils/counts.ts";
 
 const integer = new Intl.NumberFormat("en-GB");
 

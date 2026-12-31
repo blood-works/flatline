@@ -4,12 +4,24 @@ import { linksFor } from "../../src/catalogue/brief.ts";
 import { markdownPath, portal } from "../../src/content/portal.ts";
 import { version } from "../../src/content/model.ts";
 
-// A routing index only. Code and instructions stay in the canonical Markdown.
+// Obligations are attached to their guides. Executable examples stay in Markdown.
 const index = JSON.stringify({
   schema: 1,
   version,
   handbook: "/llms-full.txt",
   start: { task: "/docs#assignment", context: "/docs#context", inspect: "/docs/agents#inspect", verify: "/docs/verification#model" },
+  verification: {
+    scope: "Local fixtures only. A guarantee describes required behaviour, not a passing result.",
+    checks: "Match section command labels to the guide Markdown. For each case fetch its brief and inspect invariant, recovery, reference.scope and scenario.steps.",
+    record: ["revision", "toolchain", "scenario", "command", "executed", "failed", "skipped", "observedEffects", "unverified"],
+    blocked: "Missing inputs, zero selected tests, skipped required cases or a scope mismatch leave the claim unverified. Report failures with the first counterexample.",
+    performance: {
+      agree: ["customer operation", "deadline", "traffic and failure profile", "cost ceiling"],
+      compare: ["completion rate within deadline", "rejections", "p95 latency", "oldest waiting order", "backlog recovery time", "cost per completed order"],
+      limits: "Compare the same workload before and after a change. Flag missing observations. A synthetic run cannot certify production uptime.",
+    },
+    escalate: "Surface customer impact, unmet targets and decisions that require authority. Never reconcile a live effect on the basis of a test.",
+  },
   academy: {
     html: "/academy", markdown: "/markdown/academy", history: "/markdown/academy/history",
     lessons: course.map(l => ({
@@ -23,10 +35,10 @@ const index = JSON.stringify({
     const html = slug ? "/docs/" + slug : "/docs";
     return {
       title, summary, html, markdown: markdownPath(html),
-      sections: sections.map(({ id, heading, code, examples }) => {
+      sections: sections.map(({ id, heading, code, examples, guarantee }) => {
         const samples = [...(code ? [code] : []), ...(examples ?? [])];
         return {
-          heading, href: html + "#" + id,
+          heading, guarantee, href: html + "#" + id,
           cases: linksFor(slug, id),
           sources: [...new Set(samples.flatMap((s) => s.source ? [s.source] : []))],
           commands: samples.filter((s) => s.language === "sh").map((s) => s.label),

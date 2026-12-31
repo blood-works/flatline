@@ -1,3 +1,4 @@
+import { StationGate } from "../../src/features/academy/StationGate";
 import type { PageProps } from "vessel-react";
 import { definition, course, intro, units } from "../../src/content/academy";
 
@@ -7,25 +8,6 @@ export function load() {
   return { definition, intro, count: course.length, units: units.map((unit, i) => ({
     ...unit, lessons: course.filter(l => l.unit === i).map(({ href, number, subject, title }) => ({ href, number: String(number).padStart(2,"0"), subject, title })),
   })) };
-}
-
-function StationGate() {
-  return (
-    <figure className="gate" aria-label="Station gate">
-      <details>
-        <summary>
-          <span className="gate-drawing" aria-hidden="true">
-            <img src="/guide/gate.svg" width="312" height="152" alt="" />
-            <span className="arm" />
-            <span className="lamp"><span className="locked">×</span><span className="unlocked">✓</span></span>
-          </span>
-          <span className="locked">Locked</span><span className="unlocked">Unlocked</span>
-          <span className="gate-control"><span className="locked">Tap a ticket</span><span className="unlocked">Walk through</span></span>
-        </summary>
-      </details>
-      <figcaption>A valid ticket opens the gate. Passing through locks it again.</figcaption>
-    </figure>
-  );
 }
 
 export default function Academy({ data }: PageProps<typeof load>) {

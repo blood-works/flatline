@@ -7,67 +7,82 @@ if (!assertions) throw Error("Missing OrderSystem dispatch assertions");
 
 export const start: DocPage = {
   slug: "", shortTitle: "Developer handbook",
-  title: "Build business logic with a coding agent",
-  summary: "Give your agent a rule your business depends on. Use the Flatline catalogue to find a working pattern, Blood to inspect the code and local tests to check what happens when a worker fails.",
+  title: "How agents build reliable systems",
+  summary: "“Ship each paid order once, even if the bank sends two confirmations. If one warehouse goes offline, keep the others moving.” Your agent uses the Flatline catalogue to find a design, writes the rule in Blood and checks how it behaves under failure.",
   sections: [
     {
-      id: "assignment", heading: "One paid order should ship once",
+      id: "assignment", heading: "One paid order, one parcel",
       paragraphs: [
-        "A warehouse gets two payment confirmations for order 42. If both trigger dispatch, two parcels leave. Ask your agent to work out which receipt it can trust before it changes the code.",
-        "Give it the [order system bundle](/catalogue/v1/retail.order-system.bundle.json) and the [duplicate checkout brief](/catalogue/v1/retail.order-system.brief.json?scenario=Duplicate%20checkout%20messages). Paste this task into a coding agent in the [prepared checkout](/docs/quickstart#prerequisites).",
+        "Order 42 is packed. The payment confirmation arrives twice. To the customer, this is one purchase. To the warehouse, it could look like two instructions to ship.",
+        "You decide what a second confirmation means. An identical receipt changes nothing. A different payment reference needs investigation. Your agent turns both cases into tests before changing dispatch.",
+        "The agent can start with the [order system bundle](/catalogue/v1/retail.order-system.bundle.json) and its [duplicate checkout scenario](/catalogue/v1/retail.order-system.brief.json?scenario=Duplicate%20checkout%20messages). They connect the business rule to the Blood source and the operations each decision permits.",
       ],
-      code: { language: "text", label: "Get the agent task", code: `Read AGENTS.md and the local Blood skills. Check for Blood 0.0.28.
+      code: { language: "text", label: "Duplicate dispatch investigation", code: `Read AGENTS.md and the local Blood skills. Check for Blood 0.0.28.
 Follow retail.order-system from payment to warehouse dispatch.
 Trace order 42, stock receipt 18 and capture 71 through OrderSystem.
 Compare a repeated capture 71 with a conflicting capture 72.
 Find the assertion that prevents a second dispatch. Run its test.
-Report the symbol, command, executed count and untested assumptions.
+Retain source, command, executed count and limits with the change.
+Explain any customer impact or policy decision still needed.
 Use local fixtures only. Leave files unchanged.` },
     },
     {
-      id: "context", heading: "Find the pieces of your system",
+      id: "context", heading: "Where Bun, Blood and Flatline fit",
       paragraphs: [
-        "Search for the work your system does. Start with [systems](/statecharts/catalogue?level=System) for the overall design, then follow a child workflow to the decision you need. An agent can [search in JSON](/catalogue/v1/search?q=order&level=System) or use the CLI offline.",
-        "Run these commands at the repository root after [setup](/docs/quickstart#prerequisites). The first command searches the local catalogue. The second prints the design and its Blood sources together.",
+        "Imagine a checkout written in TypeScript with Bun. It sends an order ID to a Blood service over HTTP. Flatline keeps the order’s progress and the work still owed. A worker can pick up a stored request after the checkout process has gone away.",
+        "Bun is one possible client. The [working example](/docs/quickstart#bun) uses the Flatline demo’s HTTP interface. The workflow lives in the Blood service, where the agent can [trace callers](/docs/agents#inspect), change a decision and test what happens if the worker disappears.",
+      ],
+      diagram: { caption: "The path of a checkout request", paths: [["Bun checkout", "Blood service", "Flatline store", "Worker"]] },
+      bullets: [
+        "The [system](/statecharts/catalogue/retail.order-system#components) connects payment, stock and dispatch. It tells the agent which parts of a change can affect each other.",
+        "The [parcel workflow](/statecharts/catalogue/retail.parcel-dispatch#components) tracks who has the parcel. A label alone cannot establish that the carrier collected it.",
+        "The [handover machine](/statecharts/catalogue/retail.carrier-handover#scenarios) checks the parcel and label together. A scan for the next box leaves this one waiting.",
       ],
       code: shell("Find the order design and its source", `blood --frozen run flatline.cli.main -- --json catalogue search order --level System
 blood --frozen run flatline.cli.main -- catalogue show retail.order-system --format bundle`),
-      diagram: { caption: "Follow one branch of the order design", paths: [["Order system", "Parcel dispatch", "Carrier handover"]] },
-      bullets: [
-        "Read `architecture.links` for the evidence each child owes its parent. [View the handoffs in Mermaid](/catalogue/v1/retail.order-system.architecture.mmd).",
-        "For each entry in `records`, read `reference.scope` and use `sources[record.sourceIndex]` to find the code. Select the smallest example that exercises the business rule.",
-        "Give a second agent the [missing scan brief](/catalogue/v1/retail.parcel-dispatch.brief.json?scenario=Missing%20scan&step=3). Ask what the warehouse can do while custody is unknown. [Compare the evidence](/docs/catalogue#custody).",
-      ],
     },
     {
-      id: "test", heading: "Check the command the worker receives",
+      id: "test", heading: "What stops a second parcel?",
       paragraphs: [
-        "The first payment authorises dispatch. An identical receipt does nothing. A different capture for the same order is a conflict. The test checks all three decisions, so a second dispatch cannot hide behind an unchanged order status.",
+        "Two versions of the code could both say “dispatching”. One could still send the warehouse a second instruction. The agent checks the commands the code emits. In this catalogue example, the first receipt authorises dispatch, the repeat is ignored and the conflicting receipt is rejected.",
       ],
+      guarantee: {
+        given: "The OrderSystem fixture for order 42, allocation 18 and capture 71.",
+        required: "Accept the first payment and emit the dispatch command. Ignore the identical receipt and reject capture 72.",
+        forbidden: "A second dispatch from either follow-up event.",
+        excludes: "Physical delivery, carrier deduplication and crash recovery in a deployed store.",
+      },
       examples: [
         { label: "OrderSystem · Three payment decisions", language: "blood", source: item.reference.test, code: assertions.replace(/^    /gm, "") },
         shell("Run the parent and child workflow tests", item.reference.command),
       ],
-      callout: { tone: "info", title: "What these tests cover", body: item.reference.scope },
     },
     {
-      id: "change", heading: "Adapt the pattern to your business",
+      id: "change", heading: "Then the business opens a second warehouse",
       paragraphs: [
-        "Suppose an order can ship from two warehouses. The example assumes one parcel. Ask the agent to write a failing test where the second parcel can leave and a duplicate for the first cannot. Decide who owns each parcel ID and how much can be refunded before implementing the change.",
-        "Use [Blood’s signature and caller queries](/docs/agents#inspect) to locate the decision. Keep it in [flatline.state](/docs/state-machines#step). Have [flatline.workflow](/docs/durable-workflows#identity) record the intent before a worker contacts a carrier. If the reply goes missing, keep that parcel unresolved until someone verifies the original booking.",
+        "Now one order can legitimately leave in two boxes. The old rule would block the second parcel. This is where the agent needs a decision from you. Can the first box leave while the other warehouse is offline? Can the customer cancel just the delayed part?",
+        "If partial shipment is allowed, the agent can propose a dispatch key for each parcel, keep the original payment reference and add a test for two valid shipments plus one duplicate. The [missing scan scenario](/docs/catalogue#custody) gives it a failure to handle before a refund can begin.",
       ],
-      table: { caption: "Evidence to request with a change", columns: ["Failure to reproduce", "What the agent should demonstrate"], rows: [
-        ["Repeated confirmation", "One dispatch per eligible parcel. Conflicting receipts are rejected."],
-        ["Worker stops after booking", "The original key survives restart. No second booking while the outcome is unknown."],
-        ["One warehouse is offline", "Unrelated work continues. Report the waiting orders and how long they waited."],
+      table: { caption: "What changes for the customer", columns: ["When this happens", "The proposed policy"], rows: [
+        ["A confirmation arrives twice", "Each eligible parcel still gets one dispatch instruction."],
+        ["A carrier accepts a booking but loses the reply", "That parcel waits for confirmation. The warehouse avoids a second booking."],
+        ["One warehouse is offline", "The other can ship its parcel. The customer sees which part is delayed."],
       ] },
     },
     {
-      id: "patterns", heading: "Start from another business rule",
+      id: "performance", heading: "How fast can the healthy warehouse keep shipping?",
       paragraphs: [
-        "For a document system, [keep approvals tied to the reviewed version](/docs/agent-tools#machine). For a data platform, [recover one failed partition](/docs/cookbook#parallel). For an integration, [recover changes made during a full import](/docs/storage#sqlite).",
-        "Ask for a [counterexample](/docs/verification#model), a [restart test](/docs/storage#sqlite) and [evidence of service availability](/docs/operations#evidence). Record the exact commands, tests executed, skips and remaining gaps. A simulated recovery cannot establish a production uptime target.",
-        "For automated discovery, give the agent [the reading list](/llms.txt), [section index](/docs.json) and [catalogue filters](/catalogue/v1/manifest.json). For a guided introduction to states and events, start at [State Academy](/academy).",
+        "Suppose the business wants 99 of every 100 orders at the healthy warehouse dispatched within two minutes, even during an outage. That gives the agent a workload to model and a deadline to measure. A fast decision in isolation says little about time spent waiting in a queue.",
+        "The agent can vary [worker limits](/docs/operations#limits), interrupt a dependency and compare completion times, duplicate bookings and cost per completed order. More workers may shorten the queue or overwhelm the carrier. The useful answer is which configuration meets the target at the lower cost.",
+        "Two minutes is an example target. Flatline’s [published measurements](/performance) cover specific workloads. A proposed deployment still needs measurements at its own traffic levels, including [recovery after the backlog builds](/docs/operations#availability).",
+      ],
+    },
+    {
+      id: "patterns", heading: "What comes back to you",
+      paragraphs: [
+        "A useful update might read “The second warehouse can keep shipping. Six parcels still lack a carrier receipt. Should we offer customers a split delivery or hold the whole order?” The figures here are illustrative. The question is a business decision.",
+        "The agent keeps the tests, failure traces and unresolved assumptions alongside the change. A second agent can follow the [same scenario](/catalogue/v1/retail.parcel-dispatch.brief.json?scenario=Missing%20scan&step=3) and challenge the implementation. The [agent index](/llms.txt) and [structured guide index](/docs.json) supply that context.",
+        "The same approach applies to [publishing an approved report](/docs/agent-tools#machine), [recovering a failed import](/docs/cookbook#parallel) and [a payment with a missing receipt](/docs/payment-recovery). [State Academy](/academy) shows these decisions in motion.",
       ],
     },
   ],

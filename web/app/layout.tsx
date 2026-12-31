@@ -9,6 +9,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   const repository = "https://github.com/blood-works/flatline";
   return (
     <>
+      <meta name="theme-color" content="#16191e" />
       <a href="#main-content" className="skip">
         Skip to content
       </a>

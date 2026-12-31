@@ -49,6 +49,15 @@ export function duration(ms: number) {
     .join(":");
 }
 
+// The journal preserves its start and order counters across deployments.
+// Use the sample clock so elapsed time includes gaps but freezes on a stale feed.
+function runAge(frame: Frame) {
+  const ms = frame.sampled_ms - frame.started_ms;
+  const day = 86_400_000;
+  const days = Math.floor(ms / day);
+  return (days ? days + "d " : "") + duration(ms % day);
+}
+
 // Replace the window on restart. Never average across missing samples.
 export function mergeFrames(previous: Frame[], incoming: Frame[]) {
   const last = incoming.at(-1);
@@ -115,6 +124,7 @@ export function summarise(frames: Frame[]) {
     frame.open === (waiting ?? 0) + (queued ?? 0);
   return {
     frame,
+    elapsed: frame && runAge(frame),
     rate,
     partners,
     total,

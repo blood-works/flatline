@@ -9,6 +9,7 @@ const read = file => readFileSync(new URL("../../" + file, import.meta.url), "ut
 const excerpts = {OperationRule: read("patterns/operation.blood").trimEnd(),
   PageRule: read("patterns/page.blood").trimEnd(),
   SalesCut: read("examples/demo/ofbiz_recovery_tests.blood").trimEnd(),
+  EditionNotice: read("examples/demo/publication_recovery_tests.blood").trimEnd(),
   WaitRule: read("patterns/waiter.blood").trimEnd(),
   DriveChangeMachine: read("examples/demo/drive_sync_tests.blood").trimEnd()};
 const coordination = ["ExpiringMachine","GateMachine","OutboxMachine"].map(symbol =>

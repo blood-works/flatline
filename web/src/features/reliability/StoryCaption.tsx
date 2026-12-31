@@ -1,5 +1,5 @@
 import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { AnimatedNumber } from "./AnimatedNumber";
+import { AnimatedNumber } from "../../components/AnimatedNumber";
 import { storyCaption } from "./story";
 import type { Feed } from "./useFeed";
 import { useChartMotion } from "./useSweep";

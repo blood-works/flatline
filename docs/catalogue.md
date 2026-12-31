@@ -99,6 +99,29 @@ Use these examples when a decision depends on more than one workflow. Each syste
 | `ofbiz.visit-file` | [Check a delegated service visit against the asset ticket](../examples/demo/ofbiz_lifecycles_tests.blood) | A resolved successor contact, completed request and matching maintenance record |
 | `ofbiz.project-hours` | [Attribute approved project hours to a reconciled period](../examples/demo/ofbiz_lifecycles_tests.blood) | Active assignment, approved time, current budget and reconciled ledger account |
 | `eca.requirement-report` | [Compare six published OFBiz requirement rules at commit](../examples/demo/eca_stack_tests.blood) | A frozen create or update context and the same requirement revision across both rule groups |
+| `sylius.checkout-register` | [Check a prepaid sale after checkout](../examples/demo/published_lifecycles_tests.blood) | The converted order and independent capture evidence for the same payment attempt |
+| `sylius.dispatch-ledger` | [Reconcile a parcel discrepancy with its order](../examples/demo/published_lifecycles_tests.blood) | Matching allocation and consignment records. Dispatch alone cannot prove delivery |
+| `sylius.migration-audit` | [Compare an imported order with its original payment](../examples/demo/published_lifecycles_tests.blood) | The standalone gateway history and imported allocation. An unknown void still needs reconciliation |
+| `sylius.offer-page` | [Check a reviewed campaign page](../examples/demo/published_lifecycles_tests.blood) | The approved copy, active promotion and published price for the same product revision |
+| `plone.release-register` | [Check a public extract and its directory listing](../examples/demo/published_lifecycles_tests.blood) | Separate publication evidence for the extract and its directory entry |
+| `plone.restricted-index` | [Check withdrawal of a staff item’s public listing](../examples/demo/published_lifecycles_tests.blood) | Effective staff access and explicit withdrawal of the public entry. A hidden parent alone is insufficient |
+| `helix.read-inventory` | [Check an endpoint against the partition inventory](../examples/demo/published_lifecycles_tests.blood) | Placement and schema membership from the same assignment generation |
+| `helix.rebuild-journal` | [Compare a rebuild task with its successor](../examples/demo/published_lifecycles_tests.blood) | The task result and completed replica bootstrap. Replica readiness cannot resolve a timed-out task |
+| `helix.retirement-file` | [Reconcile assignment removal with archive export](../examples/demo/published_lifecycles_tests.blood) | Separate removal and export receipts for the retiring generation |
+| `ros.cancel-register` | [Reconcile goal cancellation with cleanup](../examples/demo/published_lifecycles_tests.blood) | A terminal cancellation result for the original goal and a separate cleanup result |
+| `ros.result-library` | [File a simulation result](../examples/demo/published_lifecycles_tests.blood) | A verified export and finalised simulation session with matching identities |
+| `lending.review-desk` | [Resume a referred application at the original review stage](../examples/demo/lending_stack_tests.blood) | The resubmitted revision, current reviewer role and committee decision for this review cycle |
+| `lending.recovery-desk` | [Reconcile a historical approval with a disbursement](../examples/demo/lending_stack_tests.blood) | Separate approval, durable intent and verified transaction receipts for the same application |
+| `cloud.capacity-register` | [Compare hardware intake with an observed deployment](../examples/demo/cloud_stack_tests.blood) | Matching inventory and installation receipts at the revision used to record capacity |
+| `cloud.workload-continuity` | [Trace a workload through a maintenance incident](../examples/demo/cloud_stack_tests.blood) | Workload confirmation after node recovery, bound to the same incident and node generation |
+| `imaging.ups-archive` | [Audit a late cancellation request and a protected snapshot](../examples/demo/imaging_stack_tests.blood) | The performer’s final decision and evidence that the observer captured the record before lock removal |
+| `imaging.mpps-journal` | [Separate missing references from confirmed discontinuation](../examples/demo/imaging_stack_tests.blood) | The original creation, ordered updates, complete reference sets and final status for one performed step |
+| `freight.register` | [Check a corrected transport document after a denied cancellation](../examples/demo/freight_stack_tests.blood) | The carrier’s correction, explicit approval and issuance of the same document edition |
+| `freight.archive` | [Trace an amended document through surrender for delivery](../examples/demo/freight_stack_tests.blood) | A surrender receipt identifying the successor version even when a document reference is reused |
+| `repository.release-register` | [Check a major dataset release after a file addition](../examples/demo/repository_stack_tests.blood) | The selected draft, permitted increment, complete file checks and version-specific publication evidence |
+| `repository.withdrawal-register` | [Compare partial and full dataset withdrawals](../examples/demo/repository_stack_tests.blood) | The affected versions and reason, plus a surviving source or public citation tombstone where applicable |
+| `printing.queue-desk` | [Check a held job across a printer interruption](../examples/demo/printing_stack_tests.blood) | The job hold, output drain, resumed printer and release for the same queue cycle |
+| `printing.delivery-desk` | [Follow a subscription across sequence rollover](../examples/demo/printing_stack_tests.blood) | The active lease, expected sequence and final job result. Queued output alone cannot establish delivery |
 
 These examples use synthetic inputs. The banking machines model a historical UK Open Banking v3.1.9 profile. The defence examples cover unclassified office correspondence and routine supplies. Healthcare examples handle administration. Use each record’s source edition and scope to decide what to verify against your own provider.
 
@@ -107,6 +130,29 @@ To adapt a system, start with a failure in the second workflow. Delay its eviden
 ## Audit a published rule
 
 The [publication index](/catalogue/v1/publications.json) groups the cited records by publisher, title and URL. Start with a section and its record ID. Follow the workflow and system IDs to see how Flatline uses that rule. Two URLs may refer to sections of the same publication. A local orchestration carries its own integration test and assumptions.
+
+### Four published lifecycle projects
+
+Use [lifecycles.json](/catalogue/v1/lifecycles.json) to compare a catalogue decision with the pinned source. The [extractor](../web/scripts/extract-lifecycles.py) reads 28 definitions with 220 directed transitions. These counts include repeated definitions. The catalogue exposes 23 distinct machine decisions.
+
+| Release | Definitions | Transitions | Scope |
+| --- | ---: | ---: | --- |
+| [Sylius v2.3.6](https://github.com/Sylius/Sylius/tree/bb6b6eed37d8b4f2fdd42bffed591495136425cd) | 13 | 107 | Named Symfony workflow actions from bundle YAML. Check installed overrides, listeners and payment evidence separately. |
+| [Plone 6.2.4](https://github.com/plone/Products.CMFPlone/tree/578f2e27642f4e7688c227ba23ee0f013b9186d1) | 6 | 37 | Default workflow XML and permission names. The adapter must establish effective access for the actor and object. |
+| [Apache Helix 2.0.1](https://github.com/apache/helix/tree/300ca8435f3c958585f07fe64f21b3f9ad209ab4) | 7 | 43 | Direct transitions in built-in model builders. Controller routing, scheduling and implicit recovery are outside the projection. |
+| [ROS 2 RCL 10.6.3](https://github.com/ros2/rcl/tree/35df16672b5c529bf75fc2fd243c995f987e1547) | 2 | 33 | Default node lifecycle and action goal event tables. The examples audit recorded callbacks without controlling equipment. |
+
+Three Sylius component definitions match the core order, payment request and shipment graphs. Their source links appear in `lifecycle.aliases`. The two payment attempt graphs differ, so compare `sylius.payment` with `sylius.standalone-payment` before mapping a void. The [Blood tests](../examples/demo/published_lifecycles_tests.blood) also check Helix’s equivalent `MasterSlave` vocabulary and the fixed Plone `one_state_workflow`, which declares no transitions.
+
+For `sylius.promotion` and the five Plone machines, every state has an outgoing action. When `lifecycle.openEnded` is true, `terminals` is empty. Stop replay at the requested revision and keep the cursor for later changes. The `Gap` and `WrongCase` checks belong to Flatline’s importer and are excluded from the source counts.
+
+### Industry evidence boundaries
+
+The lending examples read [Apache Fineract Loan Origination](https://github.com/apache/fineract-loan-origination/tree/7720361cd78c7ac4116983211236cc9b3cc62724) histories without making credit decisions or moving funds. The cloud examples use [Ironic 29.0.0](https://github.com/openstack/ironic/blob/29.0.0/ironic/common/states.py) to classify recorded node transitions. A node state cannot establish workload recovery.
+
+The imaging tests exercise all 45 cells of [DICOM PS3.4 2025d](https://dicom.nema.org/Medical/dicom/2025d/output/html/part04.html) Table CC.1.1-2 and all six cells of Table F.1-4. They use synthetic administrative records. The adapter checks identifiers, attribute completeness and source ordering. The [Dataverse 6.6](https://guides.dataverse.org/en/6.6/user/dataset-management.html) examples inspect publication and deaccession evidence without changing a repository.
+
+The [DCSA electronic bill of lading guidelines](https://reference.dcsa.org/content/standards/guidelines/implementation-guides/ebl-technical-implementation-guidelines) inform the corrected-document and surrender paths. The adapter must distinguish amendment from delivery. For printing, compare the [IPP job state](https://www.rfc-editor.org/rfc/rfc8011.html) with the [event subscription](https://www.rfc-editor.org/rfc/rfc3995.html) before interpreting a repeated or missing notification.
 
 ### Apache OFBiz 24.09.09
 
@@ -182,6 +228,7 @@ Use these read-only paths on the portal. Fetch the manifest once to discover ava
 | --- | --- |
 | `/catalogue/v1/manifest.json` | Schema and toolchain versions, filter values, workflow IDs and titles |
 | `/catalogue/v1/coverage.json` | Level and evidence counts by industry. Each breakdown counts the same set of entries. |
+| `/catalogue/v1/lifecycles.json` | Pinned Sylius, Plone, Helix and ROS 2 RCL lifecycle definitions and transition tables |
 | `/catalogue/v1/search?level=System` | All system designs, paginated |
 | `/catalogue/v1/sync-stack.drawing-release.bundle.json` | The component graph, handoff rules, transition tables, scenarios, citations, Blood excerpts and test commands in one file |
 | `/catalogue/v1/sync-stack.drawing-release.architecture.mmd` | Mermaid diagram of the system, workflows and constituent machines. Arrows represent composition. The JSON record includes a role and contract for each connection in `architecture.links`. |
@@ -236,6 +283,7 @@ python3 web/scripts/extract-waiters.py "$cache" --check
 python3 web/scripts/extract-pagination.py "$cache" --check
 python3 web/scripts/extract-ofbiz.py "$cache" --download --check
 python3 web/scripts/extract-ofbiz-services.py "$cache" --check
+python3 web/scripts/extract-lifecycles.py "$cache" --download --check
 ```
 
 Omit `--download` to reuse the cache offline. Omit `--check` to regenerate the projected records when updating publications. Review the differences and notices. Run these commands from the checkout after [setting up Blood and Vessel](vessel.md).

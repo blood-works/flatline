@@ -2,6 +2,8 @@ import type { LoadContext, PageProps } from "vessel-react";
 import { cataloguePage } from "../../../src/server/catalogue.server";
 import "./catalogue.css";
 
+export const prerender = true;
+
 const references: Record<string,string> = {
   Specification: "Specification examples",
   Pagination: "Pagination profiles",

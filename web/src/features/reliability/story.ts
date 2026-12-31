@@ -1,4 +1,4 @@
-import { drill, orderCapacity, service } from "./metrics.ts";
+import { drill, orderCapacity } from "./metrics.ts";
 import type { Feed } from "./useFeed";
 
 function explanation(feed: Feed) {
@@ -42,13 +42,21 @@ function explanation(feed: Feed) {
       shipping: "One carrier is refusing label requests. Other carriers keep dispatching orders.",
       payment: "One payment service is refusing requests. Other payments and dispatches continue.",
     }[fault];
-  if (recentlyUp)
+  if (recentlyUp) {
+    const lead = {
+      stock: "Stock checks have resumed.",
+      payment: "The bank is responding again.",
+      shipping: "The carrier is responding again.",
+    }[recentlyUp];
+    const recovered = rate((s) => s.recovered);
+    if (!recovered) return lead;
     return {
-      lead: `${service[recentlyUp]} service restored.`,
+      lead,
       breakBeforeCount: true,
-      value: rate((s) => s.recovered),
-      tail: "recovered orders per second.",
+      value: recovered,
+      tail: recovered === 1 ? "order recovered in the last second." : "orders recovered in the last second.",
     };
+  }
   const diverted = rate((s) => s.manchester.rerouted + s.rotterdam.rerouted + s.leipzig.rerouted);
   if (diverted)
     return {
@@ -56,8 +64,14 @@ function explanation(feed: Feed) {
       value: diverted,
       tail: `${diverted === 1 ? "order" : "orders"} to another warehouse in the last second.`,
     };
+  if (f.durable && f.recovered)
+    return {
+      lead: "Flatline has recovered",
+      value: f.recovered,
+      tail: f.recovered === 1 ? "order since this run began." : "orders since this run began.",
+    };
   if (f.durable)
-    return "Every 20 seconds we interrupt a warehouse, the bank or the carrier. Watch open orders rise and fall as service resumes.";
+    return "Orders stay open until the warehouse confirms dispatch. Flatline checks the confirmation against the original order.";
   return "The ERP closes an order once the carrier has accepted the booking and the warehouse confirms shipment.";
 }
 

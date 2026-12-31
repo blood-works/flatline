@@ -21,7 +21,7 @@ export const packageIndex: DocSection = {
   id: "packages",
   heading: "Browse the workspace",
   paragraphs: [
-    "Blood supplies the public signatures and comments. Each symbol has a permanent link and each package has a Markdown edition. Compiler signatures are reference material. Run the tests in the [cookbook](/docs/cookbook) for complete examples.",
+    "Blood supplies the public signatures and comments. Each symbol has a permanent link and each package has a Markdown edition. The [cookbook](/docs/cookbook) connects the declarations to tested examples.",
   ],
   bullets: packages.map((p) => "[" + p.title + "](/docs/" + p.slug + ") · " + p.sections.length + " declarations"),
 };
@@ -30,9 +30,9 @@ const publisher = "workflow/handbook_tests.blood";
 const split = handbook.publisher.indexOf("priv fn publish_event");
 
 export const tools: DocPage = {
-  title: "Run an approved agent tool",
+  title: "One approval, one publication",
   slug: "agent-tools", shortTitle: "Agent tool calls",
-  summary: "An agent proposes publishing a report. A reviewer approves version 1 twice. The publisher accepts it but the reply disappears. Write a workflow that waits for a receipt and never publishes the report again on its own.",
+  summary: "An agent proposes publishing a report. A reviewer approves version 1 twice. The publisher accepts it but the reply disappears. The workflow holds the request until a receipt settles whether the report was published.",
   diagram: { caption: "One report version, one authorised request", paths: [
     ["Draft", "Approve", "Waiting", "Publish once"],
     ["Waiting", "Approve again", "Waiting", "No command"],
@@ -41,8 +41,14 @@ export const tools: DocPage = {
   sections: [
     {
       id: "machine", heading: "Separate approval from execution",
+      guarantee: {
+        given: "Two approvals of the same immutable report version.",
+        required: "Emit Publish once and wait for the receipt.",
+        forbidden: "A second publish command for the duplicate approval.",
+        excludes: "Authentication, durable storage or actual provider delivery.",
+      },
       paragraphs: [
-        "Run from the repository root after the [first setup](/docs/quickstart#prerequisites). The next two blocks form [one complete Blood test file](" + repo + "/blob/main/" + publisher + "). It already exists in the checkout. Run it in place.",
+        "A coding agent can check the approval rule and the missing receipt together in [one Blood test file](" + repo + "/blob/main/" + publisher + ").",
         "Imagine a report that must reach a regulator before noon. At 11:58 the reviewer clicks Approve twice. A second email would contain the same report but look like a separate filing. Each instance represents a single immutable report version. The step function takes a state and an event. Only approval in Draft emits a tool command. The pure test counts commands, so an accidental second Publish fails even if the final state looks right.",
       ],
       examples: [
@@ -81,7 +87,7 @@ function machineTest(symbol: string) {
 
 export const cookbook: DocPage = {
   slug: "cookbook", title: "Workflow cookbook", shortTitle: "Cookbook",
-  summary: "A customer presses Pay twice. Two workers reach for the same unit of stock. An editor changes a document halfway through approval. Pick the closest failure, run its test and identify the command that must never escape. All data is synthetic.",
+  summary: "A customer presses Pay twice. Two workers reach for the same unit of stock. An editor changes a document halfway through approval. Each synthetic example gives the agent a command to protect and a failure to test.",
   sections: [
     ...machines.map((item) => ({
       id: item.id, heading: item.title,
@@ -152,8 +158,8 @@ export const storage: DocPage = {
       code: test("Inject an atomic write failure", "workflow/workflow_tests.blood", "fail_next injects"),
     },
     {
-      id: "sqlite", heading: "Open an isolated SQLite file",
-      paragraphs: ["The conformance fixture creates its own temporary directory and closes the store before cleanup. It resets the store between traces. Never point a conformance run at a database you want to keep."],
+      id: "sqlite", heading: "What survives a restart?",
+      paragraphs: ["The agent checks how the store behaves when two updates conflict. The test clears the database between traces, so it belongs in an isolated temporary directory."],
       examples: [
         { label: "Provide a test clock and SQLite layer", source: "stores/sqlite/sqlite_tests.blood", language: "blood", code: `let store = flatline.store.sqlite.Store.open(db_path)?
 defer flatline.store.sqlite.Store.close(move store)
@@ -179,7 +185,7 @@ provide {
     },
     {
       id: "custom", heading: "Verify a custom adapter",
-      paragraphs: ["Implement the Store contract and run the same [conformance harness](/docs/api/flatline-store-conformance) with a reset callback on an isolated backend. Test rollback, stale ownership, ordering and idempotent signals. Add separate restart and concurrent-claim tests on your storage engine."],
+      paragraphs: ["An agent adapting a new store can check the implementation against the same [conformance harness](/docs/api/flatline-store-conformance) with a reset callback on an isolated backend. Test rollback, stale ownership, ordering and idempotent signals. Add separate restart and concurrent-claim tests on your storage engine."],
       diagram: { caption: "Contract replay", paths: [["Reset fixture", "Replay trace", "Observe store", "Compare model"]] },
       code: shell("Inspect the harness signature", "blood --frozen --json show --sig flatline.store.conformance.verify_store_conformance"),
     },
@@ -187,12 +193,12 @@ provide {
 };
 
 export const verification: DocPage = {
-  slug: "verification", title: "Test the failure path", shortTitle: "Verification",
-  summary: "Ask an agent for an assertion that would fail if the change broke recovery. Match the test to the claim, then make the broken case observable.",
+  slug: "verification", title: "How an agent catches its own mistakes", shortTitle: "Verification",
+  summary: "A test can pass even when recovery is broken. An agent can deliberately introduce a defect in an isolated model and check that the test catches it before relying on the result.",
   sections: [
     {
       id: "model", heading: "Make a faulty model fail",
-      paragraphs: ["Run the [six-state document model](/docs/state-machines#verify) first. The mutation test deliberately breaks an invariant. A passing test here means the checker caught the defect. Inspect the verdict, explored states and edges before describing a result as exhaustive."],
+      paragraphs: ["In the [six-state document model](/docs/state-machines#verify), the agent checks what happens when a rule is broken on purpose. The checker should find a path that reaches the forbidden state. The result covers only the events the model describes."],
       examples: [
         test("Check the mutation gate", "state/state_tests.blood", "invariant violation via mutation"),
         test("Check the liveness property", "state/state_tests.blood", "liveness checks"),
@@ -200,14 +206,20 @@ export const verification: DocPage = {
     },
     {
       id: "seeds", heading: "Vary inputs and scheduling",
-      paragraphs: ["Use seeded cases to vary command identity and worker interleaving. Save the command, seed range, compiler version and failing trace. These are sampled runs. The key test checks for collisions between distinct activity tuples. The race must produce exactly one winner."],
+      guarantee: {
+        given: "The documented VM seeds for the generated key and claim race tests.",
+        required: "Distinct tested intent tuples have distinct keys. Exactly one worker wins the claim race.",
+        forbidden: "A collision between the sampled identities or two successful owners of one claim.",
+        excludes: "Other schedules, stores and failure timings.",
+      },
+      paragraphs: ["Two workers can reach the same job at almost the same time. The agent varies their timing and checks that only one wins. Saving the seed and compiler version lets another agent reproduce a failure. A sample cannot cover every possible schedule."],
       code: shell("Run 20 seeds per test in the VM", `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:20 workflow/workflow_tests.blood -k 'injective across fuzzed tuples'
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:20 workflow/workflow_tests.blood -k 'racing to claim same'`),
     },
     {
-      id: "scope", heading: "Report what still needs testing",
-      paragraphs: ["Link a failed claim to the smallest reproducible example. Escalate to a larger test only when it exercises a different boundary. Use the [operations guide](/docs/operations#availability) for recovery time, data loss and external availability."],
-      table: { caption: "Evidence for a review", columns: ["Question", "Evidence", "Limit"], rows: [
+      id: "scope", heading: "Which guarantees apply to this change?",
+      paragraphs: ["A decision test can catch an extra booking instruction. It cannot tell a customer how long a delivery will take. The agent matches each claim to the relevant check and flags gaps that could affect a [service commitment](/docs/operations#availability)."],
+      table: { caption: "What the agent checks", columns: ["Question", "Check", "Limit"], rows: [
         ["Could a second command escape?", "Decision and command list", "Only the supplied events"],
         ["Could two workers win?", "Seeded race and store conformance", "Selected schedules and backend"],
         ["Will it reopen?", "File restart and simulated power cuts", "Physical failures still need drills"],

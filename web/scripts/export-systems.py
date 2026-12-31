@@ -34,6 +34,13 @@ def export(binary, destination):
         raise ValueError("Rebuild CLI for the OFBiz eligibility checker")
     files.update([rules["reference"]["file"], "examples/demo/ofbiz_rule_cases_tests.blood"])
     contents = {"ofbiz.json": json.dumps(status["ofbiz"], ensure_ascii=False, indent=2).encode()}
+    lifecycle_index = json.loads(subprocess.check_output([
+        "node", "--input-type=module", "-e",
+        "import {lifecycleIndex} from './web/src/catalogue/lifecycleStack.ts';"
+        "process.stdout.write(JSON.stringify(lifecycleIndex))"
+    ], cwd=root))
+    contents["lifecycles.json"] = json.dumps(lifecycle_index, ensure_ascii=False, indent=2).encode()
+    files.update(["web/scripts/extract-lifecycles.py", "web/src/catalogue/lifecycleTables.ts"])
     manifest = []
     overview = [
         "# Flatline system catalogue", "",
@@ -45,6 +52,9 @@ def export(binary, destination):
         "Run the complete status check with `" + status["reference"]["command"] + "`. "
         "Check rule eligibility with `" + rules["reference"]["command"] + "`. "
         "These cases take predicate results from the adapter and do not invoke any services.", "",
+        "[lifecycles.json](lifecycles.json) maps the pinned Sylius, Plone, Apache Helix and ROS 2 definitions "
+        "to catalogue IDs. Compare named actions, source states, target states and permissions against the "
+        "matching version before adapting the Blood tests.", "",
         "Run the commands in the matching Flatline checkout after blood pkg fetch. "
         "This archive includes the referenced source files and test fixtures. It needs the full checkout to compile. "
         "The tests use synthetic events. Validate the cited edition, adapter and storage guarantees before deployment.", "",
@@ -58,6 +68,12 @@ def export(binary, destination):
             raise ValueError("Duplicate or mismatched system " + key)
         for item in bundle["records"]:
             ref = item["reference"]
+            if item.get("lifecycle"):
+                binding = lifecycle_index["mappings"][item["id"]]
+                release = lifecycle_index["releases"][binding["repo"]]
+                if (item["lifecycle"]["sha"] != release["sha"]
+                        or item["lifecycle"]["model"] != binding["model"]):
+                    raise ValueError("Stale lifecycle for " + item["id"])
             source = bundle["sources"][item["sourceIndex"]]
             if source["file"] != ref["file"] or source["code"] not in (root / ref["file"]).read_text():
                 raise ValueError("Rebuild CLI for " + ref["file"])
@@ -79,6 +95,9 @@ def export(binary, destination):
                              components=[r["id"] for r in bundle["records"] if r["id"] != key]))
         overview.append(f'| {row["industry"]} | [{row["title"]}]({key}/system.md) | `{records[key]["command"]}` |')
 
+    missing = lifecycle_index["mappings"].keys() - records.keys()
+    if missing:
+        raise ValueError("Lifecycle outside all system bundles: " + str(sorted(missing)))
     metadata = {name: bundle[name] for name in ("schema", "flatline", "blood")}
     contents["index.json"] = json.dumps(dict(metadata, systems=manifest), indent=2, ensure_ascii=False).encode()
     contents["README.md"] = ("\n".join(overview) + "\n").encode()

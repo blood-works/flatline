@@ -1,6 +1,6 @@
-import { prepareFlows, type Family } from "./model";
-import { context, num, timeline, integration, type ChartKind, type ChartRun } from "./timeline";
-import { scene } from "./renderer";
+import type { Fleet, FlowRun } from "./model.ts";
+import { context, num, timeline, integration, type ChartKind, type ChartRun } from "./timeline.ts";
+import { scene } from "./renderer.ts";
 export type { ChartKind };
 
 export type Status = {
@@ -9,14 +9,11 @@ export type Status = {
   balances: string[];
   animate: boolean;
 };
-export async function loadCharts(families: ChartKind[], signal: AbortSignal) {
-  const native = families.filter((k): k is Family => k !== "stock" && k !== "enrichment");
-  const { runs, fleet, recorded } = await prepareFlows(native, signal);
-  signal.throwIfAborted();
-  function createChart(family: ChartKind, canvas: HTMLCanvasElement, update: (value: Status) => void) {
+export function chartFactory(family: ChartKind, fleet: Fleet, runs?: FlowRun[]) {
+  return (canvas: HTMLCanvasElement, update: (value: Status) => void) => {
     const ctx = canvas.getContext("2d");
     const variants: ChartRun[] | undefined =
-      family === "stock" || family === "enrichment" ? [integration(family)] : runs[family];
+      family === "stock" || family === "enrichment" ? [integration(family)] : runs;
     if (!ctx || !variants) return null;
     const paint = scene(canvas, ctx, fleet);
     const story = timeline(variants[0]);
@@ -39,6 +36,5 @@ export async function loadCharts(families: ChartKind[], signal: AbortSignal) {
         animate: !reduced,
       });
     };
-  }
-  return { recorded, createChart };
+  };
 }

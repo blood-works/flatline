@@ -7,8 +7,9 @@ export const scope = "Synthetic state transitions only. Each event assumes its g
 export type Rule = { from: string; event: string; to: string | null };
 
 function variant(label: string) {
-  if (label === "Self") return "SelfEvent";
-  return label.replace(/[^A-Za-z0-9]+(.)?/g, (_, c) => c?.toUpperCase() ?? "");
+  const name = label.replace(/[^A-Za-z0-9]+(.)?/g, (_, c) => c?.toUpperCase() ?? "")
+    .replace(/^[a-z]/, c => c.toUpperCase());
+  return name === "Self" ? "SelfEvent" : name;
 }
 
 export function model(item: Workflow) {

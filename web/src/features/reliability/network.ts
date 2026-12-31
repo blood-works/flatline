@@ -1,5 +1,5 @@
-import { curve, route, type Point, type Route } from "../flows/diagram";
-import { stackState, type SymbolName } from "../flows/plates";
+import { curve, route, type Point, type Route } from "../../components/canvas/paths.ts";
+import { stackState, type SymbolName } from "../../components/canvas/plates.ts";
 import { sites, type Frame } from "./types";
 import { location, maxSampleMs, type Summary } from "./metrics";
 import { networkCount } from "./networkCounts";
@@ -64,18 +64,15 @@ function paths(phone: boolean) {
       link([720, row[i]], [944, mid + offset], a);
     }
   }
-  wire(
-    phone
-      ? [
-          [phoneMap.serviceX, serviceY.payment + 77],
-          [phoneMap.serviceX, serviceY.shipping - 40],
-        ]
-      : [
-          [1045, mid],
-          [1235, mid],
-        ],
-    (f) => f.durable ? f.payment.partnerReceived ?? f.payment.sent : f.authorised,
-  );
+  // Dispatch can proceed after a bank reply. Incoming bank requests can
+  // still be queued during a failure and must not light up this leg.
+  lines.push({
+    path: route(phone
+      ? [[phoneMap.serviceX, serviceY.payment + 77], [phoneMap.serviceX, serviceY.shipping - 40]]
+      : [[1045, mid], [1235, mid]]),
+    kind: "main",
+    read: (d) => d.frame?.durable ? d.partners.payment.outgoing : d.rate(f => f.authorised),
+  });
   for (const key of services) {
     const x = queueX[key];
     const y = serviceY[key];

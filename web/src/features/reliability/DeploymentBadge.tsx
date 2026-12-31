@@ -1,9 +1,9 @@
-import { useContext, useEffect, useRef } from "react";
-import { Observed } from "./RailwayBadge";
+import { useContext } from "react";
+import { Observed } from "./state/deployment";
 import { ServiceDetails, ServiceMap, ServicePlate } from "./ServiceMap";
-import { Icon } from "../site/Icon";
-import { MotionState } from "../site/useAnimation";
-import { AnimatedNumber, AnimatedReading, FittedCount } from "./AnimatedNumber";
+import { Icon } from "../../components/Icon";
+import { MotionState } from "../../global/useAnimation";
+import { AnimatedNumber, AnimatedReading, FittedCount } from "../../components/AnimatedNumber";
 import type { DeploymentInfo } from "./deployment";
 import { utc } from "./metrics";
 import "./deployment.css";
@@ -15,27 +15,22 @@ function project(data: DeploymentInfo) {
 }
 
 export function DeploymentNumbers({ live, durable }: { live: boolean; durable: boolean }) {
-  const { data, previous, stale } = useContext(Observed);
+  const { data, previous, stale, disabled } = useContext(Observed);
   const { paused } = useContext(MotionState);
-  const section = useRef<HTMLElement>(null);
-  const ready = !!data || stale;
-  // A direct visit can resolve the URL fragment before the first reading arrives.
-  useEffect(() => {
-    if (ready && window.location.hash === "#deployment") section.current?.scrollIntoView();
-  }, [ready]);
-  if (!ready) return null;
   if (!data)
     return (
-      <section id="deployment" ref={section} className="size railDeployment">
+      <section className="size railDeployment">
         <h2>Railway deployment</h2>
-        <p>Deployment readings are unavailable. We’ll check again in five seconds.</p>
+        <p>
+          {disabled ? "This environment has no Railway deployment feed. Open the test method to see how the simulation works."
+            : stale ? "Deployment readings are unavailable. We’ll check again in five seconds."
+            : "Waiting for the first service readings."}
+        </p>
       </section>
     );
   const { portal, relay, checks } = data;
   return (
     <section
-      ref={section}
-      id="deployment"
       className="size railDeployment"
       aria-labelledby="rail-heading"
     >

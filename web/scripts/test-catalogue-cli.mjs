@@ -47,7 +47,13 @@ try {
   assert.ok(locator, "missing catalogue locator");
   const positions = JSON.parse(zstdDecompressSync(Buffer.from(locator[1], "base64")));
   const samples = new Set();
-  const textSamples = new Set();
+  // Exercise source aliases, open-ended charts, the Plone restart fixture
+  // and one system per new sector even when the pack boundaries move.
+  const textSamples = new Set([
+    "sylius.order", "sylius.promotion", "plone.publication", "helix.role", "ros.goal",
+    "lending.recovery-desk", "cloud.workload-continuity", "imaging.ups-archive",
+    "freight.archive", "repository.withdrawal-register", "printing.delivery-desk",
+  ]);
   const patterns = new Set();
   const evidenceTypes = new Set();
   const blocks = new Map();
@@ -90,6 +96,8 @@ try {
     "worker died after debit", "WHEN the worker", "pledge", "out-of-order", "payment.timeout",
     "checkout", "Shopify", "capture", "Stripe", "API", "WebDAV", "DynamoDB", "missed payment",
     "banking", "defense", "OPC", "FHIR", "pagination", "claim dossier",
+    "sylius_order_order", "simple_publication_workflow", "LeaderStandby", "ros.goal",
+    "Fineract", "Ironic", "DICOM", "DCSA", "Dataverse", "printing.queue-desk",
     "OFBiz", "CRQ_REOPENED", "updateRequirement", "PROJECT_TASK_STATUS", "MQTT", "pending cancel", "grade exchange", "Peppol", "subscription access",
     "healthcare systems", "defense communication systems", "webdav state machines", "api sync systems"]) {
     assert.deepEqual(invoke(["search", q]), search({ q }));

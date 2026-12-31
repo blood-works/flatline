@@ -7,44 +7,50 @@ export const crashTest = test("Exercise the worker crash and reconciliation", "s
 export const payment: DocPage = {
   slug: "payment-recovery",
   shortTitle: "Payment recovery",
-  title: "Recover an interrupted payment",
-  summary: "Two orders reach checkout. One ships. The other customer sees a charge, but the worker never gets the receipt. Run both orders locally and prove why the second one must wait while the first keeps moving.",
+  title: "Did the customer pay twice?",
+  summary: "The bank takes the money. The checkout loses the reply. A customer refreshes the page while a replacement worker takes over. In this example the customer pays once, their order waits for confirmation and other orders keep moving.",
   diagram: {
-    caption: "Payment recovery · Attempt 1",
+    caption: "One payment attempt, even after the worker disappears",
     payment: true,
     paths: [["Charge requested", "Outcome unknown", "Capture verified"]],
   },
   sections: [
     {
       id: "experiment",
-      heading: "When is another attempt safe?",
+      heading: "What should the customer see?",
       paragraphs: [
-        "Open a walkthrough and choose Crash a worker. Flatline runs the compiled Blood simulator in your browser, then pauses the view at the crash. Step by tick or jump to Probe to see which evidence lets the workflow continue.",
-        "Start with a [lost debit reply](/replay/payments.account-transfer?scenario=Two%20crash%20points). The ledger has already moved the money. Now [interrupt an index write](/replay/documents.review-and-index?scenario=Reviewer%20correction). The worker stopped before writing. Each run ends with one effect. Only the index write needs a second attempt.",
-        "Compare [a shipment](/replay/retail.order-fulfilment?scenario=Shipping%20refused) with [one child in a batch](/replay/data.partitioned-import?scenario=Selective%20replay). The crash simulation uses its own seed and inputs. Switch to Agent brief at any tick to share the observations and the reproduction instructions.",
+        "“We’re checking your payment” tells the customer why the order is waiting. “Payment failed, try again” could invite a second charge. The business chooses how long customers should wait before support steps in.",
+        "The agent builds that distinction into the service. A [Bun checkout](/docs/quickstart#bun) can keep showing the existing order while the Blood service records what happened. Flatline keeps the original payment request and blocks another worker from charging it again while the result is unknown.",
+        "The [worker crash lesson](/academy/worker-crash#decision-code) illustrates the difference between losing a reply and losing the payment. A separate [document example](/replay/documents.review-and-index?scenario=Reviewer%20correction) shows a worker that stopped before writing. Only the latter needs another attempt.",
       ],
       code: crashTest,
-      callout: { tone: "warn", title: "The simulator owns every receipt.", body: "Its in-memory world can establish that an effect never happened. A missing result from a real provider may be delayed. Keep the intent parked until you can rule out a late commit." },
+      callout: { tone: "warn", title: "Why the distinction matters.", body: "The simulator knows whether the payment happened. A real bank may take time to answer. A missing receipt alone cannot authorise another charge." },
     },
     {
       id: "demo",
-      heading: "Run the native demo",
+      heading: "One checkout waits. The shop stays open.",
+      guarantee: {
+        given: "A fresh seeded demo with demo-ok-1 and demo-crash-1.",
+        required: "The healthy order completes. The affected order stays in Charging with its original key, attempt 1 and zero retries until explicit reconciliation.",
+        forbidden: "A replacement charge while the outcome is unknown.",
+        excludes: "Real bank execution, process death and production availability. The fixture returns an uncertain result directly.",
+      },
       paragraphs: [
-        "From the [Flatline checkout](https://github.com/blood-works/flatline), use a fresh shell with [Blood 0.0.28 and Clang 16+](/docs/quickstart#prerequisites). Clearing the store settings selects an empty in-memory SQLite database. No money changes hands.",
+        "A worker has lost the answer for one order. Stopping the entire payments queue would delay every shopper. In the example, Flatline holds the uncertain charge and lets the next eligible order finish.",
       ],
       code: shell("Start the demo on loopback", `unset FLATLINE_PG_URL FLATLINE_SQLITE_PATH
 blood pkg fetch
 blood --frozen run flatline.example.demo.main -- --port 8080 --seed-demo`),
-      callout: { tone: "info", title: "Open the [control room](http://127.0.0.1:8080/).", body: "Leave the process running. The [demo executor](https://github.com/blood-works/flatline/blob/main/examples/demo/server.blood) simulates a crash on the first charge for demo-crash-1. It returns an uncertain outcome directly. The [lease expiry test](/docs/agents#reproduce) exercises a missing worker separately." },
+      callout: { tone: "info", title: "Two ways to lose a reply.", body: "The [local service](https://github.com/blood-works/flatline/blob/main/examples/demo/server.blood) reports uncertainty directly. When a worker disappears altogether, [its lease expires](/docs/agents#reproduce) and recovery also holds the unfinished payment." },
     },
     {
       id: "unknown",
-      heading: "Inspect the interruption",
+      heading: "How the agent prevents a second charge",
       paragraphs: [
-        "The customer’s report is a clue. Only the provider can confirm the charge. Select `order:demo-crash-1` and find `charge_payment` under Activity Intents. Match its idempotency key to `unknown_charge_key` in the decoded order state. Expect one attempt and zero retries. You can also read the same records from a second shell.",
+        "The agent connects the bank request to one order using a stable key. In the example, `charge_payment` and `unknown_charge_key` must refer to the same request. The order remains in `Charging` because there is no confirmed answer yet.",
       ],
       table: {
-        caption: "After the runner processes both orders",
+        caption: "Two synthetic orders in the same service",
         columns: ["Workflow", "Order phase", "Payment activity"],
         rows: [["order:demo-ok-1", "Completed", "Succeeded"], ["order:demo-crash-1", "Charging", "UnknownOutcome"]],
       },
@@ -54,40 +60,46 @@ curl -fsS "$base/intents/unknown-outcomes"
 curl -fsS "$base/workflows/order%3Ademo-crash-1"`),
         source.unknown,
       ],
-      callout: { tone: "info", title: "Why the order stays in Charging", body: "`accept_quiet` saves the key without emitting another payment command. [Trace this rule with your agent](/docs/agents#inspect) or inspect the [worker safety rules](/docs/architecture#safety-invariants)." },
+      callout: { tone: "info", title: "Why the order stays in Charging", body: "The Blood decision uses `accept_quiet` to save the key without issuing another payment command. An [agent tracing the callers](/docs/agents#inspect) can check that the [worker](/docs/architecture#safety-invariants) respects the same rule." },
     },
     {
       id: "decision",
-      heading: "Verify the payment",
+      heading: "Who can release the order?",
       paragraphs: [
-        "In an integration, an authorised operator checks the provider’s record for the original key, account, amount and reference. A timeout or an incomplete lookup cannot establish that nothing happened. Keep the intent unresolved if the evidence conflicts or the first worker could still submit.",
-        "For this local exercise only, assume capture was confirmed. Under Parked UnknownOutcome Intents, match the key for `order:demo-crash-1` and choose Confirm Succeeded. The demo supplies a simulated payment ID.",
+        "The business decides which provider record counts as confirmation and who may act on it. An authorised operator matches the key, account, amount and reference. If records conflict or a late submission is still possible, the charge stays unresolved.",
+        "In the example, the bank confirms the original charge. Once the service records that receipt, the warehouse can ship without asking the bank to move money again.",
       ],
       table: {
-        caption: "Choose one outcome only when the evidence supports it",
-        columns: ["Provider evidence", "Control room action", "Result"],
+        caption: "What each answer from the bank permits",
+        columns: ["Bank response", "Authorised decision", "Customer outcome"],
         rows: [
-          ["Capture confirmed", "Confirm Succeeded", "Record the payment ID and continue to shipping."],
-          ["Definitely never executed", "Confirm Not Executed", "Return to Pending. A worker can claim the activity again."],
-          ["Definitive failure", "Confirm Failed", "Record the reason and start releasing the reservation."],
-          ["Unclear or still processing", "Leave unresolved", "Preserve the key and escalate. Do not replay."],
+          ["Capture confirmed", "Accept the receipt", "Shipping can proceed on the original payment."],
+          ["Never executed and no late submission possible", "Allow another attempt", "The order can return to the payment queue."],
+          ["Definitive failure", "Record the failure", "The stock reservation can be released."],
+          ["Still processing", "Keep the request on hold", "Support can investigate without risking another charge."],
         ],
       },
-      callout: { tone: "warn", title: "Keep the agent’s role explicit.", body: "An agent can reproduce the local test and summarise redacted evidence. A coding task gives it no authority to reconcile a live charge." },
+      callout: { tone: "warn", title: "Authority stays with the business.", body: "An agent can reproduce the local test and summarise redacted evidence. A coding task gives it no authority to reconcile a live charge." },
     },
     {
       id: "audit",
-      heading: "Check the audit log",
+      guarantee: {
+        given: "The synthetic crashed order and a confirmed receipt for its original charge key.",
+        required: "Reconcile the original activity, retain the payment ID, clear the unresolved key and complete shipping.",
+        forbidden: "A new charge as part of recording the receipt.",
+        excludes: "Provider authentication, inconsistent bank records and authority to reconcile live money.",
+      },
+      heading: "The parcel ships on the first payment",
       paragraphs: [
-        "Find `ActivityReconciled` for the same key and verify that the charge succeeded on attempt 1. After shipping, the order should read `Completed` with payment ID `pay-reconciled-demo-crash-1`. Stop the demo with Ctrl+C to discard its database.",
-        "The automated test uses a separate order, `ord-crash-1`. It supplies a synthetic receipt through the admin API and checks that the runner finishes shipping and clears the unresolved key.",
+        "The customer gets their order. The original payment still shows one attempt and zero retries. Flatline records `ActivityReconciled` against the same key and the order reaches `Completed`.",
+        "The coding agent checks the recovery path with a separate synthetic order, `ord-crash-1`. A receipt supplied through the admin API lets shipping finish and clears the unresolved key.",
       ],
       examples: [
         shell("Read the ordered audit entries before shutdown", "curl -fsS http://127.0.0.1:8080/admin/v1/workflows/order%3Ademo-crash-1/audit"),
         source.paymentReceipt, source.paymentResult,
         test("Run the complete order test", "examples/demo/demo_tests.blood", "parks crashed charge"),
       ],
-      callout: { tone: "warn", title: "Keep this exercise local.", body: "Blood 0.0.28 is pre-alpha and its cryptography and TLS bindings remain unaudited. Use the [recovery drills](/docs/operations) to check separate failure modes." },
+      callout: { tone: "warn", title: "Scope of the example.", body: "Blood 0.0.28 is pre-alpha and its cryptography and TLS bindings remain unaudited. The [operations guide](/docs/operations) covers storage failures and service availability separately." },
     },
   ],
 };
@@ -109,13 +121,19 @@ export const machines: DocPage = {
     {
       id: "step", heading: "Write the decision before the worker",
       paragraphs: [
-        "Start in `state/state_tests.blood`. The machine starts in `Queued`. A Start event puts it in Reading and emits ExtractEvidence. The step function below handles the next event. It has no database or network access.",
+        "In `state/state_tests.blood` the machine starts in `Queued`. A Start event puts it in Reading and emits ExtractEvidence. The step function below handles the next event. It has no database or network access.",
         "`accept` returns a new state with commands. `accept_quiet` changes state without issuing a command. Use `reject` for an invalid request and `ignore` for a harmless late event, such as extraction after cancellation.",
       ],
       examples: [source.reading, test("Run the first transition", "state/state_tests.blood", "accepts valid start")],
     },
     {
       id: "duplicates", heading: "Test the second request",
+      guarantee: {
+        given: "Two Start events for the same document.",
+        required: "A single ExtractEvidence command across the event trace.",
+        forbidden: "Billing the extraction twice through a second command.",
+        excludes: "Delivery to a provider or duplicate billing outside the machine.",
+      },
       paragraphs: [
         "Asserting the final state alone would miss a second billable command. The test checks the decision and replays the event through `run_events` to inspect the complete command list.",
       ],
@@ -167,6 +185,12 @@ export const durable: DocPage = {
     },
     {
       id: "fencing", heading: "Reject an old worker’s result",
+      guarantee: {
+        given: "Attempt 1 is confirmed not executed and attempt 2 is claimed.",
+        required: "Reject the old worker update with StaleAttempt.",
+        forbidden: "Overwriting the newer attempt with an older result.",
+        excludes: "A late external request outside the store.",
+      },
       paragraphs: [
         "Here the test establishes that attempt 1 never executed. Only then may a worker claim attempt 2. The first worker’s update now fails with `StaleAttempt`. The retry counter stays at zero. Dead-letter replay can reset the retry schedule while the attempt number continues to fence old claims.",
       ],

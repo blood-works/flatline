@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { GET } from "../app/api/history/route.ts";
-import { auditWarnings } from "../src/features/reliability/history.ts";
+import { auditWarnings, failedAuditChecks } from "../src/features/reliability/history.ts";
 
 const now = Date.now();
 const totals = {
@@ -21,6 +21,22 @@ const page = {
   reporting: 11, gaps: 0, pending: 1, overdue: 0,
   lifetime: totals, releases: [release, baseline], more: false,
 };
+
+test("a zero on the homepage needs current audit evidence from the same journal", () => {
+  const sample = { started_ms: page.started_ms, sampled_ms: now };
+  assert.equal(failedAuditChecks(page, sample), 0);
+  assert.equal(failedAuditChecks(null, sample), undefined);
+  assert.equal(failedAuditChecks(page, undefined), undefined);
+  for (const patch of [
+    { started_ms: now }, { sampled_ms: now - 15_001 }, { sampled_ms: now + 15_001 },
+    { reporting: 10 }, { gaps: 1 }, { overdue: 1 }, { lifetime: { ...totals, verified: 0 } },
+  ]) {
+    assert.equal(failedAuditChecks({ ...page, ...patch }, sample), undefined);
+  }
+  const conflict = { ...page, gaps: 1, lifetime: { ...totals, mismatches: 2 } };
+  assert.equal(failedAuditChecks(conflict, sample), 2);
+  assert.equal(failedAuditChecks(conflict, { ...sample, started_ms: now }), undefined);
+});
 
 function setup(t, fetch) {
   const old = process.env.FLATLINE_AUDITOR_URL;

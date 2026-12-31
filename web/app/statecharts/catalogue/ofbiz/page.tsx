@@ -3,6 +3,9 @@ import { ofbizPage } from "../../../../src/server/ofbizPage.server";
 import "../catalogue.css";
 import "./ofbiz.css";
 
+// Only the unfiltered first page is static. Vessel runs the loader for every query string.
+export const prerender = true;
+
 export function load({request}: LoadContext) {
   const page = ofbizPage(request);
   const {query, results, total} = page;

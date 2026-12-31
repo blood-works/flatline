@@ -1,3 +1,10 @@
+import { repositoryMachines, repositoryStack } from "./repositoryStack.ts";
+import { printingMachines, printingStack } from "./printingStack.ts";
+import { freightMachines, freightStack } from "./freightStack.ts";
+import { lifecycleMachines, lifecycleStack } from "./lifecycleStack.ts";
+import { lendingMachines, lendingStack } from "./lendingStack.ts";
+import { imagingMachines, imagingStack } from "./imagingStack.ts";
+import { cloudMachines, cloudStack } from "./cloudStack.ts";
 import { ecaMachines, ecaStack } from "./ecaStack.ts";
 import { calendarMachines, calendarStack } from "./calendarStack.ts";
 import { absenceMachines, absenceStack } from "./absenceStack.ts";
@@ -59,7 +66,10 @@ export const specified: Workflow[] = [...standards, ...connectivity, ...checkout
   ...tenderMachines, ...billingMachines, ...imageryMachines,
   ...environmentMachines, ...subscriptionsMachines, ...alertsMachines,
   ...calendarMachines, ...absenceMachines,
-  ...ecaMachines];
+  ...ecaMachines,
+  ...lifecycleMachines, ...lendingMachines, ...imagingMachines, ...cloudMachines,
+  ...freightMachines,
+  ...repositoryMachines, ...printingMachines];
 export const compositions: Workflow[] = [...syncStack, ...serviceStack, ...fulfilmentStack,
   ...procurementStack, ...directoryStack, ...requisitionStack,
   ...bankingStack, ...healthcareStack, ...factoryStack, ...staffStack, ...circularStack, ...mirrorStack, ...settlementStack,
@@ -71,4 +81,7 @@ export const compositions: Workflow[] = [...syncStack, ...serviceStack, ...fulfi
   ...tenderStack, ...billingStack, ...imageryStack,
   ...environmentStack, ...subscriptionsStack, ...alertsStack,
   ...calendarStack, ...absenceStack,
-  ...ecaStack];
+  ...ecaStack,
+  ...lifecycleStack, ...lendingStack, ...imagingStack, ...cloudStack,
+  ...freightStack,
+  ...repositoryStack, ...printingStack];

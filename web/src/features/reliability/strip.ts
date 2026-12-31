@@ -37,7 +37,7 @@ export function history(frames: Frame[]) {
 // drawing grid to the end, at one millisecond of data per millisecond of play.
 // A fractional iteration ends the animation exactly at the newest observation.
 const span = 2 * minute;
-const buffer = 2400;
+export const sweepBufferMs = 2400;
 const catchUpThreshold = 5000;
 const translate = (elapsed: number) => "translate3d(" + (1 - elapsed / minute) * 100 + "%,0,0)";
 
@@ -53,7 +53,7 @@ export function queueHistory(frames: Frame[]) {
   const samples = [];
   for (const frame of frames) {
     if (frame.started_ms !== latest.started_ms || frame.sampled_ms < left - catchUpMs) continue;
-    if (frame.sampled_ms >= left - buffer - 1000) {
+    if (frame.sampled_ms >= left - sweepBufferMs - 1000) {
       for (const stage of stages) peak = Math.max(peak, frame[stage].queued);
     }
     // Position by measurement time so missing seconds stay empty.
@@ -102,15 +102,15 @@ export function createSweep(track: HTMLElement) {
 
     // Only seek on first paint, a grid change, or after an interruption.
     if (reset || grid !== base || stopped) {
-      slide.currentTime = reset ? limit - buffer : displayed - grid;
+      slide.currentTime = reset ? limit - sweepBufferMs : displayed - grid;
     }
     // Bridge a brief disconnect from the last displayed bar. The independent
     // translate eases away without interrupting the normal one-second clock.
     if (stopped && lag > catchUpThreshold && lag <= catchUpMs) {
-      const distance = lag - buffer;
+      const distance = lag - sweepBufferMs;
       catchUp = track.animate(
         [{ translate: (distance / minute) * 100 + "%" }, { translate: "0%" }],
-        { duration: Math.max(buffer, distance * 0.75), easing: "cubic-bezier(.37,0,.63,1)" },
+        { duration: Math.max(sweepBufferMs, distance * 0.75), easing: "cubic-bezier(.37,0,.63,1)" },
       );
     }
     base = grid;
@@ -118,7 +118,7 @@ export function createSweep(track: HTMLElement) {
 
     // Ignore normal polling jitter. Recover larger clock differences gently,
     // without forcing a new playback rate on every incoming sample.
-    const drift = reset ? 0 : lag - Math.max(buffer - 400, Math.min(buffer + 400, lag));
+    const drift = reset ? 0 : lag - Math.max(sweepBufferMs - 400, Math.min(sweepBufferMs + 400, lag));
     const rate = 1 + Math.max(-0.04, Math.min(0.04, drift / 16000));
     if (slide.playbackRate !== rate) slide.playbackRate = rate;
   }
