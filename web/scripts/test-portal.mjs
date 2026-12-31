@@ -247,8 +247,8 @@ try {
   assert.match(await (await get(formats + ".md")).text(), /DebitOutcomeUnknown/);
   assert.match(await (await get(formats + ".mmd")).text(), /^stateDiagram-v2/);
   assert.equal((await (await get("/catalogue/v1/search?q=lost+debit")).json()).results[0].id, "payments.account-transfer");
-  const heading = examples.match(/<h1>(.*?)<\/h1>/)?.[1].replace(/<[^>]+>/g, "");
-  assert.match(heading, /AI agents.*context.*fault-tolerant systems/i);
+  const heading = examples.match(/<h1>(.*?)<\/h1>/s)?.[1];
+  assert.match(heading, /AI agents.*context.*fault-tolerant(?:<\/span>)? systems/is);
   assert.match(examples, /href="\/academy"/);
   assert.ok(examples.includes('href="' + paymentBrief + '"'));
   assert.match(examples, /download="payment-recovery\.brief\.json"/);

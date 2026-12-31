@@ -156,12 +156,13 @@ try {
   assert.equal(checkout.code.language, "js");
   const script = checkout.code.code.replace("http://127.0.0.1:8080", origin);
   const bun = spawnSync("bun", ["--version"], { encoding: "utf8", timeout: 5000 });
-  const [engine, ...flags] = bun.error?.code === "ENOENT"
-    ? [process.execPath, "--input-type=module", "--eval"] : ["bun", "--eval"];
-  const submittedOrders = JSON.parse(run(engine, [...flags, script]));
+  const useNode = bun.error?.code === "ENOENT";
+  const submittedOrders = JSON.parse(useNode
+    ? run(process.execPath, ["--input-type=module", "--eval", script])
+    : run("bun", ["--eval", script]));
   assert.deepEqual(submittedOrders.map(o => [o.workflow_id, o.deduplicated]),
     [["order:bun-42", false], ["order:bun-42", true]]);
-  console.log("PASS checkout client", engine === "bun" ? "Bun " + bun.stdout.trim() : process.version);
+  console.log("PASS checkout client", useNode ? process.version : "Bun " + bun.stdout.trim());
   const orders = local("Send two identical local requests", origin).trim().split("\n").map((s) => JSON.parse(s));
   assert.deepEqual(orders.map((o) => o.deduplicated), [false, true]);
   assert.ok(orders.every((o) => o.workflow_id === "order:agent-42"));
