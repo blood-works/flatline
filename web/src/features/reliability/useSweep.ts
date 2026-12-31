@@ -3,7 +3,7 @@ import { MotionState } from "../site/useAnimation";
 import { createSweep } from "./strip";
 
 // Observe the fixed viewport, not the track as it moves past the edges.
-export function useChartMotion(plot: RefObject<HTMLElement | null>) {
+export function useChartMotion(plot: RefObject<HTMLElement | null>, rootMargin = "160px") {
   const { paused } = useContext(MotionState);
   const [moving, setMoving] = useState(true);
   useLayoutEffect(() => {
@@ -15,7 +15,7 @@ export function useChartMotion(plot: RefObject<HTMLElement | null>) {
         visible = entry.isIntersecting;
         sync();
       },
-      { rootMargin: "160px" },
+      { rootMargin },
     );
     observer.observe(plot.current!);
     document.addEventListener("visibilitychange", sync);
@@ -26,7 +26,7 @@ export function useChartMotion(plot: RefObject<HTMLElement | null>) {
       document.removeEventListener("visibilitychange", sync);
       reduced.removeEventListener("change", sync);
     };
-  }, []);
+  }, [rootMargin]);
 
   return moving && !paused;
 }
