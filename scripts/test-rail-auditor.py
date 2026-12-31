@@ -29,15 +29,24 @@ def check(condition, detail):
 def exercise(binary, directory, cleanup, previous=None, *, migration=None):
     sockets = {}
     ports = {}
-    for role in (*ROLES, AUDITOR, "viewer"):
+
+    def reserve_port(role):
         sock = cleanup.enter_context(socket.socket())
         sock.bind(("127.0.0.1", 0))
         sockets[role] = sock
         ports[role] = sock.getsockname()[1]
+
+    for role in (*ROLES, "viewer"):
+        reserve_port(role)
     origins = {f"ORIGIN_{r.upper().replace('-', '_')}": f"http://127.0.0.1:{ports[r]}" for r in ROLES}
     processes = {}
 
     def start(role, sha=A, limit=LIMIT, db=None, *, executable=None, **overrides):
+        # Only this harness calls the auditor. Its previous port can still
+        # be in use after a hard kill, so restart on a fresh listener while
+        # reopening the same journal. Peers keep their advertised origins.
+        if role == AUDITOR:
+            reserve_port(role)
         sockets[role].close()
         env = dict(origins, PATH=os.environ["PATH"], ERP_ROLE=role, PORT=str(ports[role]),
                    FLATLINE_INTERVAL_MS="80", FLATLINE_LIMIT=str(limit), FLATLINE_RELEASE_SHA=sha,
