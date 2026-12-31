@@ -34,6 +34,17 @@ COPY . .
 RUN blood pkg fetch \
     && bash web/scripts/build-wasm.sh /out/flatline_sim.wasm
 
+# Keep release archives out of Git. Pin them with signed manifests.
+FROM ubuntu:24.04 AS cli-feed
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl openssl \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /feed
+COPY web/scripts/fetch-cli.sh scripts/
+COPY web/public/cli-release.pub public/
+COPY web/public/cli/ public/cli/
+RUN sh scripts/fetch-cli.sh
+
 FROM node:22-bookworm-slim AS web-builder
 
 WORKDIR /app
@@ -41,6 +52,7 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci
 
 COPY web/ ./
+COPY --from=cli-feed /feed/public/cli/ ./public/cli/
 COPY --from=wasm-builder /out/flatline_sim.wasm ./public/flatline_sim.wasm
 
 RUN npm run check \

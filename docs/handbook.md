@@ -2,6 +2,16 @@
 
 Flatline 0.1.0 uses Blood 0.0.28. Begin with one failure a user would notice. If a publishing tool accepts a report but the reply disappears, what stops another worker from publishing it again?
 
+## Install the Flatline CLI
+
+```sh
+curl -fsSL https://flatline-erp.up.railway.app/install.sh | sh
+```
+
+The installer verifies a signed release and installs `flatline` in `~/.local/bin` without sudo. It supports Apple silicon Macs and Linux on ARM64 or x86-64 (glibc). You need curl, OpenSSL, tar and Python 3.10 or newer. Add `~/.local/bin` to PATH if needed.
+
+Run `flatline --version` to check the installation. [Try a local recommendation](agents.md) with no account or compiler.
+
 ## Reproduce the failure locally
 
 From the checkout root, follow [the repository setup](../AGENTS.md#commands) to install the pinned toolchain and fetch the locked dependencies. Run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test workflow/handbook_tests.blood`. Both cases should execute and pass.

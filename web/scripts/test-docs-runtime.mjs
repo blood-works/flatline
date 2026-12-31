@@ -122,6 +122,9 @@ local("Check the HTML delivery budget after building", "");
 
 // Setup and full check commands run in separate CI steps. Avoid reinstalling
 // dependencies or recursively starting the build during a production test.
+for (const label of ["Install the developer CLI", "Install the signed CLI on macOS or Linux"]) {
+  assert.equal(take(label), "curl -fsSL https://flatline-erp.up.railway.app/install.sh | sh");
+}
 assert.equal(take("Check the toolchain and first decision"), `git clone https://github.com/blood-works/flatline.git
 cd flatline
 blood --version

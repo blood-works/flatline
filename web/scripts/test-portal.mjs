@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { createHash, verify as verifySignature } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { markdownPath, portal } from "../src/content/portal.ts";
@@ -425,6 +426,10 @@ try {
   assert.match(await missing.text(), /href="\/docs"/);
   assert.equal(await (await get("/llms.txt")).text(), buildLlmsTxt());
   assert.ok(buildLlmsTxt().includes("](/docs.json)"));
+  assert.ok(buildLlmsTxt().includes("](/flatline.json)"));
+  const kit = await (await get("/flatline.json")).json();
+  assert.deepEqual(kit, JSON.parse(readFileSync(new URL("../public/flatline.json", import.meta.url), "utf8")));
+  assert.ok((await (await get(kit.guide)).text()).includes("flatline --json init --profile state --dry-run"));
   const indexResponse = await get("/docs.json");
   assert.match(indexResponse.headers.get("content-type"), /^application\/json/);
   const directory = await indexResponse.json();
@@ -437,6 +442,38 @@ try {
   assert.ok(sample.limits.includes(releaseGuidance));
   assert.ok(buildLlmsTxt().includes(releaseGuidance));
   assert.ok((await (await get("/markdown/docs/agents")).text()).includes(releaseGuidance));
+  const install = "curl -fsSL https://flatline-erp.up.railway.app/install.sh | sh";
+  assert.equal(kit.install, install);
+  for (const file of ["README.md", "docs/handbook.md", "docs/agents.md"]) {
+    assert.ok(readFileSync(new URL("../../" + file, import.meta.url), "utf8").includes(install), file);
+  }
+  for (const path of ["/docs", "/docs/agents", "/markdown/docs", "/markdown/docs/agents", "/llms.txt"]) {
+    const body = await (await get(path)).text();
+    assert.ok(body.replace(/<[^>]+>/g, "").includes(install), path + " should contain the CLI one-liner");
+  }
+  const bootstrap = await get("/install.sh");
+  assert.equal(bootstrap.status, 200);
+  const script = await bootstrap.text();
+  assert.ok(script.startsWith("#!/bin/sh\n"));
+  execFileSync("sh", ["-n"], {input: script});
+  assert.ok(script.includes("$origin/cli-release.pub"));
+  const publicKey = await (await get("/cli-release.pub")).text();
+  assert.equal(publicKey, readFileSync(new URL("../public/cli-release.pub", import.meta.url), "utf8"));
+  for (const target of ["Darwin-arm64", "Linux-aarch64", "Linux-x86_64"]) {
+    const path = "/cli/" + target + "/";
+    const manifest = await (await get(path + "manifest")).text();
+    const signature = await (await get(path + "manifest.sig")).arrayBuffer();
+    assert.ok(verifySignature("sha256", Buffer.from(manifest), publicKey, Buffer.from(signature)), target);
+    const [seq, expiry, platform, version, digest] = manifest.trim().split(" ");
+    assert.equal(platform, target);
+    assert.equal(version, kit.version);
+    assert.ok(Number(expiry) * 1000 > Date.now(), "Expired release for " + target);
+    const archive = path + seq + ".tar.gz";
+    if (existsSync(new URL("../public" + archive, import.meta.url))) {
+      const bytes = await (await get(archive)).arrayBuffer();
+      assert.equal(createHash("sha256").update(Buffer.from(bytes)).digest("hex"), digest, archive);
+    }
+  }
   assert.equal(directory.guides.length, guides.length);
   assert.ok(directory.verification.blocked.includes("zero selected tests"));
   assert.ok(directory.verification.performance.compare.includes("cost per completed order"));

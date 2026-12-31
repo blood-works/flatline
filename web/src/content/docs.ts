@@ -3,7 +3,7 @@ import { linksFor, caseStudy } from "../catalogue/brief.ts";
 import { catalogue } from "./catalogue.ts";
 import type { DocPage } from "./model.ts";
 import { releaseGuidance, shell, test, version } from "./model.ts";
-import { start } from "./start.ts";
+import { start, cliInstall } from "./start.ts";
 import { payment, machines, durable, routing } from "./guides.ts";
 import { packages, packageIndex, tools, verification, storage, cookbook } from "./handbook.ts";
 import { portal, markdownPath } from "./portal.ts";
@@ -233,8 +233,12 @@ Report executed case counts and any untested storage backends.` },
       {
         id: "skills",
         heading: "Where the agent learns the project conventions",
+        code: shell("Install the developer CLI", cliInstall),
         paragraphs: [
-          "The repository includes versioned guidance for Blood code, manifests and Vessel pages. Changes spanning the simulation and browser involve all three skills.",
+          "The installer verifies a signed release and installs `flatline` in `~/.local/bin` without sudo. It supports Apple silicon Macs and Linux on ARM64 or x86-64 (glibc). You need curl, OpenSSL, tar and Python 3.10 or newer. Add `~/.local/bin` to PATH if needed. Run `flatline --version` to check the installation. The [installation manifest](/flatline.json) lists profiles and commands.",
+          "Local recommendations work without signing in. Run `flatline --json recommend \"task\"` to compare approaches and inspect the example and failure test. Keep a simple predicate in Blood. Use flatline.state for in-memory event sequences, including repeated clicks, parsers and mode changes.",
+          "For implementation preview `flatline --json init --profile state --dry-run`. Check package and capability changes, then apply without --dry-run. Select sqlite or pg for recovery across restarts. The installer checks the staged project and runs a decision test. Test your business rules separately.",
+          "Use `blood --frozen --json test --list --skip-tag pg flatline.workflow.reconcile_intent` to find tests that reach reconciliation. Copy a complete test name from the result or use a file with `-k` for a shorter phrase. After a failure, run `blood --frozen --json test --failed` in the same workspace and inspect the assertion and rerun command.",
         ],
         bullets: [
           ".agents/skills/blood/SKILL.md — Official Blood 0.0.28 toolchain reference, references/, std.sig, and pkg.sig.",
@@ -645,6 +649,10 @@ export function buildLlmsTxt() {
     "# Flatline 0.1.0",
     "",
     "> Native state machines and durable workflows for Blood 0.0.28. Give a coding agent one business rule, a catalogue pattern and a counterexample to test.",
+    "",
+    "## New Blood projects",
+    "- [Installation manifest](/flatline.json) and [agent guide](/markdown/docs/agents). Install with `" + cliInstall + "`, then check `flatline --version`. Local recommendations work offline.",
+    "- Run `flatline --json recommend TASK` before selecting packages. Choose plain Blood for simple conditions and flatline.state for in-memory decisions driven by event history. Preview any change with `flatline --json init --profile state --dry-run`, substituting the chosen profile.",
     "",
     "## Agent verification",
     "- " + releaseGuidance,

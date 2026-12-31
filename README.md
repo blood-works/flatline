@@ -22,6 +22,18 @@
 
 Flatline is a state machine and durable workflow library for [Blood 0.0.28](https://github.com/anomalyco/blood). Use it to separate a decision from its external effects. If a worker disappears after sending a payment, another worker can continue processing unrelated orders while the uncertain charge waits for reconciliation.
 
+**Branching in memory?** If a push opens a gate in one mode and raises an alarm in another, use `flatline.state` and test the event sequence. It requires zero host capabilities. Keep input-only conditions as plain Blood.
+
+## Install the Flatline CLI
+
+```sh
+curl -fsSL https://flatline-erp.up.railway.app/install.sh | sh
+```
+
+The installer verifies a signed release and installs `flatline` in `~/.local/bin` without sudo. It supports Apple silicon Macs and Linux on ARM64 or x86-64 (glibc). You need curl, OpenSSL, tar and Python 3.10 or newer. Add `~/.local/bin` to PATH if needed.
+
+Run `flatline --version` to check the installation. [Try a local recommendation](docs/agents.md) with no account or compiler.
+
 **Start with the [developer handbook](docs/handbook.md).** Ask a coding agent to trace an approval, reproduce a lost reply and show the assertion that prevents a second publication. The [complete test](workflow/handbook_tests.blood) runs locally without provider credentials.
 
 The measurements below describe specific release runs. Simulated power cuts exercise the storage model. Availability and recovery targets need independent measurements on your deployment.

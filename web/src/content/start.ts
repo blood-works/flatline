@@ -5,11 +5,20 @@ const { item } = caseStudy("retail.order-system", "Duplicate checkout messages")
 const assertions = item.excerpt?.match(/    let dispatch = funding\.step[^]*?assert sending\.step\(\.Paid\(42, 18, 72\)\)\.is_rejected\(\)/)?.[0];
 if (!assertions) throw Error("Missing OrderSystem dispatch assertions");
 
+export const cliInstall = "curl -fsSL https://flatline-erp.up.railway.app/install.sh | sh";
+
 export const start: DocPage = {
   slug: "", shortTitle: "Developer handbook",
   title: "How agents build reliable systems",
   summary: "“Ship each paid order once, even if the bank sends two confirmations. If one warehouse goes offline, keep the others moving.” Your agent uses the Flatline catalogue to find a design, writes the rule in Blood and checks how it behaves under failure.",
   sections: [
+    {
+      id: "install", heading: "Install the Flatline CLI",
+      code: shell("Install the signed CLI on macOS or Linux", cliInstall),
+      paragraphs: [
+        "The installer verifies a signed release and installs `flatline` in `~/.local/bin` without sudo. It supports Apple silicon Macs and Linux on ARM64 or x86-64 (glibc). You need curl, OpenSSL, tar and Python 3.10 or newer. Add `~/.local/bin` to PATH if needed. See the [agent guide](/docs/agents#skills) for local commands.",
+      ],
+    },
     {
       id: "assignment", heading: "One paid order, one parcel",
       paragraphs: [
