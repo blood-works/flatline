@@ -1,0 +1,79 @@
+import { useEffect, useState, type RefObject } from "react";
+import { mergeFrames, summarise } from "./metrics";
+import type { Frame } from "./types";
+
+type Status = "connecting" | "live" | "offline";
+export function useFeed(section?: RefObject<HTMLElement | null>) {
+  const [{ frames, status }, set] = useState<{ frames: Frame[]; status: Status }>({
+    frames: [],
+    status: "connecting",
+  });
+  useEffect(() => {
+    let visible = !section;
+    let timer = 0;
+    let active: AbortController | undefined;
+    let cursor = 0;
+    let lastChange = 0;
+    async function refresh() {
+      if (!visible || document.hidden || active) return;
+      const current = new AbortController();
+      active = current;
+      let delay = 1000;
+      const start = performance.now();
+      try {
+        const result = await fetch("/api/reliability" + (cursor ? "?since=" + cursor : ""), {
+          signal: AbortSignal.any([current.signal, AbortSignal.timeout(3500)]),
+          cache: "no-store",
+        });
+        if (!result.ok) throw Error("Offline");
+        const incoming: Frame[] = (await result.json()).frames;
+        const next = incoming.at(-1)?.sampled_ms;
+        if (current.signal.aborted) return;
+        if (!next || (next === cursor && start - lastChange > 5000)) throw Error("Stale sample");
+        if (next !== cursor) lastChange = start;
+        cursor = next;
+        set((prev) => ({ status: "live", frames: mergeFrames(prev.frames, incoming) }));
+      } catch {
+        if (current.signal.aborted) return;
+        set((prev) => ({ ...prev, status: "offline" }));
+        delay = 5000;
+      } finally {
+        if (active === current) {
+          active = undefined;
+          timer = window.setTimeout(refresh, Math.max(100, delay - performance.now() + start));
+        }
+      }
+    }
+    function stop() {
+      window.clearTimeout(timer);
+      active?.abort();
+      active = undefined;
+    }
+    function resume() {
+      stop();
+      if (visible && !document.hidden) {
+        set((prev) => ({ ...prev, status: "connecting" }));
+        void refresh();
+      }
+    }
+    const observer =
+      section?.current &&
+      new IntersectionObserver(
+        ([entry]) => {
+          visible = entry.isIntersecting;
+          resume();
+        },
+        { rootMargin: "250px" },
+      );
+    if (section?.current && observer) observer.observe(section.current);
+    document.addEventListener("visibilitychange", resume);
+    void refresh();
+    return () => {
+      stop();
+      observer?.disconnect();
+      document.removeEventListener("visibilitychange", resume);
+    };
+  }, [section]);
+  return { frames, status, live: status === "live", ...summarise(frames) };
+}
+export type Feed = ReturnType<typeof useFeed>;

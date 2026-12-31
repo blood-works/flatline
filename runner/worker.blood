@@ -1,0 +1,481 @@
+namespace flatline.runner
+
+/// Outcome summary produced by executing a single claimed `DispatchTicket`.
+@derive(Copy, Eq, Show)
+pub struct ExecutionOutcomeReport {
+    pub final_status: flatline.workflow.ActivityStatus
+    pub heartbeats: u64
+    pub lease_lost: bool
+    pub retried: bool
+}
+
+priv struct HeartbeatState {
+    lease_lost: bool = false
+    timed_out: bool = false
+    heartbeats: u64 = 0
+    last_checkpoint: str = ""
+}
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+priv fn is_lease_lost_store_error(err: flatline.workflow.StoreError) -> bool {
+    match err {
+        .StaleAttempt { .. }
+        | .WrongLeaseOwner { .. }
+        | .InvalidState { .. } => true
+        _ => false
+    }
+}
+
+priv fn is_lease_lost_workflow_error(err: flatline.workflow.WorkflowError) -> bool {
+    match err {
+        .Store(store_err) => is_lease_lost_store_error(store_err)
+        _ => false
+    }
+}
+
+priv fn finish_commit(
+    move res: std.Result<flatline.workflow.ActivityIntent, flatline.workflow.WorkflowError>,
+    heartbeats: u64,
+    track_retry: bool,
+) -> ExecutionOutcomeReport fails { RunnerError } {
+    match move res {
+        .Ok(updated) => ExecutionOutcomeReport {
+            final_status: updated.status
+            heartbeats
+            lease_lost: false
+            retried: track_retry && updated.status == flatline.workflow.ActivityStatus.Pending
+        }
+        .Err(err) => {
+            if is_lease_lost_workflow_error(err) {
+                return ExecutionOutcomeReport {
+                    final_status: flatline.workflow.ActivityStatus.UnknownOutcome
+                    heartbeats
+                    lease_lost: true
+                    retried: false
+                }
+            }
+            fail RunnerError.Workflow(err)
+        }
+    }
+}
+
+priv fn validate_poll_inputs(config: QueueConfig, worker_id: str) fails { RunnerError } {
+    if worker_id.is_empty() {
+        fail RunnerError.InvalidConfig { detail: "worker_id must not be empty" }
+    }
+    if config.queue.is_empty() {
+        fail RunnerError.InvalidConfig { detail: "queue name must not be empty" }
+    }
+    if config.lease_ttl_ns == 0 {
+        fail RunnerError.InvalidConfig {
+            detail: "queue '${config.queue}': lease_ttl_ns must be > 0"
+        }
+    }
+    if config.heartbeat_interval_ns == 0 || config.heartbeat_interval_ns >= config.lease_ttl_ns {
+        fail RunnerError.InvalidConfig {
+            detail: "queue '${config.queue}': heartbeat_interval_ns must be > 0 and < lease_ttl_ns"
+        }
+    }
+    if config.retry_budget is .Some(b) {
+        if b.capacity == 0 {
+            fail RunnerError.InvalidConfig {
+                detail: "queue '${config.queue}': retry_budget.capacity must be > 0"
+            }
+        }
+        if b.initial > b.capacity {
+            fail RunnerError.InvalidConfig {
+                detail: "queue '${config.queue}': retry_budget.initial must be <= capacity"
+            }
+        }
+        if b.cost == 0 {
+            fail RunnerError.InvalidConfig {
+                detail: "queue '${config.queue}': retry_budget.cost must be > 0"
+            }
+        }
+        if b.cost > b.capacity {
+            fail RunnerError.InvalidConfig {
+                detail: "queue '${config.queue}': retry_budget.cost must be <= capacity"
+            }
+        }
+    }
+}
+
+/// Execute a claimed `DispatchTicket` with a background heartbeater, lease-loss cancellation,
+/// optional `max_execution_ns` bound, and optional `RetryBudget` enforcement.
+///
+/// Consumes `ticket` on every code path and never commits `Succeeded` if lease loss or
+/// `max_execution_ns` cancellation was detected during execution.
+pub fn execute_claimed_ticket(
+    move ticket: flatline.workflow.DispatchTicket,
+    config: QueueConfig,
+    budget: Option<view schedule.RetryBudget>,
+    entropy: u64,
+) -> ExecutionOutcomeReport needs {
+    flatline.workflow.Store,
+    ActivityExecutor,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { RunnerError } {
+    let hb_key = ticket.idempotency_key()
+    let hb_attempt = ticket.attempt()
+    let hb_owner = ticket.lease_owner()
+    let initial_progress = ticket.progress_json()
+
+    let ctx_init = ActivityContextInit {
+        idempotency_key: hb_key.clone()
+        workflow_id: ticket.workflow_id()
+        queue: ticket.queue()
+        activity_name: ticket.activity_name()
+        payload_json: ticket.payload_json()
+        initial_progress_json: initial_progress.clone()
+        attempt: hb_attempt
+        retry_attempt: ticket.retry_attempt()
+        lease_owner: hb_owner.clone()
+    }
+
+    let effective_lease_ttl_ns = if config.lease_ttl_ns > 0 {
+        config.lease_ttl_ns
+    } else {
+        1_000_000_000
+    }
+    let effective_hb_interval_ns = if config.heartbeat_interval_ns > 0
+        && config.heartbeat_interval_ns < effective_lease_ttl_ns
+    {
+        config.heartbeat_interval_ns
+    } else {
+        std.num.max(effective_lease_ttl_ns / 3, 1)
+    }
+    let max_exec_ns = config.max_execution_ns
+
+    let progress = std.sync.Shared.new_mutex(initial_progress.clone())
+    defer std.sync.Shared.release_mutex(move progress)
+
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+
+    let done = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move done)
+
+    let hb_state = std.sync.Shared.new_mutex(HeartbeatState {
+        last_checkpoint: initial_progress.clone()
+    })
+    defer std.sync.Shared.release_mutex(move hb_state)
+
+    let started_at_ns = wall_now_ns()
+    let outcome = ActivityOutcome.UnknownOutcome { reason: "activity did not complete" }
+
+    scope {
+        // Fork the handler before the heartbeater so synchronous inline deterministic
+        // executors complete and cancel `done` before the heartbeater inspects it.
+        let handler_task = fork {
+            let h_done = done.share()
+            defer std.tasks.CancelSource.close(move h_done)
+            let ctx = make_activity_context(
+                ActivityContextInit {
+                    idempotency_key: ctx_init.idempotency_key.clone()
+                    workflow_id: ctx_init.workflow_id.clone()
+                    queue: ctx_init.queue.clone()
+                    activity_name: ctx_init.activity_name.clone()
+                    payload_json: ctx_init.payload_json.clone()
+                    initial_progress_json: ctx_init.initial_progress_json.clone()
+                    attempt: ctx_init.attempt
+                    retry_attempt: ctx_init.retry_attempt
+                    lease_owner: ctx_init.lease_owner.clone()
+                },
+                progress.share(),
+                cancel.share(),
+            )
+            defer close_activity_context(move ctx)
+            let out = ActivityExecutor.execute(ctx)
+            h_done.cancel()
+            out
+        }
+
+        let hb_task = fork {
+            let hb_progress = progress.share()
+            defer std.sync.Shared.release_mutex(move hb_progress)
+            let hb_cancel = cancel.share()
+            defer std.tasks.CancelSource.close(move hb_cancel)
+            let hb_done = done.share()
+            defer std.tasks.CancelSource.close(move hb_done)
+            let hb_st = hb_state.share()
+            defer std.sync.Shared.release_mutex(move hb_st)
+
+            let done_tok = hb_done.token()
+            loop {
+                if done_tok.is_cancelled() {
+                    break
+                }
+
+                let now_ns = wall_now_ns()
+                let elapsed_ns = std.u64.saturating_sub(now_ns, started_at_ns)
+
+                let wait_ns = if max_exec_ns > 0 {
+                    if elapsed_ns >= max_exec_ns {
+                        std.sync.Shared.with_mutex(hb_st) { mut st =>
+                            st.timed_out = true
+                        }
+                        hb_cancel.cancel()
+                        break
+                    }
+                    let remaining_ns = max_exec_ns - elapsed_ns
+                    std.num.min(effective_hb_interval_ns, remaining_ns)
+                } else {
+                    effective_hb_interval_ns
+                }
+
+                let finished = done_tok.wait_timeout(wait_ns)
+                if finished || done_tok.is_cancelled() {
+                    break
+                }
+
+                let tick_now_ns = wall_now_ns()
+                let tick_elapsed_ns = std.u64.saturating_sub(tick_now_ns, started_at_ns)
+                if max_exec_ns > 0 && tick_elapsed_ns >= max_exec_ns {
+                    std.sync.Shared.with_mutex(hb_st) { mut st =>
+                        st.timed_out = true
+                    }
+                    hb_cancel.cancel()
+                    break
+                }
+
+                let current_progress = std.sync.Shared.with_mutex(hb_progress) { mut p =>
+                    p.clone()
+                }
+                let prev_checkpoint = std.sync.Shared.with_mutex(hb_st) { mut st =>
+                    st.last_checkpoint.clone()
+                }
+                let changed = current_progress != prev_checkpoint
+                let progress_arg: Option<str> = if changed {
+                    .Some(current_progress.clone())
+                } else {
+                    .None
+                }
+
+                let hb_res = try flatline.workflow.Store.heartbeat_intent(
+                    hb_key,
+                    hb_attempt,
+                    hb_owner,
+                    tick_now_ns,
+                    effective_lease_ttl_ns,
+                    progress_arg,
+                )
+                match hb_res {
+                    .Ok(_) => {
+                        std.sync.Shared.with_mutex(hb_st) { mut st =>
+                            st.heartbeats = std.u64.saturating_add(st.heartbeats, 1)
+                            if changed {
+                                st.last_checkpoint = current_progress.clone()
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        if is_lease_lost_store_error(err) {
+                            std.sync.Shared.with_mutex(hb_st) { mut st =>
+                                st.lease_lost = true
+                            }
+                            hb_cancel.cancel()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        outcome = std.tasks.Task.join_ok(move handler_task)
+        std.tasks.Task.join_ok(move hb_task)
+    }
+
+    let (hb_lease_lost, hb_timed_out, hb_count, last_checkpoint) =
+        std.sync.Shared.with_mutex(hb_state) { mut st =>
+            (st.lease_lost, st.timed_out, st.heartbeats, st.last_checkpoint.clone())
+        }
+    let final_progress = std.sync.Shared.with_mutex(progress) { mut p => p.clone() }
+
+    let lease_lost = hb_lease_lost
+    let heartbeats = hb_count
+
+    if !lease_lost && !hb_timed_out && final_progress != last_checkpoint {
+        let flush_res = try flatline.workflow.heartbeat_activity(
+            mut ticket,
+            effective_lease_ttl_ns,
+            .Some(final_progress.clone()),
+        )
+        match flush_res {
+            .Ok(_) => {
+                heartbeats = std.u64.saturating_add(heartbeats, 1)
+            }
+            .Err(err) => {
+                if is_lease_lost_workflow_error(err) {
+                    lease_lost = true
+                }
+            }
+        }
+    }
+
+    if lease_lost {
+        let res = try flatline.workflow.mark_unknown_outcome(
+            move ticket,
+            "lease lost during execution",
+        )
+        match res {
+            .Ok(_) => {}
+            .Err(err) => {
+                if !is_lease_lost_workflow_error(err) {
+                    fail RunnerError.Workflow(err)
+                }
+            }
+        }
+        return ExecutionOutcomeReport {
+            final_status: flatline.workflow.ActivityStatus.UnknownOutcome
+            heartbeats
+            lease_lost: true
+            retried: false
+        }
+    }
+
+    if hb_timed_out {
+        let res = try flatline.workflow.mark_unknown_outcome(
+            move ticket,
+            "max_execution_ns exceeded",
+        )
+        return finish_commit(move res, heartbeats, false)?
+    }
+
+    match outcome {
+        .Succeeded { output_json } => {
+            let res = try flatline.workflow.complete_activity(move ticket, output_json)
+            let report = finish_commit(move res, heartbeats, false)?
+            if !report.lease_lost {
+                match budget {
+                    .Some(b) => {
+                        let _ = b.record_success()
+                    }
+                    .None => {}
+                }
+            }
+            report
+        }
+        .RetryableFailure { detail, delay_hint_ns } => {
+            let res = match budget {
+                .Some(b) => {
+                    let cost: u64 = match config.retry_budget {
+                        .Some(bc) => if bc.cost > 0 { bc.cost } else { 1 }
+                        .None => 1
+                    }
+                    try flatline.workflow.fail_activity_with_budget(
+                        move ticket,
+                        config.retry_policy,
+                        b,
+                        cost,
+                        true,
+                        config.failure_action,
+                        detail,
+                        entropy,
+                        delay_hint_ns,
+                    )
+                }
+                .None => try flatline.workflow.fail_activity(
+                    move ticket,
+                    config.retry_policy,
+                    true,
+                    config.failure_action,
+                    detail,
+                    entropy,
+                    delay_hint_ns,
+                )
+            }
+            finish_commit(move res, heartbeats, true)?
+        }
+        .TerminalFailure { detail } => {
+            let res = try flatline.workflow.fail_activity(
+                move ticket,
+                config.retry_policy,
+                false,
+                flatline.workflow.FailureAction.MarkFailed,
+                detail,
+                entropy,
+                .None,
+            )
+            finish_commit(move res, heartbeats, false)?
+        }
+        .DeadLetter { detail } => {
+            let res = try flatline.workflow.dead_letter_activity(move ticket, detail)
+            finish_commit(move res, heartbeats, false)?
+        }
+        .UnknownOutcome { reason } => {
+            let res = try flatline.workflow.mark_unknown_outcome(move ticket, reason)
+            finish_commit(move res, heartbeats, false)?
+        }
+    }
+}
+
+priv fn stats_from_report(report: ExecutionOutcomeReport) -> Stats {
+    let stats = Stats {
+        claimed: 1
+        heartbeats: report.heartbeats
+        lease_losses: if report.lease_lost { 1 } else { 0 }
+    }
+    if report.retried {
+        stats.retried = 1
+    } else {
+        match report.final_status {
+            .Succeeded => { stats.succeeded = 1 }
+            .Failed => { stats.failed = 1 }
+            .DeadLetter => { stats.dead_lettered = 1 }
+            .UnknownOutcome => { stats.unknown_outcomes = 1 }
+            .Pending | .InFlight => {}
+        }
+    }
+    stats
+}
+
+/// Poll `config.queue` once: check `limiter` before claiming, claim at most one due intent,
+/// execute it with background heartbeating, and return the resulting `Stats`.
+///
+/// Direct calls passing a `ratelimit.AtomicLimiter` consume one token per poll attempt even when
+/// the queue is empty or paused (because `AtomicLimiter` has no reservation cancel/refund);
+/// `run_until_cancelled` uses `ratelimit.Limiter` reserve+cancel so idle/paused polls refund
+/// unused tokens.
+pub fn poll_queue_once(
+    config: QueueConfig,
+    worker_id: str,
+    limiter: Option<view ratelimit.AtomicLimiter>,
+    budget: Option<view schedule.RetryBudget>,
+    entropy: u64,
+) -> Stats needs {
+    flatline.workflow.Store,
+    ActivityExecutor,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { RunnerError } {
+    validate_poll_inputs(config, worker_id)?
+
+    match limiter {
+        .Some(lim) => {
+            if !lim.allow(wall_now_ns()) {
+                return Stats { rate_limited: 1 }
+            }
+        }
+        .None => {}
+    }
+
+    let maybe_ticket = flatline.workflow.claim_next_activity(
+        config.queue,
+        worker_id,
+        config.lease_ttl_ns,
+    ) catch {
+        err => fail RunnerError.Workflow(err)
+    }
+
+    let .Some(ticket) = move maybe_ticket else {
+        return Stats {}
+    }
+
+    let report = execute_claimed_ticket(move ticket, config, budget, entropy)?
+    stats_from_report(report)
+}

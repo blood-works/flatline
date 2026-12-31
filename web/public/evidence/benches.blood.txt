@@ -1,0 +1,472 @@
+namespace flatline.bench
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum BenchDocState {
+    Queued
+    Extracting
+    Reviewing
+    Completed
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+priv enum BenchDocEvent {
+    Start
+    Extracted
+    Approve
+    Cancel
+}
+
+@derive(Copy, Eq, Show)
+priv enum BenchDocCmd {
+    Extract
+    Notify
+}
+
+@derive(Copy, Eq, Show)
+priv struct BenchDocMachine {}
+
+impl flatline.state.Machine<BenchDocState, BenchDocEvent, BenchDocCmd> for BenchDocMachine {
+    fn initial(_m: BenchDocMachine) -> BenchDocState {
+        BenchDocState.Queued
+    }
+
+    fn step(
+        _m: BenchDocMachine,
+        s: BenchDocState,
+        e: BenchDocEvent,
+    ) -> flatline.state.Transition<BenchDocState, BenchDocCmd> {
+        match s {
+            .Queued => match e {
+                .Start => flatline.state.accept(BenchDocState.Extracting, [BenchDocCmd.Extract])
+                .Cancel => flatline.state.accept_quiet(BenchDocState.Cancelled)
+                .Extracted | .Approve => flatline.state.reject(BenchDocState.Queued, "invalid while queued")
+            }
+            .Extracting => match e {
+                .Extracted => flatline.state.accept(BenchDocState.Reviewing, [BenchDocCmd.Notify])
+                .Cancel => flatline.state.accept_quiet(BenchDocState.Cancelled)
+                .Start => flatline.state.reject(BenchDocState.Extracting, "already extracting")
+                .Approve => flatline.state.reject(BenchDocState.Extracting, "not extracted")
+            }
+            .Reviewing => match e {
+                .Approve => flatline.state.accept_quiet(BenchDocState.Completed)
+                .Cancel => flatline.state.accept_quiet(BenchDocState.Cancelled)
+                .Extracted => flatline.state.ignore(BenchDocState.Reviewing, "duplicate extraction")
+                .Start => flatline.state.reject(BenchDocState.Reviewing, "already extracted")
+            }
+            .Completed | .Cancelled => flatline.state.reject(s, "terminal")
+        }
+    }
+
+    fn events(_m: BenchDocMachine, s: BenchDocState, mut out: Vec<BenchDocEvent>) {
+        match s {
+            .Queued => {
+                out.push(BenchDocEvent.Start)
+                out.push(BenchDocEvent.Cancel)
+            }
+            .Extracting => {
+                out.push(BenchDocEvent.Extracted)
+                out.push(BenchDocEvent.Cancel)
+            }
+            .Reviewing => {
+                out.push(BenchDocEvent.Approve)
+                out.push(BenchDocEvent.Cancel)
+            }
+            .Completed | .Cancelled => {}
+        }
+    }
+
+    fn event_name(_m: BenchDocMachine, e: BenchDocEvent) -> str {
+        match e {
+            .Start => "Start"
+            .Extracted => "Extracted"
+            .Approve => "Approve"
+            .Cancel => "Cancel"
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum BenchSagaStep {
+    Reserve
+    Charge
+    Ship
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum BenchStage {
+    Classify
+    Ocr
+    Translate
+    Enrich
+}
+
+@derive(Eq, Show, std.Json)
+priv struct BenchWorkflowState {
+    phase: str
+    doc_id: str
+    attempt: u64
+    confidence_bps: u16
+    tags: Vec<str>
+}
+
+priv layer BenchClock: std.sys.Clock {
+    fn now() -> u64 {
+        1_700_000_000_000_000_000
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 1_700_000_000_000_000_000 }
+    }
+
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0
+    }
+
+    fn sleep(_d: std.time.Duration) {
+        ()
+    }
+}
+
+priv fn bench_identity_upcast(_ver: u32, raw: str) -> str {
+    raw.clone()
+}
+
+priv fn encode_bench_doc_cmd(cmd: BenchDocCmd) -> flatline.workflow.CommandSpec {
+    match cmd {
+        .Extract => flatline.workflow.CommandSpec {
+            queue: "bench"
+            priority: 10
+            activity_name: "extract"
+            payload_json: r#"{"doc":"doc-1"}"#
+        }
+        .Notify => flatline.workflow.CommandSpec {
+            queue: "bench"
+            priority: 5
+            activity_name: "notify"
+            payload_json: r#"{"doc":"doc-1"}"#
+        }
+    }
+}
+
+/// Benchmark sequential pure state-machine event replay (`flatline.state.run_events`).
+pub fn bench_state_run_events(mut b: std.perf.Bencher) -> u64 {
+    let m = BenchDocMachine {}
+    let start = m.initial()
+    let events: Vec<BenchDocEvent> = [
+        BenchDocEvent.Start,
+        BenchDocEvent.Start,
+        BenchDocEvent.Extracted,
+        BenchDocEvent.Extracted,
+        BenchDocEvent.Approve,
+    ]
+    let acc: u64 = 0
+    while b.step() {
+        let cur_start = if (0u8).black_box() == 0 {
+            start
+        } else {
+            BenchDocState.Cancelled
+        }
+        let trace = flatline.state.run_events(m, cur_start, events)
+        let n = std.u64.wrapping_add(trace.steps.len(), trace.commands.len())
+        acc = std.u64.wrapping_add(acc, n.black_box())
+    }
+    acc.black_box()
+}
+
+/// Benchmark forward progression and LIFO compensation lifecycle on `SagaTracker`.
+pub fn bench_patterns_saga_lifecycle(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let first_step = if (0u8).black_box() == 0 {
+            BenchSagaStep.Reserve
+        } else {
+            BenchSagaStep.Ship
+        }
+        let second_step = if (1u8).black_box() == 1 {
+            BenchSagaStep.Charge
+        } else {
+            BenchSagaStep.Ship
+        }
+        let reason = if (0u8).black_box() == 0 {
+            "carrier_timeout"
+        } else {
+            "payment_timeout"
+        }
+        let saga = flatline.patterns.SagaTracker.new<BenchSagaStep>()
+        let step_count: u64 = 0
+        if (try saga.record_completed(first_step)).is_ok() {
+            step_count = std.u64.wrapping_add(step_count, 1)
+        }
+        if (try saga.record_completed(second_step)).is_ok() {
+            step_count = std.u64.wrapping_add(step_count, 1)
+        }
+        match try saga.begin_compensation(reason) {
+            .Ok(.Compensate(s1)) => {
+                if (try saga.complete_compensation(s1)) is .Ok(.Compensate(s2)) {
+                    if (try saga.complete_compensation(s2)) is .Ok(.AllCompensated) {
+                        step_count = std.u64.wrapping_add(step_count, 2)
+                    }
+                }
+            }
+            .Ok(.AllCompensated) | .Err(_) => {}
+        }
+        let done: u64 = if saga.is_terminal() && saga.remaining_compensations() == 0 { 1 } else { 0 }
+        acc = std.u64.wrapping_add(acc, std.u64.wrapping_add(step_count, done).black_box())
+    }
+    acc.black_box()
+}
+
+/// Benchmark zero-alloc confidence routing decisions and converging `BatchTracker` updates.
+pub fn bench_patterns_confidence_route_and_batch(mut b: std.perf.Bencher) -> u64 {
+    let policy = flatline.patterns.ConfidencePolicy {}
+    let acc: u64 = 0
+    while b.step() {
+        let score_hi: u16 = (9_200u16).black_box()
+        let score_mid: u16 = (7_000u16).black_box()
+        let score_max: u16 = (10_000u16).black_box()
+        let sum: u64 = 0
+
+        if (try flatline.patterns.evaluate_confidence_route<BenchStage>(
+            policy,
+            BenchStage.Ocr,
+            .Some(BenchStage.Translate),
+            0,
+            score_hi,
+        )) is .Ok(.Advance(_)) {
+            sum = std.u64.wrapping_add(sum, 1)
+        }
+        if (try flatline.patterns.evaluate_confidence_route<BenchStage>(
+            policy,
+            BenchStage.Ocr,
+            .Some(BenchStage.Translate),
+            0,
+            score_mid,
+        )) is .Ok(.FallbackTier { .. }) {
+            sum = std.u64.wrapping_add(sum, 1)
+        }
+        if (try flatline.patterns.evaluate_confidence_route<BenchStage>(
+            policy,
+            BenchStage.Enrich,
+            .None,
+            1,
+            score_max,
+        )) is .Ok(.Complete) {
+            sum = std.u64.wrapping_add(sum, 1)
+        }
+
+        let total = (3u64).black_box()
+        let ok_first = (2u64).black_box()
+        let dlq_first = (1u64).black_box()
+        let rev_first = (1u64).black_box()
+        let rev_second = (2u64).black_box()
+        match try flatline.patterns.BatchTracker.new(total) {
+            .Ok(init_tracker) => {
+                let tracker = init_tracker
+                if (try tracker.record_submitted()).is_ok() {
+                    sum = std.u64.wrapping_add(sum, 1)
+                }
+                if (try tracker.record_submitted()).is_ok() {
+                    sum = std.u64.wrapping_add(sum, 1)
+                }
+                if (try tracker.record_submitted()).is_ok() {
+                    sum = std.u64.wrapping_add(sum, 1)
+                }
+                if (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+                    total
+                    succeeded: ok_first
+                    failed: (0u64).black_box()
+                    dead_lettered: dlq_first
+                    revision: rev_first
+                })).is_ok() {
+                    sum = std.u64.wrapping_add(sum, 1)
+                }
+                if (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+                    total
+                    succeeded: total
+                    failed: (0u64).black_box()
+                    dead_lettered: (0u64).black_box()
+                    revision: rev_second
+                })).is_ok() {
+                    sum = std.u64.wrapping_add(sum, 1)
+                }
+                if tracker.is_fully_converged() {
+                    sum = std.u64.wrapping_add(sum, 1)
+                }
+            }
+            .Err(_) => {}
+        }
+
+        acc = std.u64.wrapping_add(acc, sum.black_box())
+    }
+    acc.black_box()
+}
+
+/// Benchmark length-prefixed injective idempotency key construction.
+pub fn bench_workflow_idempotency_key(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let rev: u64 = 1
+    while b.step() {
+        let cur_rev = rev.black_box()
+        match try flatline.workflow.new_idempotency_key(
+            "wf-bench-0042",
+            cur_rev,
+            cur_rev & 7,
+            "extract_evidence",
+        ) {
+            .Ok(key) => {
+                acc = std.u64.wrapping_add(acc, key.len().black_box())
+            }
+            .Err(_) => {}
+        }
+        rev = std.u64.wrapping_add(rev, 1)
+    }
+    acc.black_box()
+}
+
+/// Benchmark versioned `SnapshotEnvelope` JSON encode and decode round-trip.
+pub fn bench_workflow_envelope_json_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let sample_state = BenchWorkflowState {
+        phase: "Extracting"
+        doc_id: "doc-legal-2026-0042"
+        attempt: 2
+        confidence_bps: 9_150
+        tags: ["contract", "en-us", "priority"]
+    }
+    let acc: u64 = 0
+    let rev: u64 = 1
+    while b.step() {
+        let env = flatline.workflow.encode_snapshot(
+            "wf-json-bench",
+            1,
+            rev.black_box(),
+            sample_state,
+            1_700_000_000_000_000_000,
+            1_700_000_000_000_000_000,
+        )
+        let encoded = std.json.encode(env)
+        match try std.json.decode<flatline.workflow.SnapshotEnvelope>(encoded) {
+            .Ok(env2) => {
+                match try flatline.workflow.decode_snapshot<BenchWorkflowState>(env2, 1) {
+                    .Ok(decoded) => {
+                        let n = std.u64.wrapping_add(encoded.len(), decoded.attempt)
+                        acc = std.u64.wrapping_add(acc, n.black_box())
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        rev = std.u64.wrapping_add(rev, 1)
+    }
+    acc.black_box()
+}
+
+/// Benchmark stateless exponential-capped retry delay evaluation over `pkg/schedule`.
+pub fn bench_workflow_retry_schedule(mut b: std.perf.Bencher) -> u64 {
+    let policy = match try flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(100),
+        schedule.ms(30_000),
+        5,
+        .Range { min_bps: 7_500, max_bps: 10_000 },
+    ) {
+        .Ok(p) => p
+        .Err(_) => return 0
+    }
+    let acc: u64 = 0
+    let iter: u64 = 0
+    let now_ns: u64 = 1_700_000_000_000_000_000
+    while b.step() {
+        let attempt_idx = (iter & 3).black_box()
+        let entropy = std.u64.wrapping_add(iter, 0x9E37_79B9_7F4A_7C15).black_box()
+        match policy.next_delay(attempt_idx, now_ns, entropy, .None) {
+            .RetryAt { delay_ns, .. } => {
+                acc = std.u64.wrapping_add(acc, delay_ns.black_box())
+            }
+            .Exhausted { .. } => {
+                acc = std.u64.wrapping_add(acc, 1)
+            }
+        }
+        iter = std.u64.wrapping_add(iter, 1)
+    }
+    acc.black_box()
+}
+
+/// Benchmark full `Store.Memory` workflow initialization, transition commit, intent claim, and completion.
+pub fn bench_store_memory_transition_and_claim(mut b: std.perf.Bencher) -> u64 {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let m = BenchDocMachine {}
+    let acc: u64 = 0
+
+    provide {
+        BenchClock
+        flatline.workflow.Store.Memory(store.handle())
+    } {
+        while b.step() {
+            store.clear()
+            if (try flatline.workflow.init_workflow<BenchDocMachine, BenchDocState, BenchDocEvent, BenchDocCmd>(
+                m,
+                "wf-mem-bench",
+                1,
+            )).is_ok() {
+                if (try flatline.workflow.apply_event<BenchDocMachine, BenchDocState, BenchDocEvent, BenchDocCmd>(
+                    m,
+                    "wf-mem-bench",
+                    1,
+                    BenchDocEvent.Start,
+                    flatline.workflow.ApplyEventOptions { status_tag: "Extracting" },
+                    bench_identity_upcast,
+                    encode_bench_doc_cmd,
+                )).is_ok() {
+                    match try flatline.workflow.claim_next_activity(
+                        "bench",
+                        "bench-worker",
+                        30_000_000_000,
+                    ) {
+                        .Ok(.Some(ticket)) => {
+                            match try flatline.workflow.complete_activity(
+                                move ticket,
+                                r#"{"ok":true}"#,
+                            ) {
+                                .Ok(done) => {
+                                    acc = std.u64.wrapping_add(acc, done.attempt.black_box())
+                                }
+                                .Err(_) => {}
+                            }
+                        }
+                        .Ok(.None) | .Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    acc.black_box()
+}
+
+/// Benchmark order-preserving XOR-biased `u64 <-> i64` SQLite integer codec across boundary values.
+pub fn bench_sqlite_u64_codec(mut b: std.perf.Bencher) -> u64 {
+    let vals: Vec<u64> = [
+        0,
+        1,
+        42,
+        std.i64.MAX.to_u64() - 1,
+        std.i64.MAX.to_u64(),
+        std.i64.MAX.to_u64() + 1,
+        std.u64.MAX - 1,
+        std.u64.MAX,
+    ]
+    let acc: u64 = 0
+    while b.step() {
+        let local: u64 = 0
+        for v in vals {
+            let enc = flatline.store.sqlite.u64_to_sql_i64(v.black_box())
+            let dec = flatline.store.sqlite.sql_i64_to_u64(enc.black_box())
+            local = local ^ dec
+        }
+        acc = std.u64.wrapping_add(acc, local.black_box())
+    }
+    acc.black_box()
+}

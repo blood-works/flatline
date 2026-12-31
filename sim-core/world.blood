@@ -1,0 +1,1073 @@
+namespace flatline.sim.core
+
+/// Ground-truth external side-effect execution status recorded by `ExternalWorld`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExternalTruth {
+    NotExecuted
+    Succeeded
+    Failed
+}
+
+/// Detailed external execution ledger entry keyed by activity `idempotency_key`.
+@derive(Eq, Show, std.Json)
+pub struct ExternalExecution {
+    pub idempotency_key: str
+    pub activity_name: str
+    pub truth: ExternalTruth
+    pub output_json: str = ""
+    pub error_detail: str = ""
+    pub execution_count: u64 = 0
+}
+
+/// Per-SKU inventory conservation breakdown (`available + reserved + shipped == INITIAL_SKU_STOCK`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct SkuStock {
+    pub available: u64
+    pub reserved: u64
+    pub shipped: u64
+}
+
+/// Point-in-time conservation and execution summary of `ExternalWorld`.
+@derive(Eq, Show, std.Json)
+pub struct WorldSnapshot {
+    pub seed: u64
+    pub accounts: Vec<u64>
+    pub pending_clearing: u64
+    pub bank_total: u64
+    pub skus: Vec<SkuStock>
+    pub stock_available: u64
+    pub stock_reserved: u64
+    pub stock_shipped: u64
+    pub total_stock: u64
+    pub indexed_docs_count: u64
+    pub batch_items_processed: u64
+    pub total_executions: u64
+    pub double_executions: u64
+    pub duplicate_keys: Vec<str>
+}
+
+@derive(Eq, Show)
+priv struct PendingTransferHold {
+    transfer_id: str
+    from_account: u64
+    to_account: u64
+    amount: u64
+    credit_staged: bool = false
+    clearing_submitted: bool = false
+    settled: bool = false
+    refunded: bool = false
+}
+
+@derive(Eq, Show)
+priv struct StockReservation {
+    order_id: str
+    reservation_id: str
+    sku_id: u64
+    quantity: u64
+    shipped: bool = false
+    released: bool = false
+}
+
+@derive(Eq, Show)
+priv struct CardAuthRecord {
+    order_id: str
+    auth_id: str
+    amount_cents: u64
+    voided: bool = false
+}
+
+priv struct WorldState {
+    seed: u64
+    accounts: Vec<u64>
+    pending_clearing: u64
+    transfers: std.BTreeMap<str, PendingTransferHold>
+    skus: Vec<SkuStock>
+    reservations: std.BTreeMap<str, StockReservation>
+    card_auths: std.BTreeMap<str, CardAuthRecord>
+    indexed_docs: std.BTreeMap<str, str>
+    batch_prepared: std.BTreeMap<str, u64>
+    batch_items: std.BTreeMap<str, str>
+    executed_keys: std.BTreeMap<str, ExternalExecution>
+    double_executions: u64
+    duplicate_keys: Vec<str>
+    consumer_deliveries: u64 = 0
+    return_acks: u64 = 0
+}
+
+/// Thread-safe external truth table tracking bank balances, finite SKU inventory,
+/// indexed documents, batch outputs, and per-idempotency-key execution counts.
+/// Transitively linear via its shared mutex handle and structurally `Shareable`; close via `ExternalWorld.close`.
+pub struct ExternalWorld {
+    priv state: std.sync.Shared<std.sync.Mutex<WorldState>>
+}
+
+priv fn build_initial_world_state(seed: u64) -> WorldState {
+    let accounts: Vec<u64> = Vec.with_capacity(BANK_ACCOUNT_COUNT)
+    for _ in 0u64..BANK_ACCOUNT_COUNT {
+        accounts.push(INITIAL_ACCOUNT_BALANCE)
+    }
+    let skus: Vec<SkuStock> = Vec.with_capacity(SKU_COUNT)
+    for _ in 0u64..SKU_COUNT {
+        skus.push(SkuStock {
+            available: INITIAL_SKU_STOCK
+            reserved: 0
+            shipped: 0
+        })
+    }
+    WorldState {
+        seed
+        accounts
+        pending_clearing: 0
+        transfers: std.BTreeMap.new()
+        skus
+        reservations: std.BTreeMap.new()
+        card_auths: std.BTreeMap.new()
+        indexed_docs: std.BTreeMap.new()
+        batch_prepared: std.BTreeMap.new()
+        batch_items: std.BTreeMap.new()
+        executed_keys: std.BTreeMap.new()
+        double_executions: 0
+        duplicate_keys: []
+    }
+}
+
+priv fn check_or_flag_duplicate(
+    mut st: WorldState,
+    key: str,
+) -> Option<std.Result<str, str>> {
+    match st.executed_keys.get_view(key) {
+        .Some(existing_view) => {
+            let existing = existing_view.to_owned()
+            existing.execution_count = std.u64.saturating_add(existing.execution_count, 1)
+            st.double_executions = std.u64.saturating_add(st.double_executions, 1)
+            st.duplicate_keys.push(key.clone())
+            let ret: std.Result<str, str> = match existing.truth {
+                .Succeeded => .Ok(existing.output_json.clone())
+                .Failed => .Err(existing.error_detail.clone())
+                .NotExecuted => .Err("duplicate execution of unrecorded key")
+            }
+            st.executed_keys.insert(key.clone(), existing)
+            .Some(ret)
+        }
+        .None => .None
+    }
+}
+
+priv fn record_ok_execution(
+    mut st: WorldState,
+    key: str,
+    activity_name: str,
+    output_json: str,
+) -> std.Result<str, str> {
+    st.executed_keys.insert(
+        key.clone(),
+        ExternalExecution {
+            idempotency_key: key.clone()
+            activity_name: activity_name.clone()
+            truth: ExternalTruth.Succeeded
+            output_json: output_json.clone()
+            error_detail: ""
+            execution_count: 1
+        },
+    )
+    .Ok(output_json.clone())
+}
+
+priv fn record_err_execution(
+    mut st: WorldState,
+    key: str,
+    activity_name: str,
+    error_detail: str,
+) -> std.Result<str, str> {
+    st.executed_keys.insert(
+        key.clone(),
+        ExternalExecution {
+            idempotency_key: key.clone()
+            activity_name: activity_name.clone()
+            truth: ExternalTruth.Failed
+            output_json: ""
+            error_detail: error_detail.clone()
+            execution_count: 1
+        },
+    )
+    .Err(error_detail.clone())
+}
+
+/// Construct a new `ExternalWorld` initialized with conserved bank balances and SKU inventory.
+pub fn ExternalWorld.new(seed: u64) -> ExternalWorld {
+    ExternalWorld {
+        state: std.sync.Shared.new_mutex(build_initial_world_state(seed))
+    }
+}
+
+/// Clone a shared linear handle referencing the same underlying `ExternalWorld` state.
+pub fn ExternalWorld.share(w: ExternalWorld) -> ExternalWorld {
+    ExternalWorld {
+        state: w.state.share()
+    }
+}
+
+/// Consume and release this `ExternalWorld` handle.
+pub fn ExternalWorld.close(move w: ExternalWorld) {
+    let ExternalWorld { state } = move w
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Capture an atomic snapshot of balances, SKU stock, processed counts, and duplicate executions.
+pub fn ExternalWorld.snapshot(w: ExternalWorld) -> WorldSnapshot {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        let bank_sum: u64 = 0
+        for bal in st.accounts {
+            bank_sum = std.u64.saturating_add(bank_sum, bal)
+        }
+        let bank_total = std.u64.saturating_add(bank_sum, st.pending_clearing)
+
+        let stock_available: u64 = 0
+        let stock_reserved: u64 = 0
+        let stock_shipped: u64 = 0
+        for sku in st.skus {
+            stock_available = std.u64.saturating_add(stock_available, sku.available)
+            stock_reserved = std.u64.saturating_add(stock_reserved, sku.reserved)
+            stock_shipped = std.u64.saturating_add(stock_shipped, sku.shipped)
+        }
+        let total_stock = std.u64.saturating_add(
+            std.u64.saturating_add(stock_available, stock_reserved),
+            stock_shipped,
+        )
+
+        WorldSnapshot {
+            seed: st.seed
+            accounts: st.accounts.clone()
+            pending_clearing: st.pending_clearing
+            bank_total
+            skus: st.skus.clone()
+            stock_available
+            stock_reserved
+            stock_shipped
+            total_stock
+            indexed_docs_count: st.indexed_docs.len()
+            batch_items_processed: st.batch_items.len()
+            total_executions: st.executed_keys.len()
+            double_executions: st.double_executions
+            duplicate_keys: st.duplicate_keys.clone()
+        }
+    }
+}
+
+/// Query ground-truth execution outcome for `key` (`NotExecuted`, `Succeeded`, or `Failed`).
+pub fn ExternalWorld.check_truth(w: ExternalWorld, key: str) -> ExternalTruth {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.executed_keys.get_view(key) {
+            .Some(rec) => rec.truth
+            .None => ExternalTruth.NotExecuted
+        }
+    }
+}
+
+/// Look up the full recorded `ExternalExecution` for `key`, if executed.
+pub fn ExternalWorld.check_execution(w: ExternalWorld, key: str) -> Option<ExternalExecution> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.executed_keys.get_view(key) {
+            .Some(rec) => .Some(rec.to_owned())
+            .None => .None
+        }
+    }
+}
+
+/// Return whether `transfer_id` has been finalized in external clearing.
+pub fn ExternalWorld.is_transfer_settled(w: ExternalWorld, transfer_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.transfers.get_view(transfer_id) {
+            .Some(hold) => hold.settled
+            .None => false
+        }
+    }
+}
+
+/// Return whether `transfer_id` has been refunded back to its source account.
+pub fn ExternalWorld.is_transfer_refunded(w: ExternalWorld, transfer_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.transfers.get_view(transfer_id) {
+            .Some(hold) => hold.refunded
+            .None => false
+        }
+    }
+}
+
+/// Return whether `order_id` has been shipped in external inventory state.
+pub fn ExternalWorld.is_order_shipped(w: ExternalWorld, order_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.reservations.get_view(order_id) {
+            .Some(res) => res.shipped
+            .None => false
+        }
+    }
+}
+
+/// Return whether `order_id` had its stock reservation released back to available stock.
+pub fn ExternalWorld.is_order_released(w: ExternalWorld, order_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.reservations.get_view(order_id) {
+            .Some(res) => res.released
+            .None => false
+        }
+    }
+}
+
+/// Return whether `doc_id` is present in the indexed document store.
+pub fn ExternalWorld.is_doc_indexed(w: ExternalWorld, doc_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        st.indexed_docs.contains(doc_id)
+    }
+}
+
+/// Record a consumer webhook or external delivery observed by an interactive session.
+pub fn ExternalWorld.record_consumer_delivery(w: ExternalWorld) {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        st.consumer_deliveries = std.u64.saturating_add(st.consumer_deliveries, 1)
+    }
+}
+
+/// Record a return ACK from a Relay Pod completing or reporting an activity intent.
+pub fn ExternalWorld.record_return_ack(w: ExternalWorld) {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        st.return_acks = std.u64.saturating_add(st.return_acks, 1)
+    }
+}
+
+/// Read `(consumer_deliveries, return_acks)` cumulative counters.
+pub fn ExternalWorld.delivery_counts(w: ExternalWorld) -> (u64, u64) {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        (st.consumer_deliveries, st.return_acks)
+    }
+}
+
+/// Map an activity name and JSON payload to a concise tactical target label for 3D packets.
+pub fn tactical_target_label(activity_name: str, payload_json: str) -> str {
+    match activity_name {
+        "debit_source" | "refund_debit" => {
+            if payload_json.contains("\"from_account\"") {
+                match try std.json.decode<DebitSourcePayload>(payload_json) {
+                    .Ok(p) => "HQ-BASE-${p.from_account}"
+                    .Err(_) => "HQ-BASE"
+                }
+            } else {
+                "HQ-BASE"
+            }
+        }
+        "credit_destination" | "reverse_credit" => {
+            match try std.json.decode<CreditDestinationPayload>(payload_json) {
+                .Ok(p) => "HQ-BASE-${p.to_account}"
+                .Err(_) => "HQ-BASE"
+            }
+        }
+        "settle_external_clearing" => "CLEARING-NET"
+        "reserve_stock" => {
+            match try std.json.decode<ReserveStockPayload>(payload_json) {
+                .Ok(p) => "DEPOT-${p.sku_id}"
+                .Err(_) => "DEPOT"
+            }
+        }
+        "authorize_card" | "void_auth" => "CARD-NET"
+        "ship_order" | "release_stock" => "DEPOT-DISPATCH"
+        "ocr_fast" | "ocr_fallback" => "OCR-GRID"
+        "index_doc" => "INDEX-VAULT"
+        "prepare_batch" | "process_batch_item" => "ETL-CLUSTER"
+        _ => "EXT-TARGET"
+    }
+}
+
+/// Debit `amount` from `from_acct` into clearing escrow, preserving total bank money.
+pub fn ExternalWorld.execute_debit(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    from_acct: u64,
+    amount: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        if from_acct >= st.accounts.len() {
+            return record_err_execution(mut st, key, "debit_source", "invalid source account")
+        }
+        if amount == 0 {
+            return record_err_execution(mut st, key, "debit_source", "transfer amount must be > 0")
+        }
+        if st.transfers.contains(transfer_id) {
+            return record_err_execution(mut st, key, "debit_source", "duplicate transfer_id")
+        }
+        let bal = st.accounts[from_acct]
+        if bal < amount {
+            return record_err_execution(mut st, key, "debit_source", "insufficient_funds")
+        }
+        st.accounts[from_acct] = bal - amount
+        st.pending_clearing = std.u64.saturating_add(st.pending_clearing, amount)
+        st.transfers.insert(
+            transfer_id.clone(),
+            PendingTransferHold {
+                transfer_id: transfer_id.clone()
+                from_account: from_acct
+                to_account: 0
+                amount
+            },
+        )
+        let out = std.json.encode(DebitSourceOutput { debit_ref: "deb-$transfer_id" })
+        record_ok_execution(mut st, key, "debit_source", out)
+    }
+}
+
+/// Stage a pending credit hold for `transfer_id` to `to_acct` while funds remain in escrow.
+pub fn ExternalWorld.execute_credit(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    to_acct: u64,
+    amount: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        if to_acct >= st.accounts.len() {
+            return record_err_execution(mut st, key, "credit_destination", "invalid destination account")
+        }
+        let .Some(hold_view) = st.transfers.get_view(transfer_id) else {
+            return record_err_execution(mut st, key, "credit_destination", "missing debit hold")
+        }
+        let hold = hold_view.to_owned()
+        if hold.amount != amount || hold.refunded || hold.settled || hold.credit_staged {
+            return record_err_execution(mut st, key, "credit_destination", "invalid transfer hold state")
+        }
+        hold.to_account = to_acct
+        hold.credit_staged = true
+        st.transfers.insert(transfer_id.clone(), hold)
+        let out = std.json.encode(CreditDestinationOutput { credit_ref: "crd-$transfer_id" })
+        record_ok_execution(mut st, key, "credit_destination", out)
+    }
+}
+
+/// Submit a staged transfer to external clearing, preserving funds in `pending_clearing` until webhook settlement.
+pub fn ExternalWorld.execute_clearing(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    to_acct: u64,
+    amount: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        let .Some(hold_view) = st.transfers.get_view(transfer_id) else {
+            return record_err_execution(mut st, key, "settle_external_clearing", "missing transfer hold")
+        }
+        let hold = hold_view.to_owned()
+        if !hold.credit_staged || hold.to_account != to_acct || hold.amount != amount || hold.refunded || hold.settled {
+            return record_err_execution(mut st, key, "settle_external_clearing", "transfer hold not ready for clearing")
+        }
+        hold.clearing_submitted = true
+        st.transfers.insert(transfer_id.clone(), hold)
+        let out = std.json.encode(ClearingOutput { clearing_ref: "clr-$transfer_id" })
+        record_ok_execution(mut st, key, "settle_external_clearing", out)
+    }
+}
+
+/// Idempotently finalize clearing settlement for `transfer_id`, moving funds from clearing escrow to destination account.
+pub fn ExternalWorld.finalize_clearing(w: ExternalWorld, transfer_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        let .Some(hold_view) = st.transfers.get_view(transfer_id) else {
+            return false
+        }
+        let hold = hold_view.to_owned()
+        if hold.settled || hold.refunded || !hold.credit_staged {
+            return false
+        }
+        if st.pending_clearing < hold.amount || hold.to_account >= st.accounts.len() {
+            return false
+        }
+        st.pending_clearing -= hold.amount
+        st.accounts[hold.to_account] = std.u64.saturating_add(st.accounts[hold.to_account], hold.amount)
+        hold.settled = true
+        st.transfers.insert(transfer_id.clone(), hold)
+        true
+    }
+}
+
+/// Reverse a staged destination credit hold as the first LIFO compensation step.
+pub fn ExternalWorld.execute_reverse_credit(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    to_acct: u64,
+    amount: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        let .Some(hold_view) = st.transfers.get_view(transfer_id) else {
+            return record_err_execution(mut st, key, "reverse_credit", "missing transfer hold")
+        }
+        let hold = hold_view.to_owned()
+        if !hold.credit_staged || hold.settled || hold.to_account != to_acct || hold.amount != amount {
+            return record_err_execution(mut st, key, "reverse_credit", "credit hold cannot be reversed")
+        }
+        hold.credit_staged = false
+        hold.clearing_submitted = false
+        st.transfers.insert(transfer_id.clone(), hold)
+        let out = std.json.encode(CompensationOutput { reversed_ref: "rev-crd-$transfer_id" })
+        record_ok_execution(mut st, key, "reverse_credit", out)
+    }
+}
+
+/// Refund a debited transfer from clearing escrow back to `from_acct`, preserving total bank money.
+pub fn ExternalWorld.execute_refund_debit(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    from_acct: u64,
+    amount: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        let .Some(hold_view) = st.transfers.get_view(transfer_id) else {
+            return record_err_execution(mut st, key, "refund_debit", "missing transfer hold")
+        }
+        let hold = hold_view.to_owned()
+        if hold.refunded || hold.settled || hold.credit_staged || hold.from_account != from_acct || hold.amount != amount {
+            return record_err_execution(mut st, key, "refund_debit", "transfer hold not refundable")
+        }
+        if st.pending_clearing < amount || from_acct >= st.accounts.len() {
+            return record_err_execution(mut st, key, "refund_debit", "insufficient escrow to refund")
+        }
+        st.pending_clearing -= amount
+        st.accounts[from_acct] = std.u64.saturating_add(st.accounts[from_acct], amount)
+        hold.refunded = true
+        st.transfers.insert(transfer_id.clone(), hold)
+        let out = std.json.encode(CompensationOutput { reversed_ref: "ref-deb-$transfer_id" })
+        record_ok_execution(mut st, key, "refund_debit", out)
+    }
+}
+
+/// Reserve `qty` units of `sku_id` for `order_id`, moving stock from `available` to `reserved`.
+pub fn ExternalWorld.execute_reserve_stock(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    sku_id: u64,
+    qty: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        if sku_id >= st.skus.len() {
+            return record_err_execution(mut st, key, "reserve_stock", "invalid sku_id")
+        }
+        if qty == 0 {
+            return record_err_execution(mut st, key, "reserve_stock", "quantity must be > 0")
+        }
+        if st.reservations.contains(order_id) {
+            return record_err_execution(mut st, key, "reserve_stock", "duplicate order reservation")
+        }
+        let sku = st.skus[sku_id]
+        if sku.available < qty {
+            return record_err_execution(mut st, key, "reserve_stock", "out_of_stock")
+        }
+        st.skus[sku_id] = SkuStock {
+            available: sku.available - qty
+            reserved: std.u64.saturating_add(sku.reserved, qty)
+            shipped: sku.shipped
+        }
+        let reservation_id = "res-$order_id"
+        st.reservations.insert(
+            order_id.clone(),
+            StockReservation {
+                order_id: order_id.clone()
+                reservation_id: reservation_id.clone()
+                sku_id
+                quantity: qty
+            },
+        )
+        let out = std.json.encode(ReserveStockOutput { reservation_id })
+        record_ok_execution(mut st, key, "reserve_stock", out)
+    }
+}
+
+/// Authorize a card payment for `order_id`.
+pub fn ExternalWorld.execute_authorize_card(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    amount_cents: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        if amount_cents == 0 {
+            return record_err_execution(mut st, key, "authorize_card", "amount_cents must be > 0")
+        }
+        if !st.reservations.contains(order_id) {
+            return record_err_execution(mut st, key, "authorize_card", "missing stock reservation")
+        }
+        let auth_id = "auth-$order_id"
+        st.card_auths.insert(
+            order_id.clone(),
+            CardAuthRecord {
+                order_id: order_id.clone()
+                auth_id: auth_id.clone()
+                amount_cents
+            },
+        )
+        let out = std.json.encode(AuthorizeCardOutput { auth_id })
+        record_ok_execution(mut st, key, "authorize_card", out)
+    }
+}
+
+/// Ship a reserved order, moving stock from `reserved` to `shipped`.
+pub fn ExternalWorld.execute_ship_order(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    reservation_id: str,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        let .Some(res_view) = st.reservations.get_view(order_id) else {
+            return record_err_execution(mut st, key, "ship_order", "reservation not found")
+        }
+        let res = res_view.to_owned()
+        if res.reservation_id != reservation_id || res.shipped || res.released {
+            return record_err_execution(mut st, key, "ship_order", "reservation not shippable")
+        }
+        let sku = st.skus[res.sku_id]
+        if sku.reserved < res.quantity {
+            return record_err_execution(mut st, key, "ship_order", "reserved stock underflow")
+        }
+        st.skus[res.sku_id] = SkuStock {
+            available: sku.available
+            reserved: sku.reserved - res.quantity
+            shipped: std.u64.saturating_add(sku.shipped, res.quantity)
+        }
+        res.shipped = true
+        st.reservations.insert(order_id.clone(), res)
+        let out = std.json.encode(ShipOrderOutput { tracking_id: "trk-$order_id" })
+        record_ok_execution(mut st, key, "ship_order", out)
+    }
+}
+
+/// Void a previously authorized card hold for `order_id`.
+pub fn ExternalWorld.execute_void_auth(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    auth_id: str,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        let .Some(auth_view) = st.card_auths.get_view(order_id) else {
+            return record_err_execution(mut st, key, "void_auth", "card auth not found")
+        }
+        let auth = auth_view.to_owned()
+        if auth.auth_id != auth_id || auth.voided {
+            return record_err_execution(mut st, key, "void_auth", "card auth cannot be voided")
+        }
+        auth.voided = true
+        st.card_auths.insert(order_id.clone(), auth)
+        let out = std.json.encode(CompensationOutput { reversed_ref: "void-$auth_id" })
+        record_ok_execution(mut st, key, "void_auth", out)
+    }
+}
+
+/// Release reserved SKU units back to `available` for `order_id`.
+pub fn ExternalWorld.execute_release_stock(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    reservation_id: str,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        let .Some(res_view) = st.reservations.get_view(order_id) else {
+            return record_err_execution(mut st, key, "release_stock", "reservation not found")
+        }
+        let res = res_view.to_owned()
+        if res.reservation_id != reservation_id || res.shipped || res.released {
+            return record_err_execution(mut st, key, "release_stock", "reservation cannot be released")
+        }
+        let sku = st.skus[res.sku_id]
+        if sku.reserved < res.quantity {
+            return record_err_execution(mut st, key, "release_stock", "reserved stock underflow")
+        }
+        st.skus[res.sku_id] = SkuStock {
+            available: std.u64.saturating_add(sku.available, res.quantity)
+            reserved: sku.reserved - res.quantity
+            shipped: sku.shipped
+        }
+        res.released = true
+        st.reservations.insert(order_id.clone(), res)
+        let out = std.json.encode(CompensationOutput { reversed_ref: "rel-$reservation_id" })
+        record_ok_execution(mut st, key, "release_stock", out)
+    }
+}
+
+/// Execute OCR extraction for `doc_id` at `tier` and record ground-truth execution.
+pub fn ExternalWorld.execute_ocr(
+    w: ExternalWorld,
+    key: str,
+    doc_id: str,
+    tier: u8,
+    confidence_bps: u16,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        if confidence_bps > 10_000 {
+            return record_err_execution(mut st, key, "ocr", "confidence_bps exceeds 10000")
+        }
+        let activity_name = if tier == 0 { "ocr_fast" } else { "ocr_fallback" }
+        let out = std.json.encode(OcrOutput {
+            tier
+            confidence_bps
+            text: "ocr:$doc_id:tier:$tier"
+        })
+        record_ok_execution(mut st, key, activity_name, out)
+    }
+}
+
+/// Persist an indexed document in `ExternalWorld` and record ground-truth execution.
+pub fn ExternalWorld.execute_index_doc(
+    w: ExternalWorld,
+    key: str,
+    doc_id: str,
+    text: str,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        st.indexed_docs.insert(doc_id.clone(), text.clone())
+        let out = std.json.encode(IndexDocOutput { index_id: "idx-$doc_id" })
+        record_ok_execution(mut st, key, "index_doc", out)
+    }
+}
+
+/// Record batch preparation for `batch_id`.
+pub fn ExternalWorld.execute_batch_prepare(
+    w: ExternalWorld,
+    key: str,
+    batch_id: str,
+    expected_children: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        if expected_children == 0 {
+            return record_err_execution(mut st, key, "prepare_batch", "expected_children must be > 0")
+        }
+        st.batch_prepared.insert(batch_id.clone(), expected_children)
+        let out = std.json.encode(PrepareBatchOutput { prepared: true })
+        record_ok_execution(mut st, key, "prepare_batch", out)
+    }
+}
+
+/// Process a single ETL batch child item in `ExternalWorld`.
+pub fn ExternalWorld.execute_batch_item(
+    w: ExternalWorld,
+    key: str,
+    batch_id: str,
+    child_index: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate(mut st, key) is .Some(res) {
+            return res
+        }
+        let item_key = "$batch_id:$child_index"
+        let result_ref = "etl-$batch_id-$child_index"
+        st.batch_items.insert(item_key, result_ref.clone())
+        let out = std.json.encode(BatchItemOutput { result_ref })
+        record_ok_execution(mut st, key, "process_batch_item", out)
+    }
+}
+
+/// Negative-test seam: deliberately inject a duplicate execution record to prove oracle detection.
+priv fn world_inject_duplicate_for_test(w: ExternalWorld, key: str) {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        st.double_executions = std.u64.saturating_add(st.double_executions, 1)
+        st.duplicate_keys.push(key.clone())
+    }
+}
+
+/// Negative-test seam: deliberately leak `delta` from bank account `acct` to prove oracle detection.
+priv fn world_corrupt_bank_balance_for_test(w: ExternalWorld, acct: u64, delta: u64) {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if acct < st.accounts.len() {
+            st.accounts[acct] = if st.accounts[acct] >= delta {
+                st.accounts[acct] - delta
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Negative-test seam: deliberately leak `delta` available units from `sku_id` to prove oracle detection.
+priv fn world_corrupt_sku_stock_for_test(w: ExternalWorld, sku_id: u64, delta: u64) {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if sku_id < st.skus.len() {
+            let cur = st.skus[sku_id]
+            let next_avail = if cur.available >= delta { cur.available - delta } else { 0 }
+            st.skus[sku_id] = SkuStock {
+                available: next_avail
+                reserved: cur.reserved
+                shipped: cur.shipped
+            }
+        }
+    }
+}
+
+/// Scripted or probabilistic activity fault injected by `Executor`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ForcedFault {
+    TransientFailure
+    PermanentFailure
+    DeadLetter
+    CrashBeforeEffect
+    CrashAfterEffect
+}
+
+/// Cumulative counters of faults injected by `FaultInjector`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FaultStats {
+    pub crashes_injected: u64 = 0
+    pub transient_failures_injected: u64 = 0
+    pub permanent_failures_injected: u64 = 0
+    pub dead_letters_injected: u64 = 0
+}
+
+priv struct FaultState {
+    rng: Rng
+    config: FaultConfig
+    forced_by_key: std.BTreeMap<str, Vec<ForcedFault>>
+    forced_by_activity: std.BTreeMap<str, Vec<ForcedFault>>
+    crash_wave_remaining: u64 = 0
+    stats: FaultStats = FaultStats {}
+}
+
+/// Thread-safe deterministic chaos injector driving `Executor` fault outcomes.
+/// Transitively linear via its shared mutex handle and structurally `Shareable`; close via `FaultInjector.close`.
+pub struct FaultInjector {
+    priv state: std.sync.Shared<std.sync.Mutex<FaultState>>
+}
+
+/// Construct a new `FaultInjector` with deterministic seed and fault probabilities.
+pub fn FaultInjector.new(seed: u64, config: FaultConfig) -> FaultInjector {
+    FaultInjector {
+        state: std.sync.Shared.new_mutex(FaultState {
+            rng: Rng.new(std.u64.wrapping_add(seed, 0x517C_C1B7_2722_0A95))
+            config: config.clone()
+            forced_by_key: std.BTreeMap.new()
+            forced_by_activity: std.BTreeMap.new()
+        })
+    }
+}
+
+/// Clone a shared linear handle referencing the same `FaultInjector`.
+pub fn FaultInjector.share(f: FaultInjector) -> FaultInjector {
+    FaultInjector {
+        state: f.state.share()
+    }
+}
+
+/// Consume and release this `FaultInjector` handle.
+pub fn FaultInjector.close(move f: FaultInjector) {
+    let FaultInjector { state } = move f
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Replace the active probabilistic `FaultConfig`.
+priv fn faults_set_config(f: FaultInjector, config: FaultConfig) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.config = config.clone()
+    }
+}
+
+/// Enqueue a scripted fault to trigger on the next execution of `activity_name`.
+pub fn FaultInjector.push_activity_fault(
+    f: FaultInjector,
+    activity_name: str,
+    fault: ForcedFault,
+) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        let list: Vec<ForcedFault> = match st.forced_by_activity.get_view(activity_name) {
+            .Some(v) => v.to_owned()
+            .None => []
+        }
+        list.push(fault)
+        st.forced_by_activity.insert(activity_name.clone(), list)
+    }
+}
+
+/// Enqueue a scripted fault to trigger on the exact `idempotency_key`.
+priv fn faults_push_key_fault(
+    f: FaultInjector,
+    idempotency_key: str,
+    fault: ForcedFault,
+) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        let list: Vec<ForcedFault> = match st.forced_by_key.get_view(idempotency_key) {
+            .Some(v) => v.to_owned()
+            .None => []
+        }
+        list.push(fault)
+        st.forced_by_key.insert(idempotency_key.clone(), list)
+    }
+}
+
+/// Queue `count` immediate worker crashes (`CrashBeforeEffect` / `CrashAfterEffect`) across upcoming activities.
+pub fn FaultInjector.trigger_crash_wave(f: FaultInjector, count: u64) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.crash_wave_remaining = std.u64.saturating_add(st.crash_wave_remaining, count)
+    }
+}
+
+/// Disable all probabilistic and scripted faults (used when draining workflows to completion).
+pub fn FaultInjector.clear_faults(f: FaultInjector) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.config = FaultConfig {}
+        st.forced_by_key = std.BTreeMap.new()
+        st.forced_by_activity = std.BTreeMap.new()
+        st.crash_wave_remaining = 0
+    }
+}
+
+/// Read cumulative fault-injection counters.
+pub fn FaultInjector.stats(f: FaultInjector) -> FaultStats {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.stats
+    }
+}
+
+priv fn pop_front_fault(
+    mut table: std.BTreeMap<str, Vec<ForcedFault>>,
+    key: str,
+) -> Option<ForcedFault> {
+    let .Some(list_view) = table.get_view(key) else {
+        return .None
+    }
+    let list = list_view.to_owned()
+    if list.is_empty() {
+        let _ = table.remove(key)
+        return .None
+    }
+    let head = list[0]
+    let rest: Vec<ForcedFault> = Vec.with_capacity(list.len() - 1)
+    for i in 1u64..list.len() {
+        rest.push(list[i])
+    }
+    if rest.is_empty() {
+        let _ = table.remove(key)
+    } else {
+        table.insert(key.clone(), rest)
+    }
+    .Some(head)
+}
+
+priv fn record_fault_stat(mut stats: FaultStats, fault: ForcedFault) {
+    match fault {
+        .CrashBeforeEffect | .CrashAfterEffect => {
+            stats.crashes_injected = std.u64.saturating_add(stats.crashes_injected, 1)
+        }
+        .TransientFailure => {
+            stats.transient_failures_injected = std.u64.saturating_add(stats.transient_failures_injected, 1)
+        }
+        .PermanentFailure => {
+            stats.permanent_failures_injected = std.u64.saturating_add(stats.permanent_failures_injected, 1)
+        }
+        .DeadLetter => {
+            stats.dead_letters_injected = std.u64.saturating_add(stats.dead_letters_injected, 1)
+        }
+    }
+}
+
+priv fn is_compensation_activity(activity_name: str) -> bool {
+    activity_name == "reverse_credit"
+        || activity_name == "refund_debit"
+        || activity_name == "void_auth"
+        || activity_name == "release_stock"
+}
+
+priv fn next_injected_fault(
+    f: FaultInjector,
+    idempotency_key: str,
+    activity_name: str,
+) -> Option<ForcedFault> {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        if pop_front_fault(mut st.forced_by_key, idempotency_key) is .Some(fault) {
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        if pop_front_fault(mut st.forced_by_activity, activity_name) is .Some(fault) {
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        if st.crash_wave_remaining > 0 {
+            st.crash_wave_remaining -= 1
+            let fault = if st.rng.chance_pct(50) {
+                ForcedFault.CrashAfterEffect
+            } else {
+                ForcedFault.CrashBeforeEffect
+            }
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+
+        let cfg = st.config.clone()
+        let roll = st.rng.range(100)
+        let threshold: u64 = cfg.crash_after_effect_pct
+        if roll < threshold {
+            let fault = ForcedFault.CrashAfterEffect
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        threshold = std.u64.saturating_add(threshold, cfg.crash_pct)
+        if roll < threshold {
+            let fault = ForcedFault.CrashBeforeEffect
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        threshold = std.u64.saturating_add(threshold, cfg.transient_fail_pct)
+        if roll < threshold {
+            let fault = ForcedFault.TransientFailure
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        // Keep compensation permanent failures rare (25% of forward permanent rate)
+        // so most sagas demonstrate full LIFO rollback while still exercising Escalated.
+        let perm_pct = if is_compensation_activity(activity_name) {
+            cfg.permanent_fail_pct / 4
+        } else {
+            cfg.permanent_fail_pct
+        }
+        threshold = std.u64.saturating_add(threshold, perm_pct)
+        if roll < threshold {
+            let fault = ForcedFault.PermanentFailure
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        .None
+    }
+}

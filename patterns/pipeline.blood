@@ -1,0 +1,424 @@
+namespace flatline.patterns
+
+priv const MAX_BASIS_POINTS: u16 = 10_000
+
+/// Pure routing decision returned by confidence-based or dynamic pipeline stage classifiers.
+@derive(Eq, Hash, Show, std.Json)
+pub enum RouteDecision<Stage> {
+    Advance(Stage)
+    SkipTo(Stage)
+    FallbackTier { stage: Stage, tier: u8 }
+    EscalateHuman { reason: str }
+    DeadLetter { reason: str }
+    Complete
+}
+
+/// Threshold policy (in basis points, 0..=10_000) and fallback tier budget for stage routing.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ConfidencePolicy {
+    pub accept_bps: u16 = 8_500
+    pub escalate_bps: u16 = 5_000
+    pub max_tier: u8 = 2
+}
+
+/// Errors returned when validating a `ConfidencePolicy` or confidence score.
+@derive(Eq, Show)
+pub enum RouteError {
+    InvalidPolicy { detail: str }
+    InvalidConfidenceBps { bps: u16 }
+}
+
+/// Lifecycle phase of an embeddable converging `BatchTracker`.
+@derive(Copy, Eq, Hash, Show, std.Json, verify.Statechart)
+pub enum BatchPhase {
+    @verify.Statechart(initial: true)
+    Ingesting
+    WaitingBarrier
+    @verify.Statechart(terminal: true)
+    CompletedWithReport
+}
+
+/// Barrier completion or DLQ-convergence report delivered to `BatchTracker.apply_barrier_report`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct BatchReport {
+    pub total: u64
+    pub succeeded: u64 = 0
+    pub failed: u64 = 0
+    pub dead_lettered: u64 = 0
+    pub revision: u64 = 0
+}
+
+/// Errors returned when a `BatchTracker` transition violates count, revision, or phase preconditions.
+@derive(Eq, Show)
+pub enum BatchError {
+    InvalidTotal
+    InvalidState { detail: str }
+    StaleRevision { current_revision: u64, incoming_revision: u64 }
+    CountMismatch { total: u64, sum: u64 }
+    NonMonotonicConvergence { detail: str }
+}
+
+/// Pure, JSON-serializable, `pkg/verify`-embeddable converging fan-out/fan-in batch tracker.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum BatchTracker {
+    Ingesting { expected_total: u64, submitted: u64 = 0 }
+    WaitingBarrier { total: u64 }
+    CompletedWithReport {
+        total: u64
+        succeeded: u64
+        failed: u64
+        dead_lettered: u64
+        revision: u64
+    }
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn checked_report_sum(succeeded: u64, failed: u64, dead_lettered: u64) -> Option<u64> {
+    let .Some(sf) = checked_add_u64(succeeded, failed) else {
+        return .None
+    }
+    checked_add_u64(sf, dead_lettered)
+}
+
+/// Evaluate a stage confidence score (in basis points, 0..=10_000) against `policy` and `current_tier`.
+/// Accepts and advances (or completes when `next_stage` is `.None`) at `>= accept_bps`; otherwise
+/// increments `tier` up to `max_tier`, then escalates (`>= escalate_bps`) or dead-letters (`< escalate_bps`).
+pub fn evaluate_confidence_route<Stage: std.Clone>(
+    policy: ConfidencePolicy,
+    current_stage: Stage,
+    next_stage: Option<Stage>,
+    current_tier: u8,
+    confidence_bps: u16,
+) -> RouteDecision<Stage> fails { RouteError } {
+    if policy.accept_bps > MAX_BASIS_POINTS {
+        fail RouteError.InvalidPolicy {
+            detail: "accept_bps (${policy.accept_bps}) exceeds 10000"
+        }
+    }
+    if policy.escalate_bps > policy.accept_bps {
+        fail RouteError.InvalidPolicy {
+            detail: "escalate_bps (${policy.escalate_bps}) exceeds accept_bps (${policy.accept_bps})"
+        }
+    }
+    if confidence_bps > MAX_BASIS_POINTS {
+        fail RouteError.InvalidConfidenceBps { bps: confidence_bps }
+    }
+
+    if confidence_bps >= policy.accept_bps {
+        return match next_stage {
+            .Some(stage) => RouteDecision.Advance(stage.clone())
+            .None => RouteDecision.Complete
+        }
+    }
+
+    if current_tier < policy.max_tier {
+        return RouteDecision.FallbackTier {
+            stage: current_stage.clone()
+            tier: current_tier + 1
+        }
+    }
+
+    if confidence_bps >= policy.escalate_bps {
+        RouteDecision.EscalateHuman {
+            reason: "confidence $confidence_bps bps below accept threshold ${policy.accept_bps} bps at tier $current_tier"
+        }
+    } else {
+        RouteDecision.DeadLetter {
+            reason: "confidence $confidence_bps bps below escalate threshold ${policy.escalate_bps} bps at tier $current_tier"
+        }
+    }
+}
+
+/// Return true if the routing decision ends automated stage progression (`Complete` or `DeadLetter`).
+pub fn RouteDecision.is_terminal<Stage>(d: RouteDecision<Stage>) -> bool {
+    match d {
+        .Complete | .DeadLetter { .. } => true
+        .Advance(_) | .SkipTo(_) | .FallbackTier { .. } | .EscalateHuman { .. } => false
+    }
+}
+
+/// Return true if the routing decision requires human review (`EscalateHuman`).
+pub fn RouteDecision.requires_human<Stage>(d: RouteDecision<Stage>) -> bool {
+    d is .EscalateHuman { .. }
+}
+
+/// Construct a new `BatchTracker` in `Ingesting` with `expected_total > 0`.
+pub fn BatchTracker.new(expected_total: u64) -> BatchTracker fails { BatchError } {
+    if expected_total == 0 {
+        fail BatchError.InvalidTotal
+    }
+    BatchTracker.Ingesting { expected_total, submitted: 0 }
+}
+
+/// Return the coarse `BatchPhase` projection of `b`.
+pub fn BatchTracker.phase(b: BatchTracker) -> BatchPhase {
+    match b {
+        .Ingesting { .. } => BatchPhase.Ingesting
+        .WaitingBarrier { .. } => BatchPhase.WaitingBarrier
+        .CompletedWithReport { .. } => BatchPhase.CompletedWithReport
+    }
+}
+
+/// Record one submitted child document during `Ingesting`.
+/// Returns `true` when the final expected document flips `b` into `WaitingBarrier`, or `false` while still `Ingesting`.
+pub fn BatchTracker.record_submitted(mut b: BatchTracker) -> bool fails { BatchError } {
+    let (expected_total, submitted) = match b {
+        .Ingesting { expected_total, submitted } => (expected_total, submitted)
+        .WaitingBarrier { .. } => {
+            fail BatchError.InvalidState { detail: "cannot record_submitted while WaitingBarrier" }
+        }
+        .CompletedWithReport { .. } => {
+            fail BatchError.InvalidState {
+                detail: "cannot record_submitted after CompletedWithReport"
+            }
+        }
+    }
+    if expected_total == 0 {
+        fail BatchError.InvalidTotal
+    }
+    if submitted >= expected_total {
+        fail BatchError.InvalidState {
+            detail: "submitted ($submitted) already reached expected_total ($expected_total)"
+        }
+    }
+    let next_submitted = submitted + 1
+    if next_submitted == expected_total {
+        b = BatchTracker.WaitingBarrier { total: expected_total }
+        true
+    } else {
+        b = BatchTracker.Ingesting { expected_total, submitted: next_submitted }
+        false
+    }
+}
+
+/// Explicitly transition `b` from `Ingesting` to `WaitingBarrier { total }` (e.g., after deduplication).
+/// Fails with `InvalidState` if not in a valid `Ingesting` state (`expected_total > 0 && submitted < expected_total`)
+/// or if `total < submitted`, and `InvalidTotal` if `total == 0`.
+pub fn BatchTracker.begin_waiting(mut b: BatchTracker, total: u64) fails { BatchError } {
+    let (expected_total, submitted) = match b {
+        .Ingesting { expected_total, submitted } => (expected_total, submitted)
+        .WaitingBarrier { .. } => {
+            fail BatchError.InvalidState { detail: "batch is already WaitingBarrier" }
+        }
+        .CompletedWithReport { .. } => {
+            fail BatchError.InvalidState {
+                detail: "cannot begin_waiting after CompletedWithReport"
+            }
+        }
+    }
+    if expected_total == 0 || submitted >= expected_total {
+        fail BatchError.InvalidState {
+            detail: "Ingesting snapshot violates invariant (expected_total=$expected_total, submitted=$submitted)"
+        }
+    }
+    if total == 0 {
+        fail BatchError.InvalidTotal
+    }
+    if total < submitted {
+        fail BatchError.InvalidState {
+            detail: "waiting total ($total) is less than already submitted ($submitted)"
+        }
+    }
+    b = BatchTracker.WaitingBarrier { total }
+}
+
+/// Apply an initial or DLQ-convergence `BatchReport` to `b`.
+/// Returns `true` when `b` advances, or `false` on an idempotent identical revision redelivery.
+/// Validates all count, overflow, revision, and monotonicity rules before mutating `b`.
+pub fn BatchTracker.apply_barrier_report(
+    mut b: BatchTracker,
+    report: BatchReport,
+) -> bool fails { BatchError } {
+    if b is .Ingesting { .. } {
+        fail BatchError.InvalidState {
+            detail: "cannot apply barrier report while Ingesting"
+        }
+    }
+    if report.total == 0 {
+        fail BatchError.InvalidTotal
+    }
+    let .Some(report_sum) = checked_report_sum(report.succeeded, report.failed, report.dead_lettered) else {
+        fail BatchError.CountMismatch { total: report.total, sum: std.u64.MAX }
+    }
+    if report_sum != report.total {
+        fail BatchError.CountMismatch { total: report.total, sum: report_sum }
+    }
+
+    match b {
+        .Ingesting { .. } => {
+            fail BatchError.InvalidState {
+                detail: "cannot apply barrier report while Ingesting"
+            }
+        }
+        .WaitingBarrier { total } => {
+            if total == 0 {
+                fail BatchError.InvalidTotal
+            }
+            if report.revision == 0 {
+                fail BatchError.StaleRevision {
+                    current_revision: 0
+                    incoming_revision: 0
+                }
+            }
+            if report.total != total {
+                fail BatchError.CountMismatch { total, sum: report.total }
+            }
+            b = BatchTracker.CompletedWithReport {
+                total
+                succeeded: report.succeeded
+                failed: report.failed
+                dead_lettered: report.dead_lettered
+                revision: report.revision
+            }
+            true
+        }
+        .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+            if total == 0 {
+                fail BatchError.InvalidTotal
+            }
+            if revision == 0 {
+                fail BatchError.InvalidState {
+                    detail: "CompletedWithReport snapshot has invalid revision 0"
+                }
+            }
+            if checked_report_sum(succeeded, failed, dead_lettered) != .Some(total) {
+                fail BatchError.InvalidState {
+                    detail: "CompletedWithReport snapshot violates count conservation"
+                }
+            }
+            if report.revision == 0 || report.revision < revision {
+                fail BatchError.StaleRevision {
+                    current_revision: revision
+                    incoming_revision: report.revision
+                }
+            }
+            if report.revision == revision {
+                if report.total == total
+                    && report.succeeded == succeeded
+                    && report.failed == failed
+                    && report.dead_lettered == dead_lettered
+                {
+                    return false
+                }
+                fail BatchError.StaleRevision {
+                    current_revision: revision
+                    incoming_revision: report.revision
+                }
+            }
+            if report.total != total {
+                fail BatchError.CountMismatch { total, sum: report.total }
+            }
+            if report.succeeded < succeeded {
+                fail BatchError.NonMonotonicConvergence {
+                    detail: "succeeded regressed from $succeeded to ${report.succeeded}"
+                }
+            }
+            if report.failed < failed {
+                fail BatchError.NonMonotonicConvergence {
+                    detail: "failed regressed from $failed to ${report.failed}"
+                }
+            }
+            if report.dead_lettered > dead_lettered {
+                fail BatchError.NonMonotonicConvergence {
+                    detail: "dead_lettered increased from $dead_lettered to ${report.dead_lettered}"
+                }
+            }
+            if report.dead_lettered == dead_lettered {
+                fail BatchError.NonMonotonicConvergence {
+                    detail: "higher revision ${report.revision} did not reduce dead_lettered ($dead_lettered)"
+                }
+            }
+            b = BatchTracker.CompletedWithReport {
+                total
+                succeeded: report.succeeded
+                failed: report.failed
+                dead_lettered: report.dead_lettered
+                revision: report.revision
+            }
+            true
+        }
+    }
+}
+
+/// Return true if `b` is a valid `CompletedWithReport` with zero remaining `dead_lettered` items.
+pub fn BatchTracker.is_fully_converged(b: BatchTracker) -> bool {
+    match b {
+        .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+            if dead_lettered != 0 || total == 0 || revision == 0 {
+                return false
+            }
+            checked_report_sum(succeeded, failed, dead_lettered) == .Some(total)
+        }
+        .Ingesting { .. } | .WaitingBarrier { .. } => false
+    }
+}
+
+/// Check all structural and count-conservation invariants of `BatchTracker`, appending violations to `out`.
+pub fn BatchTracker.check_invariants(
+    b: BatchTracker,
+    mut out: Vec<flatline.state.InvariantViolation>,
+) {
+    match b {
+        .Ingesting { expected_total, submitted } => {
+            if expected_total == 0 {
+                out.push(flatline.state.InvariantViolation {
+                    name: "ingesting_zero_expected_total"
+                    detail: "Ingesting batch must have expected_total > 0"
+                })
+            }
+            if submitted > expected_total {
+                out.push(flatline.state.InvariantViolation {
+                    name: "ingesting_submitted_exceeds_expected"
+                    detail: "submitted ($submitted) exceeds expected_total ($expected_total)"
+                })
+            } else if expected_total > 0 && submitted == expected_total {
+                out.push(flatline.state.InvariantViolation {
+                    name: "ingesting_should_be_waiting"
+                    detail: "Ingesting batch with submitted == expected_total must transition to WaitingBarrier"
+                })
+            }
+        }
+        .WaitingBarrier { total } => {
+            if total == 0 {
+                out.push(flatline.state.InvariantViolation {
+                    name: "waiting_zero_total"
+                    detail: "WaitingBarrier batch must have total > 0"
+                })
+            }
+        }
+        .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+            if total == 0 {
+                out.push(flatline.state.InvariantViolation {
+                    name: "completed_zero_total"
+                    detail: "CompletedWithReport batch must have total > 0"
+                })
+            }
+            if revision == 0 {
+                out.push(flatline.state.InvariantViolation {
+                    name: "completed_zero_revision"
+                    detail: "CompletedWithReport batch must have revision > 0"
+                })
+            }
+            match checked_report_sum(succeeded, failed, dead_lettered) {
+                .None => out.push(flatline.state.InvariantViolation {
+                    name: "completed_count_overflow"
+                    detail: "succeeded + failed + dead_lettered overflows u64"
+                })
+                .Some(sum) => {
+                    if sum != total {
+                        out.push(flatline.state.InvariantViolation {
+                            name: "completed_count_mismatch"
+                            detail: "succeeded + failed + dead_lettered ($sum) != total ($total)"
+                        })
+                    }
+                }
+            }
+        }
+    }
+}

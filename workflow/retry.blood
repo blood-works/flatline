@@ -1,0 +1,123 @@
+namespace flatline.workflow
+
+/// Reason why a retry policy did not schedule another retry attempt.
+@derive(Copy, Eq, Show)
+pub enum ExhaustedReason {
+    ScheduleDone
+    BudgetEmpty
+    NonRetryable
+}
+
+/// Terminal disposition for an activity when retries are exhausted or non-retryable.
+@derive(Copy, Eq, Show)
+pub enum FailureAction {
+    MarkFailed
+    SendToDeadLetter
+}
+
+/// Deterministic outcome computed when evaluating a `RetryPolicy`.
+@derive(Copy, Eq, Show)
+pub enum RetryDecision {
+    RetryAt { delay_ns: u64, next_at_ns: u64, next_retry_attempt: u64 }
+    Exhausted { reason: ExhaustedReason }
+}
+
+/// Deterministic activity retry policy backed by `pkg/schedule`.
+@derive(Eq, Show)
+pub struct RetryPolicy {
+    priv schedule: schedule.Schedule
+}
+
+priv fn mix_entropy(entropy: u64, step: u64) -> u64 {
+    let step_offset = std.u64.wrapping_mul(
+        std.u64.wrapping_add(step, 1),
+        0x9E37_79B9_7F4A_7C15,
+    )
+    let z = std.u64.wrapping_add(entropy, step_offset)
+    z = std.u64.wrapping_mul(z ^ (z >> 30), 0xBF58_476D_1CE4_E5B9)
+    z = std.u64.wrapping_mul(z ^ (z >> 27), 0x94D0_49BB_1331_11EB)
+    z ^ (z >> 31)
+}
+
+/// Wrap a `schedule.Schedule` as a stateless `RetryPolicy`.
+///
+/// Note: `RetryPolicy.next_delay` evaluates schedules statelessly by anchoring
+/// `schedule.Driver.new_at` at `now_ns` on every call, so prefer retry-count-bounded
+/// schedules (`with_recurs`) over wall-time `max_elapsed` combinators.
+pub fn RetryPolicy.from_schedule(move s: schedule.Schedule) -> RetryPolicy {
+    RetryPolicy { schedule: s }
+}
+
+/// Build a capped exponential backoff policy with bounded retry count and jitter.
+pub fn RetryPolicy.exponential_capped(
+    base_ns: u64,
+    max_ns: u64,
+    max_retries: u64,
+    jitter: schedule.Jitter,
+) -> RetryPolicy fails { schedule.Error } {
+    let sched = schedule.exponential(base_ns)
+        .capped(max_ns)?
+        .with_recurs(max_retries)?
+        .jittered(jitter)?
+    RetryPolicy { schedule: sched }
+}
+
+/// Deterministically evaluate the retry delay at `retry_attempt_index` without persisting driver state.
+///
+/// Anchors `schedule.Driver.new_at` at `now_ns` on each invocation; use `with_recurs`
+/// to bound retries rather than `max_elapsed`.
+pub fn RetryPolicy.next_delay(
+    policy: RetryPolicy,
+    retry_attempt_index: u64,
+    now_ns: u64,
+    entropy: u64,
+    delay_hint_ns: Option<u64>,
+) -> RetryDecision {
+    let drv = schedule.Driver.new_at(policy.schedule.clone(), now_ns)
+    loop (i: u64 = 0) {
+        let is_final = i == retry_attempt_index
+        let hint: Option<u64> = if is_final { delay_hint_ns } else { .None }
+        let step_entropy = mix_entropy(entropy, i)
+        match drv.step(now_ns, step_entropy, hint) {
+            .Done => return RetryDecision.Exhausted { reason: ExhaustedReason.ScheduleDone }
+            .Continue { delay_ns, .. } => {
+                if is_final {
+                    return RetryDecision.RetryAt {
+                        delay_ns
+                        next_at_ns: std.u64.saturating_add(now_ns, delay_ns)
+                        next_retry_attempt: std.u64.saturating_add(retry_attempt_index, 1)
+                    }
+                }
+                continue(i + 1)
+            }
+        }
+    }
+}
+
+/// Evaluate the next retry decision and spend `cost` from `budget` only if the schedule continues.
+pub fn RetryPolicy.next_delay_with_budget(
+    policy: RetryPolicy,
+    budget: schedule.RetryBudget,
+    cost: u64,
+    retry_attempt_index: u64,
+    now_ns: u64,
+    entropy: u64,
+    delay_hint_ns: Option<u64>,
+) -> RetryDecision {
+    let decision = RetryPolicy.next_delay(
+        policy,
+        retry_attempt_index,
+        now_ns,
+        entropy,
+        delay_hint_ns,
+    )
+    match decision {
+        .Exhausted { reason } => RetryDecision.Exhausted { reason }
+        .RetryAt { delay_ns, next_at_ns, next_retry_attempt } => {
+            if !budget.try_spend(cost) {
+                return RetryDecision.Exhausted { reason: ExhaustedReason.BudgetEmpty }
+            }
+            RetryDecision.RetryAt { delay_ns, next_at_ns, next_retry_attempt }
+        }
+    }
+}

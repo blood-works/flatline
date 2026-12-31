@@ -1,0 +1,508 @@
+namespace flatline.sim.erp
+
+// Continuous in-memory exercise of the same order saga as the VOPR scenarios.
+// Each asynchronous partner is emulated here. Only the accepted business
+// transitions count toward throughput, never polling or rendering iterations.
+@derive(Copy, std.Json)
+priv struct Partner {
+    sent: u64 = 0
+    replies: u64 = 0
+    waiting: u64 = 0
+    queued: u64 = 0
+    down: bool = false
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    id: u64 = 0
+    warehouse: str = ""
+    channel: str = ""
+    sku: str = ""
+    quantity: u64 = 0
+    cents: u64 = 0
+    events: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ErpSample {
+    started_ms: u64
+    sampled_ms: u64 = 0
+    received: u64 = 0
+    authorised: u64 = 0
+    completed: u64 = 0
+    open: u64 = 0
+    missing: u64 = 0
+    duplicates: u64 = 0
+    audit_failures: u64 = 0
+    overdue: u64 = 0
+    retries: u64 = 0
+    reconciled: u64 = 0
+    recovered: u64 = 0
+    outages: u64 = 0
+    transitions: u64 = 0
+    web: u64 = 0
+    marketplace: u64 = 0
+    trade: u64 = 0
+    stock: Partner = Partner {}
+    payment: Partner = Partner {}
+    shipping: Partner = Partner {}
+    manchester: Warehouse = Warehouse {}
+    rotterdam: Warehouse = Warehouse {}
+    leipzig: Warehouse = Warehouse {}
+    products: Vec<Product> = []
+    trace: Receipt = Receipt {}
+}
+
+priv struct ErpOrder {
+    state: flatline.sim.core.OrderFulfillmentState
+    receipt: Receipt
+    depot: u64
+    primary: bool
+    started: u64
+    due: u64
+    awaiting: bool = false
+    retry: Option<schedule.Driver> = .None
+    affected: bool = false
+}
+
+priv struct Erp {
+    sample: ErpSample
+    rng: std.rand.Rng
+    bins: Vec<StockBin> = Vec.filled(18, StockBin {})
+    orders: Vec<ErpOrder> = []
+    pending: Set<u64> = Set.new()
+    approvals: Map<str, u64> = Map.new()
+    next_fault: u64 = 7000
+    restore: u64 = 0
+    next_trace: u64 = 0
+    last_duplicates: u64 = 0
+    backoff: schedule.Schedule
+}
+
+priv fn start_erp(epoch: u64) -> Erp fails { schedule.Error } {
+    Erp {
+        sample: ErpSample { started_ms: epoch }
+        rng: std.rand.seeded(epoch)
+        backoff: schedule.exponential(schedule.ms(400)).capped(schedule.secs(3))?.jittered(.Equal)?
+    }
+}
+
+priv fn change_order(mut order: ErpOrder, mut sample: ErpSample, event: flatline.sim.core.OrderFulfillmentEvent) {
+    let transition = flatline.sim.core.OrderFulfillmentMachine {}.step(order.state, event)
+    if transition is .Accepted(decision) {
+        if order.state.phase == flatline.sim.core.OrderPhase.Authorizing
+            && decision.next.phase == flatline.sim.core.OrderPhase.Shipping {
+            sample.authorised += 1
+        }
+        order.state = move decision.next
+        sample.transitions += 1
+    } else {
+        // Fail closed. Keep the record visible in the overdue count.
+        order.due = std.u64.MAX
+    }
+}
+
+priv fn catalog_item(sku: u64) -> (str, u64) {
+    match sku {
+        0 => ("FLT-100", 1295)
+        1 => ("BRG-620", 849)
+        2 => ("BLT-250", 1750)
+        3 => ("GSK-081", 495)
+        4 => ("KIT-120", 4599)
+        _ => ("PMP-430", 7995)
+    }
+}
+
+priv fn issue_order(mut erp: Erp, now: u64) {
+    let id = erp.sample.received + 1
+    let channel = erp.rng.below(100)
+    let name = if channel < 55 {
+        erp.sample.web += 1
+        "Web store"
+    } else if channel < 89 {
+        erp.sample.marketplace += 1
+        "Marketplace"
+    } else {
+        erp.sample.trade += 1
+        "Trade"
+    }
+    let quantity = if channel >= 89 { (1 + erp.rng.below(5)) * 12 } else { 1 + erp.rng.below(3) }
+    // Popular consumables turn over faster than full kits and pumps.
+    let demand = erp.rng.below(100)
+    let sku: u64 = if demand < 28 { 0 } else if demand < 52 { 1 } else if demand < 71 {
+        2
+    } else if demand < 85 { 3 } else if demand < 95 { 4 } else { 5 }
+    // Direct orders skew UK, marketplace orders Germany. Most wholesale
+    // cartons start at the Rotterdam distribution centre.
+    let (uk, west): (u64, u64) = if channel < 55 {
+        (68, 78)
+    } else if channel < 89 {
+        (23, 43)
+    } else {
+        (20, 86)
+    }
+    let market = erp.rng.below(100)
+    let preferred: u64 = if market < uk { 0 } else if market < west { 1 } else { 2 }
+    let location = match preferred {
+        0 => "Manchester"
+        1 => "Rotterdam"
+        _ => "Leipzig"
+    }
+    let (code, price) = catalog_item(sku)
+    let cents = quantity * price
+    let order = ErpOrder {
+        state: flatline.sim.core.OrderFulfillmentMachine {}.initial()
+        receipt: Receipt { id, channel: name, sku: code, quantity, cents, events: ["0 ms · Order received · $location"] }
+        depot: preferred
+        primary: erp.rng.below(100) < 60
+        started: now
+        due: now + erp.rng.below(70)
+    }
+    change_order(mut order, mut erp.sample, .Submit { order_id: "$id", sku_id: sku, quantity, amount_cents: cents })
+    erp.sample.received = id
+    if !erp.pending.insert(id) { erp.sample.duplicates += 1 }
+    erp.orders.push(move order)
+}
+
+priv fn partner_fault(mut erp: Erp, now: u64) {
+    if now >= erp.next_fault {
+        let route = erp.sample.outages % 3
+        erp.sample.payment.down = route == 0
+        erp.sample.shipping.down = route == 1
+        erp.sample.stock.down = route == 2
+        erp.sample.outages += 1
+        erp.restore = now + 5000 + erp.rng.below(4000)
+        erp.next_fault = erp.restore + 12000 + erp.rng.below(11000)
+    } else if now >= erp.restore {
+        erp.sample.stock.down = false
+        erp.sample.payment.down = false
+        erp.sample.shipping.down = false
+    }
+}
+
+priv fn record_event(mut order: ErpOrder, now: u64, label: str) {
+    // Keep the latest event (especially completion) at the end of long traces.
+    if order.receipt.events.len() >= 40 {
+        order.receipt.events.truncate(39)
+    }
+    order.receipt.events.push("${now - order.started} ms · $label")
+}
+
+// Return true when the business decision can advance. A negative answer
+// explicitly means the partner refused the request before executing it.
+priv fn exchange(
+    mut order: ErpOrder,
+    mut partner: Partner,
+    mut rng: std.rand.Rng,
+    backoff: schedule.Schedule,
+    mut retries: u64,
+    now: u64,
+    action: str,
+    latency: u64,
+    lookup: bool,
+) -> bool {
+    if !order.awaiting {
+        if order.retry.is_some() {
+            retries += 1
+            record_event(mut order, now, "Retry · $action")
+        } else {
+            record_event(mut order, now, action)
+        }
+        partner.sent += 1
+        order.awaiting = true
+        order.due = now + latency
+        return false
+    }
+    order.awaiting = false
+    if !lookup && ((partner.down && order.primary) || rng.below(1000) < 3) {
+        let driver = order.retry ?? backoff.start()
+        let step = driver.step(schedule.ms(now), rng.next(), .None)
+        order.retry = .Some(move driver)
+        order.affected = true
+        partner.replies += 1
+        if step is .Continue { delay_ns, .. } {
+            order.due = now + delay_ns / schedule.MS
+            record_event(mut order, now, "Service unavailable · retry scheduled")
+        } else {
+            order.due = std.u64.MAX
+        }
+        return false
+    }
+    order.retry = .None
+    order.due = now + rng.below(60)
+    true
+}
+
+priv fn process_order(
+    mut order: ErpOrder,
+    mut s: ErpSample,
+    mut rng: std.rand.Rng,
+    mut bins: Vec<StockBin>,
+    mut approvals: Map<str, u64>,
+    backoff: schedule.Schedule,
+    now: u64,
+) {
+    let id = order.receipt.id
+    match order.state.phase {
+        .Reserving => {
+            let latency = 60 + rng.below(200)
+            if exchange(mut order, mut s.stock, mut rng, backoff, mut s.retries, now, "Reserve stock", latency, false) {
+                s.stock.replies += 1
+                if !allocate_stock(mut bins, mut order, now) {
+                    order.affected = true
+                    order.due = now + 1000
+                    order.retry = .Some(backoff.start())
+                    record_event(mut order, now, "Waiting for replenishment")
+                    return
+                }
+                record_event(mut order, now, "Stock reserved")
+                change_order(mut order, mut s, .StockReserved { reservation_id: "R-$id" })
+            }
+        }
+        .Authorizing => {
+            let lookup = !order.state.unknown_intent_key.is_empty()
+            let action = if lookup { "Check original key A-$id" } else { "Authorise payment A-$id" }
+            let latency = 140 + rng.below(450)
+            if exchange(mut order, mut s.payment, mut rng, backoff, mut s.retries, now, action, latency, lookup) {
+                if lookup {
+                    // Independent partner receipt lookup. Never re-authorise an unknown outcome.
+                    let key = order.state.unknown_intent_key.clone()
+                    if approvals.lookup(key) != .Some(order.state.amount_cents) {
+                        order.due = std.u64.MAX
+                        return
+                    }
+                    let _ = approvals.remove(key)
+                    s.reconciled += 1
+                    record_event(mut order, now, "Original authorisation confirmed")
+                } else if rng.below(1000) < 7 {
+                    let key = "A-$id"
+                    approvals.insert(key.clone(), order.state.amount_cents)
+                    order.affected = true
+                    order.due = now + 1000
+                    record_event(mut order, now, "Payment reply lost")
+                    change_order(mut order, mut s, .CardOutcomeUnknown { idempotency_key: key })
+                    return
+                } else {
+                    record_event(mut order, now, "Payment approved")
+                }
+                s.payment.replies += 1
+                change_order(mut order, mut s, .CardAuthorized { auth_id: "A-$id" })
+            }
+        }
+        .Shipping => {
+            let latency = 180 + rng.below(670)
+            if exchange(mut order, mut s.shipping, mut rng, backoff, mut s.retries, now, "Request carrier label", latency, false) {
+                s.shipping.replies += 1
+                let index = order.depot * 6 + order.state.sku_id
+                bins[index].reserved -= order.state.quantity
+                bins[index].shipped += order.state.quantity
+                record_event(mut order, now, "Label issued · order complete")
+                change_order(mut order, mut s, .OrderShipped { tracking_id: "T-$id" })
+            }
+        }
+        _ => {}
+    }
+}
+
+@derive(std.Json)
+priv struct Product {
+    sku: str
+    manchester: Warehouse
+    rotterdam: Warehouse
+    leipzig: Warehouse
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct Warehouse {
+    available: u64 = 0
+    reserved: u64 = 0
+    shipped: u64 = 0
+    inbound: u64 = 0
+    orders: u64 = 0
+    rerouted: u64 = 0
+}
+
+@derive(Copy)
+priv struct StockBin {
+    available: u64 = 1800
+    reserved: u64 = 0
+    shipped: u64 = 0
+    inbound: u64 = 1800
+    orders: u64 = 0
+    rerouted: u64 = 0
+    due: u64 = 0
+}
+
+priv fn allocate_stock(mut bins: Vec<StockBin>, mut order: ErpOrder, now: u64) -> bool {
+    let qty = order.state.quantity
+    for offset in 0..3 {
+        let depot = (order.depot + offset) % 3
+        let i = depot * 6 + order.state.sku_id
+        if bins[i].available < qty { continue }
+        bins[i].available -= qty
+        bins[i].reserved += qty
+        bins[i].orders += 1
+        order.depot = depot
+        order.receipt.warehouse = match depot {
+            0 => "Manchester"
+            1 => "Rotterdam"
+            _ => "Leipzig"
+        }
+        if offset != 0 {
+            bins[i].rerouted += 1
+            record_event(mut order, now, "Rerouted · local stock insufficient")
+        }
+        return true
+    }
+    false
+}
+
+priv fn restock(mut bins: Vec<StockBin>, mut rng: std.rand.Rng, now: u64) {
+    for bin in mut bins {
+        if bin.due == 0 && bin.available < 450 {
+            bin.due = now + 1400 + rng.below(5600)
+        } else if bin.due > 0 && now >= bin.due {
+            bin.inbound += 1800
+            bin.available += 1800
+            bin.due = 0
+        }
+    }
+}
+
+priv fn bin_totals(bin: StockBin) -> Warehouse {
+    Warehouse {
+        available: bin.available
+        reserved: bin.reserved
+        shipped: bin.shipped
+        inbound: bin.inbound
+        orders: bin.orders
+        rerouted: bin.rerouted
+    }
+}
+
+priv fn warehouse_totals(bins: Vec<StockBin>, depot: u64) -> Warehouse {
+    let w = Warehouse {}
+    for i in 0..6 {
+        let j = depot * 6 + i
+        w.available += bins[j].available
+        w.reserved += bins[j].reserved
+        w.shipped += bins[j].shipped
+        w.inbound += bins[j].inbound
+        w.orders += bins[j].orders
+        w.rerouted += bins[j].rerouted
+    }
+    w
+}
+
+priv fn finish_order(mut erp: Erp, order: ErpOrder, now: u64) {
+    // Requests are issued in strictly increasing order. A successful removal
+    // is the only way an ID can be counted as completed, even for late replies.
+    if !erp.pending.remove(order.receipt.id) {
+        erp.sample.duplicates += 1
+        return
+    }
+    erp.sample.completed += 1
+    if order.affected { erp.sample.recovered += 1 }
+    if erp.sample.trace.id == 0 || (order.affected && now >= erp.next_trace) {
+        erp.sample.trace = order.receipt.clone()
+        erp.next_trace = now + 9000
+    }
+}
+
+priv fn erp_tick(mut erp: Erp, now: u64, count: u64) fails { std.NotFound } {
+    partner_fault(mut erp, now)
+    restock(mut erp.bins, mut erp.rng, now)
+    for _ in 0..count {
+        if erp.pending.len() >= 16384 { break }
+        issue_order(mut erp, now)
+    }
+    for order in mut erp.orders {
+        if now >= order.due {
+            process_order(mut order, mut erp.sample, mut erp.rng, mut erp.bins, mut erp.approvals, erp.backoff, now)
+        }
+    }
+    let i: u64 = 0
+    while i < erp.orders.len() {
+        if erp.orders[i].state.phase == flatline.sim.core.OrderPhase.Completed {
+            let order = erp.orders.swap_remove(i)?
+            finish_order(mut erp, order, now)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn count_partner(mut p: Partner, waiting: bool) {
+    if waiting { p.waiting += 1 } else { p.queued += 1 }
+}
+
+priv fn erp_snapshot(mut erp: Erp, now: u64, wall: u64) {
+    erp.sample.sampled_ms = wall
+    erp.sample.overdue = 0
+    erp.sample.stock.waiting = 0
+    erp.sample.stock.queued = 0
+    erp.sample.payment.waiting = 0
+    erp.sample.payment.queued = 0
+    erp.sample.shipping.waiting = 0
+    erp.sample.shipping.queued = 0
+    erp.sample.manchester = warehouse_totals(erp.bins, 0)
+    erp.sample.rotterdam = warehouse_totals(erp.bins, 1)
+    erp.sample.leipzig = warehouse_totals(erp.bins, 2)
+    erp.sample.products.clear()
+    for i in 0..flatline.sim.core.SKU_COUNT {
+        let (sku, _) = catalog_item(i)
+        erp.sample.products.push(Product {
+            sku
+            manchester: bin_totals(erp.bins[i])
+            rotterdam: bin_totals(erp.bins[i + 6])
+            leipzig: bin_totals(erp.bins[i + 12])
+        })
+    }
+    let seen: Set<u64> = Set.new()
+    for order in erp.orders {
+        if !erp.pending.contains(order.receipt.id) || !seen.insert(order.receipt.id) { continue }
+        if now - order.started > 30000 { erp.sample.overdue += 1 }
+        match order.state.phase {
+            .Reserving => count_partner(mut erp.sample.stock, order.awaiting)
+            .Authorizing => count_partner(mut erp.sample.payment, order.awaiting)
+            .Shipping => count_partner(mut erp.sample.shipping, order.awaiting)
+            _ => {}
+        }
+    }
+    erp.sample.open = seen.len()
+    let accounted = erp.sample.completed + seen.len()
+    erp.sample.missing = erp.sample.received - std.num.min(accounted, erp.sample.received)
+    // Audit individual SKUs so offsetting discrepancies cannot cancel out.
+    // A duplicate completion affects the interval in which it was detected.
+    let failed = accounted != erp.sample.received || seen.len() != erp.pending.len()
+        || seen.len() != erp.orders.len() || erp.sample.duplicates != erp.last_duplicates
+    for bin in erp.bins {
+        if bin.inbound != bin.available + bin.reserved + bin.shipped { failed = true }
+    }
+    if failed { erp.sample.audit_failures += 1 }
+    erp.last_duplicates = erp.sample.duplicates
+}
+
+/// Standalone NDJSON producer. Admission is capped per wakeup so a suspended
+/// host never backfills an outage with fabricated seconds of historical work.
+pub fn main() fails { std.sys.IoError, schedule.Error, std.NotFound } {
+    provide { std.sys.Host } {
+        let epoch = std.sys.Clock.wall().ns.to_u64() / schedule.MS
+        let erp = start_erp(epoch)?
+        let origin = std.sys.Clock.now()
+        let next: u64 = 1000
+        loop {
+            let now = (std.sys.Clock.now() - origin) / schedule.MS
+            let burst = if now % 37000 < 6000 { 5 } else { 0 }
+            let count = 4 + erp.rng.below(7) + burst
+            erp_tick(mut erp, now, count)?
+            if now >= next {
+                erp_snapshot(mut erp, now, std.sys.Clock.wall().ns.to_u64() / schedule.MS)
+                let line = std.json.encode(erp.sample)
+                std.sys.Stdio.write_out("$line\n")?
+                next = now + 1000
+            }
+            std.time.sleep(std.time.millis(20))
+        }
+    }
+}

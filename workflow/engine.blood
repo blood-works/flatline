@@ -1,0 +1,718 @@
+namespace flatline.workflow
+
+/// Errors returned by durable workflow engine operations.
+@derive(Eq, Show)
+pub enum WorkflowError {
+    Store(StoreError)
+    Envelope(EnvelopeError)
+    Key(KeyError)
+    Coordination(CoordinationError)
+    IntentNotReady { idempotency_key: str, next_attempt_at_ns: u64 }
+    IntentNotClaimable { idempotency_key: str, status: ActivityStatus }
+    QueuePaused { queue: str }
+}
+
+/// Optional metadata and deduplication configuration for workflow creation.
+@derive(Eq, Show)
+pub struct InitWorkflowOptions {
+    pub workflow_type: str = ""
+    pub parent_workflow_id: str = ""
+    pub barrier_id: str = ""
+    pub dedupe_key: Option<str> = .None
+    pub status_tag: str = ""
+}
+
+/// Durable activity dispatch specification produced by encoding a state machine command.
+@derive(Eq, Show)
+pub struct CommandSpec {
+    pub queue: str = "default"
+    pub priority: i32 = 0
+    pub activity_name: str
+    pub payload_json: str
+}
+
+/// Optional coordination updates committed atomically alongside an applied workflow event.
+@derive(Eq, Show)
+pub struct ApplyEventOptions {
+    pub status_tag: str = ""
+    pub ack_signal_id: Option<str> = .None
+    pub timers: Vec<TimerRecord> = []
+    pub cancel_timer_ids: Vec<str> = []
+    pub barrier: Option<BatchBarrier> = .None
+}
+
+/// Request payload for idempotently enqueuing a durable workflow signal via `send_signal`.
+@derive(Eq, Show)
+pub struct SignalRequest {
+    pub workflow_id: str
+    pub signal_id: str
+    pub signal_name: str
+    pub payload_json: str = ""
+}
+
+/// Result of applying an event to a durable workflow.
+@derive(Eq, Show)
+pub struct AppliedTransition<S, Cmd> {
+    pub revision: u64
+    pub transition: flatline.state.Transition<S, Cmd>
+    pub scheduled_keys: Vec<str>
+}
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+priv fn map_store_error(err: StoreError) -> WorkflowError {
+    match err {
+        .NotReady { idempotency_key, next_attempt_at_ns } => WorkflowError.IntentNotReady {
+            idempotency_key: idempotency_key.clone()
+            next_attempt_at_ns
+        }
+        .NotClaimable { idempotency_key, status } => WorkflowError.IntentNotClaimable {
+            idempotency_key: idempotency_key.clone()
+            status
+        }
+        .QueuePaused { queue } => WorkflowError.QueuePaused {
+            queue: queue.clone()
+        }
+        .NotFound { .. }
+        | .AlreadyExists { .. }
+        | .AlreadyProcessed { .. }
+        | .Conflict { .. }
+        | .StaleAttempt { .. }
+        | .WrongLeaseOwner { .. }
+        | .InvalidState { .. }
+        | .FaultInjected { .. }
+        | .Backend { .. } => WorkflowError.Store(err.clone())
+    }
+}
+
+priv fn commit_noop_event<S, Cmd>(
+    workflow_id: str,
+    revision: u64,
+    now_ns: u64,
+    kind: AuditKind,
+    event_name: str,
+    reason: str,
+    ack_signal_id: Option<str>,
+    move transition: flatline.state.Transition<S, Cmd>,
+) -> AppliedTransition<S, Cmd> needs { Store } fails { WorkflowError } {
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision
+        at_ns: now_ns
+        kind
+        event_name: event_name.clone()
+        detail: reason.clone()
+    }
+    Store.commit_noop_transition(workflow_id, revision, ack_signal_id, audit, now_ns) catch {
+        err => fail map_store_error(err)
+    }
+    AppliedTransition {
+        revision
+        transition
+        scheduled_keys: []
+    }
+}
+
+priv fn decode_workflow_state<S: std.Json>(
+    env: SnapshotEnvelope,
+    target_version: u32,
+    upcast: (u32, str) -> str fails E,
+) -> S fails { WorkflowError, E } {
+    decode_snapshot_with_upcast<S>(env, target_version, upcast) catch {
+        EnvelopeError.UnsupportedVersion { found, expected } => {
+            fail WorkflowError.Envelope(EnvelopeError.UnsupportedVersion { found, expected })
+        }
+        EnvelopeError.DecodeFailed { detail } => {
+            fail WorkflowError.Envelope(EnvelopeError.DecodeFailed { detail })
+        }
+        EnvelopeError.UpcastFailed { from, to, detail } => {
+            fail WorkflowError.Envelope(EnvelopeError.UpcastFailed { from, to, detail })
+        }
+        _ => ?
+    }
+}
+
+priv fn persist_retry_decision(
+    move parts: TicketParts,
+    current: ActivityIntent,
+    now_ns: u64,
+    decision: RetryDecision,
+    on_exhausted: FailureAction,
+    error_detail: str,
+) -> ActivityIntent needs { Store } fails { WorkflowError } {
+    let updated = current.clone()
+    updated.attempt = parts.attempt
+    updated.lease_owner = ""
+    updated.lease_expires_at_ns = 0
+    if updated.progress_json.is_empty() && !parts.progress_json.is_empty() {
+        updated.progress_json = parts.progress_json
+    }
+    updated.error_detail = error_detail.clone()
+    updated.updated_at_ns = now_ns
+
+    let audit_kind = match decision {
+        .RetryAt { next_at_ns, next_retry_attempt, .. } => {
+            updated.status = ActivityStatus.Pending
+            updated.retry_attempt = next_retry_attempt
+            updated.next_attempt_at_ns = next_at_ns
+            AuditKind.ActivityRetryScheduled
+        }
+        .Exhausted { .. } => match on_exhausted {
+            .MarkFailed => {
+                updated.status = ActivityStatus.Failed
+                AuditKind.ActivityFailed
+            }
+            .SendToDeadLetter => {
+                updated.status = ActivityStatus.DeadLetter
+                AuditKind.ActivityDeadLettered
+            }
+        }
+    }
+
+    let audit_detail = match decision {
+        .RetryAt { .. } => error_detail.clone()
+        .Exhausted { reason } => {
+            if error_detail.is_empty() {
+                std.text.show(reason)
+            } else {
+                "${std.text.show(reason)}: $error_detail"
+            }
+        }
+    }
+
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: parts.workflow_id
+        revision: updated.workflow_revision
+        at_ns: now_ns
+        kind: audit_kind
+        detail: audit_detail
+        idempotency_key: parts.idempotency_key
+    }
+
+    Store.update_intent(parts.attempt, parts.lease_owner, updated, audit) catch {
+        err => fail map_store_error(err)
+    }
+    updated
+}
+
+/// Initialize and persist a new workflow at revision 0 using `m.initial()`.
+pub fn init_workflow<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd>(
+    m: M,
+    workflow_id: str,
+    schema_version: u32,
+) -> SnapshotEnvelope needs { Store, std.sys.Clock } fails { WorkflowError } {
+    match init_workflow_deduped<M, S, Ev, Cmd>(m, workflow_id, schema_version, InitWorkflowOptions {})? {
+        .Created(env) => env
+        .Deduplicated { envelope, .. } => envelope
+    }
+}
+
+/// Initialize a new workflow with optional metadata and idempotent business-key deduplication.
+pub fn init_workflow_deduped<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd>(
+    m: M,
+    workflow_id: str,
+    schema_version: u32,
+    options: InitWorkflowOptions,
+) -> CreateWorkflowResult needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    let initial_state = m.initial()
+    let base = encode_snapshot(workflow_id, schema_version, 0, initial_state, now_ns, now_ns)
+    let dedupe_str = match options.dedupe_key {
+        .Some(dk) => dk.clone()
+        .None => ""
+    }
+    let env = SnapshotEnvelope {
+        workflow_id: base.workflow_id
+        workflow_type: options.workflow_type.clone()
+        parent_workflow_id: options.parent_workflow_id.clone()
+        barrier_id: options.barrier_id.clone()
+        dedupe_key: dedupe_str
+        status_tag: options.status_tag.clone()
+        schema_version: base.schema_version
+        revision: base.revision
+        state_json: base.state_json
+        created_at_ns: base.created_at_ns
+        updated_at_ns: base.updated_at_ns
+    }
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision: 0
+        at_ns: now_ns
+        kind: AuditKind.Initialized
+    }
+    Store.create_workflow(env, options.dedupe_key, audit) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Load and decode a workflow's latest durable state, running `upcast` for older schema versions.
+pub fn load_state<S: std.Json>(
+    workflow_id: str,
+    target_version: u32,
+    upcast: (u32, str) -> str fails E,
+) -> (u64, S) needs { Store } fails { WorkflowError, E } {
+    let env = Store.load_workflow(workflow_id) catch {
+        err => fail map_store_error(err)
+    }
+    let revision = env.revision
+    let state = decode_workflow_state<S>(env, target_version, upcast)?
+    (revision, state)
+}
+
+/// Apply one domain event to a durable workflow, committing accepted transitions atomically with intents and coordination updates.
+pub fn apply_event<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json + std.Clone, Ev, Cmd>(
+    m: M,
+    workflow_id: str,
+    schema_version: u32,
+    event: Ev,
+    options: ApplyEventOptions,
+    upcast: (u32, str) -> str fails E,
+    encode_cmd: Cmd -> CommandSpec,
+) -> AppliedTransition<S, Cmd> needs { Store, std.sys.Clock } fails { WorkflowError, E } {
+    let env = Store.load_workflow(workflow_id) catch {
+        err => fail map_store_error(err)
+    }
+    let current_state = decode_workflow_state<S>(env, schema_version, upcast)?
+    let now_ns = wall_now_ns()
+    let event_name = m.event_name(event)
+    let transition = m.step(current_state, event)
+
+    match transition {
+        .Accepted(decision) => {
+            let next_revision = std.u64.saturating_add(env.revision, 1)
+            let next_status_tag = if options.status_tag.is_empty() {
+                env.status_tag.clone()
+            } else {
+                options.status_tag.clone()
+            }
+            let next_env = SnapshotEnvelope {
+                workflow_id: env.workflow_id.clone()
+                workflow_type: env.workflow_type.clone()
+                parent_workflow_id: env.parent_workflow_id.clone()
+                barrier_id: env.barrier_id.clone()
+                dedupe_key: env.dedupe_key.clone()
+                status_tag: next_status_tag
+                schema_version
+                revision: next_revision
+                state_json: std.json.encode(decision.next)
+                created_at_ns: env.created_at_ns
+                updated_at_ns: now_ns
+            }
+
+            let intents: Vec<ActivityIntent> = Vec.with_capacity(decision.commands.len())
+            let scheduled_keys: Vec<str> = Vec.with_capacity(decision.commands.len())
+            for cmd_index in 0u64..decision.commands.len() {
+                let spec = encode_cmd(decision.commands[cmd_index])
+                let key = new_idempotency_key(
+                    workflow_id,
+                    next_revision,
+                    cmd_index,
+                    spec.activity_name,
+                ) catch {
+                    err => fail WorkflowError.Key(err)
+                }
+                scheduled_keys.push(key.clone())
+                intents.push(ActivityIntent {
+                    idempotency_key: key
+                    workflow_id: workflow_id.clone()
+                    workflow_revision: next_revision
+                    cmd_index
+                    queue: spec.queue
+                    priority: spec.priority
+                    activity_name: spec.activity_name
+                    payload_json: spec.payload_json
+                    status: ActivityStatus.Pending
+                    next_attempt_at_ns: now_ns
+                    created_at_ns: now_ns
+                    updated_at_ns: now_ns
+                })
+            }
+
+            let audit = AuditEntry {
+                seq: 0
+                workflow_id: workflow_id.clone()
+                revision: next_revision
+                at_ns: now_ns
+                kind: AuditKind.TransitionAccepted
+                event_name
+            }
+
+            let req = CommitTransitionRequest {
+                expected_revision: env.revision
+                next: next_env
+                intents
+                timers: options.timers.clone()
+                cancel_timer_ids: options.cancel_timer_ids.clone()
+                barrier: options.barrier.clone()
+                ack_signal_id: options.ack_signal_id.clone()
+                audit
+            }
+            Store.commit_transition(req) catch {
+                err => fail map_store_error(err)
+            }
+            AppliedTransition {
+                revision: next_revision
+                transition
+                scheduled_keys
+            }
+        }
+        .Ignored { reason, .. } => {
+            let detail = reason.clone()
+            commit_noop_event(
+                workflow_id,
+                env.revision,
+                now_ns,
+                AuditKind.TransitionIgnored,
+                event_name,
+                detail,
+                options.ack_signal_id,
+                move transition,
+            )?
+        }
+        .Rejected { reason, .. } => {
+            let detail = reason.clone()
+            commit_noop_event(
+                workflow_id,
+                env.revision,
+                now_ns,
+                AuditKind.TransitionRejected,
+                event_name,
+                detail,
+                options.ack_signal_id,
+                move transition,
+            )?
+        }
+    }
+}
+
+/// Claim a specific ready pending activity intent by idempotency key and return its linear `DispatchTicket`.
+pub fn begin_activity(
+    idempotency_key: str,
+    owner: str,
+    lease_ttl_ns: u64,
+) -> DispatchTicket needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    let claimed = Store.claim_intent(idempotency_key, owner, now_ns, lease_ttl_ns) catch {
+        err => fail map_store_error(err)
+    }
+    make_ticket(move claimed)
+}
+
+/// Claim the highest-priority due pending activity intent from `queue`, returning a linear `DispatchTicket` if any is available.
+pub fn claim_next_activity(
+    queue: str,
+    owner: str,
+    lease_ttl_ns: u64,
+) -> Option<DispatchTicket> needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    let maybe_claimed = Store.claim_next_due(queue, owner, now_ns, lease_ttl_ns) catch {
+        err => fail map_store_error(err)
+    }
+    match move maybe_claimed {
+        .Some(intent) => .Some(make_ticket(move intent))
+        .None => .None
+    }
+}
+
+/// Extend the active lease for `ticket` and optionally checkpoint `progress_json` without consuming the ticket.
+pub fn heartbeat_activity(
+    mut ticket: DispatchTicket,
+    lease_ttl_ns: u64,
+    progress_json: Option<str>,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    let updated = Store.heartbeat_intent(
+        ticket.idempotency_key(),
+        ticket.attempt(),
+        ticket.lease_owner(),
+        now_ns,
+        lease_ttl_ns,
+        progress_json,
+    ) catch {
+        err => fail map_store_error(err)
+    }
+    update_ticket_lease(mut ticket, updated.lease_expires_at_ns, updated.progress_json)
+    updated
+}
+
+/// Consume `ticket` and mark the activity `Succeeded` with `output_json`, atomically emitting its outbox signal.
+pub fn complete_activity(
+    move ticket: DispatchTicket,
+    output_json: str,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let now_ns = wall_now_ns()
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    let updated = current.clone()
+    updated.attempt = parts.attempt
+    updated.status = ActivityStatus.Succeeded
+    updated.lease_owner = ""
+    updated.lease_expires_at_ns = 0
+    if updated.progress_json.is_empty() && !parts.progress_json.is_empty() {
+        updated.progress_json = parts.progress_json
+    }
+    updated.output_json = output_json.clone()
+    updated.error_detail = ""
+    updated.updated_at_ns = now_ns
+
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: parts.workflow_id
+        revision: updated.workflow_revision
+        at_ns: now_ns
+        kind: AuditKind.ActivityCompleted
+        idempotency_key: parts.idempotency_key
+    }
+    Store.update_intent(parts.attempt, parts.lease_owner, updated, audit) catch {
+        err => fail map_store_error(err)
+    }
+    updated
+}
+
+/// Consume `ticket` and either schedule a backoff retry per `policy` or transition to `Failed`/`DeadLetter`.
+pub fn fail_activity(
+    move ticket: DispatchTicket,
+    policy: RetryPolicy,
+    retryable: bool,
+    on_exhausted: FailureAction,
+    error_detail: str,
+    entropy: u64,
+    delay_hint_ns: Option<u64>,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let now_ns = wall_now_ns()
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    let decision = if !retryable {
+        RetryDecision.Exhausted { reason: ExhaustedReason.NonRetryable }
+    } else {
+        policy.next_delay(parts.retry_attempt, now_ns, entropy, delay_hint_ns)
+    }
+    persist_retry_decision(move parts, current, now_ns, decision, on_exhausted, error_detail)?
+}
+
+/// Consume `ticket` and evaluate retry backoff against both `policy` and `budget` before persisting the next state.
+pub fn fail_activity_with_budget(
+    move ticket: DispatchTicket,
+    policy: RetryPolicy,
+    budget: schedule.RetryBudget,
+    cost: u64,
+    retryable: bool,
+    on_exhausted: FailureAction,
+    error_detail: str,
+    entropy: u64,
+    delay_hint_ns: Option<u64>,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let now_ns = wall_now_ns()
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    let can_spend = retryable
+        && current.attempt == parts.attempt
+        && current.status == ActivityStatus.InFlight
+        && current.lease_owner == parts.lease_owner
+    let decision = if !retryable {
+        RetryDecision.Exhausted { reason: ExhaustedReason.NonRetryable }
+    } else if !can_spend {
+        policy.next_delay(parts.retry_attempt, now_ns, entropy, delay_hint_ns)
+    } else {
+        policy.next_delay_with_budget(budget, cost, parts.retry_attempt, now_ns, entropy, delay_hint_ns)
+    }
+    persist_retry_decision(move parts, current, now_ns, decision, on_exhausted, error_detail)?
+}
+
+/// Consume `ticket` and move the activity directly to `DeadLetter` with `reason`.
+pub fn dead_letter_activity(
+    move ticket: DispatchTicket,
+    reason: str,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let now_ns = wall_now_ns()
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    let updated = current.clone()
+    updated.attempt = parts.attempt
+    updated.status = ActivityStatus.DeadLetter
+    updated.lease_owner = ""
+    updated.lease_expires_at_ns = 0
+    if updated.progress_json.is_empty() && !parts.progress_json.is_empty() {
+        updated.progress_json = parts.progress_json
+    }
+    updated.error_detail = reason.clone()
+    updated.updated_at_ns = now_ns
+
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: parts.workflow_id
+        revision: updated.workflow_revision
+        at_ns: now_ns
+        kind: AuditKind.ActivityDeadLettered
+        detail: reason.clone()
+        idempotency_key: parts.idempotency_key
+    }
+    Store.update_intent(parts.attempt, parts.lease_owner, updated, audit) catch {
+        err => fail map_store_error(err)
+    }
+    updated
+}
+
+/// Consume `ticket` and mark the activity `UnknownOutcome` so explicit reconciliation is required before any retry.
+pub fn mark_unknown_outcome(
+    move ticket: DispatchTicket,
+    reason: str,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let now_ns = wall_now_ns()
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    let updated = current.clone()
+    updated.attempt = parts.attempt
+    updated.status = ActivityStatus.UnknownOutcome
+    updated.lease_owner = ""
+    updated.lease_expires_at_ns = 0
+    if updated.progress_json.is_empty() && !parts.progress_json.is_empty() {
+        updated.progress_json = parts.progress_json
+    }
+    updated.error_detail = reason.clone()
+    updated.updated_at_ns = now_ns
+
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: parts.workflow_id
+        revision: updated.workflow_revision
+        at_ns: now_ns
+        kind: AuditKind.ActivityUnknownOutcome
+        detail: reason.clone()
+        idempotency_key: parts.idempotency_key
+    }
+    Store.update_intent(parts.attempt, parts.lease_owner, updated, audit) catch {
+        err => fail map_store_error(err)
+    }
+    updated
+}
+
+/// Sweep expired `InFlight` activity leases into `UnknownOutcome` and emit outbox signals atomically.
+pub fn recover_expired_intents(
+    workflow_id: Option<str>,
+    limit: u64,
+) -> Vec<ActivityIntent> needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    Store.recover_expired(workflow_id, now_ns, limit) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Explicitly resolve an `UnknownOutcome` activity intent based on external verification.
+pub fn reconcile_intent(
+    idempotency_key: str,
+    outcome: ReconciliationOutcome,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    Store.reconcile_intent_record(idempotency_key, outcome, now_ns) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Re-queue a `DeadLetter` activity intent with a fresh retry schedule while preserving monotonic `attempt` fencing.
+pub fn replay_dead_letter(
+    idempotency_key: str,
+    reason: str,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    Store.replay_dead_letter(idempotency_key, now_ns, reason) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Persist a durable one-shot or cron timer.
+pub fn schedule_timer(timer: TimerRecord) needs { Store } fails { WorkflowError } {
+    Store.schedule_timer(timer) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Cancel a scheduled durable timer if it has not yet fired or been cancelled.
+pub fn cancel_timer(timer_id: str) -> bool needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    Store.cancel_timer(timer_id, now_ns) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Fire due durable timers up to `limit`, atomically emitting outbox signals and advancing cron timers.
+pub fn poll_due_timers(limit: u64) -> Vec<TimerRecord> needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    Store.claim_due_timers(now_ns, limit) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Idempotently enqueue a durable signal for `req.workflow_id`, returning `true` if newly inserted.
+pub fn send_signal(
+    req: SignalRequest,
+) -> bool needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    let record = SignalRecord {
+        signal_id: req.signal_id.clone()
+        workflow_id: req.workflow_id.clone()
+        signal_name: req.signal_name.clone()
+        payload_json: req.payload_json.clone()
+        status: SignalStatus.Pending
+        created_at_ns: now_ns
+    }
+    Store.enqueue_signal(record) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Claim pending or lease-expired durable signals for delivery with lease duration `lease_ttl_ns`.
+pub fn claim_signals(
+    workflow_id: Option<str>,
+    owner: str,
+    lease_ttl_ns: u64,
+    limit: u64,
+) -> Vec<SignalRecord> needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    Store.claim_pending_signals(workflow_id, owner, now_ns, lease_ttl_ns, limit) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Mark a durable signal `Processed` so it will no longer be claimed or reclaimed.
+pub fn ack_signal(signal_id: str) needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    Store.ack_signal(signal_id, now_ns) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Persist a new parent-child `BatchBarrier`.
+pub fn create_batch_barrier(barrier: BatchBarrier) needs { Store } fails { WorkflowError } {
+    Store.create_barrier(barrier) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Record a child workflow's outcome against `barrier_id`, converging dead-lettered children and emitting completion/update signals atomically.
+pub fn complete_child_workflow(
+    barrier_id: str,
+    child_workflow_id: str,
+    outcome: ChildOutcome,
+) -> BatchBarrier needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    Store.record_child_outcome(barrier_id, child_workflow_id, outcome, now_ns) catch {
+        err => fail map_store_error(err)
+    }
+}
