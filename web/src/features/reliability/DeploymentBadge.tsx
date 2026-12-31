@@ -65,15 +65,14 @@ export function Deployment() {
   const { data } = useContext(Observed);
   if (!data) return null;
   return (
-    <div className="railLinks">
-      <a
-        className="railBadge"
-        href="#deployment"
-        aria-label="Deployed on Railway. Inspect the deployment and service uptime"
-      >
-        Deployed on Railway <Icon name="arrow-right" />
-      </a>
-    </div>
+    <a
+      className="railBadge"
+      href="#deployment"
+      aria-label="Deployed on Railway. Inspect the deployment and service uptime"
+    >
+      <span><span className="railBadgePrefix">Deployed on </span>Railway</span>
+      <Icon name="arrow-right" />
+    </a>
   );
 }
 

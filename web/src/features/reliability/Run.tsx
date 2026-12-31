@@ -84,7 +84,9 @@ function explanation(feed: Feed) {
   if (unbalanced)
     return "Warehouse stock does not balance. Check deliveries against available, reserved and shipped units.";
   if (feed.alert === "Order flow stalled")
-    return "Orders are still open. The ERP has recorded no completions for at least 10 seconds.";
+    return f.open >= orderCapacity
+      ? "Intake paused at the open order limit. The ERP has recorded no completions for at least 10 seconds."
+      : "Orders are still open. The ERP has recorded no completions for at least 10 seconds.";
   if (feed.alert === "Intake paused")
     return "The ERP has reached its open order limit. It can accept new orders as existing work finishes.";
   if (f.overdue)
@@ -148,7 +150,7 @@ function Topology({ feed }: { feed: Feed }) {
   return (
     <section aria-labelledby="run-heading" className="size">
       <div className="runIntro">
-        <div>
+        <div className="runTitle">
           <h1 id="run-heading">European order flow</h1>
           <div className="runOrigin" data-live={live} data-alert={!!feed.alert}>
             <span role="status">
@@ -164,21 +166,20 @@ function Topology({ feed }: { feed: Feed }) {
                 <AnimatedReading value={utc(f.sampled_ms)} instant={!live} /> UTC
               </time>
             )}
+            <Deployment />
           </div>
-          {f && (
-            <p className="runCapacity">
-              Open orders · <AnimatedNumber value={f.open} instant={!live} /> / {digits(orderCapacity)}
-              {live && f.open >= orderCapacity && feed.alert !== "Intake paused" && (
-                <strong> · Intake paused</strong>
-              )}
-            </p>
-          )}
-          <Deployment />
         </div>
         <dl className="rateFigures">
           <Figure value={live ? rate((s) => s.received) : undefined} label="Orders in /s" />
-          <Figure value={live ? rate((s) => s.transitions) : undefined} label={f?.durable ? "ERP order steps /s" : "ERP transitions /s"} />
+          <Figure value={live ? rate((s) => s.transitions) : undefined} label={f?.durable ? "ERP steps /s" : "ERP transitions /s"} />
           <Figure value={live ? rate((s) => s.completed) : undefined} label="Completed /s" />
+          <div className={f && f.open >= orderCapacity ? "exception" : undefined}>
+            <dt>Open orders</dt>
+            <dd className="runCapacity">
+              <AnimatedNumber value={f?.open} instant={!live} />
+              <small> / {digits(orderCapacity)}</small>
+            </dd>
+          </div>
         </dl>
       </div>
       <Network feed={feed} />
@@ -474,6 +475,31 @@ function Method({ feed }: { feed: Feed }) {
             </a>
           )}
         </div>
+        <dl className="partnerTotals" aria-label="Service request and receipt totals">
+          {stages.map((key) => (
+            <div key={key}>
+              <dt>
+                {feed.partners[key].measured
+                  ? key === "payment"
+                    ? "Bank API"
+                    : "Carrier API"
+                  : service[key]}
+              </dt>
+              <dd>
+                <span>
+                  <AnimatedNumber value={feed.partners[key].requests} />{" "}
+                  {distributed && key === "stock" ? "accepted" : feed.partners[key].measured ? "received" : "sent"}
+                </span>
+                <span>
+                  <AnimatedNumber value={feed.partners[key].replies} /> {distributed ? "receipts" : "replies"}
+                </span>
+                <span>
+                  <AnimatedNumber value={f?.[key].waiting} /> {distributed ? "waiting (est.)" : "in ERP"}
+                </span>
+              </dd>
+            </div>
+          ))}
+        </dl>
       </div>
       <div>
         {distributed ? (
@@ -507,31 +533,6 @@ function Method({ feed }: { feed: Feed }) {
             without controlling the run.
           </p>
         )}
-        <dl className="partnerTotals">
-          {stages.map((key) => (
-            <div key={key}>
-              <dt>
-                {feed.partners[key].measured
-                  ? key === "payment"
-                    ? "Bank API"
-                    : "Carrier API"
-                  : service[key]}
-              </dt>
-              <dd>
-                <span>
-                  <AnimatedNumber value={feed.partners[key].requests} />{" "}
-                  {distributed && key === "stock" ? "accepted" : feed.partners[key].measured ? "received" : "sent"}
-                </span>
-                <span>
-                  <AnimatedNumber value={feed.partners[key].replies} /> {distributed ? "receipts" : "replies"}
-                </span>
-                <span>
-                  <AnimatedNumber value={f?.[key].waiting} /> {distributed ? "waiting (est.)" : "in ERP"}
-                </span>
-              </dd>
-            </div>
-          ))}
-        </dl>
       </div>
     </section>
   );
