@@ -1,0 +1,106 @@
+namespace flatline.patterns
+
+priv fn check_pagination(rule: PageRule) needs { std.test.Asserts } {
+    let s = PageRun { binding: rule.clone(), key: "tenant/scope/rev/14", budget: 4 }
+    let required = rule.required.clone()
+    let e = PageEvent { key: s.key.clone(), page: 0, cursor: 0, input: .Begin { fields: required.clone(), size_field: "" } }
+    let first = rule.step(s, e)
+    let reading = first.state_cloned()
+    assert reading.phase == .Fetching && reading.page == 1
+    assert first == flatline.state.accept(reading.clone(), [PageCommand.Fetch(1, rule.inputToken.clone(), 0)])
+    let bad = e.clone()
+    for key in rule.required {
+        bad.input = .Begin { fields: required.filter { field => field != key }, size_field: "" }
+        assert rule.step(s, bad).is_rejected()
+    }
+    required.push(rule.inputToken.clone())
+    bad.input = .Begin { fields: required.clone(), size_field: "" }
+    assert rule.step(s, bad).is_rejected()
+    if !rule.pageSize.is_empty() {
+        let sized = rule.required.clone()
+        sized.push(rule.pageSize.clone())
+        bad.input = .Begin { fields: move sized, size_field: rule.pageSize.clone() }
+        assert rule.step(s, bad) == first
+    }
+    e.page = 1
+    e.input = .Expired
+    assert rule.step(reading, e).state_cloned().phase == .Rebuild
+    e.input = .Reply { projection_verified: true, collection: rule.items.clone(), continuation: rule.outputToken.clone(), token: 71, receipt: 8, partial: [] }
+    bad = e.clone()
+    bad.key = "different scope"
+    assert rule.step(reading, bad).is_rejected()
+    let changed = rule.clone()
+    changed.publication = "new version"
+    assert changed.step(reading, e).is_rejected()
+    bad = e.clone()
+    bad.input = .Reply { projection_verified: true, collection: "other!", continuation: "", token: 0, receipt: 8, partial: [] }
+    assert rule.step(reading, bad).is_rejected()
+    bad.input = .Reply { projection_verified: true, collection: rule.items.clone(), continuation: "other!", token: 71, receipt: 8, partial: [] }
+    assert rule.step(reading, bad).is_rejected()
+    bad.input = .Reply { projection_verified: false, collection: rule.items.clone(), continuation: "", token: 0, receipt: 8, partial: [] }
+    assert rule.step(reading, bad).is_rejected()
+    bad.input = .Reply { projection_verified: true, collection: rule.items.clone(), continuation: rule.outputToken.clone(), token: 0, receipt: 8, partial: [] }
+    assert rule.step(reading, bad).is_rejected()
+    bad.input = .Reply { projection_verified: true, collection: rule.items.clone(), continuation: "", token: 71, receipt: 8, partial: [] }
+    assert rule.step(reading, bad).is_rejected()
+    bad.input = .Reply { projection_verified: true, collection: "", continuation: rule.outputToken.clone(), token: 71, receipt: 8, partial: [] }
+    assert rule.step(reading, bad).is_rejected() == rule.mandatory
+    for flag in rule.partial {
+        bad.input = .Reply { projection_verified: true, collection: rule.items.clone(), continuation: "", token: 0, receipt: 8, partial: [flag.clone()] }
+        assert rule.step(reading, bad).state_cloned().phase == .Held
+    }
+    let last = reading.clone()
+    last.budget = 1
+    assert rule.step(last, e).state_cloned().phase == .Held
+    let stage = rule.step(reading, e)
+    let pending = stage.state_cloned()
+    assert pending.phase == .Staging && pending.cursor == 0 && pending.pending == 71
+    assert stage == flatline.state.accept(pending.clone(), [PageCommand.Stage(1, 8)])
+    assert rule.step(pending, e).is_rejected()
+    bad.input = .Conflict
+    assert rule.step(pending, bad).state_cloned().phase == .Held
+    bad.input = .Saved(7)
+    assert rule.step(pending, bad).is_rejected()
+    bad.input = .Saved(8)
+    let commit = rule.step(pending, bad)
+    let second = commit.state_cloned()
+    assert second.cursor == 71 && second.page == 2 && second.seen == [71]
+    assert commit == flatline.state.accept(second.clone(), [PageCommand.Fetch(2, rule.inputToken.clone(), 71)])
+    assert rule.step(second, e).is_rejected()
+    e.page = 2
+    e.cursor = 71
+    assert rule.step(second, e).state_cloned().phase == .Held
+    e.input = .Reply { projection_verified: true, collection: rule.items.clone(), continuation: "", token: 0, receipt: 9, partial: [] }
+    let finish = rule.step(second, e).state_cloned()
+    e.input = .Saved(9)
+    let invalid = finish.clone()
+    invalid.budget = 1
+    assert rule.step(invalid, e).is_rejected()
+    invalid = finish.clone()
+    invalid.seen = [70]
+    assert rule.step(invalid, e).is_rejected()
+    invalid = finish.clone()
+    invalid.page = 0
+    bad = e.clone()
+    bad.page = 0
+    assert rule.step(invalid, bad).is_rejected()
+    let closed = rule.step(finish, e)
+    let done = closed.state_cloned()
+    assert done.phase == .Complete
+    assert closed == flatline.state.accept(done.clone(), [PageCommand.Seal(2)])
+    assert rule.step(done, e).is_ignored()
+}
+
+test "PageRule checks every page boundary including conflicting snapshots, stale pages and cursor cycles" {
+    let checked: u64 = 0
+    for blob in page_examples() {
+        let packed = std.enc.base64_decode_vec(blob, .Standard)?
+        let bytes = std.compress.zstd.decompress(packed, 1024 * 1024)?
+        let rules = std.json.Cursor.new(bytes).decode<Vec<PageRule>>()?
+        for rule in rules {
+            check_pagination(rule)
+            checked += 1
+        }
+    }
+    assert checked > 0 && checked == PAGE_EXAMPLE_COUNT
+}

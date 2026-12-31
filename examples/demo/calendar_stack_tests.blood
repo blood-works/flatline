@@ -1,0 +1,327 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum ScheduleIdentity { Searching(u64), Existing, Available, Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum IdentityObservation { Found(u64), Absent(bool) }
+
+// One authenticated owner and UID. The target is a canonical resource
+// location. An exact existing binding is a recovery lookup, not a create.
+priv fn ScheduleIdentity.step(s: ScheduleIdentity, e: IdentityObservation)
+    -> flatline.state.Transition<ScheduleIdentity, u64> {
+    let .Searching(target) = s else { return flatline.state.ignore(s, "lookup closed") }
+    if target == 0 { return flatline.state.reject(s, "missing target") }
+    match e {
+        .Absent(true) => flatline.state.accept(ScheduleIdentity.Available, [target])
+        .Found(id) if id == target => flatline.state.accept(ScheduleIdentity.Existing, [target])
+        .Found(id) if id > 0 => flatline.state.accept_quiet(ScheduleIdentity.Conflict)
+        _ => flatline.state.reject(s, "incomplete UID check")
+    }
+}
+
+test "ScheduleIdentity checks the owner wide UID index before accepting a resource" {
+    let scan = ScheduleIdentity.Searching(6)
+    assert scan.step(.Absent(false)).is_rejected()
+    assert scan.step(.Found(0)).is_rejected()
+    assert scan.step(.Found(7)).state_cloned() == ScheduleIdentity.Conflict
+    assert scan.step(.Found(6)) == flatline.state.accept(ScheduleIdentity.Existing, [6])
+    let empty = scan.step(.Absent(true))
+    assert empty == flatline.state.accept(ScheduleIdentity.Available, [6])
+    assert empty.state_cloned().step(.Absent(true)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum OrganizerSet { Reading(u64, u64), Agreed, Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum OrganizerObservation { Component(u64, u64), Seal(u64) }
+
+// Reading(expected organizer handle, number of verified VEVENTs). Component
+// positions are one-based indexes in a sealed manifest, including exceptions.
+priv fn OrganizerSet.step(s: OrganizerSet, e: OrganizerObservation)
+    -> flatline.state.Transition<OrganizerSet, u64> {
+    let .Reading(expected, count) = s else { return flatline.state.ignore(s, "manifest closed") }
+    if expected == 0 { return flatline.state.reject(s, "missing organizer") }
+    match e {
+        .Component(n, owner) if count < std.u64.MAX && n == count + 1 => {
+            if owner != expected { return flatline.state.accept_quiet(OrganizerSet.Conflict) }
+            flatline.state.accept_quiet(OrganizerSet.Reading(expected, n))
+        }
+        .Seal(n) if n == count && n > 0 => flatline.state.accept(OrganizerSet.Agreed, [expected])
+        _ => flatline.state.reject(s, "gap, duplicate or incomplete resource")
+    }
+}
+
+test "OrganizerSet detects a conflicting recurrence exception and rejects early closure" {
+    let open = OrganizerSet.Reading(3, 0)
+    assert open.step(.Seal(0)).is_rejected()
+    let first = open.step(.Component(1, 3)).state_cloned()
+    assert first.step(.Component(1, 3)).is_rejected()
+    assert first.step(.Component(3, 3)).is_rejected()
+    assert first.step(.Seal(2)).is_rejected()
+    assert first.step(.Component(2, 5)).state_cloned() == OrganizerSet.Conflict
+    assert first.step(.Component(2, 0)).state_cloned() == OrganizerSet.Conflict
+    let both = first.step(.Component(2, 3)).state_cloned()
+    assert both.step(.Seal(2)) == flatline.state.accept(OrganizerSet.Agreed, [3])
+}
+
+@derive(Copy, Eq, Show)
+priv enum AttendanceReply { Checking(u64), Classified, Review }
+
+@derive(Copy, Eq, Show)
+priv enum Participation { Accepted, Tentative, Declined, Other }
+
+@derive(Copy, Eq, Show)
+priv struct ReplyFields {
+    responder: u64
+    direct: bool
+    unchanged: bool
+    processed: bool
+    participation: Participation
+}
+
+priv fn AttendanceReply.step(s: AttendanceReply, r: ReplyFields)
+    -> flatline.state.Transition<AttendanceReply, Participation> {
+    let .Checking(invited) = s else { return flatline.state.ignore(s, "message classified") }
+    if invited == 0 || invited != r.responder || !r.direct || !r.unchanged || !r.processed || r.participation == .Other {
+        return flatline.state.accept_quiet(AttendanceReply.Review)
+    }
+    flatline.state.accept(AttendanceReply.Classified, [r.participation])
+}
+
+test "AttendanceReply distinguishes an RSVP from a counterproposal or processing error" {
+    let open = AttendanceReply.Checking(17)
+    let fields = ReplyFields { responder: 17, direct: true, unchanged: true, processed: true, participation: .Tentative }
+    assert open.step(fields) == flatline.state.accept(AttendanceReply.Classified, [Participation.Tentative])
+    assert AttendanceReply.Checking(18).step(fields).state_cloned() == AttendanceReply.Review
+    fields.direct = false
+    assert open.step(fields).state_cloned() == AttendanceReply.Review
+    fields.direct = true
+    fields.unchanged = false
+    assert open.step(fields).state_cloned() == AttendanceReply.Review
+    fields.unchanged = true
+    fields.processed = false
+    assert open.step(fields).state_cloned() == AttendanceReply.Review
+    fields.processed = true
+    fields.participation = .Declined
+    assert open.step(fields) == flatline.state.accept(AttendanceReply.Classified, [Participation.Declined])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReplyOrder { Empty, Latest(u64, u64, u64), Conflict }
+
+// Scoped to one UID, recurrence instance and attendee. The token represents
+// equality of the canonical reply. DTSTAMP is normalised to UTC ticks.
+priv fn ReplyOrder.step(s: ReplyOrder, sequence: u64, stamp: u64, token: u64)
+    -> flatline.state.Transition<ReplyOrder, u64> {
+    if token == 0 { return flatline.state.reject(s, "missing evidence") }
+    if s == .Conflict { return flatline.state.ignore(s, "unresolved tie") }
+    if s is .Latest(prior, at, saved) {
+        if sequence < prior || (sequence == prior && stamp < at) {
+            return flatline.state.ignore(s, "older response")
+        }
+        if sequence == prior && stamp == at {
+            if token == saved { return flatline.state.ignore(s, "duplicate") }
+            return flatline.state.accept_quiet(ReplyOrder.Conflict)
+        }
+    }
+    flatline.state.accept(ReplyOrder.Latest(sequence, stamp, token), [token])
+}
+
+test "ReplyOrder compares sequence before timestamp separately for one attendee" {
+    let first = ReplyOrder.Empty.step(1, 70, 8).state_cloned()
+    assert first.step(0, 90, 9).is_ignored()
+    assert first.step(1, 69, 9).is_ignored()
+    assert first.step(1, 70, 8).is_ignored()
+    assert first.step(1, 70, 9).state_cloned() == ReplyOrder.Conflict
+    assert first.step(1, 71, 9).state_cloned() == ReplyOrder.Latest(1, 71, 9)
+    assert first.step(2, 60, 10) == flatline.state.accept(ReplyOrder.Latest(2, 60, 10), [10])
+}
+
+@derive(Copy, Eq, Show)
+priv enum MeetingAdmission { Lookup(u64), Components(u64), Ready, Held }
+
+@derive(Copy, Eq, Show)
+priv enum AdmissionObservation { Location(u64), Organizer(u64), Problem }
+
+@derive(Copy, Eq, Show)
+priv enum AdmissionResult { Compare(u64), Admit(u64, u64), Refer }
+
+priv fn MeetingAdmission.step(s: MeetingAdmission, e: AdmissionObservation)
+    -> flatline.state.Transition<MeetingAdmission, AdmissionResult> {
+    if s == .Held || s == .Ready { return flatline.state.ignore(s, "closed") }
+    if e == .Problem { return flatline.state.accept(MeetingAdmission.Held, [AdmissionResult.Refer]) }
+    match s {
+        .Lookup(id) if id > 0 && e == AdmissionObservation.Location(id) =>
+            flatline.state.accept(MeetingAdmission.Components(id), [AdmissionResult.Compare(id)])
+        .Components(id) => match e {
+            .Organizer(owner) if owner > 0 => flatline.state.accept(MeetingAdmission.Ready, [AdmissionResult.Admit(id, owner)])
+            _ => flatline.state.reject(s, "missing organizer evidence")
+        }
+        _ => flatline.state.reject(s, "unexpected resource")
+    }
+}
+
+test "MeetingAdmission binds the complete component review to the selected resource" {
+    let start = MeetingAdmission.Lookup(6)
+    assert start.step(.Location(5)).is_rejected()
+    assert start.step(.Organizer(3)).is_rejected()
+    let checking = start.step(.Location(6)).state_cloned()
+    assert checking.step(.Organizer(0)).is_rejected()
+    assert checking.step(.Problem).state_cloned() == MeetingAdmission.Held
+    assert checking.step(.Organizer(3)) == flatline.state.accept(MeetingAdmission.Ready, [AdmissionResult.Admit(6, 3)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReplyEvaluation { Inspecting(u64, u64), Ordering(u64, u64), Candidate, Unchanged, Held }
+
+@derive(Copy, Eq, Show)
+priv enum ReplyEvidence { Classified(u64, u64), Newest(u64), Obsolete(u64), Problem }
+
+@derive(Copy, Eq, Show)
+priv enum ReplyAction { Compare(u64), Use(u64, u64), Skip(u64), Refer }
+
+// One immutable message token resolves to attendee, occurrence, timestamp,
+// classification and original bytes in the case journal.
+priv fn ReplyEvaluation.step(s: ReplyEvaluation, e: ReplyEvidence)
+    -> flatline.state.Transition<ReplyEvaluation, ReplyAction> {
+    if s == .Candidate || s == .Unchanged || s == .Held { return flatline.state.ignore(s, "closed") }
+    if e == .Problem { return flatline.state.accept(ReplyEvaluation.Held, [ReplyAction.Refer]) }
+    match s {
+        .Inspecting(current, token) => match e {
+            .Classified(seq, id) if id == token && id > 0 && seq == current =>
+                flatline.state.accept(ReplyEvaluation.Ordering(seq, id), [ReplyAction.Compare(id)])
+            _ => flatline.state.reject(s, "foreign reply or different invitation revision")
+        }
+        .Ordering(_, id) if e == ReplyEvidence.Obsolete(id) =>
+            flatline.state.accept(ReplyEvaluation.Unchanged, [ReplyAction.Skip(id)])
+        .Ordering(seq, id) if e == ReplyEvidence.Newest(id) =>
+            flatline.state.accept(ReplyEvaluation.Candidate, [ReplyAction.Use(seq, id)])
+        _ => flatline.state.reject(s, "different response")
+    }
+}
+
+test "ReplyEvaluation rejects past and future invitations before comparing attendee history" {
+    let received = ReplyEvaluation.Inspecting(2, 10)
+    assert received.step(.Classified(1, 10)).is_rejected()
+    assert received.step(.Classified(3, 10)).is_rejected()
+    assert received.step(.Classified(2, 11)).is_rejected()
+    let compare = received.step(.Classified(2, 10)).state_cloned()
+    assert compare.step(.Obsolete(10)) == flatline.state.accept(ReplyEvaluation.Unchanged, [ReplyAction.Skip(10)])
+    assert compare.step(.Newest(9)).is_rejected()
+    assert compare.step(.Problem).state_cloned() == ReplyEvaluation.Held
+    let result = compare.step(.Newest(10))
+    assert result == flatline.state.accept(ReplyEvaluation.Candidate, [ReplyAction.Use(2, 10)])
+    assert result.state_cloned().step(.Newest(10)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum MeetingRegister { Pending(MeetingKey), Reviewing(MeetingKey), Filed, Unchanged, Held }
+
+@derive(Copy, Eq, Show)
+priv struct MeetingKey { resource: u64, organizer: u64, sequence: u64, reply: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum MeetingSignal { Admit(u64, u64), Use(u64, u64), Skip(u64), Refer }
+
+@derive(Copy, Eq, Show)
+priv enum MeetingAction { Evaluate(u64, u64), Record(u64, u64), Investigate }
+
+// One organizer-side reply case. Current includes current event version,
+// attendee membership, absence of cancellation and response history fence.
+priv fn MeetingRegister.step(s: MeetingRegister, current: bool, e: MeetingSignal)
+    -> flatline.state.Transition<MeetingRegister, MeetingAction> {
+    let key = match s {
+        .Pending(k) | .Reviewing(k) => k
+        _ => return flatline.state.ignore(s, "case closed")
+    }
+    if key.resource == 0 || key.organizer == 0 || key.reply == 0 { return flatline.state.reject(s, "invalid case") }
+    if !current || e == .Refer { return flatline.state.accept(MeetingRegister.Held, [MeetingAction.Investigate]) }
+    match s {
+        .Pending(_) if e == MeetingSignal.Admit(key.resource, key.organizer) =>
+            flatline.state.accept(MeetingRegister.Reviewing(key), [MeetingAction.Evaluate(key.sequence, key.reply)])
+        .Reviewing(_) if e == MeetingSignal.Skip(key.reply) => flatline.state.accept_quiet(MeetingRegister.Unchanged)
+        .Reviewing(_) if e == MeetingSignal.Use(key.sequence, key.reply) =>
+            flatline.state.accept(MeetingRegister.Filed, [MeetingAction.Record(key.resource, key.reply)])
+        _ => flatline.state.reject(s, "wrong meeting or response")
+    }
+}
+
+test "MeetingRegister blocks a changed organizer or superseded occurrence" {
+    let key = MeetingKey { resource: 6, organizer: 3, sequence: 2, reply: 10 }
+    let start = MeetingRegister.Pending(key)
+    assert start.step(true, .Admit(6, 4)).is_rejected()
+    assert start.step(true, .Use(2, 10)).is_rejected()
+    let current = start.step(true, .Admit(6, 3)).state_cloned()
+    assert current.step(true, .Skip(10)) == flatline.state.accept_quiet(MeetingRegister.Unchanged)
+    assert current.step(true, .Use(2, 9)).is_rejected()
+    assert current.step(true, .Use(1, 10)).is_rejected()
+    assert current.step(false, .Use(2, 10)).state_cloned() == MeetingRegister.Held
+    assert current.step(true, .Refer).state_cloned() == MeetingRegister.Held
+}
+
+test "MeetingRegister integration resolves a recurring exception and records one current RSVP" {
+    let key = MeetingKey { resource: 6, organizer: 3, sequence: 2, reply: 10 }
+    let .Accepted(found) = ScheduleIdentity.Searching(6).step(.Found(6)) else {
+        assert false
+        return
+    }
+    let .Accepted(scan) = MeetingAdmission.Lookup(6).step(.Location(found.commands[0])) else {
+        assert false
+        return
+    }
+    let master = OrganizerSet.Reading(3, 0).step(.Component(1, 3)).state_cloned()
+    let exception = master.step(.Component(2, 3)).state_cloned()
+    let .Accepted(owner) = exception.step(.Seal(2)) else {
+        assert false
+        return
+    }
+    let .Accepted(admission) = scan.next.step(.Organizer(owner.commands[0])) else {
+        assert false
+        return
+    }
+    let .Admit(resource, organizer) = admission.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(job) = MeetingRegister.Pending(key).step(true, .Admit(resource, organizer)) else {
+        assert false
+        return
+    }
+    let .Evaluate(seq, token) = job.commands[0] else {
+        assert false
+        return
+    }
+    let fields = ReplyFields { responder: 17, direct: true, processed: true, unchanged: true, participation: .Accepted }
+    let .Accepted(answer) = AttendanceReply.Checking(17).step(fields) else {
+        assert false
+        return
+    }
+    assert answer.commands == [Participation.Accepted]
+    let .Accepted(compare) = ReplyEvaluation.Inspecting(seq, token).step(.Classified(2, token)) else {
+        assert false
+        return
+    }
+    let .Compare(candidate) = compare.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(ordered) = ReplyOrder.Latest(1, 70, 8).step(seq, 60, candidate) else {
+        assert false
+        return
+    }
+    let .Accepted(advice) = compare.next.step(.Newest(ordered.commands[0])) else {
+        assert false
+        return
+    }
+    let .Use(revision, receipt) = advice.commands[0] else {
+        assert false
+        return
+    }
+    let signal = MeetingSignal.Use(revision, receipt)
+    assert job.next.step(false, signal).state_cloned() == MeetingRegister.Held
+    let filed = job.next.step(true, signal)
+    assert filed == flatline.state.accept(MeetingRegister.Filed, [MeetingAction.Record(6, 10)])
+    assert filed.state_cloned().step(true, signal).is_ignored()
+}

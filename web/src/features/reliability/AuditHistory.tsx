@@ -22,7 +22,7 @@ const date = new Intl.DateTimeFormat("en-GB", {
 });
 
 function at(ms: number) {
-  return date.format(ms) + " · " + utc(ms) + " UTC";
+  return date.format(ms) + " · " + utc(ms) + "\u00a0UTC";
 }
 
 type Result = { data?: Audit | null; offline: boolean; page: number; now: number };
@@ -93,7 +93,7 @@ function ReleaseName({ release }: { release: Release }) {
 
 function Values({ totals }: { totals: Totals }) {
   return columns.map(([key, label]) => (
-    <td key={key} className={key === "mismatches" && totals[key] ? "exception" : undefined}>
+    <td key={key} data-field={key} className={key === "mismatches" && totals[key] ? "exception" : undefined}>
       <span className="auditField" aria-hidden="true">{label}</span>
       <FittedCount label={label} value={totals[key]} />
     </td>

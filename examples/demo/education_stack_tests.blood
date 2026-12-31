@@ -1,0 +1,314 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum LearnerRole { Unknown, Eligible, Blocked, Superseded }
+
+@derive(Copy, Eq, Show)
+priv enum MemberFlag { Active, Omitted, Inactive, Deleted, Replace }
+
+// A missing status on an observed member is different from an absent member.
+priv fn LearnerRole.step(s: LearnerRole, flag: MemberFlag, learner: bool, differences: bool)
+    -> flatline.state.Transition<LearnerRole, bool> {
+    if s == .Superseded { return flatline.state.ignore(s, "retired roster") }
+    if flag == .Replace { return flatline.state.accept_quiet(LearnerRole.Superseded) }
+    if flag == .Deleted && !differences { return flatline.state.reject(s, "not a differences response") }
+    let ready = learner && (flag == .Active || flag == .Omitted)
+    let next = if ready { LearnerRole.Eligible } else { LearnerRole.Blocked }
+    if s == next { return flatline.state.ignore(s, "same eligibility") }
+    flatline.state.accept(next, [ready])
+}
+
+test "LearnerRole respects omitted status, role removal and deletion in differences" {
+    let start = LearnerRole.Unknown
+    assert start.step(.Deleted, false, false).is_rejected()
+    let admitted = start.step(.Omitted, true, false)
+    assert admitted == flatline.state.accept(LearnerRole.Eligible, [true])
+    let active = admitted.state_cloned()
+    assert active.step(.Active, true, false).is_ignored()
+    assert active.step(.Replace, false, false).state_cloned().step(.Active, true, false).is_ignored()
+    let removed = active.step(.Deleted, false, true)
+    assert removed == flatline.state.accept(LearnerRole.Blocked, [false])
+    assert active.step(.Active, false, true) == removed
+    assert active.step(.Inactive, true, false) == removed
+    assert removed.state_cloned().step(.Active, true, true) == admitted
+}
+
+@derive(Copy, Eq, Show)
+priv enum CourseColumn { Searching, Candidate(u64), Bound(u64), Review }
+
+@derive(Copy, Eq, Show)
+priv enum ColumnEvidence { Match(u64, bool), Seal(bool) }
+
+// Match is prefiltered by resourceLinkId and the agreed assignment tag.
+// The boolean confirms the same course context and owning tool.
+priv fn CourseColumn.step(s: CourseColumn, e: ColumnEvidence)
+    -> flatline.state.Transition<CourseColumn, u64> {
+    if s == .Review || s is .Bound(_) { return flatline.state.ignore(s, "closed") }
+    match e {
+        .Match(id, true) if id > 0 && s == .Searching => flatline.state.accept_quiet(CourseColumn.Candidate(id))
+        .Match(id, true) if s == CourseColumn.Candidate(id) => flatline.state.ignore(s, "same item")
+        .Match(_, _) => flatline.state.accept_quiet(CourseColumn.Review)
+        .Seal(false) => flatline.state.reject(s, "incomplete search")
+        .Seal(true) => match s {
+            .Candidate(id) => flatline.state.accept(CourseColumn.Bound(id), [id])
+            _ => flatline.state.accept_quiet(CourseColumn.Review)
+        }
+    }
+}
+
+test "CourseColumn requires one existing item across all pages and the correct course" {
+    let search = CourseColumn.Searching
+    assert search.step(.Match(4, false)).state_cloned() == CourseColumn.Review
+    assert search.step(.Seal(true)).state_cloned() == CourseColumn.Review
+    let found = search.step(.Match(4, true)).state_cloned()
+    assert found.step(.Match(4, true)).is_ignored()
+    assert found.step(.Match(5, true)).state_cloned() == CourseColumn.Review
+    assert found.step(.Seal(false)).is_rejected()
+    assert found.step(.Seal(true)) == flatline.state.accept(CourseColumn.Bound(4), [4])
+}
+
+@derive(Copy, Eq, Show)
+priv enum GradingGate { Waiting, Manual, Final, Failed }
+
+@derive(Copy, Eq, Show)
+priv enum GradingFlag { NotReady, Pending, PendingManual, FullyGraded, Failed }
+
+priv fn GradingGate.step(s: GradingGate, complete: bool, grade: GradingFlag)
+    -> flatline.state.Transition<GradingGate, bool> {
+    if s == .Final || s == .Failed { return flatline.state.ignore(s, "closed revision") }
+    match grade {
+        .PendingManual if s == .Manual => flatline.state.ignore(s, "manual task exists")
+        .PendingManual => flatline.state.accept(GradingGate.Manual, [false])
+        .FullyGraded if complete => flatline.state.accept(GradingGate.Final, [true])
+        .Failed => flatline.state.accept_quiet(GradingGate.Failed)
+        _ => flatline.state.accept_quiet(GradingGate.Waiting)
+    }
+}
+
+test "GradingGate waits through manual grading even for a completed activity" {
+    let start = GradingGate.Waiting
+    assert start.step(false, .FullyGraded).state_cloned() == GradingGate.Waiting
+    assert start.step(true, .Pending).state_cloned() == GradingGate.Waiting
+    let review = start.step(true, .PendingManual)
+    assert review == flatline.state.accept(GradingGate.Manual, [false])
+    let manual = review.state_cloned()
+    assert manual.step(true, .PendingManual).is_ignored()
+    assert manual.step(true, .Failed).state_cloned() == GradingGate.Failed
+    let done = manual.step(true, .FullyGraded)
+    assert done == flatline.state.accept(GradingGate.Final, [true])
+    assert done.state_cloned().step(true, .FullyGraded).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum PointsCheck { Open, Numeric(u64, u64), ClearReview }
+
+priv fn PointsCheck.step(s: PointsCheck, score: Option<u64>, maximum: Option<u64>)
+    -> flatline.state.Transition<PointsCheck, u64> {
+    if s != .Open { return flatline.state.ignore(s, "checked") }
+    let .Some(value) = score else { return flatline.state.accept_quiet(PointsCheck.ClearReview) }
+    let .Some(scale) = maximum else { return flatline.state.reject(s, "missing maximum") }
+    if scale == 0 { return flatline.state.reject(s, "zero denominator") }
+    flatline.state.accept(PointsCheck.Numeric(value, scale), [value, scale])
+}
+
+test "PointsCheck preserves zero and extra credit while isolating clear requests" {
+    let open = PointsCheck.Open
+    assert open.step(.None, .Some(100)).state_cloned() == PointsCheck.ClearReview
+    assert open.step(.Some(0), .Some(100)) == flatline.state.accept(PointsCheck.Numeric(0, 100), [0, 100])
+    assert open.step(.Some(110), .Some(100)) == flatline.state.accept(PointsCheck.Numeric(110, 100), [110, 100])
+    assert open.step(.Some(77), .None).is_rejected()
+    assert open.step(.Some(77), .Some(0)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScoreClock { Empty, Latest(u64, u64), Conflict }
+
+priv fn ScoreClock.step(s: ScoreClock, changed: u64, digest: u64)
+    -> flatline.state.Transition<ScoreClock, u64> {
+    if digest == 0 { return flatline.state.reject(s, "missing content token") }
+    match s {
+        .Conflict => flatline.state.ignore(s, "manual review")
+        .Latest(at, _) if changed < at => flatline.state.reject(s, "older score")
+        .Latest(at, value) if changed == at && value == digest => flatline.state.ignore(s, "same update")
+        .Latest(at, _) if changed == at => flatline.state.accept_quiet(ScoreClock.Conflict)
+        _ => flatline.state.accept(ScoreClock.Latest(changed, digest), [changed])
+    }
+}
+
+test "ScoreClock never sends two revisions with the same change timestamp" {
+    let first = ScoreClock.Empty.step(10, 7).state_cloned()
+    assert first.step(9, 8).is_rejected()
+    assert first.step(10, 7).is_ignored()
+    assert first.step(10, 8).state_cloned() == ScoreClock.Conflict
+    let edited = first.step(11, 8).state_cloned()
+    assert edited.step(12, 7) == flatline.state.accept(ScoreClock.Latest(12, 7), [12])
+}
+
+@derive(Copy, Eq, Show)
+priv enum AssignmentAccess { Roster, Looking, Ready, Held }
+
+@derive(Copy, Eq, Show)
+priv enum AssignmentEvidence { Eligible, Bound(u64), Block }
+
+@derive(Copy, Eq, Show)
+priv enum AssignmentAction { FindColumn, Target(u64), Review }
+
+priv fn AssignmentAccess.step(s: AssignmentAccess, e: AssignmentEvidence)
+    -> flatline.state.Transition<AssignmentAccess, AssignmentAction> {
+    if s == .Held || s == .Ready { return flatline.state.ignore(s, "closed") }
+    if e == .Block { return flatline.state.accept(AssignmentAccess.Held, [AssignmentAction.Review]) }
+    match e {
+        .Eligible if s == .Roster => flatline.state.accept(AssignmentAccess.Looking, [AssignmentAction.FindColumn])
+        .Bound(id) if s == .Looking && id > 0 => flatline.state.accept(AssignmentAccess.Ready, [AssignmentAction.Target(id)])
+        _ => flatline.state.reject(s, "wrong stage or missing target")
+    }
+}
+
+test "AssignmentAccess requires a learner before choosing a gradebook target" {
+    let start = AssignmentAccess.Roster
+    assert start.step(.Bound(4)).is_rejected()
+    assert start.step(.Block).state_cloned() == AssignmentAccess.Held
+    let scan = start.step(.Eligible).state_cloned()
+    assert scan.step(.Bound(0)).is_rejected()
+    assert scan.step(.Block).state_cloned() == AssignmentAccess.Held
+    assert scan.step(.Bound(4)) == flatline.state.accept(AssignmentAccess.Ready, [AssignmentAction.Target(4)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum GradeDraft { Grading, Points, Ordering(u64, u64), Prepared, Held }
+
+@derive(Copy, Eq, Show)
+priv enum DraftNotice { Final, Numeric(u64, u64), Ordered(u64), Block }
+
+@derive(Copy, Eq, Show)
+priv enum DraftAction { CheckPoints, CheckOrder, Prepare(u64, u64, u64), Review }
+
+priv fn GradeDraft.step(s: GradeDraft, e: DraftNotice)
+    -> flatline.state.Transition<GradeDraft, DraftAction> {
+    if s == .Prepared || s == .Held { return flatline.state.ignore(s, "closed") }
+    if e == .Block { return flatline.state.accept(GradeDraft.Held, [DraftAction.Review]) }
+    match s {
+        .Grading if e == .Final => flatline.state.accept(GradeDraft.Points, [DraftAction.CheckPoints])
+        .Points => match e {
+            .Numeric(v, m) if m > 0 => flatline.state.accept(GradeDraft.Ordering(v, m), [DraftAction.CheckOrder])
+            _ => flatline.state.reject(s, "valid points required")
+        }
+        .Ordering(v, m) => match e {
+            .Ordered(at) => flatline.state.accept(GradeDraft.Prepared, [DraftAction.Prepare(v, m, at)])
+            _ => flatline.state.reject(s, "sequence evidence required")
+        }
+        _ => flatline.state.reject(s, "grade not final")
+    }
+}
+
+test "GradeDraft requires an ordered numeric grade and blocks clearing" {
+    let start = GradeDraft.Grading
+    assert start.step(.Numeric(1, 2)).is_rejected()
+    let points = start.step(.Final).state_cloned()
+    assert points.step(.Block).state_cloned() == GradeDraft.Held
+    assert points.step(.Numeric(0, 0)).is_rejected()
+    let order = points.step(.Numeric(0, 10)).state_cloned()
+    assert order.step(.Block).state_cloned() == GradeDraft.Held
+    assert order.step(.Ordered(11)) == flatline.state.accept(GradeDraft.Prepared, [DraftAction.Prepare(0, 10, 11)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum GradeExchange { Selecting, Assessing(u64), Posting(u64, u64), Checking(u64, u64), Accepted, Held }
+
+@derive(Copy, Eq, Show)
+priv enum GradeSignal { Target(u64), Prepare(u64, u64, u64, u64, bool), Receipt(u64, u64), Lost, Verified(u64, u64), Block }
+
+@derive(Copy, Eq, Show)
+priv enum GradeAction { Assess(u64), Post(u64, u64, u64, u64), Inspect(u64, u64), Review }
+
+// One immutable deployment, course, learner and revision per exchange.
+// The final boolean checks current eligibility, mapping and sequence ownership.
+priv fn GradeExchange.step(s: GradeExchange, e: GradeSignal)
+    -> flatline.state.Transition<GradeExchange, GradeAction> {
+    if s == .Accepted || s == .Held { return flatline.state.ignore(s, "closed") }
+    if e == .Block { return flatline.state.accept(GradeExchange.Held, [GradeAction.Review]) }
+    match e {
+        .Target(id) if id > 0 && s == .Selecting => flatline.state.accept(GradeExchange.Assessing(id), [GradeAction.Assess(id)])
+        .Prepare(id, v, m, at, true) if m > 0 && s == GradeExchange.Assessing(id) =>
+            flatline.state.accept(GradeExchange.Posting(id, at), [GradeAction.Post(id, v, m, at)])
+        .Receipt(id, at) if s == GradeExchange.Posting(id, at) => flatline.state.accept_quiet(GradeExchange.Accepted)
+        .Verified(id, at) if s == GradeExchange.Checking(id, at) => flatline.state.accept_quiet(GradeExchange.Accepted)
+        .Lost => match s {
+            .Posting(id, at) => flatline.state.accept(GradeExchange.Checking(id, at), [GradeAction.Inspect(id, at)])
+            _ => flatline.state.reject(s, "no submission")
+        }
+        _ => flatline.state.reject(s, "stale target, permission or response")
+    }
+}
+
+test "GradeExchange blocks stale enrolment, mismatched columns and blind replay" {
+    let assessing = GradeExchange.Selecting.step(.Target(4)).state_cloned()
+    assert assessing.step(.Prepare(5, 8, 10, 11, true)).is_rejected()
+    assert assessing.step(.Prepare(4, 8, 10, 11, false)).is_rejected()
+    let post = assessing.step(.Prepare(4, 8, 10, 11, true))
+    assert post == flatline.state.accept(GradeExchange.Posting(4, 11), [GradeAction.Post(4, 8, 10, 11)])
+    let sent = post.state_cloned()
+    assert sent.step(.Receipt(4, 10)).is_rejected()
+    assert sent.step(.Receipt(4, 11)).state_cloned() == GradeExchange.Accepted
+    let unknown = sent.step(.Lost).state_cloned()
+    assert unknown.step(.Receipt(4, 11)).is_rejected()
+    assert unknown.step(.Prepare(4, 8, 10, 11, true)).is_rejected()
+    assert unknown.step(.Block).state_cloned() == GradeExchange.Held
+}
+
+test "GradeExchange integration preserves an extra credit revision through a lost reply" {
+    let .Accepted(member) = LearnerRole.Unknown.step(.Omitted, true, false) else {
+        assert false
+        return
+    }
+    assert member.commands == [true]
+    let access = AssignmentAccess.Roster.step(.Eligible).state_cloned()
+    let column = CourseColumn.Searching.step(.Match(4, true)).state_cloned()
+    let .Accepted(item) = column.step(.Seal(true)) else {
+        assert false
+        return
+    }
+    let .Accepted(mapping) = access.step(.Bound(item.commands[0])) else {
+        assert false
+        return
+    }
+    let .Target(id) = mapping.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(task) = GradeExchange.Selecting.step(.Target(id)) else {
+        assert false
+        return
+    }
+    let .Assess(target) = task.commands[0] else {
+        assert false
+        return
+    }
+    let review = GradingGate.Waiting.step(true, .PendingManual).state_cloned()
+    assert review.step(true, .FullyGraded).state_cloned() == GradingGate.Final
+    let points = GradeDraft.Grading.step(.Final).state_cloned()
+    let .Accepted(numbers) = PointsCheck.Open.step(.Some(11), .Some(10)) else {
+        assert false
+        return
+    }
+    let check = points.step(.Numeric(numbers.commands[0], numbers.commands[1])).state_cloned()
+    let .Accepted(clock) = ScoreClock.Latest(8, 90).step(9, 91) else {
+        assert false
+        return
+    }
+    let .Accepted(draft) = check.step(.Ordered(clock.commands[0])) else {
+        assert false
+        return
+    }
+    let .Prepare(v, m, at) = draft.commands[0] else {
+        assert false
+        return
+    }
+    let sent = task.next.step(.Prepare(target, v, m, at, true))
+    assert sent == flatline.state.accept(GradeExchange.Posting(4, 9), [GradeAction.Post(4, 11, 10, 9)])
+    let lost = sent.state_cloned().step(.Lost).state_cloned()
+    assert lost.step(.Verified(target, 8)).is_rejected()
+    let done = lost.step(.Verified(target, at)).state_cloned()
+    assert done == GradeExchange.Accepted
+    assert done.step(.Verified(target, at)).is_ignored()
+}

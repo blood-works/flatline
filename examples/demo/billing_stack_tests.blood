@@ -1,0 +1,307 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum LineNetProof { Reading(u64, u64), Matched, Review }
+
+@derive(Copy, Eq, Show)
+priv enum NetInput { Line(u64, u64), Seal(u64, u64) }
+
+// Stable one-based positions from a sealed manifest. Start at Reading(0, 0).
+// Every monetary field uses exact nonnegative hundredths in this profile.
+priv fn LineNetProof.step(s: LineNetProof, e: NetInput)
+    -> flatline.state.Transition<LineNetProof, u64> {
+    let .Reading(count, total) = s else { return flatline.state.ignore(s, "closed") }
+    match e {
+        .Line(n, amount) if count < std.u64.MAX && n == count + 1 => {
+            if amount > std.u64.MAX - total { return flatline.state.accept_quiet(LineNetProof.Review) }
+            flatline.state.accept_quiet(LineNetProof.Reading(n, total + amount))
+        }
+        .Seal(size, declared) if size == count && size > 0 => {
+            if total != declared { return flatline.state.accept_quiet(LineNetProof.Review) }
+            flatline.state.accept(LineNetProof.Matched, [total])
+        }
+        _ => flatline.state.reject(s, "duplicate, skipped or incomplete line")
+    }
+}
+
+test "LineNetProof enforces complete ordered input and checks the declared sum" {
+    let empty = LineNetProof.Reading(0, 0)
+    assert empty.step(.Seal(0, 0)).is_rejected()
+    assert empty.step(.Line(2, 40)).is_rejected()
+    let one = empty.step(.Line(1, 60)).state_cloned()
+    assert one.step(.Line(1, 60)).is_rejected()
+    assert one.step(.Seal(2, 100)).is_rejected()
+    assert one.step(.Line(2, std.u64.MAX)).state_cloned() == LineNetProof.Review
+    let both = one.step(.Line(2, 40)).state_cloned()
+    assert both.step(.Seal(2, 99)).state_cloned() == LineNetProof.Review
+    assert both.step(.Seal(2, 100)) == flatline.state.accept(LineNetProof.Matched, [100])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ExclusiveProof { Checking(u64), Matched, Review }
+
+priv fn ExclusiveProof.step(s: ExclusiveProof, allowances: u64, charges: u64, declared: u64)
+    -> flatline.state.Transition<ExclusiveProof, u64> {
+    let .Checking(net) = s else { return flatline.state.ignore(s, "closed") }
+    if charges > std.u64.MAX - net { return flatline.state.accept_quiet(ExclusiveProof.Review) }
+    let subtotal = net + charges
+    if allowances > subtotal || subtotal - allowances != declared {
+        return flatline.state.accept_quiet(ExclusiveProof.Review)
+    }
+    flatline.state.accept(ExclusiveProof.Matched, [declared])
+}
+
+test "ExclusiveProof uses only document charges and allowances above the verified line total" {
+    let check = ExclusiveProof.Checking(100)
+    assert check.step(10, 5, 95) == flatline.state.accept(ExclusiveProof.Matched, [95])
+    assert check.step(0, 0, 100).state_cloned() == ExclusiveProof.Matched
+    assert check.step(101, 5, 4).state_cloned() == ExclusiveProof.Matched
+    assert check.step(10, 5, 105).state_cloned() == ExclusiveProof.Review
+    assert check.step(0, std.u64.MAX, 0).state_cloned() == ExclusiveProof.Review
+    assert check.step(101, 0, 0).state_cloned() == ExclusiveProof.Review
+}
+
+@derive(Copy, Eq, Show)
+priv enum InclusiveProof { Checking(u64), Matched, Review }
+
+// The adapter selects all TaxTotal amounts in the invoice currency only.
+priv fn InclusiveProof.step(s: InclusiveProof, amounts: Vec<u64>, gross: u64)
+    -> flatline.state.Transition<InclusiveProof, u64> {
+    let .Checking(net) = s else { return flatline.state.ignore(s, "closed") }
+    if amounts.len() != 1 || gross < net || gross - net != amounts[0] {
+        return flatline.state.accept_quiet(InclusiveProof.Review)
+    }
+    flatline.state.accept(InclusiveProof.Matched, [gross])
+}
+
+test "InclusiveProof rejects missing or duplicate document currency tax totals" {
+    let check = InclusiveProof.Checking(95)
+    assert check.step([], 95).state_cloned() == InclusiveProof.Review
+    assert check.step([10, 9], 114).state_cloned() == InclusiveProof.Review
+    assert check.step([19], 113).state_cloned() == InclusiveProof.Review
+    assert check.step([0], 94).state_cloned() == InclusiveProof.Review
+    assert check.step([19], 114) == flatline.state.accept(InclusiveProof.Matched, [114])
+}
+
+@derive(Copy, Eq, Show)
+priv enum PayableProof { Checking(u64), Matched, Review }
+
+@derive(Copy, Eq, Show)
+priv enum InvoiceRounding { Add(u64), Subtract(u64) }
+
+priv fn PayableProof.step(s: PayableProof, prepaid: u64, adjustment: InvoiceRounding, due: u64)
+    -> flatline.state.Transition<PayableProof, u64> {
+    let .Checking(gross) = s else { return flatline.state.ignore(s, "closed") }
+    if prepaid > gross { return flatline.state.accept_quiet(PayableProof.Review) }
+    let remainder = gross - prepaid
+    let valid = match adjustment {
+        .Add(n) => due >= remainder && due - remainder == n
+        .Subtract(n) => due <= remainder && remainder - due == n
+    }
+    if !valid { return flatline.state.accept_quiet(PayableProof.Review) }
+    flatline.state.accept(PayableProof.Matched, [due])
+}
+
+test "PayableProof distinguishes signed rounding from a previously paid amount" {
+    let check = PayableProof.Checking(114)
+    assert check.step(14, .Subtract(1), 99) == flatline.state.accept(PayableProof.Matched, [99])
+    assert check.step(14, .Add(1), 101).state_cloned() == PayableProof.Matched
+    assert check.step(14, .Add(1), 99).state_cloned() == PayableProof.Review
+    assert check.step(115, .Add(1), 0).state_cloned() == PayableProof.Review
+    assert check.step(114, .Add(0), 0).state_cloned() == PayableProof.Matched
+    assert check.step(0, .Add(std.u64.MAX), 1).state_cloned() == PayableProof.Review
+}
+
+@derive(Copy, Eq, Show)
+priv enum InvoiceTerms { Checking(u64), Satisfied, Missing }
+
+priv fn InvoiceTerms.step(s: InvoiceTerms, date: bool, terms: bool)
+    -> flatline.state.Transition<InvoiceTerms, u64> {
+    let .Checking(due) = s else { return flatline.state.ignore(s, "closed") }
+    if due > 0 && !date && !terms { return flatline.state.accept_quiet(InvoiceTerms.Missing) }
+    flatline.state.accept(InvoiceTerms.Satisfied, [due])
+}
+
+test "InvoiceTerms requires a date or terms only for positive due amounts" {
+    let open = InvoiceTerms.Checking(99)
+    assert open.step(false, false).state_cloned() == InvoiceTerms.Missing
+    assert open.step(false, true) == flatline.state.accept(InvoiceTerms.Satisfied, [99])
+    assert open.step(true, false) == open.step(false, true)
+    assert InvoiceTerms.Checking(0).step(false, false) == flatline.state.accept(InvoiceTerms.Satisfied, [0])
+}
+
+@derive(Copy, Eq, Show)
+priv enum InvoiceBuild { Lines, Adjusting(u64), Tax(u64), Verified, Held }
+
+@derive(Copy, Eq, Show)
+priv enum BuildEvidence { Net(u64), Exclusive(u64, u64), Inclusive(u64, u64), Problem }
+
+@derive(Copy, Eq, Show)
+priv enum BuildSignal { Adjust(u64), CompareTax(u64), Gross(u64), Refer }
+
+priv fn InvoiceBuild.step(s: InvoiceBuild, e: BuildEvidence)
+    -> flatline.state.Transition<InvoiceBuild, BuildSignal> {
+    if s == .Held || s == .Verified { return flatline.state.ignore(s, "closed") }
+    if e == .Problem { return flatline.state.accept(InvoiceBuild.Held, [BuildSignal.Refer]) }
+    match e {
+        .Net(n) if s == .Lines => flatline.state.accept(InvoiceBuild.Adjusting(n), [BuildSignal.Adjust(n)])
+        .Exclusive(n, x) if s == InvoiceBuild.Adjusting(n) => flatline.state.accept(InvoiceBuild.Tax(x), [BuildSignal.CompareTax(x)])
+        .Inclusive(x, gross) if s == InvoiceBuild.Tax(x) => flatline.state.accept(InvoiceBuild.Verified, [BuildSignal.Gross(gross)])
+        _ => flatline.state.reject(s, "wrong calculation dependency")
+    }
+}
+
+test "InvoiceBuild rejects intermediate totals computed on another base" {
+    let lines = InvoiceBuild.Lines
+    assert lines.step(.Inclusive(95, 114)).is_rejected()
+    let subtotal = lines.step(.Net(100)).state_cloned()
+    assert subtotal.step(.Exclusive(99, 95)).is_rejected()
+    let tax = subtotal.step(.Exclusive(100, 95)).state_cloned()
+    assert tax.step(.Inclusive(96, 114)).is_rejected()
+    assert tax.step(.Problem).state_cloned() == InvoiceBuild.Held
+    assert tax.step(.Inclusive(95, 114)) == flatline.state.accept(InvoiceBuild.Verified, [BuildSignal.Gross(114)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum PaymentReview { Amount(u64), Terms(u64), Verified, Held }
+
+@derive(Copy, Eq, Show)
+priv enum PaymentEvidence { Due(u64, u64), Satisfied(u64), Problem }
+
+@derive(Copy, Eq, Show)
+priv enum PaymentSignal { CheckTerms(u64), Report(u64), Refer }
+
+priv fn PaymentReview.step(s: PaymentReview, e: PaymentEvidence)
+    -> flatline.state.Transition<PaymentReview, PaymentSignal> {
+    if s == .Held || s == .Verified { return flatline.state.ignore(s, "closed") }
+    if e == .Problem { return flatline.state.accept(PaymentReview.Held, [PaymentSignal.Refer]) }
+    match e {
+        .Due(gross, due) if s == PaymentReview.Amount(gross) =>
+            flatline.state.accept(PaymentReview.Terms(due), [PaymentSignal.CheckTerms(due)])
+        .Satisfied(due) if s == PaymentReview.Terms(due) =>
+            flatline.state.accept(PaymentReview.Verified, [PaymentSignal.Report(due)])
+        _ => flatline.state.reject(s, "wrong balance or stage")
+    }
+}
+
+test "PaymentReview binds the conditions check to the verified payable amount" {
+    let start = PaymentReview.Amount(114)
+    assert start.step(.Due(100, 99)).is_rejected()
+    assert start.step(.Satisfied(99)).is_rejected()
+    let check = start.step(.Due(114, 99)).state_cloned()
+    assert check.step(.Satisfied(100)).is_rejected()
+    assert check.step(.Problem).state_cloned() == PaymentReview.Held
+    assert check.step(.Satisfied(99)) == flatline.state.accept(PaymentReview.Verified, [PaymentSignal.Report(99)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum InvoiceAudit { Totals(u64), Balance(u64, u64), Filed, Held }
+
+@derive(Copy, Eq, Show)
+priv enum AuditEvidence { Gross(u64), Verified(u64, u64), Problem }
+
+@derive(Copy, Eq, Show)
+priv enum AuditSignal { CheckBalance(u64), File(u64, u64), Refer }
+
+priv fn InvoiceAudit.step(s: InvoiceAudit, revision: u64, current: bool, e: AuditEvidence)
+    -> flatline.state.Transition<InvoiceAudit, AuditSignal> {
+    let expected = match s {
+        .Totals(id) | .Balance(id, _) => id
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if revision == 0 || revision != expected { return flatline.state.reject(s, "different invoice") }
+    if !current || e == .Problem { return flatline.state.accept(InvoiceAudit.Held, [AuditSignal.Refer]) }
+    match e {
+        .Gross(n) if s is .Totals(_) => flatline.state.accept(InvoiceAudit.Balance(revision, n), [AuditSignal.CheckBalance(n)])
+        .Verified(gross, due) if s == InvoiceAudit.Balance(revision, gross) =>
+            flatline.state.accept(InvoiceAudit.Filed, [AuditSignal.File(revision, due)])
+        _ => flatline.state.reject(s, "inconsistent totals")
+    }
+}
+
+test "InvoiceAudit never files a check from a superseded or unrelated revision" {
+    let start = InvoiceAudit.Totals(8)
+    assert start.step(9, true, .Gross(114)).is_rejected()
+    assert start.step(8, true, .Verified(114, 99)).is_rejected()
+    let balance = start.step(8, true, .Gross(114)).state_cloned()
+    assert balance.step(8, true, .Verified(113, 99)).is_rejected()
+    assert balance.step(8, true, .Problem).state_cloned() == InvoiceAudit.Held
+    assert balance.step(8, false, .Verified(114, 99)).state_cloned() == InvoiceAudit.Held
+}
+
+test "InvoiceAudit integration carries a signed rounding adjustment through all five comparisons" {
+    let first = LineNetProof.Reading(0, 0).step(.Line(1, 60)).state_cloned()
+    let pair = first.step(.Line(2, 40)).state_cloned()
+    let .Accepted(net) = pair.step(.Seal(2, 100)) else {
+        assert false
+        return
+    }
+    let .Accepted(adjust) = InvoiceBuild.Lines.step(.Net(net.commands[0])) else {
+        assert false
+        return
+    }
+    let .Adjust(base) = adjust.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(exclusive) = ExclusiveProof.Checking(base).step(10, 5, 95) else {
+        assert false
+        return
+    }
+    let .Accepted(tax) = adjust.next.step(.Exclusive(base, exclusive.commands[0])) else {
+        assert false
+        return
+    }
+    let .CompareTax(subtotal) = tax.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(inclusive) = InclusiveProof.Checking(subtotal).step([19], 114) else {
+        assert false
+        return
+    }
+    let .Accepted(total) = tax.next.step(.Inclusive(subtotal, inclusive.commands[0])) else {
+        assert false
+        return
+    }
+    let .Gross(amount) = total.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(job) = InvoiceAudit.Totals(8).step(8, true, .Gross(amount)) else {
+        assert false
+        return
+    }
+    let .CheckBalance(gross) = job.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(payable) = PayableProof.Checking(gross).step(14, .Subtract(1), 99) else {
+        assert false
+        return
+    }
+    let .Accepted(terms) = PaymentReview.Amount(gross).step(.Due(gross, payable.commands[0])) else {
+        assert false
+        return
+    }
+    let .CheckTerms(due) = terms.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(proof) = InvoiceTerms.Checking(due).step(false, true) else {
+        assert false
+        return
+    }
+    let .Accepted(result) = terms.next.step(.Satisfied(proof.commands[0])) else {
+        assert false
+        return
+    }
+    let .Report(value) = result.commands[0] else {
+        assert false
+        return
+    }
+    let message = AuditEvidence.Verified(gross, value)
+    let filed = job.next.step(8, true, message)
+    assert filed == flatline.state.accept(InvoiceAudit.Filed, [AuditSignal.File(8, 99)])
+    assert filed.state_cloned().step(8, true, message).is_ignored()
+}

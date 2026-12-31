@@ -69,9 +69,9 @@ function NativeBenchmarks({ data }: PageProps<typeof load>) {
               <td role="cell" className="plot" aria-hidden="true">
                 <div style={plot} />
               </td>
-              <td role="cell"><span aria-hidden="true">Median · ns/iter</span>{median}</td>
-              <td role="cell"><span aria-hidden="true">p95 · ns/iter</span>{p95}</td>
-              <td role="cell"><span aria-hidden="true">Peak RSS · MiB</span>{rss}</td>
+              <td role="cell">{median}</td>
+              <td role="cell">{p95}</td>
+              <td role="cell">{rss}</td>
             </tr>
           ))}
         </tbody>
@@ -177,6 +177,7 @@ function RecoveryResults() {
 export default function PerformancePage({ data }: PageProps<typeof load>) {
   return (
     <div className="performance">
+      <meta name="markdown" content="/markdown/performance" />
       <title>Performance | Flatline</title>
       <meta
         name="description"
@@ -184,13 +185,11 @@ export default function PerformancePage({ data }: PageProps<typeof load>) {
       />
       <div className="size perf">
         <div className="intro">
-          <div>
-            <h1>Performance</h1>
-            <div className="facts"><a className="wideLink" href="/reliability">Explore the ERP simulation <span className="forward" aria-hidden="true" /></a></div>
-          </div>
+          <h1>Performance</h1>
           <p>
             On an Apple M5 Pro, Flatline took a median of <strong>2.222&nbsp;µs</strong> to initialise an in-memory
-            workflow, apply one event, claim an activity and record completion.
+            workflow, apply one event, claim an activity and record completion. For throughput across
+            services, see the <a className="line" href="/reliability">live simulation</a>.
           </p>
         </div>
         <NativeBenchmarks data={data} />

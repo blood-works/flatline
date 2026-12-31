@@ -22,16 +22,19 @@ function ClusterConsole({ online }: { online: Promise<boolean> }) {
 
 export default function ConsolePage({ data }: PageProps<typeof load>) {
   return (
-    <div className="workflow-console">
-      <title>Workflow console | Flatline</title>
-      <meta
-        name="description"
-        content="Follow workflows across workers and queues. Simulate failures in a WebAssembly sandbox or inspect a connected SQLite or PostgreSQL cluster."
-      />
-      <Suspense fallback={<BattlefieldLoading />}>
-        <ClusterConsole online={data.clusterOnline} />
-      </Suspense>
+    <>
+      <div className="workflow-console">
+        <link rel="alternate" type="text/markdown" href="/markdown/console" />
+        <title>Workflow console | Flatline</title>
+        <meta
+          name="description"
+          content="Follow workflows across workers and queues. Simulate failures in a WebAssembly sandbox or inspect a connected SQLite or PostgreSQL cluster."
+        />
+        <Suspense fallback={<BattlefieldLoading />}>
+          <ClusterConsole online={data.clusterOnline} />
+        </Suspense>
+      </div>
       <MarketingSections />
-    </div>
+    </>
   );
 }

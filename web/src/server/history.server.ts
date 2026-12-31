@@ -1,3 +1,4 @@
+import { previewUrl, useRailwayPreview } from "./railwayPreview.server.ts";
 import type { Audit, Release, Totals } from "../features/reliability/history.ts";
 
 const limit = 32 * 1024;
@@ -99,6 +100,20 @@ async function readPage(response: Response, before: number) {
   return history(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length))), before);
 }
 
+function historyUrl() {
+  if (useRailwayPreview()) return previewUrl("history");
+  const configured = process.env.FLATLINE_AUDITOR_URL;
+  if (!configured) return null;
+  const origin = new URL(configured);
+  if (
+    origin.protocol !== "http:" ||
+    (!["127.0.0.1", "[::1]", "localhost"].includes(origin.hostname) &&
+      !origin.hostname.endsWith(".railway.internal")) ||
+    origin.username || origin.password || origin.search || origin.hash || origin.pathname !== "/"
+  ) throw Error("Invalid origin");
+  return new URL("/history", origin);
+}
+
 export async function auditHistory(request: Request) {
   const headers = { "cache-control": "no-store" };
   const params = new URL(request.url).searchParams;
@@ -108,17 +123,9 @@ export async function auditHistory(request: Request) {
     (before !== null && (!/^[1-9]\d{0,15}$/.test(before) || !Number.isSafeInteger(Number(before))))
   ) return Response.json({ error: "invalid_cursor" }, { headers, status: 400 });
 
-  const configured = process.env.FLATLINE_AUDITOR_URL;
-  if (!configured) return Response.json(null, { headers });
   try {
-    const origin = new URL(configured);
-    if (
-      origin.protocol !== "http:" ||
-      (!["127.0.0.1", "[::1]", "localhost"].includes(origin.hostname) &&
-        !origin.hostname.endsWith(".railway.internal")) ||
-      origin.username || origin.password || origin.search || origin.hash || origin.pathname !== "/"
-    ) throw Error("Invalid origin");
-    const url = new URL("/history", origin);
+    const url = historyUrl();
+    if (!url) return Response.json(null, { headers });
     if (before !== null) url.searchParams.set("before", before);
     const response = await fetch(url, {
       redirect: "error",

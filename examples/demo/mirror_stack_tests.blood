@@ -1,0 +1,338 @@
+namespace flatline.example.demo
+
+// Independent traversal tickets are scoped by provider and by one mirror run.
+// A nonzero seal identifies immutable staged observations, including an empty set.
+@derive(Copy, Eq, Show)
+priv enum InventoryPair { Gathering(u64, u64, u64, u64), Paired(u64, u64), Incomplete }
+
+@derive(Copy, Eq, Show)
+priv enum InventorySide { Dynamo, BigQuery }
+
+@derive(Copy, Eq, Show)
+priv enum InventoryFact { Seal(u64), Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum InventoryWork { MergeObservations(u64, u64), KeepCurrent }
+
+priv fn InventoryPair.step(s: InventoryPair, side: InventorySide, ticket: u64, e: InventoryFact) -> flatline.state.Transition<InventoryPair, InventoryWork> {
+    let .Gathering(aws_run, google_run, aws, google) = s else { return flatline.state.ignore(s, "collection closed") }
+    let expected = if side == InventorySide.Dynamo { aws_run } else { google_run }
+    if ticket == 0 || ticket != expected { return flatline.state.reject(s, "wrong traversal generation") }
+    let .Seal(receipt) = e else { return flatline.state.accept(InventoryPair.Incomplete, [InventoryWork.KeepCurrent]) }
+    if receipt == 0 { return flatline.state.reject(s, "missing durable seal") }
+    let prior = if side == InventorySide.Dynamo { aws } else { google }
+    if prior == receipt { return flatline.state.ignore(s, "duplicate source seal") }
+    if prior != 0 { return flatline.state.accept(InventoryPair.Incomplete, [InventoryWork.KeepCurrent]) }
+    let left = if side == InventorySide.Dynamo { receipt } else { aws }
+    let right = if side == InventorySide.BigQuery { receipt } else { google }
+    if left == 0 || right == 0 {
+        return flatline.state.accept_quiet(InventoryPair.Gathering(aws_run, google_run, left, right))
+    }
+    flatline.state.accept(InventoryPair.Paired(left, right), [InventoryWork.MergeObservations(left, right)])
+}
+
+test "InventoryPair fences both reads without promoting partial or conflicting sources" {
+    let open = InventoryPair.Gathering(4, 9, 0, 0)
+    assert open.step(.Dynamo, 9, .Seal(81)).is_rejected()
+    assert open.step(.BigQuery, 4, .Blocked).is_rejected()
+    assert open.step(.Dynamo, 4, .Seal(0)).is_rejected()
+    let first = open.step(.BigQuery, 9, .Seal(82))
+    assert first == flatline.state.accept_quiet(InventoryPair.Gathering(4, 9, 0, 82))
+    let one = first.state_cloned()
+    assert one.step(.BigQuery, 9, .Seal(82)).is_ignored()
+    assert one.step(.BigQuery, 9, .Seal(99)) == flatline.state.accept(InventoryPair.Incomplete, [InventoryWork.KeepCurrent])
+    assert one.step(.Dynamo, 4, .Blocked) == flatline.state.accept(InventoryPair.Incomplete, [InventoryWork.KeepCurrent])
+    let pair = one.step(.Dynamo, 4, .Seal(81))
+    assert pair == flatline.state.accept(InventoryPair.Paired(81, 82), [InventoryWork.MergeObservations(81, 82)])
+    assert open.step(.Dynamo, 4, .Seal(81)).state_cloned().step(.BigQuery, 9, .Seal(82)) == pair
+    assert pair.state_cloned().step(.Dynamo, 4, .Seal(81)).is_ignored()
+}
+
+// Offsets belong to the local observation journal. The projection writer
+// supplies one durable receipt per dense journal offset under its own fence.
+@derive(Copy, Eq, Show)
+priv enum InventoryBuild { Replaying(u64, u64), Frozen(u64, u64, u64), Prepared(u64, u64), Abandoned }
+
+@derive(Copy, Eq, Show)
+priv enum BuildRecord { Saved(u64), Freeze(u64), Validate, LostFence }
+
+@derive(Copy, Eq, Show)
+priv enum BuildWork { Advance(u64), Propose(u64, u64), Retire }
+
+priv fn InventoryBuild.step(s: InventoryBuild, epoch: u64, e: BuildRecord) -> flatline.state.Transition<InventoryBuild, BuildWork> {
+    match s {
+        .Replaying(active, offset) => {
+            if epoch != active { return flatline.state.reject(s, "wrong build epoch") }
+            match e {
+                .Freeze(mark) => {
+                    if mark < offset { return flatline.state.reject(s, "stale local watermark") }
+                    flatline.state.accept_quiet(InventoryBuild.Frozen(active, offset, mark))
+                }
+                .Saved(next) => {
+                    if next <= offset { return flatline.state.ignore(s, "already applied") }
+                    if next - offset != 1 { return flatline.state.reject(s, "journal gap") }
+                    flatline.state.accept(InventoryBuild.Replaying(active, next), [BuildWork.Advance(next)])
+                }
+                .Validate => flatline.state.reject(s, "unfenced")
+                .LostFence => flatline.state.accept(InventoryBuild.Abandoned, [BuildWork.Retire])
+            }
+        }
+        .Frozen(active, offset, mark) => {
+            if epoch != active { return flatline.state.reject(s, "obsolete seal") }
+            match e {
+                .Saved(next) => {
+                    if next <= offset { return flatline.state.ignore(s, "duplicate write receipt") }
+                    if next > mark || next - offset != 1 { return flatline.state.reject(s, "outside contiguous tail") }
+                    flatline.state.accept(InventoryBuild.Frozen(active, next, mark), [BuildWork.Advance(next)])
+                }
+                .Validate => {
+                    if offset != mark { return flatline.state.reject(s, "behind watermark") }
+                    flatline.state.accept(InventoryBuild.Prepared(active, mark), [BuildWork.Propose(active, mark)])
+                }
+                .LostFence => flatline.state.accept(InventoryBuild.Abandoned, [BuildWork.Retire])
+                .Freeze(_) => flatline.state.reject(s, "cannot replace watermark")
+            }
+        }
+        _ => flatline.state.ignore(s, "build closed")
+    }
+}
+
+test "InventoryBuild requires exact local replay and a live ownership epoch" {
+    let start = InventoryBuild.Replaying(7, 20)
+    assert start.step(7, .Validate).is_rejected()
+    assert start.step(7, .Saved(20)).is_ignored()
+    assert start.step(7, .Saved(22)).is_rejected()
+    assert start.step(6, .Saved(21)).is_rejected()
+    assert start.step(7, .Freeze(19)).is_rejected()
+    assert start.step(7, .LostFence).state_cloned() == InventoryBuild.Abandoned
+    let saved = start.step(7, .Saved(21))
+    assert saved == flatline.state.accept(InventoryBuild.Replaying(7, 21), [BuildWork.Advance(21)])
+    let frozen = saved.state_cloned().step(7, .Freeze(23)).state_cloned()
+    assert frozen.step(7, .Validate).is_rejected()
+    assert frozen.step(7, .Saved(23)).is_rejected()
+    assert frozen.step(7, .LostFence) == flatline.state.accept(InventoryBuild.Abandoned, [BuildWork.Retire])
+    let full = frozen.step(7, .Saved(22)).state_cloned().step(7, .Saved(23)).state_cloned()
+    assert full.step(7, .Saved(24)).is_rejected()
+    assert full.step(8, .Validate).is_rejected()
+    assert full.step(7, .Validate) == flatline.state.accept(InventoryBuild.Prepared(7, 23), [BuildWork.Propose(7, 23)])
+}
+
+// The system owns the pointer. A cutover intent is scoped by old revision,
+// new generation and final local journal offset. The adapter compares all three.
+@derive(Copy, Eq, Show)
+priv enum InventoryMirror { Collecting(u64, u64), Building(u64, u64), Switching(u64, u64), Reconciling(u64, u64), Published, Retained }
+
+@derive(Copy, Eq, Show)
+priv enum MirrorReport { Pair(u64, u64), Blocked, Prepared(u64), Abort, Lost, Switched(u64), VerifiedNew(u64), VerifiedOld }
+
+@derive(Copy, Eq, Show)
+priv enum MirrorWork { Build(u64, u64, u64), CompareAndSwap(u64, u64, u64), InspectPointer(u64), Resume(u64, u64), KeepOld }
+
+priv fn InventoryMirror.step(s: InventoryMirror, generation: u64, e: MirrorReport) -> flatline.state.Transition<InventoryMirror, MirrorWork> {
+    match s {
+        .Collecting(old, active) => {
+            if active != generation || active == old || active == 0 { return flatline.state.reject(s, "invalid target generation") }
+            match e {
+                .Pair(left, right) => {
+                    if left == 0 || right == 0 { return flatline.state.reject(s, "missing provider seal") }
+                    flatline.state.accept(InventoryMirror.Building(old, active), [MirrorWork.Build(active, left, right)])
+                }
+                .Blocked => flatline.state.accept(InventoryMirror.Retained, [MirrorWork.KeepOld])
+                _ => flatline.state.reject(s, "no sealed pair")
+            }
+        }
+        .Building(old, active) => {
+            if active != generation { return flatline.state.reject(s, "wrong builder") }
+            match e {
+                .Prepared(mark) => flatline.state.accept(InventoryMirror.Switching(active, mark), [MirrorWork.CompareAndSwap(old, active, mark)])
+                .Abort => flatline.state.accept(InventoryMirror.Retained, [MirrorWork.KeepOld])
+                _ => flatline.state.reject(s, "no switch requested")
+            }
+        }
+        .Switching(active, mark) => {
+            if active != generation { return flatline.state.reject(s, "obsolete switch") }
+            if e == MirrorReport.Lost { return flatline.state.accept(InventoryMirror.Reconciling(active, mark), [MirrorWork.InspectPointer(active)]) }
+            if e != MirrorReport.Switched(mark) { return flatline.state.reject(s, "verify the pointer") }
+            flatline.state.accept(InventoryMirror.Published, [MirrorWork.Resume(active, mark)])
+        }
+        .Reconciling(active, mark) => {
+            if active != generation { return flatline.state.reject(s, "obsolete evidence") }
+            if e == MirrorReport.VerifiedOld { return flatline.state.accept(InventoryMirror.Retained, [MirrorWork.KeepOld]) }
+            if e != MirrorReport.VerifiedNew(mark) { return flatline.state.reject(s, "inconclusive switch evidence") }
+            flatline.state.accept(InventoryMirror.Published, [MirrorWork.Resume(active, mark)])
+        }
+        _ => flatline.state.ignore(s, "run closed")
+    }
+}
+
+test "InventoryMirror keeps the old pointer on incomplete inventory and investigates a lost switch" {
+    let start = InventoryMirror.Collecting(6, 7)
+    assert start.step(7, .Pair(81, 0)).is_rejected()
+    assert start.step(7, .Blocked) == flatline.state.accept(InventoryMirror.Retained, [MirrorWork.KeepOld])
+    let build = start.step(7, .Pair(81, 82))
+    assert build == flatline.state.accept(InventoryMirror.Building(6, 7), [MirrorWork.Build(7, 81, 82)])
+    let candidate = build.state_cloned()
+    assert candidate.step(8, .Prepared(23)).is_rejected()
+    assert candidate.step(7, .Abort).state_cloned() == InventoryMirror.Retained
+    let request = candidate.step(7, .Prepared(23))
+    assert request == flatline.state.accept(InventoryMirror.Switching(7, 23), [MirrorWork.CompareAndSwap(6, 7, 23)])
+    let sent = request.state_cloned()
+    assert sent.step(7, .Switched(22)).is_rejected()
+    assert sent.step(7, .Switched(23)) == flatline.state.accept(InventoryMirror.Published, [MirrorWork.Resume(7, 23)])
+    let lost = sent.step(7, .Lost)
+    assert lost == flatline.state.accept(InventoryMirror.Reconciling(7, 23), [MirrorWork.InspectPointer(7)])
+    let hold = lost.state_cloned()
+    assert hold.step(7, .Prepared(23)).is_rejected()
+    assert hold.step(7, .Switched(23)).is_rejected()
+    assert hold.step(7, .VerifiedNew(24)).is_rejected()
+    assert hold.step(7, .VerifiedOld) == flatline.state.accept(InventoryMirror.Retained, [MirrorWork.KeepOld])
+    assert hold.step(7, .VerifiedNew(23)) == flatline.state.accept(InventoryMirror.Published, [MirrorWork.Resume(7, 23)])
+}
+
+test "InventoryMirror integration joins independent traversals then recovers a committed pointer" {
+    let one = InventoryPair.Gathering(4, 9, 0, 0).step(.Dynamo, 4, .Seal(81)).state_cloned()
+    assert one.step(.BigQuery, 8, .Seal(82)).is_rejected()
+    let .Paired(left, right) = one.step(.BigQuery, 9, .Seal(82)).state_cloned() else {
+        assert false
+        return
+    }
+    let building = InventoryMirror.Collecting(6, 7).step(7, .Pair(left, right)).state_cloned()
+    let .Building(_, epoch) = building else {
+        assert false
+        return
+    }
+    let frozen = InventoryBuild.Replaying(epoch, 20).step(epoch, .Freeze(21)).state_cloned()
+    assert frozen.step(epoch, .Validate).is_rejected()
+    let caught = frozen.step(epoch, .Saved(21)).state_cloned()
+    let .Prepared(generation, mark) = caught.step(epoch, .Validate).state_cloned() else {
+        assert false
+        return
+    }
+    let switch = building.step(generation, .Prepared(mark))
+    assert switch == flatline.state.accept(InventoryMirror.Switching(7, 21), [MirrorWork.CompareAndSwap(6, 7, 21)])
+    let investigating = switch.state_cloned().step(generation, .Lost).state_cloned()
+    assert investigating.step(generation, .VerifiedNew(mark)) == flatline.state.accept(InventoryMirror.Published, [MirrorWork.Resume(7, 21)])
+}
+
+// Durable adapter for the first branch of InventoryPair. All provider inputs
+// and stage receipts in this exercise are synthetic. SQLite is real.
+@derive(Eq, Show)
+priv struct InventoryPageReader {
+    binding: flatline.patterns.PageRule
+    run: str
+}
+
+impl flatline.state.Machine<flatline.patterns.PageRun, flatline.patterns.PageEvent, flatline.patterns.PageCommand> for InventoryPageReader {
+    fn initial(m: InventoryPageReader) -> flatline.patterns.PageRun {
+        flatline.patterns.PageRun { binding: m.binding.clone(), key: m.run.clone(), budget: 10 }
+    }
+    fn step(m: InventoryPageReader, s: flatline.patterns.PageRun, e: flatline.patterns.PageEvent)
+        -> flatline.state.Transition<flatline.patterns.PageRun, flatline.patterns.PageCommand> {
+        if m.run != s.key { return flatline.state.reject(s.clone(), "inventory generation changed") }
+        m.binding.step(s, e)
+    }
+    fn events(_m: InventoryPageReader, _s: flatline.patterns.PageRun, mut _out: Vec<flatline.patterns.PageEvent>) {}
+    fn event_name(_m: InventoryPageReader, e: flatline.patterns.PageEvent) -> str {
+        match e.input {
+            .Begin { .. } => "InventoryStarted"
+            .Reply { .. } => "InventoryPageReceived"
+            .Expired => "InventoryCursorExpired"
+            .Conflict => "InventoryConflict"
+            .Saved(_) => "InventoryPageStaged"
+        }
+    }
+}
+
+priv fn inventory_upcast(_version: u32, text: str) -> str { text.clone() }
+priv fn inventory_command(command: flatline.patterns.PageCommand) -> flatline.workflow.CommandSpec {
+    let name = match command {
+        .Fetch(_, _, _) => "inventory-fetch"
+        .Stage(_, _) => "inventory-stage"
+        .Seal(_) => "inventory-seal"
+    }
+    flatline.workflow.CommandSpec { activity_name: name, payload_json: std.json.encode(command) }
+}
+
+priv fn inventory_commit(m: InventoryPageReader, e: flatline.patterns.PageEvent, signal: Option<str>)
+    -> flatline.workflow.AppliedTransition<flatline.patterns.PageRun, flatline.patterns.PageCommand>
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.apply_event<InventoryPageReader, flatline.patterns.PageRun, flatline.patterns.PageEvent, flatline.patterns.PageCommand>(
+        m, m.run, 1, e, flatline.workflow.ApplyEventOptions { ack_signal_id: signal.clone() }, inventory_upcast, inventory_command,
+    )?
+}
+
+test "InventoryMirror integration fences the next page across SQLite reopen and explicit stage reconciliation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("inventory-restart")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("inventory.db")?
+        let m = InventoryPageReader {
+            run: "tenant-4/region-1/epoch-3/reader-9",
+            binding: flatline.patterns.PageRule {
+                id: "pages.aws-dynamodb-list-tables",
+                publication: "https://github.com/aws/api-models-aws/blob/88ab1a994561feb7bb5b19a15c159646b392e552/models/dynamodb/service/2012-08-10/dynamodb-2012-08-10.json",
+                required: [], inputToken: "ExclusiveStartTableName", outputToken: "LastEvaluatedTableName",
+                items: "TableNames", mandatory: false, pageSize: "Limit", partial: [],
+            },
+        }
+        let stage_key = flatline.workflow.new_idempotency_key(m.run, 2, 0, "inventory-stage")?
+        let event = flatline.patterns.PageEvent {
+            key: m.run.clone(), page: 0, cursor: 0, input: .Begin { fields: ["Limit"], size_field: "Limit" },
+        }
+        {
+            let store = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                let _ = flatline.workflow.init_workflow<InventoryPageReader, flatline.patterns.PageRun, flatline.patterns.PageEvent, flatline.patterns.PageCommand>(m, m.run, 1)?
+                let first = inventory_commit(m, event, .None)?
+                assert first.scheduled_keys.len() == 1
+                let read = flatline.workflow.begin_activity(first.scheduled_keys[0], "reader", 5_000_000_000)?
+                event.page = 1
+                event.input = .Reply {
+                    projection_verified: true, collection: "TableNames", continuation: "LastEvaluatedTableName", token: 71, receipt: 8, partial: [],
+                }
+                let result = flatline.workflow.complete_activity(move read, std.json.encode(event))?
+                let ready = flatline.workflow.claim_signals(.Some(m.run.clone()), "driver", 5_000_000_000, 5)?
+                assert ready.len() == 1 && ready[0].payload_json == std.json.encode(result)
+                let stage = inventory_commit(m, std.json.decode<flatline.patterns.PageEvent>(result.output_json)?, .Some(ready[0].signal_id.clone()))?
+                assert stage.scheduled_keys == [stage_key.clone()]
+                let writing = flatline.workflow.begin_activity(stage_key, "writer", 5_000_000_000)?
+                let lost = flatline.workflow.mark_unknown_outcome(move writing, "lost storage reply")?
+                assert lost.status == .UnknownOutcome
+            }
+        }
+        let reopened = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move reopened)
+        provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+            let (revision, pending) = flatline.workflow.load_state<flatline.patterns.PageRun>(m.run, 1, inventory_upcast)?
+            assert revision == 2 && pending.phase == .Staging && pending.cursor == 0 && pending.pending == 71
+            let original = flatline.workflow.Store.load_intent(stage_key)?
+            assert original.attempt == 1 && original.status == .UnknownOutcome
+            assert std.json.decode<flatline.patterns.PageCommand>(original.payload_json)? == .Stage(1, 8)
+            let unknown = flatline.workflow.claim_signals(.Some(m.run.clone()), "driver", 5_000_000_000, 5)?
+            assert unknown.len() == 1 && unknown[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+            assert unknown[0].payload_json == std.json.encode(original)
+            flatline.workflow.ack_signal(unknown[0].signal_id)?
+            event.input = .Saved(7)
+            let stale = inventory_commit(m, event, .None)?
+            assert stale.transition.is_rejected() && stale.scheduled_keys.is_empty()
+            // Under exclusive ownership, model proof of the original stored page.
+            // No scheduler or reader may turn the timeout into a fresh write.
+            event.input = .Saved(8)
+            let verified = flatline.workflow.reconcile_intent(stage_key, .ConfirmedSucceeded { output_json: std.json.encode(event) })?
+            let signals = flatline.workflow.claim_signals(.Some(m.run.clone()), "driver", 5_000_000_000, 5)?
+            assert signals.len() == 1 && signals[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED
+            assert signals[0].payload_json == std.json.encode(verified)
+            let committed = inventory_commit(m, std.json.decode<flatline.patterns.PageEvent>(verified.output_json)?, .Some(signals[0].signal_id.clone()))?
+            assert committed.revision == 3 && committed.scheduled_keys.len() == 1
+            let next_read = flatline.workflow.Store.load_intent(committed.scheduled_keys[0])?
+            assert next_read.status == .Pending && next_read.activity_name == "inventory-fetch"
+            assert std.json.decode<flatline.patterns.PageCommand>(next_read.payload_json)? == .Fetch(2, "ExclusiveStartTableName", 71)
+            let again = inventory_commit(m, event, .None)?
+            assert again.transition.is_rejected() && again.scheduled_keys.is_empty()
+            let (latest, saved) = flatline.workflow.load_state<flatline.patterns.PageRun>(m.run, 1, inventory_upcast)?
+            assert latest == 3 && saved.cursor == 71 && saved.page == 2 && saved.seen == [71]
+            assert flatline.workflow.claim_signals(.Some(m.run.clone()), "driver", 5_000_000_000, 5)?.is_empty()
+        }
+    }
+}

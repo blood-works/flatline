@@ -1,0 +1,141 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum StaffDiscovery { Ready, Querying(u64, u64), Supported, Unsupported, Unknown }
+
+@derive(Copy, Eq, Show)
+priv enum DiscoveryInput { Request, Result(bool), Error }
+
+priv fn StaffDiscovery.step(s: StaffDiscovery, resource: u64, iq: u64, e: DiscoveryInput)
+    -> flatline.state.Transition<StaffDiscovery, u64> {
+    if resource == 0 || iq == 0 { return flatline.state.reject(s, "missing address or IQ id") }
+    match s {
+        .Ready if e == .Request => flatline.state.accept(StaffDiscovery.Querying(resource, iq), [iq])
+        .Querying(r, n) if r == resource && n == iq => match e {
+            .Result(true) => flatline.state.accept_quiet(StaffDiscovery.Supported)
+            .Result(false) => flatline.state.accept_quiet(StaffDiscovery.Unsupported)
+            .Error => flatline.state.accept_quiet(StaffDiscovery.Unknown)
+            _ => flatline.state.reject(s, "query outstanding")
+        }
+        .Ready | .Querying(_, _) => flatline.state.reject(s, "wrong query or resource")
+        _ => flatline.state.ignore(s, "query closed")
+    }
+}
+
+test "StaffDiscovery binds receipt feature discovery to one full address and IQ id" {
+    let start = StaffDiscovery.Ready
+    assert start.step(4, 0, .Request).is_rejected()
+    let query = start.step(4, 9, .Request)
+    assert query == flatline.state.accept(StaffDiscovery.Querying(4, 9), [9])
+    let waiting = query.state_cloned()
+    assert waiting.step(3, 9, .Result(true)).is_rejected()
+    assert waiting.step(4, 8, .Result(true)).is_rejected()
+    assert waiting.step(4, 9, .Result(true)).state_cloned() == StaffDiscovery.Supported
+    assert waiting.step(4, 9, .Result(false)).state_cloned() == StaffDiscovery.Unsupported
+    assert waiting.step(4, 9, .Error).state_cloned() == StaffDiscovery.Unknown
+}
+
+@derive(Copy, Eq, Show)
+priv enum StreamPosition { Tracking(StreamWindow), Handled }
+
+@derive(Copy, Eq, Show)
+priv struct StreamWindow { session: u64, base: u64, target: u64, sent: u64, progress: u64 }
+
+// One sealed send window. Offsets count every stanza after the last ack.
+// A live stream adapter maintains the complete journal beyond this window.
+priv fn StreamPosition.step(s: StreamPosition, session: u64, h: u64)
+    -> flatline.state.Transition<StreamPosition, u64> {
+    let .Tracking(w) = s else { return flatline.state.ignore(s, "already covered") }
+    let modulus: u64 = 4294967296
+    if session == 0 || session != w.session || h >= modulus || w.base >= modulus ||
+        w.target == 0 || w.target > w.sent || w.sent >= modulus || w.progress >= w.target {
+        return flatline.state.reject(s, "invalid stream or unbounded window")
+    }
+    let distance = if h >= w.base { h - w.base } else { modulus - w.base + h }
+    if distance > w.sent || distance < w.progress { return flatline.state.reject(s, "outside send journal") }
+    if distance == w.progress { return flatline.state.ignore(s, "same cumulative count") }
+    if distance >= w.target { return flatline.state.accept(StreamPosition.Handled, [w.target]) }
+    let next = w
+    next.progress = distance
+    flatline.state.accept_quiet(StreamPosition.Tracking(next))
+}
+
+test "StreamPosition handles wrap without accepting a future or foreign acknowledgement" {
+    let window = StreamWindow { session: 7, base: 4294967294, target: 2, sent: 3, progress: 0 }
+    let open = StreamPosition.Tracking(window)
+    assert open.step(7, 4294967294).is_ignored()
+    assert open.step(7, 4294967296).is_rejected()
+    assert open.step(8, 0).is_rejected()
+    assert open.step(7, 2).is_rejected()
+    let partial = open.step(7, 4294967295).state_cloned()
+    assert partial.step(7, 4294967294).is_rejected()
+    assert partial.step(7, 4294967295).is_ignored()
+    let final_ack = partial.step(7, 0)
+    assert final_ack == flatline.state.accept(StreamPosition.Handled, [2])
+    assert open.step(7, 1) == final_ack
+    assert final_ack.state_cloned().step(7, 1).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ClientReceipt { Awaiting(u64, u64), Unconfirmed(u64, u64), Received }
+
+@derive(Copy, Eq, Show)
+priv enum ClientNotice { Received(u64, u64, bool), Deadline }
+
+priv fn ClientReceipt.step(s: ClientReceipt, e: ClientNotice)
+    -> flatline.state.Transition<ClientReceipt, u64> {
+    let (peer, id) = match s {
+        .Awaiting(p, n) | .Unconfirmed(p, n) => (p, n)
+        .Received => return flatline.state.ignore(s, "already recorded")
+    }
+    match e {
+        .Deadline => flatline.state.accept_quiet(ClientReceipt.Unconfirmed(peer, id))
+        .Received(p, n, false) if peer > 0 && id > 0 && peer == p && id == n =>
+            flatline.state.accept(ClientReceipt.Received, [id])
+        _ => flatline.state.reject(s, "foreign receipt or nested request")
+    }
+}
+
+test "ClientReceipt accepts a late matching receipt without requesting another receipt" {
+    let pending = ClientReceipt.Awaiting(4, 31)
+    assert pending.step(.Received(5, 31, false)).is_rejected()
+    assert pending.step(.Received(4, 32, false)).is_rejected()
+    assert pending.step(.Received(4, 31, true)).is_rejected()
+    let late = pending.step(.Deadline)
+    assert late == flatline.state.accept_quiet(ClientReceipt.Unconfirmed(4, 31))
+    let received = late.state_cloned().step(.Received(4, 31, false))
+    assert received == flatline.state.accept(ClientReceipt.Received, [31])
+    assert pending.step(.Received(4, 31, false)) == received
+    assert received.state_cloned().step(.Received(4, 31, false)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum StaffStanzaError { Open(u64), Cancelled, Deferred, Correction, Credentials }
+
+@derive(Copy, Eq, Show)
+priv enum StanzaProblem { Continue, Cancel, Wait, Modify, Auth }
+
+priv fn StaffStanzaError.step(s: StaffStanzaError, id: u64, e: StanzaProblem)
+    -> flatline.state.Transition<StaffStanzaError, u64> {
+    let .Open(expected) = s else { return flatline.state.ignore(s, "already classified") }
+    if expected != id || id == 0 { return flatline.state.reject(s, "wrong stanza") }
+    match e {
+        .Continue => flatline.state.ignore(s, "warning only")
+        .Cancel => flatline.state.accept(StaffStanzaError.Cancelled, [id])
+        .Wait => flatline.state.accept(StaffStanzaError.Deferred, [id])
+        .Modify => flatline.state.accept(StaffStanzaError.Correction, [id])
+        .Auth => flatline.state.accept(StaffStanzaError.Credentials, [id])
+    }
+}
+
+test "StaffStanzaError routes structured errors to review without sending another message" {
+    let open = StaffStanzaError.Open(31)
+    assert open.step(32, .Cancel).is_rejected()
+    assert open.step(31, .Continue).is_ignored()
+    assert open.step(31, .Wait) == flatline.state.accept(StaffStanzaError.Deferred, [31])
+    assert open.step(31, .Modify).state_cloned() == StaffStanzaError.Correction
+    assert open.step(31, .Auth).state_cloned() == StaffStanzaError.Credentials
+    let stop = open.step(31, .Cancel)
+    assert stop == flatline.state.accept(StaffStanzaError.Cancelled, [31])
+    assert stop.state_cloned().step(31, .Wait).is_ignored()
+}

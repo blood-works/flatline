@@ -18,12 +18,16 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             <span className="mark" aria-hidden="true" />
             Flatline
           </a>
-          <div className="menu">
+          <details className="mobileMenu">
+            <summary aria-controls="primary-links">Menu</summary>
+          </details>
+          <div className="menu" id="primary-links">
             <a href="/why">Why</a>
             <a href="/statecharts">Statecharts</a>
             <a href="/reliability">Live simulations</a>
             <a href="/performance">Performance</a>
             <a href="/docs">Developers</a>
+            <a href="/academy">Academy</a>
             <a href="/sponsor">Sponsorship</a>
           </div>
           <a className="git" href={repository}>
@@ -39,6 +43,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             Flatline
           </a>
           <div>Open source software by Blood Works</div>
+          <a href="/llms.txt">Agent index</a>
           <a href={repository}>
             View source <span className="external" aria-hidden="true" />
           </a>

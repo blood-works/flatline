@@ -1,0 +1,341 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum RevisionFenceMachine {
+    Empty(u64)
+    Visible(ReplicaValue)
+    Hidden(ReplicaValue)
+    Review(ReplicaValue, ReplicaValue)
+}
+
+// One entity. Fixture tokens represent immutable content. The adapter verifies
+// authority for this exact operation and installs the baseline on generation change.
+@derive(Copy, Eq, Show)
+priv struct ReplicaValue { generation: u64, revision: u64, digest: u64, deleted: bool }
+
+priv fn RevisionFenceMachine.step(
+    s: RevisionFenceMachine,
+    incoming: ReplicaValue,
+    authorised: bool,
+    restore_grant: bool,
+) -> flatline.state.Transition<RevisionFenceMachine, ReplicaValue> {
+    if !authorised || incoming.revision == 0 {
+        return flatline.state.reject(s, "missing authority or revision")
+    }
+    match s {
+        .Empty(generation) => {
+            if incoming.generation != generation {
+                return flatline.state.reject(s, "generation mismatch")
+            }
+        }
+        .Visible(saved) | .Hidden(saved) => {
+            if incoming.generation != saved.generation {
+                return flatline.state.reject(s, "generation mismatch")
+            }
+            if incoming.revision < saved.revision || incoming == saved {
+                return flatline.state.ignore(s, "superseded or duplicate")
+            }
+            if incoming.revision == saved.revision {
+                return flatline.state.accept_quiet(RevisionFenceMachine.Review(saved, incoming))
+            }
+            if saved.deleted && !incoming.deleted && !restore_grant {
+                return flatline.state.reject(s, "fresh restoration authority required")
+            }
+        }
+        .Review(_, _) => return flatline.state.reject(s, "quarantined")
+    }
+    // The replica must serve only Visible. Persist the fence with the value.
+    let next = if incoming.deleted {
+        RevisionFenceMachine.Hidden(incoming)
+    } else {
+        RevisionFenceMachine.Visible(incoming)
+    }
+    flatline.state.accept(move next, [incoming])
+}
+
+test "RevisionFenceMachine preserves withdrawal fences and requires fresh authority to restore" {
+    let empty = RevisionFenceMachine.Empty(2)
+    let first = ReplicaValue { generation: 2, revision: 1, digest: 81, deleted: false }
+    let remove = ReplicaValue { generation: 2, revision: 2, digest: 83, deleted: true }
+    let newer = ReplicaValue { generation: 2, revision: 3, digest: 85, deleted: false }
+    let past = ReplicaValue { generation: 1, revision: 99, digest: 76, deleted: false }
+    let clash = ReplicaValue { generation: 2, revision: 2, digest: 83, deleted: false }
+    let erase = ReplicaValue { generation: 2, revision: 4, digest: 87, deleted: true }
+    assert empty.step(first, false, false).is_rejected()
+    assert empty.step(past, true, false).is_rejected()
+    let live = empty.step(first, true, false).state_cloned()
+    assert live == RevisionFenceMachine.Visible(first)
+    assert live.step(first, true, false).is_ignored()
+    let withdrawn = empty.step(remove, true, false)
+    assert live.step(remove, true, false) == withdrawn
+    assert withdrawn == flatline.state.accept(RevisionFenceMachine.Hidden(remove), [remove])
+    let hidden = withdrawn.state_cloned()
+    assert hidden.step(first, true, true).is_ignored()
+    assert hidden.step(past, true, true).is_rejected()
+    assert hidden.step(remove, true, false).is_ignored()
+    assert hidden.step(erase, true, false).state_cloned() == RevisionFenceMachine.Hidden(erase)
+    assert hidden.step(newer, true, false).is_rejected()
+    let restored = hidden.step(newer, true, true)
+    assert restored == flatline.state.accept(RevisionFenceMachine.Visible(newer), [newer])
+    assert live.step(newer, true, false) == restored
+    assert restored.state_cloned().step(remove, true, false).is_ignored()
+    let conflict = hidden.step(clash, true, true)
+    assert conflict == flatline.state.accept_quiet(RevisionFenceMachine.Review(remove, clash))
+    assert conflict.state_cloned().step(newer, true, true).is_rejected()
+    assert empty.step(clash, true, false).state_cloned().step(remove, true, false).state_cloned() ==
+        RevisionFenceMachine.Review(clash, remove)
+}
+
+@derive(Copy, Eq, Show)
+priv enum InboxMachine {
+    Reading(u64)
+    Gap(u64, InboxItem)
+    Writing(u64, InboxItem)
+    Checking(u64, InboxItem)
+    Applied(u64)
+    Blocked(u64)
+}
+
+// One immutable source item per evaluation. The scope is the tenant, source
+// generation and partition. Consumer epoch fences writes but is not part of
+// the stable item key. Receipt tokens stand in for verified digest comparisons.
+@derive(Copy, Eq, Show)
+priv struct InboxItem { sequence: u64, digest: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum InboxEvidence { Fresh, Pending(InboxItem), Unresolved(InboxItem), Succeeded(InboxItem) }
+
+@derive(Copy, Eq, Show)
+priv enum InboxEvent {
+    Inspect(InboxEvidence)
+    Filled(u64)
+    Pruned
+    Committed(InboxItem)
+    Crash
+    Found(InboxItem)
+    Unclear
+    ConfirmedNotExecuted(InboxItem, bool)
+    Failed
+    Fenced
+}
+
+priv fn InboxMachine.step(
+    s: InboxMachine,
+    item: InboxItem,
+    e: InboxEvent,
+    epoch: u64,
+    current_epoch: u64,
+) -> flatline.state.Transition<InboxMachine, InboxItem> {
+    match s {
+        .Gap(_, saved) | .Writing(_, saved) | .Checking(_, saved) if saved != item =>
+            return flatline.state.reject(s, "item changed during processing")
+        _ => ()
+    }
+    let cursor = match s {
+        .Reading(n) | .Gap(n, _) | .Writing(n, _) | .Checking(n, _) => n
+        .Applied(_) | .Blocked(_) => return flatline.state.ignore(s, "closed item")
+    }
+    if epoch != current_epoch || e is .Fenced {
+        return flatline.state.accept_quiet(InboxMachine.Blocked(cursor))
+    }
+    if item.sequence == 0 {
+        return flatline.state.reject(s, "one-based sequence required")
+    }
+    match s {
+        .Reading(_) => {
+            let .Inspect(evidence) = e else { return flatline.state.reject(s, "inspect intent before writing") }
+            if item.sequence <= cursor {
+                if evidence is .Succeeded(old) && old == item {
+                    return flatline.state.accept_quiet(InboxMachine.Applied(cursor))
+                }
+                return flatline.state.accept_quiet(InboxMachine.Blocked(cursor))
+            }
+            if item.sequence - cursor > 1 {
+                return flatline.state.accept_quiet(InboxMachine.Gap(cursor, item))
+            }
+            match evidence {
+                .Fresh => flatline.state.accept(InboxMachine.Writing(cursor, item), [item])
+                .Pending(saved) if saved == item => flatline.state.accept_quiet(InboxMachine.Writing(cursor, item))
+                .Unresolved(saved) if saved == item => flatline.state.accept_quiet(InboxMachine.Checking(cursor, item))
+                .Succeeded(receipt) if receipt == item => flatline.state.accept_quiet(InboxMachine.Applied(item.sequence))
+                _ => flatline.state.accept_quiet(InboxMachine.Blocked(cursor))
+            }
+        }
+        .Gap(_, _) => match e {
+            .Filled(saved) if saved == item.sequence - 1 => flatline.state.accept_quiet(InboxMachine.Reading(saved))
+            .Pruned => flatline.state.accept_quiet(InboxMachine.Blocked(cursor))
+            _ => flatline.state.reject(s, "verified predecessor checkpoint required")
+        }
+        .Writing(_, _) => match e {
+            .Committed(receipt) if receipt == item => flatline.state.accept_quiet(InboxMachine.Applied(item.sequence))
+            .Crash => flatline.state.accept_quiet(InboxMachine.Checking(cursor, item))
+            .Failed => flatline.state.accept_quiet(InboxMachine.Blocked(cursor))
+            _ => flatline.state.reject(s, "no matching commit")
+        }
+        // Only explicit decisions on the original intent may reach these exits.
+        .Checking(_, _) => match e {
+            .Found(receipt) if receipt == item => flatline.state.accept_quiet(InboxMachine.Applied(item.sequence))
+            .ConfirmedNotExecuted(saved, fenced) if saved == item && fenced =>
+                flatline.state.accept_quiet(InboxMachine.Writing(cursor, item))
+            .Failed => flatline.state.accept_quiet(InboxMachine.Blocked(cursor))
+            .Unclear => flatline.state.ignore(s, "hold checkpoint")
+            _ => flatline.state.reject(s, "explicit reconciliation required")
+        }
+        .Applied(_) | .Blocked(_) => flatline.state.ignore(s, "closed item")
+    }
+}
+
+test "InboxMachine advances only over matching durable receipts without duplicating the intent" {
+    let item = InboxItem { sequence: 11, digest: 72 }
+    let other = InboxItem { sequence: 11, digest: 73 }
+    let start = InboxMachine.Reading(10)
+    let done = flatline.state.accept_quiet<InboxMachine, InboxItem>(InboxMachine.Applied(11))
+    let stop = flatline.state.accept_quiet<InboxMachine, InboxItem>(InboxMachine.Blocked(10))
+    let gap = InboxMachine.Reading(8).step(item, .Inspect(.Fresh), 2, 2).state_cloned()
+    assert gap == InboxMachine.Gap(8, item)
+    assert gap.step(item, .Filled(9), 2, 2).is_rejected()
+    assert gap.step(item, .Pruned, 2, 2).state_cloned() == InboxMachine.Blocked(8)
+    assert gap.step(item, .Filled(10), 2, 2).state_cloned() == start
+    assert start.step(item, .Inspect(.Succeeded(other)), 2, 2) == stop
+    assert start.step(item, .Inspect(.Succeeded(item)), 2, 2) == done
+    assert InboxMachine.Reading(12).step(item, .Inspect(.Succeeded(item)), 2, 2).state_cloned() == InboxMachine.Applied(12)
+    let first = start.step(item, .Inspect(.Fresh), 2, 2)
+    assert first == flatline.state.accept(InboxMachine.Writing(10, item), [item])
+    let writing = first.state_cloned()
+    assert start.step(item, .Inspect(.Pending(item)), 2, 2) == flatline.state.accept_quiet(writing)
+    assert writing.step(item, .Committed(item), 2, 2) == done
+    assert writing.step(other, .Committed(other), 2, 2).is_rejected()
+    assert writing.step(item, .Committed(other), 2, 2).is_rejected()
+    assert writing.step(item, .Committed(item), 2, 3) == stop
+    assert writing.step(item, .Failed, 2, 2) == stop
+    let checking = writing.step(item, .Crash, 2, 2).state_cloned()
+    assert start.step(item, .Inspect(.Unresolved(item)), 3, 3) == flatline.state.accept_quiet(checking)
+    assert checking.step(item, .Unclear, 3, 3).is_ignored()
+    assert checking.step(item, .Committed(item), 3, 3).is_rejected()
+    assert checking.step(item, .Found(other), 3, 3).is_rejected()
+    assert checking.step(item, .Found(item), 3, 4) == stop
+    assert checking.step(item, .Found(item), 3, 3) == done
+    assert checking.step(item, .ConfirmedNotExecuted(item, false), 3, 3).is_rejected()
+    assert checking.step(item, .ConfirmedNotExecuted(item, true), 3, 3) == flatline.state.accept_quiet(writing)
+    assert checking.step(item, .Failed, 3, 3) == stop
+    assert checking.step(item, .Fenced, 3, 3) == stop
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReviewMachine {
+    Draft
+    Review(ReviewAssignment)
+    Approved(ReviewAssignment, u64)
+    Rejected(ReviewAssignment, u64)
+    Withdrawn
+}
+
+// One review ID per instance. The adapter authenticates the actor, verifies
+// current permissions and supplies an authoritative decision time.
+@derive(Copy, Eq, Show)
+priv struct ReviewAssignment {
+    author: u64
+    revision: u64
+    digest: u64
+    reviewer: u64
+    generation: u64
+    deadline: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReviewEvent {
+    Submit(ReviewAssignment)
+    Timeout(ReviewAssignment, ReviewAssignment)
+    Decide(ReviewAssignment, u64, bool)
+    Withdraw(ReviewAssignment)
+}
+
+priv fn ReviewMachine.step(
+    s: ReviewMachine,
+    e: ReviewEvent,
+    actor: u64,
+    now: u64,
+    permitted: bool,
+) -> flatline.state.Transition<ReviewMachine, u64> {
+    if !permitted || actor == 0 {
+        return flatline.state.reject(s, "unauthorised actor")
+    }
+    match e {
+        .Submit(next) | .Timeout(_, next) => {
+            if next.reviewer == 0 || next.author == next.reviewer || next.revision == 0 ||
+                next.generation == 0 || next.deadline <= now {
+                return flatline.state.reject(s, "invalid assignment")
+            }
+        }
+        _ => ()
+    }
+    match s {
+        .Draft => match e {
+            .Submit(next) if next.author == actor => flatline.state.accept_quiet(ReviewMachine.Review(next))
+            _ => flatline.state.reject(s, "author submission required")
+        }
+        .Review(current) => match e {
+            .Submit(next) if actor == current.author && next == current =>
+                flatline.state.ignore(s, "duplicate submission")
+            .Submit(next) if actor == current.author && next.author == actor &&
+                next.revision > current.revision && next.generation > current.generation =>
+                flatline.state.accept_quiet(ReviewMachine.Review(next))
+            .Timeout(old, next) if old == current && now >= current.deadline &&
+                next.author == current.author && next.revision == current.revision &&
+                next.digest == current.digest && next.generation > current.generation &&
+                next.reviewer != current.reviewer =>
+                flatline.state.accept_quiet(ReviewMachine.Review(next))
+            .Withdraw(bound) if bound == current && actor == current.author =>
+                flatline.state.accept_quiet(ReviewMachine.Withdrawn)
+            .Decide(bound, id, approve) if bound == current && actor == current.reviewer &&
+                actor != current.author && id > 0 && now < current.deadline => {
+                if approve {
+                    return flatline.state.accept(ReviewMachine.Approved(current, id), [id])
+                }
+                flatline.state.accept_quiet(ReviewMachine.Rejected(current, id))
+            }
+            _ => flatline.state.reject(s, "invalid actor, stale assignment or expired decision")
+        }
+        .Approved(bound, id) | .Rejected(bound, id) => match e {
+            .Decide(saved, decision, approve) if saved == bound && decision == id &&
+                actor == bound.reviewer && approve == (s is .Approved(_, _)) =>
+                flatline.state.ignore(s, "same decision")
+            _ => flatline.state.reject(s, "conflicting decision on closed review")
+        }
+        .Withdrawn => flatline.state.reject(s, "proposal withdrawn")
+    }
+}
+
+test "ReviewMachine binds a decision to current content, independent reviewer and live assignment" {
+    let a = ReviewAssignment { author: 1, revision: 1, digest: 30, reviewer: 2, generation: 1, deadline: 8 }
+    let b = ReviewAssignment { author: 1, revision: 2, digest: 40, reviewer: 2, generation: 2, deadline: 12 }
+    let c = ReviewAssignment { author: 1, revision: 2, digest: 40, reviewer: 3, generation: 3, deadline: 18 }
+    let wrong = ReviewAssignment { author: 1, revision: 2, digest: 41, reviewer: 3, generation: 3, deadline: 18 }
+    let draft = ReviewMachine.Draft
+    assert draft.step(.Submit(a), 2, 1, true).is_rejected()
+    let open = draft.step(.Submit(a), 1, 1, true).state_cloned()
+    assert open == ReviewMachine.Review(a)
+    assert open.step(.Submit(a), 1, 2, true).is_ignored()
+    assert open.step(.Decide(a, 5, true), 1, 2, true).is_rejected()
+    assert open.step(.Decide(a, 5, true), 2, 2, false).is_rejected()
+    let revised = open.step(.Submit(b), 1, 3, true).state_cloned()
+    assert revised == ReviewMachine.Review(b)
+    assert revised.step(.Decide(a, 5, true), 2, 4, true).is_rejected()
+    assert revised.step(.Decide(b, 6, true), 2, 12, true).is_rejected()
+    assert revised.step(.Timeout(b, c), 4, 11, true).is_rejected()
+    assert revised.step(.Timeout(b, wrong), 4, 12, true).is_rejected()
+    let renewed = revised.step(.Timeout(b, c), 4, 12, true).state_cloned()
+    assert renewed == ReviewMachine.Review(c)
+    assert renewed.step(.Timeout(b, c), 4, 13, true).is_rejected()
+    assert renewed.step(.Decide(b, 6, true), 2, 13, true).is_rejected()
+    assert renewed.step(.Decide(c, 6, true), 2, 13, true).is_rejected()
+    assert renewed.step(.Decide(wrong, 6, true), 3, 13, true).is_rejected()
+    let accepted = renewed.step(.Decide(c, 7, true), 3, 13, true)
+    assert accepted == flatline.state.accept(ReviewMachine.Approved(c, 7), [7])
+    assert accepted.state_cloned().step(.Decide(c, 7, true), 3, 19, true).is_ignored()
+    assert accepted.state_cloned().step(.Decide(c, 7, false), 3, 14, true).is_rejected()
+    assert renewed.step(.Decide(c, 8, false), 3, 14, true) == flatline.state.accept_quiet(ReviewMachine.Rejected(c, 8))
+    let withdrawn = open.step(.Withdraw(a), 1, 2, true).state_cloned()
+    assert withdrawn == ReviewMachine.Withdrawn
+    assert withdrawn.step(.Decide(a, 5, true), 2, 3, true).is_rejected()
+}

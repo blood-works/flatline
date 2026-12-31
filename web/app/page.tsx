@@ -10,6 +10,7 @@ export const prerender = true;
 export default function HomePage() {
   return (
     <MotionPage page="index">
+      <link rel="alternate" type="text/markdown" href="/markdown/home" />
       <title>Flatline | State machines and durable workflows for Blood</title>
       <meta
         name="description"
@@ -24,16 +25,15 @@ export default function HomePage() {
               for Blood.
             </h1>
             <p>
-              We build faster because AI coding agents can trace and test our Blood code. Flatline is a
-              native library that records each step so your app can recover after a crash without charging
-              a customer twice.
+              Blood lets your coding agent find and test the rules behind an order.
+              Flatline saves each step so a new worker can resume after a crash.
             </p>
             <div className="links">
-              <Link className="action" href="/statecharts">
-                View statecharts <Icon name="arrow-right" />
+              <Link className="action" href="/docs/agents">
+                Build with an agent <Icon name="arrow-right" />
               </Link>
-              <Link className="quiet" href="/why">
-                Why we chose Blood <Icon name="arrow-right" />
+              <Link className="line" href="/why">
+                Why Blood?
               </Link>
             </div>
           </div>
@@ -45,54 +45,38 @@ export default function HomePage() {
       </section>
       <HomeSimulation>
         <FlowSections embedded />
-        <div className="size allFlows">
+        <nav className="size allFlows" aria-label="More statecharts">
           <Link className="wideLink" href="/statecharts">
-            Explore all seven statecharts <Icon name="arrow-right" />
+            See all seven examples <Icon name="arrow-right" />
           </Link>
-        </div>
+          <Link className="line" href="/statecharts/catalogue">Search the catalogue</Link>
+        </nav>
         <section className="evidence">
           <div className="size proof">
-            <div className="row">
-              <div>
-                <h2>Performance and recovery</h2>
-              </div>
-              <Link className="wideLink" href="/performance">
-                See all results <Icon name="arrow-right" />
-              </Link>
-            </div>
-            <div className="figures">
-              <Link href="/performance#native">
-                <div className="number">
-                  2.222 <span>µs</span>
-                </div>
-                <p>
-                  Median time to initialise a workflow, apply one event, claim an activity and record
-                  completion in memory.
-                </p>
-                <span className="base">50 samples on Apple M5 Pro</span>
-              </Link>
-              <Link href="/performance#storage">
-                <div className="number">
-                  15 <span>/ 15</span>
-                </div>
-                <p>
-                  All 15 runs finished with no outstanding work across memory, SQLite on disk and SQLite on
-                  a simulated file system.
-                </p>
-                <span className="base">5 seeds per store</span>
-              </Link>
-              <Link href="/performance#storage">
-                <div className="number">
-                  20 <span>cuts</span>
-                </div>
-                <p>
-                  SQLite reopened after every simulated disk interruption. The runs recorded no duplicate
-                  executions.
-                </p>
-                <span className="base">Simulated power loss in SimFs</span>
-              </Link>
-            </div>
+            <h2>Performance and recovery</h2>
             <HomeRun />
+            <div className="benchRecord">
+              <div>
+                <h3>Local test results</h3>
+                <Link className="wideLink" href="/performance">
+                  Methods and raw data <Icon name="arrow-right" />
+                </Link>
+              </div>
+              <dl>
+                <div>
+                  <dt>One workflow in memory <span>From initialisation to activity completion. Median of 50 samples on Apple M5 Pro.</span></dt>
+                  <dd>2.222 µs</dd>
+                </div>
+                <div>
+                  <dt>Runs with no work left <span>Five seeds each in memory, SQLite on disk and SQLite on SimFs</span></dt>
+                  <dd>15 of 15</dd>
+                </div>
+                <div>
+                  <dt>Simulated power cuts <span>SQLite reopened every time with no duplicate executions</span></dt>
+                  <dd>20</dd>
+                </div>
+              </dl>
+            </div>
           </div>
         </section>
       </HomeSimulation>
@@ -100,15 +84,13 @@ export default function HomePage() {
         <div className="prose">
           <h2 id="payment-title">Did the payment go through?</h2>
           <p>
-            In the local demo, a worker crashes before it records the result. Flatline blocks a retry. You
-            use the original request key to confirm the payment and ship the order without charging twice.
+            The bank took the payment, but the worker crashed before it saved the reply.
+            In the local demo, <Link className="line" href="/docs/agents#inspect">trace the rule</Link>{" "}
+            that blocks another charge until you check the bank’s record.
           </p>
           <div className="links">
-            <Link className="action" href="/docs#demo">
-              Open demo guide <Icon name="book-open" />
-            </Link>
-            <Link className="wideLink" href="/docs/agents#inspect">
-              Trace with AI <Icon name="arrow-right" />
+            <Link className="action" href="/docs/payment-recovery#demo">
+              Run the demo <Icon name="book-open" />
             </Link>
           </div>
           <small>Flatline 0.1.0 · Blood 0.0.28 (pre-alpha)</small>
@@ -118,13 +100,13 @@ export default function HomePage() {
       <section className="help work">
         <div className="size">
           <div className="prose">
-            <h2>Sponsor recovery testing.</h2>
+            <h2>Sponsor recovery testing</h2>
             <p>
               Fund a public record of how Flatline recovers the same interrupted order on SQLite and
               PostgreSQL with each new Blood release.
             </p>
-            <Link href="/sponsor" className="action">
-              Explore sponsorship <Icon name="arrow-right" />
+            <Link href="/sponsor" className="wideLink">
+              Read the test plan <Icon name="arrow-right" />
             </Link>
           </div>
           <div className="stack">

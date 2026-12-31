@@ -4,6 +4,7 @@ export const prerender = true;
 export default function Reliability() {
   return (
     <>
+      <link rel="alternate" type="text/markdown" href="/markdown/reliability" />
       <title>European order flow | Flatline</title>
       <meta
         name="description"

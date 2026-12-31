@@ -92,8 +92,7 @@ export const duplicate = excerpt("state/state_tests.blood", "Check both the stat
 }`);
 
 export const verify = excerpt("state/state_tests.blood", "Check the verdict before drawing the chart",
-`
-    let sp = flatline.state.verify_spec<DocMachine, DocState, DocEvent, DocCmd>(DocMachine {})
+`    let sp = flatline.state.verify_spec<DocMachine, DocState, DocEvent, DocCmd>(DocMachine {})
     let found = sp.try_explore(.{ name: "doc_pipeline", deadlock: false })
     found.verdict.assert_proved()
     assert found.space.is_exhausted()
@@ -235,3 +234,86 @@ export const review = excerpt("patterns/pipeline_tests.blood", "Require a review
 assert esc_edge is .EscalateHuman { .. }
 assert esc_edge.requires_human()
 assert !esc_edge.is_terminal()`);
+
+export const signalLease = excerpt("workflow/workflow_tests.blood", "Reclaim the same signal at expiry",
+`let claimed1 = Store.claim_pending_signals(.Some("wf-sig"), "w1", 100, 500, 10)?
+assert claimed1.len() == 1
+assert claimed1[0].signal_id == "sig-1"
+assert claimed1[0].status == SignalStatus.InFlight
+assert claimed1[0].lease_owner == "w1"
+assert claimed1[0].lease_expires_at_ns == 600
+
+let before_expiry = Store.claim_pending_signals(.Some("wf-sig"), "w2", 599, 500, 10)?
+assert before_expiry.is_empty()
+
+assert (try Store.claim_pending_signals(.Some("wf-sig"), "w2", 600, 0, 10))
+    is .Err(.InvalidState { .. })
+
+let reclaimed = Store.claim_pending_signals(.Some("wf-sig"), "w2", 600, 500, 10)?
+assert reclaimed.len() == 1
+assert reclaimed[0].signal_id == "sig-1"
+assert reclaimed[0].status == SignalStatus.InFlight
+assert reclaimed[0].lease_owner == "w2"`);
+
+export const missedTicks = excerpt("workflow/workflow_tests.blood", "Compare the two next deadlines in nanoseconds",
+`let skip = next_cron_fire_ns("*/5 * * * *", 0, 1_000_000_000_000, CronMissedPolicy.SkipToNext)?
+assert skip == .Some(1_200_000_000_000)
+
+let catch_up = next_cron_fire_ns("*/5 * * * *", 0, 1_000_000_000_000, CronMissedPolicy.CatchUp)?
+assert catch_up == .Some(300_000_000_000)`);
+
+export const report = excerpt("workflow/workflow_tests.blood", "Read both barrier revisions",
+`let b2 = complete_child_workflow("bar-e2e", "child-2", ChildOutcome.DeadLettered)?
+assert b2.succeeded == 1
+assert b2.failed == 0
+assert b2.dead_lettered == 1
+assert b2.completed
+assert b2.revision == 1
+
+let sigs1 = claim_signals(.Some("wf-parent"), "pump", 5_000_000_000, 10)?
+assert sigs1.len() == 1
+assert sigs1[0].signal_id == new_barrier_signal_id("bar-e2e", 1)?
+assert sigs1[0].signal_name == "BatchDone"
+ack_signal(sigs1[0].signal_id)?
+
+let b3 = complete_child_workflow("bar-e2e", "child-2", ChildOutcome.Succeeded)?
+assert b3.succeeded == 2
+assert b3.failed == 0
+assert b3.dead_lettered == 0
+assert b3.completed
+assert b3.revision == 2`);
+
+export const upcast = excerpt("workflow/workflow_tests.blood", "Read an old snapshot and supply the new field",
+`let env = encode_snapshot("wf-upcast", 1, 3, StateV1 { step: "queued" }, 10, 20)
+let upgraded = decode_snapshot_with_upcast<StateV2>(env, 2, { ver, raw =>
+    if ver != 1 {
+        fail EnvelopeError.UpcastFailed {
+            from: ver
+            to: 2
+            detail: "unexpected source version"
+        }
+    }
+    let v1 = std.json.decode<StateV1>(raw) catch {
+        b => fail EnvelopeError.UpcastFailed {
+            from: ver
+            to: 2
+            detail: b.format()
+        }
+    }
+    std.json.encode(StateV2 { step: v1.step, attempt: 1 })
+})?
+assert upgraded == StateV2 { step: "queued", attempt: 1 }`);
+
+export const lostResponse = excerpt("sim/rail_delivery_tests.blood", "Compare the receiver ledger before and after a duplicate",
+`assert ingest(mut bank, charge, 5001, true) == "committed"
+assert record_delivery(mut payments, charge, "unknown", 5002)
+let sender_state = std.json.decode<Ledger>(std.json.encode(payments))?
+let receiver_state = std.json.decode<Ledger>(std.json.encode(bank))?
+assert due(sender_state, 5101).is_none()
+assert due(sender_state, 5102) == .Some(charge.clone())
+assert receipt(receiver_state, charge) == "accepted"
+assert ingest(mut receiver_state, charge, 5102, false) == "accepted"
+assert receiver_state == bank
+assert receiver_state.d.authorised_cents == b.count * b.cents
+assert record_delivery(mut sender_state, charge, "reconciled", 5103)
+assert !record_delivery(mut sender_state, charge, "reconciled", 5104)`);

@@ -1,0 +1,207 @@
+namespace flatline.patterns
+
+/// Ordered Smithy waiter subset. The adapter authenticates the operation and
+/// evaluates each distinct output path once against the same response.
+@derive(Eq, Show, std.Json)
+pub struct WaitAcceptor {
+    pub state: str
+    pub kind: str
+    pub path: str
+    pub comparator: str
+    pub expected: str
+}
+
+/// Versioned wait policy. Delay limits are seconds. Preserve the order of
+/// the acceptors when saving and restoring a poll.
+@derive(Eq, Show, std.Json)
+pub struct WaitRule {
+    pub id: str
+    pub name: str
+    pub service: str
+    pub operation: str
+    pub publication: str
+    pub minDelay: u64
+    pub maxDelay: u64
+    pub acceptors: Vec<WaitAcceptor>
+}
+
+@derive(Eq, Show)
+pub enum WaitValue {
+    Text(str)
+    Flag(bool)
+    Strings(Vec<str>)
+    Missing
+}
+
+@derive(Eq, Show)
+pub struct WaitField {
+    pub path: str
+    pub value: WaitValue
+}
+
+@derive(Eq, Show)
+pub enum WaitInput {
+    Wake
+    Deadline
+    Output(Vec<WaitField>)
+    Error(str)
+}
+
+/// Seconds on one trusted clock. Delay is the caller's sampled retry jitter.
+@derive(Eq, Show)
+pub struct WaitEvent {
+    pub key: str
+    pub attempt: u64
+    pub now: u64
+    pub input: WaitInput
+    pub delay: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WaitPhase {
+    Waiting
+    Polling
+    Succeeded
+    Failed
+    TimedOut
+}
+
+/// Key pins the original service, region, resource, parameters and run.
+/// Persist the immutable deadline and a separate deadline alarm at start.
+@derive(Eq, Show, std.Json)
+pub struct WaitState {
+    pub binding: WaitRule
+    pub key: str
+    pub deadline: u64
+    pub phase: WaitPhase = .Waiting
+    pub attempt: u64 = 0
+    pub due: u64 = 0
+}
+
+/// Poll carries the new attempt number. Arm carries the current attempt
+/// and absolute wake time, in seconds on the clock used by WaitEvent.
+@derive(Copy, Eq, Show)
+pub enum WaitCommand {
+    Poll(u64)
+    Arm(u64, u64)
+}
+
+priv fn wait_error_name(value: str) -> str {
+    let parts = value.split("#")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn valid_acceptor(a: WaitAcceptor) -> bool {
+    if a.state != "success" && a.state != "failure" && a.state != "retry" { return false }
+    if a.kind == "errorType" { return !wait_error_name(a.expected).is_empty() }
+    let boolean = a.expected == "true" || a.expected == "false"
+    if a.kind == "success" { return boolean }
+    a.kind == "output" && !a.path.is_empty() && (
+        a.comparator == "stringEquals" || a.comparator == "allStringEquals" ||
+        a.comparator == "anyStringEquals" || (a.comparator == "booleanEquals" && boolean)
+    )
+}
+
+priv fn wait_matches(a: WaitAcceptor, input: WaitInput) -> bool {
+    if a.kind == "success" { return (input is .Output(_)) == (a.expected == "true") }
+    if input is .Error(code) {
+        return a.kind == "errorType" && wait_error_name(a.expected) == wait_error_name(code)
+    }
+    if a.kind != "output" { return false }
+    let .Output(fields) = input else { return false }
+    for field in fields {
+        if field.path != a.path { continue }
+        match field.value {
+            .Text(v) => return a.comparator == "stringEquals" && v == a.expected
+            .Flag(v) => return a.comparator == "booleanEquals" && v == (a.expected == "true")
+            .Strings(items) => {
+                if items.is_empty() { return false }
+                if a.comparator == "anyStringEquals" { return items.contains(a.expected) }
+                if a.comparator != "allStringEquals" { return false }
+                for item in items {
+                    if item != a.expected { return false }
+                }
+                return true
+            }
+            .Missing => return false
+        }
+    }
+    false
+}
+
+priv fn wait_ceiling(rule: WaitRule, attempt: u64) -> u64 {
+    let delay = rule.minDelay
+    let turn: u64 = 1
+    while turn < attempt && delay < rule.maxDelay {
+        if delay > rule.maxDelay / 2 { return rule.maxDelay }
+        delay *= 2
+        turn += 1
+    }
+    delay
+}
+
+/// Pure polling only. Never repeat the initiating mutation. Arm and Poll
+/// are keyed by the persisted run and attempt. Renew the deadline alarm
+/// with each attempt. Stop in-flight work on timeout where possible.
+/// Local policy makes the deadline exclusive, including the last retry.
+pub fn WaitRule.step(rule: WaitRule, s: WaitState, e: WaitEvent)
+    -> flatline.state.Transition<WaitState, WaitCommand> {
+    if rule != s.binding || s.key.is_empty() || s.key != e.key || e.attempt != s.attempt {
+        return flatline.state.reject(s.clone(), "stale waiter binding or attempt")
+    }
+    if s.phase != .Waiting && s.phase != .Polling { return flatline.state.ignore(s.clone(), "waiter closed") }
+    if rule.minDelay == 0 || rule.maxDelay < rule.minDelay || rule.acceptors.is_empty() {
+        return flatline.state.reject(s.clone(), "invalid waiter policy")
+    }
+    for a in rule.acceptors {
+        if !valid_acceptor(a) { return flatline.state.reject(s.clone(), "unsupported waiter acceptor") }
+    }
+    let next = s.clone()
+    if e.now >= s.deadline {
+        next.phase = .TimedOut
+        return flatline.state.accept_quiet(move next)
+    }
+    if e.input == .Deadline { return flatline.state.ignore(s.clone(), "early deadline") }
+    if s.phase == .Waiting {
+        if e.input != .Wake || s.attempt == std.u64.MAX { return flatline.state.reject(s.clone(), "invalid poll claim") }
+        if e.now < s.due { return flatline.state.ignore(s.clone(), "early wake") }
+        next.phase = .Polling
+        next.attempt += 1
+        next.due = e.now
+        return flatline.state.accept(move next, [WaitCommand.Poll(s.attempt + 1)])
+    }
+    if e.now < s.due || s.attempt == 0 || e.input == .Wake {
+        return flatline.state.reject(s.clone(), "unexpected poll observation")
+    }
+    if e.input is .Output(fields) {
+        let paths: Vec<str> = []
+        for field in fields {
+            if field.path.is_empty() || paths.contains(field.path) {
+                return flatline.state.reject(s.clone(), "ambiguous waiter path")
+            }
+            paths.push(field.path.clone())
+        }
+    }
+    if e.input is .Error(code) {
+        if wait_error_name(code).is_empty() { return flatline.state.reject(s.clone(), "missing error type") }
+    }
+    let outcome: str = if e.input is .Error(_) { "failure" } else { "retry" }
+    for a in rule.acceptors {
+        if wait_matches(a, e.input) {
+            outcome = a.state.clone()
+            break
+        }
+    }
+    if outcome != "retry" {
+        next.phase = if outcome == "success" { WaitPhase.Succeeded } else { WaitPhase.Failed }
+        return flatline.state.accept_quiet(move next)
+    }
+    if e.delay < rule.minDelay || e.delay > wait_ceiling(rule, s.attempt) {
+        return flatline.state.reject(s.clone(), "retry jitter outside attempt bounds")
+    }
+    let remaining = s.deadline - e.now
+    let due = if e.delay >= remaining || remaining - e.delay <= rule.minDelay { s.deadline } else { e.now + e.delay }
+    next.phase = .Waiting
+    next.due = due
+    flatline.state.accept(move next, [WaitCommand.Arm(s.attempt, due)])
+}

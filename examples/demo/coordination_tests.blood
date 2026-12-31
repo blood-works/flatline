@@ -1,0 +1,304 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum OutboxMachine {
+    Draft
+    Queued(Delivery, u64)
+    Sending(Delivery, u64)
+    Checking(Delivery, u64)
+    Delivered(Delivery, u64)
+    Quarantined(Delivery)
+    Aborted
+}
+
+// Synthetic IDs stand in for a scoped message ID, recipient and payload digest.
+// The receiver must commit its inbox claim, effect and receipt atomically.
+@derive(Copy, Eq, Show)
+priv struct Delivery { id: u64, recipient: u64, digest: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum OutboxInput {
+    Commit(Delivery)
+    Rollback
+    Claim(u64)
+    Accepted(u64)
+    Applied(u64, Delivery, u64)
+    Duplicate(u64, Delivery, u64)
+    Refused(u64)
+    Lost(u64)
+    Unknown
+    Verified(Delivery, u64)
+    Rejected(Delivery)
+    Conflict(Delivery)
+    Absent(Delivery, bool)
+}
+
+@derive(Copy, Eq, Show)
+priv enum OutboxEffect { Enqueue(Delivery), Send(Delivery, u64) }
+
+priv fn OutboxMachine.step(s: OutboxMachine, e: OutboxInput)
+    -> flatline.state.Transition<OutboxMachine, OutboxEffect> {
+    match s {
+        .Draft => match e {
+            .Commit(msg) if msg.id > 0 && msg.recipient > 0 =>
+                flatline.state.accept(OutboxMachine.Queued(msg, 0), [OutboxEffect.Enqueue(msg)])
+            .Rollback => flatline.state.accept_quiet(OutboxMachine.Aborted)
+            _ => flatline.state.reject(s, "missing committed source revision")
+        }
+        .Queued(msg, last) => match e {
+            .Commit(same) if same == msg => flatline.state.ignore(s, "already queued")
+            .Claim(attempt) if attempt > last =>
+                flatline.state.accept(OutboxMachine.Sending(msg, attempt), [OutboxEffect.Send(msg, attempt)])
+            _ => flatline.state.reject(s, "conflicting payload or stale claim")
+        }
+        .Sending(msg, current) => match e {
+            .Accepted(attempt) if attempt == current => flatline.state.ignore(s, "broker receipt only")
+            .Applied(attempt, applied, receipt) | .Duplicate(attempt, applied, receipt)
+                if attempt == current && applied == msg && receipt > 0 =>
+                    flatline.state.accept_quiet(OutboxMachine.Delivered(msg, receipt))
+            .Refused(attempt) if attempt == current => flatline.state.accept_quiet(OutboxMachine.Quarantined(msg))
+            .Lost(attempt) if attempt == current => flatline.state.accept_quiet(OutboxMachine.Checking(msg, current))
+            _ => flatline.state.reject(s, "wrong attempt or unauthenticated delivery evidence")
+        }
+        // Only the explicit reconciliation path can supply these decisions.
+        .Checking(msg, last) => match e {
+            .Unknown => flatline.state.ignore(s, "no conclusive evidence")
+            .Verified(found, receipt) if found == msg && receipt > 0 =>
+                flatline.state.accept_quiet(OutboxMachine.Delivered(msg, receipt))
+            .Rejected(found) if found == msg => flatline.state.accept_quiet(OutboxMachine.Quarantined(msg))
+            .Conflict(other) if other.id == msg.id && other.recipient == msg.recipient && other.digest != msg.digest =>
+                flatline.state.accept_quiet(OutboxMachine.Quarantined(msg))
+            .Absent(found, fenced) if found == msg && fenced => flatline.state.accept_quiet(OutboxMachine.Queued(msg, last))
+            _ => flatline.state.reject(s, "require matching proof and exclude late delivery")
+        }
+        .Delivered(_, _) | .Quarantined(_) | .Aborted => flatline.state.ignore(s, "delivery closed")
+    }
+}
+
+test "OutboxMachine correlates application receipts and fences relay attempts" {
+    let draft = OutboxMachine.Draft
+    let msg = Delivery { id: 21, recipient: 2, digest: 91 }
+    let other = Delivery { id: 21, recipient: 2, digest: 92 }
+    let rollback = draft.step(.Rollback)
+    assert rollback == flatline.state.accept_quiet(OutboxMachine.Aborted)
+    assert rollback.state_cloned().step(.Claim(1)).is_ignored()
+    let commit = draft.step(.Commit(msg))
+    assert commit == flatline.state.accept(OutboxMachine.Queued(msg, 0), [OutboxEffect.Enqueue(msg)])
+    let queued = commit.state_cloned()
+    assert queued.step(.Commit(msg)).is_ignored()
+    assert queued.step(.Commit(other)).is_rejected()
+    let sending = queued.step(.Claim(1)).state_cloned()
+    assert sending.step(.Accepted(1)).is_ignored()
+    assert sending.step(.Applied(1, other, 3)).is_rejected()
+    let done = flatline.state.accept_quiet<OutboxMachine, OutboxEffect>(OutboxMachine.Delivered(msg, 3))
+    assert sending.step(.Duplicate(1, msg, 3)) == done
+    assert sending.step(.Refused(1)).state_cloned() == OutboxMachine.Quarantined(msg)
+    let parked = sending.step(.Lost(1)).state_cloned()
+    assert parked.step(.Unknown).is_ignored()
+    assert parked.step(.Claim(2)).is_rejected()
+    assert parked.step(.Verified(msg, 3)) == done
+    assert parked.step(.Conflict(other)).state_cloned() == OutboxMachine.Quarantined(msg)
+    assert parked.step(.Rejected(msg)).state_cloned() == OutboxMachine.Quarantined(msg)
+    assert parked.step(.Absent(msg, false)).is_rejected()
+    let reopened = parked.step(.Absent(msg, true)).state_cloned()
+    assert reopened.step(.Claim(1)).is_rejected()
+    let second = reopened.step(.Claim(2))
+    assert second == flatline.state.accept(OutboxMachine.Sending(msg, 2), [OutboxEffect.Send(msg, 2)])
+    assert second.state_cloned().step(.Applied(1, msg, 3)).is_rejected()
+    assert second.state_cloned().step(.Applied(2, msg, 3)) == done
+}
+
+@derive(Copy, Eq, Show)
+priv enum GateMachine {
+    Owned(u64, u64)
+    Draining(Transfer)
+    Sealed(Transfer, u64)
+    Switching(Transfer, u64)
+    Checking(Transfer, u64)
+    Transferred(Transfer, u64)
+    Aborted
+}
+
+// A single handover case. The shared external write gate owns the epoch and
+// must check it on every mutation, including the seal and conditional grant.
+@derive(Copy, Eq, Show)
+priv struct Transfer { proposal: u64, owner: u64, epoch: u64, target: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum GateInput {
+    Propose(Transfer)
+    Busy
+    Cancel(Transfer)
+    Seal(Transfer, u64, u64)
+    Partition
+    CaughtUp(u64, u64)
+    Lost
+    Granted(Transfer, u64)
+    Unknown
+    Verified(Transfer, u64)
+    ConfirmedNotExecuted(Transfer, bool, bool, u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum GateEffect { Drain(Transfer), Resume(Transfer), Grant(Transfer, u64), Enable(u64, u64) }
+
+priv fn GateMachine.step(s: GateMachine, event: GateInput)
+    -> flatline.state.Transition<GateMachine, GateEffect> {
+    match s {
+        .Owned(owner, epoch) => match event {
+            .Propose(plan) if plan.owner != owner || plan.epoch != epoch => flatline.state.accept_quiet(GateMachine.Aborted)
+            .Propose(plan) if plan.proposal > 0 && plan.target > 0 && plan.target != owner && epoch < std.u64.MAX =>
+                flatline.state.accept(GateMachine.Draining(plan), [GateEffect.Drain(plan)])
+            _ => flatline.state.reject(s, "invalid proposal or exhausted epoch")
+        }
+        .Draining(plan) => match event {
+            .Busy => flatline.state.ignore(s, "outstanding effects")
+            // Cancel is evidence from the gate that no seal was initiated.
+            .Cancel(active) if active == plan => flatline.state.accept(GateMachine.Aborted, [GateEffect.Resume(plan)])
+            .Seal(active, outstanding, cursor) if active == plan && outstanding == 0 =>
+                flatline.state.accept_quiet(GateMachine.Sealed(plan, cursor))
+            _ => flatline.state.reject(s, "drain or seal unconfirmed")
+        }
+        .Sealed(plan, cursor) => match event {
+            .Partition => flatline.state.ignore(s, "keep the seal")
+            .CaughtUp(target, through) if target == plan.target && through == cursor && plan.epoch < std.u64.MAX =>
+                flatline.state.accept(GateMachine.Switching(plan, cursor), [GateEffect.Grant(plan, plan.epoch + 1)])
+            _ => flatline.state.reject(s, "require exact sealed generation and cursor")
+        }
+        .Switching(plan, cursor) | .Checking(plan, cursor) => match event {
+            .Lost if s is .Switching(_, _) => flatline.state.accept_quiet(GateMachine.Checking(plan, cursor))
+            .Unknown if s is .Checking(_, _) => flatline.state.ignore(s, "keep both writers blocked")
+            .ConfirmedNotExecuted(active, fenced, still_sealed, through)
+                if s is .Checking(_, _) && active == plan && fenced && still_sealed && through == cursor =>
+                    flatline.state.accept_quiet(GateMachine.Switching(plan, cursor))
+            .Granted(actual, epoch) | .Verified(actual, epoch)
+                if actual == plan && plan.epoch < std.u64.MAX && epoch == plan.epoch + 1 &&
+                ((s is .Switching(_, _) && event is .Granted(_, _)) || (s is .Checking(_, _) && event is .Verified(_, _))) =>
+                    flatline.state.accept(GateMachine.Transferred(plan, epoch), [GateEffect.Enable(plan.target, epoch)])
+            _ => flatline.state.reject(s, "require correct gate receipt and decision path")
+        }
+        .Aborted | .Transferred(_, _) => flatline.state.ignore(s, "handover closed")
+    }
+}
+
+test "GateMachine seals the old epoch and never enables a writer on uncertainty" {
+    let start = GateMachine.Owned(3, 8)
+    let plan = Transfer { proposal: 9, owner: 3, epoch: 8, target: 4 }
+    let other = Transfer { proposal: 10, owner: 3, epoch: 8, target: 5 }
+    assert GateMachine.Owned(3, 9).step(.Propose(plan)) == flatline.state.accept_quiet(GateMachine.Aborted)
+    let drain = start.step(.Propose(plan)).state_cloned()
+    assert drain.step(.Busy).is_ignored()
+    assert drain.step(.Cancel(plan)) == flatline.state.accept(GateMachine.Aborted, [GateEffect.Resume(plan)])
+    assert drain.step(.Seal(plan, 1, 45)).is_rejected()
+    let sealed_gate = drain.step(.Seal(plan, 0, 45)).state_cloned()
+    assert sealed_gate.step(.Partition).is_ignored()
+    assert sealed_gate.step(.Cancel(plan)).is_rejected()
+    assert sealed_gate.step(.CaughtUp(4, 44)).is_rejected()
+    assert sealed_gate.step(.CaughtUp(5, 45)).is_rejected()
+    let request = sealed_gate.step(.CaughtUp(4, 45))
+    assert request == flatline.state.accept(GateMachine.Switching(plan, 45), [GateEffect.Grant(plan, 9)])
+    let switching = request.state_cloned()
+    let enabled = switching.step(.Granted(plan, 9))
+    assert enabled == flatline.state.accept(GateMachine.Transferred(plan, 9), [GateEffect.Enable(4, 9)])
+    let parked = switching.step(.Lost).state_cloned()
+    assert parked.step(.Unknown).is_ignored()
+    assert parked.step(.Granted(plan, 9)).is_rejected()
+    assert parked.step(.Verified(other, 9)).is_rejected()
+    assert parked.step(.Verified(plan, 8)).is_rejected()
+    assert parked.step(.Verified(plan, 9)) == enabled
+    assert parked.step(.ConfirmedNotExecuted(plan, false, true, 45)).is_rejected()
+    assert parked.step(.ConfirmedNotExecuted(plan, true, false, 45)).is_rejected()
+    assert parked.step(.ConfirmedNotExecuted(plan, true, true, 45)) == flatline.state.accept_quiet(switching)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ExpiringMachine {
+    Open(u64)
+    Held(u64, HoldTerms)
+    Committed(u64)
+    Released(u64)
+    Denied(u64)
+}
+
+// Model one request against a serialised capacity snapshot. The pool must
+// apply changes under its own revision check, never overwrite a newer balance.
+@derive(Copy, Eq, Show)
+priv struct HoldTerms { generation: u64, quantity: u64, deadline: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum HoldInput {
+    Hold(HoldTerms, u64, bool)
+    Confirm(u64, u64, bool)
+    Cancel(u64)
+    Due(u64, u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum HoldEffect { Arm(u64, u64), Disarm(u64), Allocate(u64) }
+
+priv fn ExpiringMachine.step(s: ExpiringMachine, e: HoldInput)
+    -> flatline.state.Transition<ExpiringMachine, HoldEffect> {
+    match s {
+        .Open(free) => match e {
+            .Hold(terms, now, eligible) => {
+                if terms.quantity == 0 || terms.generation == 0 || terms.deadline <= now {
+                    return flatline.state.reject(s, "invalid hold terms")
+                }
+                if !eligible || terms.quantity > free {
+                    return flatline.state.accept_quiet(ExpiringMachine.Denied(free))
+                }
+                flatline.state.accept(ExpiringMachine.Held(free - terms.quantity, terms),
+                    [HoldEffect.Arm(terms.generation, terms.deadline)])
+            }
+            _ => flatline.state.reject(s, "no active hold")
+        }
+        .Held(free, terms) => {
+            let id = terms.generation
+            if terms.quantity > std.u64.MAX - free {
+                return flatline.state.reject(s, "corrupt reservation balance")
+            }
+            match e {
+                .Hold(original, _, _) if original == terms => flatline.state.ignore(s, "preserve original expiry")
+                .Due(generation, _) if generation != id => flatline.state.ignore(s, "old timer")
+                .Due(_, now) if now >= terms.deadline =>
+                    flatline.state.accept_quiet(ExpiringMachine.Released(free + terms.quantity))
+                .Confirm(generation, now, eligible) if generation == id && now < terms.deadline && eligible =>
+                    flatline.state.accept(ExpiringMachine.Committed(free),
+                        [HoldEffect.Disarm(id), HoldEffect.Allocate(terms.quantity)])
+                .Confirm(generation, _, _) | .Cancel(generation) if generation == id =>
+                    flatline.state.accept(ExpiringMachine.Released(free + terms.quantity), [HoldEffect.Disarm(id)])
+                _ => flatline.state.reject(s, "wrong hold, changed terms or premature expiry")
+            }
+        }
+        .Committed(_) | .Released(_) | .Denied(_) => flatline.state.ignore(s, "already resolved")
+    }
+}
+
+test "ExpiringMachine checks the ledger deadline even when timer delivery is late" {
+    let open = ExpiringMachine.Open(5)
+    let terms = HoldTerms { generation: 2, quantity: 3, deadline: 80 }
+    let changed = HoldTerms { generation: 2, quantity: 2, deadline: 85 }
+    assert open.step(.Hold(terms, 80, true)).is_rejected()
+    assert open.step(.Hold(terms, 50, false)) == flatline.state.accept_quiet(ExpiringMachine.Denied(5))
+    assert ExpiringMachine.Open(2).step(.Hold(terms, 50, true)) == flatline.state.accept_quiet(ExpiringMachine.Denied(2))
+    let hold = open.step(.Hold(terms, 50, true))
+    assert hold == flatline.state.accept(ExpiringMachine.Held(2, terms), [HoldEffect.Arm(2, 80)])
+    let held = hold.state_cloned()
+    assert held.step(.Hold(terms, 51, true)).is_ignored()
+    assert held.step(.Hold(changed, 51, true)).is_rejected()
+    assert held.step(.Due(1, 80)).is_ignored()
+    assert held.step(.Due(2, 79)).is_rejected()
+    assert held.step(.Confirm(1, 70, true)).is_rejected()
+    let committed = held.step(.Confirm(2, 79, true))
+    assert committed == flatline.state.accept(ExpiringMachine.Committed(2),
+        [HoldEffect.Disarm(2), HoldEffect.Allocate(3)])
+    assert committed.state_cloned().step(.Due(2, 80)).is_ignored()
+    let release = held.step(.Cancel(2))
+    assert release == flatline.state.accept(ExpiringMachine.Released(5), [HoldEffect.Disarm(2)])
+    assert held.step(.Confirm(2, 79, false)) == release
+    assert held.step(.Confirm(2, 80, true)) == release
+    assert held.step(.Confirm(2, 81, true)) == release
+    let expired = held.step(.Due(2, 80))
+    assert expired == flatline.state.accept_quiet(ExpiringMachine.Released(5))
+    assert expired.state_cloned().step(.Confirm(2, 85, true)).is_ignored()
+}

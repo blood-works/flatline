@@ -1,0 +1,84 @@
+namespace flatline.example.demo
+
+// One attempt per machine. A proven pre-send failure returns control to the
+// dispatch workflow, which alone may authorise a fresh attempt on the same key.
+@derive(Copy, Eq, Show)
+priv enum ParcelLabelMachine { Ready, Buying(u64, u64), Resolving(u64, u64), Unsent, Issued(u64), Declined }
+
+@derive(Copy, Eq, Show)
+priv enum ParcelLabelInput { BuyLabel, BeforeSend, Label(u64), Refused, Lost, VerifiedLabel(u64), VerifiedRefusal, Inconclusive }
+
+@derive(Copy, Eq, Show)
+priv enum ParcelLabelAction { Purchase(u64, u64), BeforeSend(u64), Label(u64, u64), Refused(u64), Lost(u64), Inspect(u64, u64), VerifiedLabel(u64, u64), VerifiedRefusal(u64) }
+
+priv fn ParcelLabelMachine.step(s: ParcelLabelMachine, serial: u64, attempt: u64, e: ParcelLabelInput) -> flatline.state.Transition<ParcelLabelMachine, ParcelLabelAction> {
+    match s {
+        .Ready => {
+            if e != ParcelLabelInput.BuyLabel || serial == 0 || attempt == 0 {
+                return flatline.state.reject(s, "require sealed parcel and fresh attempt")
+            }
+            flatline.state.accept(ParcelLabelMachine.Buying(serial, attempt), [ParcelLabelAction.Purchase(serial, attempt)])
+        }
+        .Buying(parcel, active) => {
+            if parcel != serial { return flatline.state.reject(s, "wrong parcel") }
+            if active != attempt { return flatline.state.ignore(s, "stale attempt") }
+            match e {
+                .BuyLabel => flatline.state.ignore(s, "purchase already requested")
+                .BeforeSend => flatline.state.accept(ParcelLabelMachine.Unsent, [ParcelLabelAction.BeforeSend(serial)])
+                .Lost => flatline.state.accept(ParcelLabelMachine.Resolving(serial, attempt), [ParcelLabelAction.Lost(serial), ParcelLabelAction.Inspect(serial, attempt)])
+                .Refused => flatline.state.accept(ParcelLabelMachine.Declined, [ParcelLabelAction.Refused(serial)])
+                .Label(label) => {
+                    if label == 0 { return flatline.state.reject(s, "missing label") }
+                    flatline.state.accept(ParcelLabelMachine.Issued(label), [ParcelLabelAction.Label(serial, label)])
+                }
+                _ => flatline.state.reject(s, "no investigation open")
+            }
+        }
+        .Resolving(parcel, active) => {
+            if parcel != serial { return flatline.state.reject(s, "wrong purchase") }
+            if active != attempt { return flatline.state.ignore(s, "obsolete evidence") }
+            match e {
+                .VerifiedLabel(label) => {
+                    if label == 0 { return flatline.state.reject(s, "missing receipt") }
+                    flatline.state.accept(ParcelLabelMachine.Issued(label), [ParcelLabelAction.VerifiedLabel(serial, label)])
+                }
+                .VerifiedRefusal => flatline.state.accept(ParcelLabelMachine.Declined, [ParcelLabelAction.VerifiedRefusal(serial)])
+                .Inconclusive => flatline.state.ignore(s, "retain hold")
+                _ => flatline.state.reject(s, "explicit reconciliation required")
+            }
+        }
+        _ => flatline.state.ignore(s, "attempt closed")
+    }
+}
+
+test "ParcelLabelMachine fences attempts and never repurchases an unresolved label" {
+    let ready = ParcelLabelMachine.Ready
+    assert ready.step(0, 1, .BuyLabel).is_rejected()
+    assert ready.step(8, 0, .BuyLabel).is_rejected()
+    assert ready.step(8, 2, .Label(40)).is_rejected()
+    let request = ready.step(8, 2, .BuyLabel)
+    assert request == flatline.state.accept(ParcelLabelMachine.Buying(8, 2), [ParcelLabelAction.Purchase(8, 2)])
+    let buying = request.state_cloned()
+    assert buying.step(8, 2, .BuyLabel).is_ignored()
+    assert buying.step(8, 1, .Label(40)).is_ignored()
+    assert buying.step(9, 2, .Label(40)).is_rejected()
+    assert buying.step(8, 2, .Label(0)).is_rejected()
+    assert buying.step(8, 2, .VerifiedRefusal).is_rejected()
+    assert buying.step(8, 2, .Label(40)) == flatline.state.accept(ParcelLabelMachine.Issued(40), [ParcelLabelAction.Label(8, 40)])
+    assert buying.step(8, 2, .BeforeSend) == flatline.state.accept(ParcelLabelMachine.Unsent, [ParcelLabelAction.BeforeSend(8)])
+    assert buying.step(8, 2, .Refused) == flatline.state.accept(ParcelLabelMachine.Declined, [ParcelLabelAction.Refused(8)])
+    let lost = buying.step(8, 2, .Lost)
+    assert lost == flatline.state.accept(ParcelLabelMachine.Resolving(8, 2), [ParcelLabelAction.Lost(8), ParcelLabelAction.Inspect(8, 2)])
+    let pending = lost.state_cloned()
+    assert pending.step(8, 2, .BuyLabel).is_rejected()
+    assert pending.step(8, 2, .BeforeSend).is_rejected()
+    assert pending.step(8, 2, .Label(40)).is_rejected()
+    assert pending.step(9, 2, .VerifiedLabel(40)).is_rejected()
+    assert pending.step(8, 1, .VerifiedRefusal).is_ignored()
+    assert pending.step(8, 2, .VerifiedLabel(0)).is_rejected()
+    assert pending.step(8, 2, .Inconclusive).is_ignored()
+    assert pending.step(8, 2, .VerifiedRefusal) == flatline.state.accept(ParcelLabelMachine.Declined, [ParcelLabelAction.VerifiedRefusal(8)])
+    let recovered = pending.step(8, 2, .VerifiedLabel(40))
+    assert recovered == flatline.state.accept(ParcelLabelMachine.Issued(40), [ParcelLabelAction.VerifiedLabel(8, 40)])
+    assert recovered.state_cloned().step(8, 2, .VerifiedLabel(40)).is_ignored()
+}

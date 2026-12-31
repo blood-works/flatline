@@ -1,11 +1,11 @@
 import type { LoadContext, PageProps } from "vessel-react";
-import { DOC_PAGES, loadDoc } from "../../../src/content/docs";
+import { guides, loadDoc } from "../../../src/content/docs";
 import { DocsShell } from "../../../src/features/docs/DocsShell";
 
 export const prerender = true;
 
 export function generateStaticParams() {
-  return DOC_PAGES.map((page) => ({ slug: [page.slug] }));
+  return guides.filter((page) => page.slug).map((page) => ({ slug: page.slug.split("/") }));
 }
 
 export function load({ params }: LoadContext<never, "slug">) {

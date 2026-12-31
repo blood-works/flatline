@@ -1,0 +1,450 @@
+namespace flatline.example.demo
+
+// Bounded, pure decisions. Adapters validate protocol inputs and own clocks,
+// durable storage and external effects. Each step represents one ordered event.
+@derive(Copy, Eq, Show)
+priv enum DhcpRenewal { Bound, Renewing(u32), Rebinding(u32), Renewed, Init }
+
+@derive(Copy, Eq, Show)
+priv enum LeaseSignal { T1(u32), T2(u32), Ack(u32), Expired }
+
+@derive(Copy, Eq, Show)
+priv enum LeaseAction { Unicast(u32), Broadcast(u32), Install, StopUse }
+
+priv fn DhcpRenewal.step(s: DhcpRenewal, e: LeaseSignal) -> flatline.state.Transition<DhcpRenewal, LeaseAction> {
+    match s {
+        .Renewed | .Init => flatline.state.ignore(s, "cycle ended")
+        .Bound | .Renewing(_) | .Rebinding(_) => match e {
+            .Expired => flatline.state.accept(DhcpRenewal.Init, [LeaseAction.StopUse])
+            .T1(id) if s is .Bound => flatline.state.accept(DhcpRenewal.Renewing(id), [LeaseAction.Unicast(id)])
+            .T2(id) if s is .Renewing(_) => flatline.state.accept(DhcpRenewal.Rebinding(id), [LeaseAction.Broadcast(id)])
+            .Ack(id) => match s {
+                .Renewing(xid) | .Rebinding(xid) if xid == id => flatline.state.accept(DhcpRenewal.Renewed, [LeaseAction.Install])
+                _ => flatline.state.ignore(s, "no matching request")
+            }
+            _ => flatline.state.ignore(s, "stale timer")
+        }
+    }
+}
+
+test "DhcpRenewal correlates the active request and stops use at expiry" {
+    let current = DhcpRenewal.Bound
+    assert current.step(.Expired) == flatline.state.accept(DhcpRenewal.Init, [LeaseAction.StopUse])
+    let first = current.step(.T1(6))
+    assert first == flatline.state.accept(DhcpRenewal.Renewing(6), [LeaseAction.Unicast(6)])
+    let renewing = first.state_cloned()
+    assert renewing.step(.Ack(5)).is_ignored()
+    assert renewing.step(.Ack(6)) == flatline.state.accept(DhcpRenewal.Renewed, [LeaseAction.Install])
+    let second = renewing.step(.T2(7))
+    assert second == flatline.state.accept(DhcpRenewal.Rebinding(7), [LeaseAction.Broadcast(7)])
+    let rebinding = second.state_cloned()
+    assert rebinding.step(.Ack(6)).is_ignored()
+    assert rebinding.step(.Ack(7)) == renewing.step(.Ack(6))
+    let expired = rebinding.step(.Expired)
+    assert expired == renewing.step(.Expired)
+    assert expired == flatline.state.accept(DhcpRenewal.Init, [LeaseAction.StopUse])
+    assert expired.state_cloned().step(.Ack(7)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum BgpConfirmation { OpenConfirm(u64), Established, Idle }
+
+@derive(Copy, Eq, Show)
+priv enum PeerSignal { Keepalive, KeepaliveDue, HoldExpired, TransportLost }
+
+@derive(Copy, Eq, Show)
+priv enum PeerAction { RestartHold, SendKeepalive, RestartKeepalive, NotifyExpired, Close }
+
+priv fn BgpConfirmation.step(s: BgpConfirmation, generation: u64, e: PeerSignal) -> flatline.state.Transition<BgpConfirmation, PeerAction> {
+    let .OpenConfirm(current) = s else { return flatline.state.ignore(s, "handoff complete") }
+    if generation != current { return flatline.state.ignore(s, "obsolete connection") }
+    match e {
+        .Keepalive => flatline.state.accept(BgpConfirmation.Established, [PeerAction.RestartHold])
+        .KeepaliveDue => flatline.state.accept(s, [PeerAction.SendKeepalive, PeerAction.RestartKeepalive])
+        .HoldExpired => flatline.state.accept(BgpConfirmation.Idle, [PeerAction.NotifyExpired, PeerAction.Close])
+        .TransportLost => flatline.state.accept(BgpConfirmation.Idle, [PeerAction.Close])
+    }
+}
+
+test "BgpConfirmation requires a peer KEEPALIVE from the live connection" {
+    let waiting = BgpConfirmation.OpenConfirm(12)
+    assert waiting.step(11, .Keepalive).is_ignored()
+    assert waiting.step(11, .HoldExpired).is_ignored()
+    assert waiting.step(12, .KeepaliveDue) == flatline.state.accept(waiting, [PeerAction.SendKeepalive, PeerAction.RestartKeepalive])
+    assert waiting.step(12, .Keepalive) == flatline.state.accept(BgpConfirmation.Established, [PeerAction.RestartHold])
+    assert waiting.step(12, .TransportLost) == flatline.state.accept(BgpConfirmation.Idle, [PeerAction.Close])
+    let expired = waiting.step(12, .HoldExpired)
+    assert expired == flatline.state.accept(BgpConfirmation.Idle, [PeerAction.NotifyExpired, PeerAction.Close])
+    assert expired.state_cloned().step(12, .Keepalive).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScimPatch { Original, Staged(u64), Committed, RolledBack }
+
+@derive(Copy, Eq, Show)
+priv enum PatchInput { Add(u64), Remove(u64), Invalid }
+
+@derive(Copy, Eq, Show)
+priv struct GroupReplacement { added: u64, remove_if_present: u64 }
+
+priv fn ScimPatch.step(s: ScimPatch, e: PatchInput) -> flatline.state.Transition<ScimPatch, GroupReplacement> {
+    // This group's original membership is [4]. Only a fresh member can
+    // be added. The second operation removes a matching member from the staged set, if present.
+    match s {
+        .Original => match e {
+            .Add(id) if id > 0 && id != 4 => flatline.state.accept_quiet(ScimPatch.Staged(id))
+            .Invalid => flatline.state.accept_quiet(ScimPatch.RolledBack)
+            _ => flatline.state.reject(s, "outside this two-operation example")
+        }
+        .Staged(id) => match e {
+            .Remove(target) => {
+                flatline.state.accept(ScimPatch.Committed, [GroupReplacement { added: id, remove_if_present: target }])
+            }
+            .Invalid => flatline.state.accept_quiet(ScimPatch.RolledBack)
+            _ => flatline.state.reject(s, "expected final remove operation")
+        }
+        .Committed | .RolledBack => flatline.state.ignore(s, "request ended")
+    }
+}
+
+test "ScimPatch stages ordered group operations and discards failed edits" {
+    let start = ScimPatch.Original
+    assert start.step(.Invalid) == flatline.state.accept_quiet(ScimPatch.RolledBack)
+    let add = start.step(.Add(9))
+    assert add == flatline.state.accept_quiet(ScimPatch.Staged(9))
+    let staged = add.state_cloned()
+    assert staged.step(.Remove(4)) == flatline.state.accept(ScimPatch.Committed, [GroupReplacement { added: 9, remove_if_present: 4 }])
+    assert staged.step(.Remove(9)) == flatline.state.accept(ScimPatch.Committed, [GroupReplacement { added: 9, remove_if_present: 9 }])
+    assert staged.step(.Remove(8)) == flatline.state.accept(ScimPatch.Committed, [GroupReplacement { added: 9, remove_if_present: 8 }])
+    let rollback = staged.step(.Invalid)
+    assert rollback == flatline.state.accept_quiet(ScimPatch.RolledBack)
+    assert rollback.state_cloned().step(.Remove(4)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScimRemoval { Present(u64), Deleted(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum DirectoryInput { Delete, Get, Query }
+
+@derive(Copy, Eq, Show)
+priv enum DirectoryResult { NoContent, NotFound, ReturnUser, Include, Omit }
+
+priv fn ScimRemoval.step(s: ScimRemoval, id: u64, e: DirectoryInput) -> flatline.state.Transition<ScimRemoval, DirectoryResult> {
+    let current = match s { .Present(key) | .Deleted(key) => key }
+    if current != id { return flatline.state.reject(s, "route to the correct user") }
+    match s {
+        .Present(key) => match e {
+            .Delete => flatline.state.accept(ScimRemoval.Deleted(key), [DirectoryResult.NoContent])
+            .Get => flatline.state.accept(s, [DirectoryResult.ReturnUser])
+            .Query => flatline.state.accept(s, [DirectoryResult.Include])
+        }
+        .Deleted(_) => match e {
+            .Get | .Delete => flatline.state.accept(s, [DirectoryResult.NotFound])
+            .Query => flatline.state.accept(s, [DirectoryResult.Omit])
+        }
+    }
+}
+
+test "ScimRemoval suppresses deleted users from direct and collection reads" {
+    let user = ScimRemoval.Present(12)
+    assert user.step(15, .Delete).is_rejected()
+    assert user.step(12, .Get) == flatline.state.accept(user, [DirectoryResult.ReturnUser])
+    assert user.step(12, .Query) == flatline.state.accept(user, [DirectoryResult.Include])
+    let result = user.step(12, .Delete)
+    assert result == flatline.state.accept(ScimRemoval.Deleted(12), [DirectoryResult.NoContent])
+    let deleted = result.state_cloned()
+    assert deleted.step(12, .Get) == flatline.state.accept(deleted, [DirectoryResult.NotFound])
+    assert deleted.step(12, .Delete) == deleted.step(12, .Get)
+    assert deleted.step(12, .Query) == flatline.state.accept(deleted, [DirectoryResult.Omit])
+}
+
+@derive(Copy, Eq, Show)
+priv enum SmtpTransfer { AwaitingData, AwaitingResult, Accepted, Refused, Uncertain }
+
+@derive(Copy, Eq, Show)
+priv enum MailSignal { Reply(u16), Lost }
+
+@derive(Copy, Eq, Show)
+priv enum MailAction { SendBody }
+
+priv fn SmtpTransfer.step(s: SmtpTransfer, e: MailSignal) -> flatline.state.Transition<SmtpTransfer, MailAction> {
+    match s {
+        .AwaitingData => match e {
+            .Reply(354) => flatline.state.accept(SmtpTransfer.AwaitingResult, [MailAction.SendBody])
+            .Reply(n) if n >= 500 && n <= 599 => flatline.state.accept_quiet(SmtpTransfer.Refused)
+            _ => flatline.state.reject(s, "no permission to transmit")
+        }
+        .AwaitingResult => match e {
+            .Reply(250) => flatline.state.accept_quiet(SmtpTransfer.Accepted)
+            .Reply(n) if n >= 500 && n <= 599 => flatline.state.accept_quiet(SmtpTransfer.Refused)
+            .Lost => flatline.state.accept_quiet(SmtpTransfer.Uncertain)
+            _ => flatline.state.reject(s, "do not resubmit")
+        }
+        _ => flatline.state.ignore(s, "attempt closed")
+    }
+}
+
+test "SmtpTransfer gates the body and parks a lost final reply" {
+    let start = SmtpTransfer.AwaitingData
+    assert start.step(.Reply(250)).is_rejected()
+    assert start.step(.Reply(554)) == flatline.state.accept_quiet(SmtpTransfer.Refused)
+    let send = start.step(.Reply(354))
+    assert send == flatline.state.accept(SmtpTransfer.AwaitingResult, [MailAction.SendBody])
+    let waiting = send.state_cloned()
+    assert waiting.step(.Reply(354)).is_rejected()
+    assert waiting.step(.Reply(250)) == flatline.state.accept_quiet(SmtpTransfer.Accepted)
+    assert waiting.step(.Reply(550)) == flatline.state.accept_quiet(SmtpTransfer.Refused)
+    let lost = waiting.step(.Lost)
+    assert lost == flatline.state.accept_quiet(SmtpTransfer.Uncertain)
+    assert lost.state_cloned().step(.Reply(354)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ImapIdle { Requested, Listening, Draining, Ready, Denied }
+
+@derive(Copy, Eq, Show)
+priv enum IdleSignal { Continue, No, Change, Exit, Ok, Command }
+
+@derive(Copy, Eq, Show)
+priv enum IdleAction { SendDone, RecordChange }
+
+priv fn ImapIdle.step(s: ImapIdle, e: IdleSignal) -> flatline.state.Transition<ImapIdle, IdleAction> {
+    match s {
+        .Requested => match e {
+            .Continue => flatline.state.accept_quiet(ImapIdle.Listening)
+            .No => flatline.state.accept_quiet(ImapIdle.Denied)
+            _ => flatline.state.reject(s, "wait for continuation")
+        }
+        .Listening => match e {
+            .Change => flatline.state.accept(s, [IdleAction.RecordChange])
+            .Exit => flatline.state.accept(ImapIdle.Draining, [IdleAction.SendDone])
+            _ => flatline.state.reject(s, "continuation outstanding")
+        }
+        .Draining => match e {
+            .Change => flatline.state.accept(s, [IdleAction.RecordChange])
+            .Ok => flatline.state.accept_quiet(ImapIdle.Ready)
+            _ => flatline.state.reject(s, "await tagged response")
+        }
+        _ => flatline.state.ignore(s, "cycle ended")
+    }
+}
+
+test "ImapIdle preserves changes queued after DONE and prevents interleaving" {
+    let requested = ImapIdle.Requested
+    assert requested.step(.No) == flatline.state.accept_quiet(ImapIdle.Denied)
+    assert requested.step(.Exit).is_rejected()
+    let idle = requested.step(.Continue).state_cloned()
+    assert idle == ImapIdle.Listening
+    assert idle.step(.Command).is_rejected()
+    assert idle.step(.Change) == flatline.state.accept(idle, [IdleAction.RecordChange])
+    assert idle.step(.Exit) == flatline.state.accept(ImapIdle.Draining, [IdleAction.SendDone])
+    let draining = ImapIdle.Draining
+    assert draining.step(.Exit).is_rejected()
+    assert draining.step(.Change) == flatline.state.accept(draining, [IdleAction.RecordChange])
+    assert draining.step(.Ok) == flatline.state.accept_quiet(ImapIdle.Ready)
+}
+
+@derive(Copy, Eq, Show)
+priv enum PopRemoval { Transaction, Marked, Update, Closed, Review }
+
+@derive(Copy, Eq, Show)
+priv enum PopSignal { Delete, Reset, Quit, Disconnected, Saved, Error }
+
+@derive(Copy, Eq, Show)
+priv enum PopAction { RemoveMarked }
+
+priv fn PopRemoval.step(s: PopRemoval, e: PopSignal) -> flatline.state.Transition<PopRemoval, PopAction> {
+    match s {
+        .Transaction => match e {
+            .Delete => flatline.state.accept_quiet(PopRemoval.Marked)
+            .Quit | .Disconnected => flatline.state.accept_quiet(PopRemoval.Closed)
+            _ => flatline.state.reject(s, "unexpected event")
+        }
+        .Marked => match e {
+            .Reset => flatline.state.accept_quiet(PopRemoval.Transaction)
+            .Quit => flatline.state.accept(PopRemoval.Update, [PopAction.RemoveMarked])
+            .Disconnected => flatline.state.accept_quiet(PopRemoval.Closed)
+            _ => flatline.state.reject(s, "already marked")
+        }
+        .Update => match e {
+            .Saved => flatline.state.accept_quiet(PopRemoval.Closed)
+            .Error => flatline.state.accept_quiet(PopRemoval.Review)
+            _ => flatline.state.reject(s, "cannot undo update")
+        }
+        _ => flatline.state.ignore(s, "session ended")
+    }
+}
+
+test "PopRemoval never commits a mark on abnormal disconnect" {
+    let open = PopRemoval.Transaction
+    let marked = open.step(.Delete)
+    assert marked == flatline.state.accept_quiet(PopRemoval.Marked)
+    let held = marked.state_cloned()
+    assert held.step(.Delete).is_rejected()
+    assert held.step(.Reset) == flatline.state.accept_quiet(open)
+    assert held.step(.Disconnected) == flatline.state.accept_quiet(PopRemoval.Closed)
+    assert open.step(.Quit) == held.step(.Disconnected)
+    assert held.step(.Quit) == flatline.state.accept(PopRemoval.Update, [PopAction.RemoveMarked])
+    assert PopRemoval.Update.step(.Saved) == open.step(.Quit)
+    assert PopRemoval.Update.step(.Error) == flatline.state.accept_quiet(PopRemoval.Review)
+}
+
+@derive(Copy, Eq, Show)
+priv enum SocketClose { Open, Sent, Closed, Interrupted }
+
+@derive(Copy, Eq, Show)
+priv enum SocketEvent { Shutdown, PeerClose, Data, Lost }
+
+@derive(Copy, Eq, Show)
+priv enum SocketAction { SendClose, CloseTcp }
+
+priv fn SocketClose.step(s: SocketClose, e: SocketEvent) -> flatline.state.Transition<SocketClose, SocketAction> {
+    match s {
+        .Open => match e {
+            .Shutdown => flatline.state.accept(SocketClose.Sent, [SocketAction.SendClose])
+            .PeerClose => flatline.state.accept(SocketClose.Closed, [SocketAction.SendClose, SocketAction.CloseTcp])
+            .Lost => flatline.state.accept_quiet(SocketClose.Interrupted)
+            .Data => flatline.state.reject(s, "outside close handler")
+        }
+        .Sent => match e {
+            .PeerClose => flatline.state.accept(SocketClose.Closed, [SocketAction.CloseTcp])
+            .Lost => flatline.state.accept_quiet(SocketClose.Interrupted)
+            .Shutdown => flatline.state.ignore(s, "already closing")
+            .Data => flatline.state.reject(s, "cannot send data after Close")
+        }
+        _ => flatline.state.ignore(s, "closed")
+    }
+}
+
+test "SocketClose sends at most one close frame in either direction" {
+    let open = SocketClose.Open
+    assert open.step(.PeerClose) == flatline.state.accept(SocketClose.Closed, [SocketAction.SendClose, SocketAction.CloseTcp])
+    let local = open.step(.Shutdown)
+    assert local == flatline.state.accept(SocketClose.Sent, [SocketAction.SendClose])
+    let sent = local.state_cloned()
+    assert sent.step(.Data).is_rejected()
+    assert sent.step(.Shutdown).is_ignored()
+    assert sent.step(.PeerClose) == flatline.state.accept(SocketClose.Closed, [SocketAction.CloseTcp])
+    assert sent.step(.Lost) == flatline.state.accept_quiet(SocketClose.Interrupted)
+    assert open.step(.Lost) == sent.step(.Lost)
+}
+
+@derive(Copy, Eq, Show)
+priv enum NegativeCache { Empty, Name(u64), Type(u16, u64), Expired }
+
+@derive(Copy, Eq, Show)
+priv enum CacheSignal { NxDomain(u64, u64), NoData(u16, u64, u64), Lookup(u16, u64) }
+
+@derive(Copy, Eq, Show)
+priv enum CacheDecision { Negative(u64), Resolve }
+
+priv fn NegativeCache.step(s: NegativeCache, e: CacheSignal) -> flatline.state.Transition<NegativeCache, CacheDecision> {
+    match s {
+        .Empty => match e {
+            .NxDomain(ttl, minimum) => flatline.state.accept_quiet(NegativeCache.Name(std.num.min(ttl, minimum)))
+            .NoData(kind, ttl, minimum) => flatline.state.accept_quiet(NegativeCache.Type(kind, std.num.min(ttl, minimum)))
+            _ => flatline.state.reject(s, "no entry")
+        }
+        .Expired => flatline.state.ignore(s, "entry evicted")
+        .Name(ttl) | .Type(_, ttl) => {
+            let .Lookup(kind, age) = e else { return flatline.state.reject(s, "one admission per cycle") }
+            if age >= ttl { return flatline.state.accept(NegativeCache.Expired, [CacheDecision.Resolve]) }
+            if s is .Type(saved, _) {
+                if saved != kind { return flatline.state.accept(s, [CacheDecision.Resolve]) }
+            }
+            flatline.state.accept(s, [CacheDecision.Negative(ttl - age)])
+        }
+    }
+}
+
+test "NegativeCache distinguishes missing names from absent types through expiry" {
+    let name = NegativeCache.Empty.step(.NxDomain(100, 20)).state_cloned()
+    assert name == NegativeCache.Name(20)
+    assert name.step(.Lookup(28, 19)) == flatline.state.accept(name, [CacheDecision.Negative(1)])
+    let kind = NegativeCache.Empty.step(.NoData(1, 20, 100)).state_cloned()
+    assert kind == NegativeCache.Type(1, 20)
+    assert kind.step(.Lookup(28, 1)) == flatline.state.accept(kind, [CacheDecision.Resolve])
+    assert kind.step(.Lookup(1, 1)) == flatline.state.accept(kind, [CacheDecision.Negative(19)])
+    assert name.step(.Lookup(1, 20)) == flatline.state.accept(NegativeCache.Expired, [CacheDecision.Resolve])
+    assert kind.step(.Lookup(1, 21)) == name.step(.Lookup(1, 20))
+    assert NegativeCache.Name(0).step(.Lookup(1, 0)) == name.step(.Lookup(1, 20))
+}
+
+@derive(Copy, Eq, Show)
+priv enum ConditionalCreate { Checking, Created, PreconditionFailed }
+
+@derive(Copy, Eq, Show)
+priv enum PutDecision { WriteAndReply201, Reply412 }
+
+priv fn ConditionalCreate.step(s: ConditionalCreate, wildcard: bool, exists_at_commit: bool) -> flatline.state.Transition<ConditionalCreate, PutDecision> {
+    if s != ConditionalCreate.Checking { return flatline.state.ignore(s, "request complete") }
+    if !wildcard { return flatline.state.reject(s, "create-only route requires If-None-Match star") }
+    if exists_at_commit { return flatline.state.accept(ConditionalCreate.PreconditionFailed, [PutDecision.Reply412]) }
+    flatline.state.accept(ConditionalCreate.Created, [PutDecision.WriteAndReply201])
+}
+
+test "ConditionalCreate rechecks the wildcard against committed state" {
+    let open = ConditionalCreate.Checking
+    assert open.step(false, false).is_rejected()
+    let winner = open.step(true, false)
+    assert winner == flatline.state.accept(ConditionalCreate.Created, [PutDecision.WriteAndReply201])
+    assert winner.state_cloned().step(true, false).is_ignored()
+    assert open.step(true, true) == flatline.state.accept(ConditionalCreate.PreconditionFailed, [PutDecision.Reply412])
+}
+
+@derive(Copy, Eq, Show)
+priv enum InviteCancellation { Inspect, Pending(u64), Final(u64), Terminated, Preserved }
+
+@derive(Copy, Eq, Show)
+priv enum CancelReply { Missing481, Cancel200, Invite487 }
+
+priv fn InviteCancellation.inspect(s: InviteCancellation, transaction: u64, final_sent: bool) -> flatline.state.Transition<InviteCancellation, CancelReply> {
+    if s != InviteCancellation.Inspect { return flatline.state.reject(s, "transaction already loaded") }
+    let next = if final_sent { InviteCancellation.Final(transaction) } else { InviteCancellation.Pending(transaction) }
+    flatline.state.accept_quiet(next)
+}
+
+priv fn InviteCancellation.step(s: InviteCancellation, transaction: u64) -> flatline.state.Transition<InviteCancellation, CancelReply> {
+    match s {
+        .Pending(id) | .Final(id) if id != transaction => flatline.state.accept(s, [CancelReply.Missing481])
+        .Pending(_) => flatline.state.accept(InviteCancellation.Terminated, [CancelReply.Cancel200, CancelReply.Invite487])
+        .Final(_) => flatline.state.accept(InviteCancellation.Preserved, [CancelReply.Cancel200])
+        _ => flatline.state.ignore(s, "decision already recorded")
+    }
+}
+
+test "InviteCancellation leaves an existing final response intact" {
+    let pending = InviteCancellation.Inspect.inspect(1, false).state_cloned()
+    assert pending.step(2) == flatline.state.accept(pending, [CancelReply.Missing481])
+    assert pending.step(1) == flatline.state.accept(InviteCancellation.Terminated, [CancelReply.Cancel200, CancelReply.Invite487])
+    let finished = InviteCancellation.Inspect.inspect(1, true).state_cloned()
+    assert finished.step(1) == flatline.state.accept(InviteCancellation.Preserved, [CancelReply.Cancel200])
+    assert finished.step(2) == flatline.state.accept(finished, [CancelReply.Missing481])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DavRefresh { Held(u64), Refreshed(u64), Refused }
+
+@derive(Copy, Eq, Show)
+priv enum DavSignal { Refresh(u64), WithBody, MultipleTokens, Expired }
+
+@derive(Copy, Eq, Show)
+priv enum DavDecision { ReturnDiscovery(u64) }
+
+priv fn DavRefresh.step(s: DavRefresh, e: DavSignal) -> flatline.state.Transition<DavRefresh, DavDecision> {
+    let .Held(current) = s else { return flatline.state.ignore(s, "request complete") }
+    match e {
+        .Refresh(token) if token == current => flatline.state.accept(DavRefresh.Refreshed(current), [DavDecision.ReturnDiscovery(current)])
+        _ => flatline.state.accept_quiet(DavRefresh.Refused)
+    }
+}
+
+test "DavRefresh only renews a single matching live lock" {
+    let held = DavRefresh.Held(8)
+    assert held.step(.Refresh(8)) == flatline.state.accept(DavRefresh.Refreshed(8), [DavDecision.ReturnDiscovery(8)])
+    assert held.step(.Refresh(7)) == flatline.state.accept_quiet(DavRefresh.Refused)
+    assert held.step(.WithBody) == held.step(.Refresh(7))
+    assert held.step(.MultipleTokens) == held.step(.Refresh(7))
+    assert held.step(.Expired) == held.step(.Refresh(7))
+}

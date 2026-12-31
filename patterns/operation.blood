@@ -1,0 +1,191 @@
+namespace flatline.patterns
+
+/// Version-pinned command boundary. Names are case sensitive. The caller validates
+/// schema, authorisation and field values before reporting the present fields.
+@derive(Eq, Show, std.Json)
+pub struct OperationRule {
+    pub operation: str
+    pub publication: str
+    pub required: Vec<str>
+    pub token: str
+    pub success: str
+    pub receipts: Vec<str>
+    pub errors: Vec<str>
+    pub tracking: bool
+    pub status: str
+    pub values: Vec<str>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OperationPhase {
+    Ready
+    Queued
+    InFlight
+    Uncertain
+    Awaiting
+    Acknowledged
+    Completed
+    Failed
+}
+
+/// Bind a snapshot to one immutable operation, business key and payload digest.
+/// The attempt is a monotonically increasing dispatch fence, never a retry budget.
+@derive(Eq, Show, std.Json)
+pub struct OperationState {
+    pub phase: OperationPhase = .Ready
+    pub binding: Option<OperationRule> = .None
+    pub key: str = ""
+    pub payload: str = ""
+    pub attempt: u64 = 0
+    pub handle: str = ""
+    pub evidence: str = ""
+    pub observed: str = ""
+}
+
+/// All observations are authenticated outside the reducer. Supply the original
+/// business key, payload digest and attempt even for an operator's decision.
+@derive(Copy, Eq, Show)
+pub enum ObservationKind {
+    Submit
+    Claimed
+    Lost
+    Receipt
+    Fault
+    ConfirmReceipt
+    ConfirmFailure
+    ConfirmAbsent
+    Running
+    Finished
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct OperationEvent {
+    pub kind: ObservationKind
+    pub operation: str
+    pub key: str
+    pub payload: str
+    pub attempt: u64
+    pub fields: Vec<str> = []
+    pub code: str = ""
+    pub token: str = ""
+    pub evidence: str = ""
+    pub handle: str = ""
+    pub observed: str = ""
+    pub late_commit_excluded: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub enum OperationCommand {
+    RecordIntent { operation: str, key: str, payload: str }
+    Watch { handle: str }
+}
+
+/// Pure transition function. Persist decisions and intent creation atomically.
+/// Only a claimed DispatchTicket can authorise an actual provider call.
+pub fn OperationRule.step(
+    rule: OperationRule, s: OperationState, e: OperationEvent,
+) -> flatline.state.Transition<OperationState, OperationCommand> {
+    if rule.operation.is_empty() || rule.publication.is_empty() || e.operation != rule.operation ||
+        e.key.trim().is_empty() || e.payload.trim().is_empty() ||
+        (e.kind != .Claimed && e.attempt != s.attempt) {
+        return flatline.state.reject(s.clone(), "unbound or stale event")
+    }
+    if s.phase != .Ready {
+        let .Some(saved) = s.binding else { return flatline.state.reject(s.clone(), "missing binding") }
+        if saved != rule || e.key != s.key || e.payload != s.payload {
+            return flatline.state.reject(s.clone(), "specification or payload conflict")
+        }
+    }
+    if e.kind == .Submit {
+        if s.phase != .Ready { return flatline.state.ignore(s.clone(), "already submitted") }
+        if s.attempt == std.u64.MAX || rule.required.is_empty() || rule.success.is_empty() || rule.receipts.is_empty() {
+            return flatline.state.reject(s.clone(), "invalid contract or exhausted fence")
+        }
+        for name in rule.required {
+            if !e.fields.contains(name) { return flatline.state.reject(s.clone(), "missing $name") }
+        }
+        if !rule.token.is_empty() && (!e.fields.contains(rule.token) || e.token != e.key) {
+            return flatline.state.reject(s.clone(), "idempotency token changed")
+        }
+        let next = OperationState {
+            phase: .Queued, binding: .Some(rule.clone()), key: e.key.clone(),
+            payload: e.payload.clone(),
+        }
+        let cmd = OperationCommand.RecordIntent {
+            operation: e.operation.clone(), key: next.key.clone(), payload: next.payload.clone(),
+        }
+        return flatline.state.accept(move next, [move cmd])
+    }
+    if s.phase == .Ready { return flatline.state.reject(s.clone(), "no dispatch") }
+    if s.phase == .Acknowledged || s.phase == .Completed || s.phase == .Failed {
+        return flatline.state.ignore(s.clone(), "closed")
+    }
+    let next = s.clone()
+    if s.phase == .Queued {
+        if e.kind != .Claimed || e.attempt <= s.attempt {
+            return flatline.state.reject(s.clone(), "newer claim required")
+        }
+        // The store owns the claim. In particular, ConfirmedNotExecuted
+        // reopens the existing intent. Never enqueue a second one here.
+        next.phase = .InFlight
+        next.attempt = e.attempt
+        next.observed = ""
+        next.evidence = ""
+        return flatline.state.accept_quiet(move next)
+    }
+    if s.phase == .Awaiting {
+        if s.handle.is_empty() || e.handle != s.handle || e.evidence.trim().is_empty() {
+            return flatline.state.reject(s.clone(), "unknown progress receipt")
+        }
+        if e.kind == .Running { return flatline.state.ignore(s.clone(), "still running") }
+        if e.kind != .Finished && e.kind != .Failed {
+            return flatline.state.reject(s.clone(), "expected a terminal operation result")
+        }
+        next.phase = if e.kind == .Finished { OperationPhase.Completed } else { OperationPhase.Failed }
+        next.evidence = e.evidence.clone()
+        return flatline.state.accept_quiet(move next)
+    }
+    if s.phase == .InFlight && (e.kind == .Lost || e.kind == .Fault) {
+        // A declared error is useful evidence, never proof of non-execution.
+        next.phase = .Uncertain
+        if e.kind == .Fault && rule.errors.contains(e.code) { next.observed = e.code.clone() }
+        return flatline.state.accept_quiet(move next)
+    }
+    if s.phase == .Uncertain && !e.evidence.trim().is_empty() {
+        if e.kind == .ConfirmFailure {
+            next.phase = .Failed
+            next.evidence = e.evidence.clone()
+            return flatline.state.accept_quiet(move next)
+        }
+        if e.kind == .ConfirmAbsent && e.late_commit_excluded {
+            next.phase = .Queued
+            next.evidence = e.evidence.clone()
+            return flatline.state.accept_quiet(move next)
+        }
+    }
+    let direct = s.phase == .InFlight && e.kind == .Receipt
+    let resolved = s.phase == .Uncertain && e.kind == .ConfirmReceipt
+    if !direct && !resolved { return flatline.state.reject(s.clone(), "explicit decision required") }
+    let found = false
+    for name in rule.receipts {
+        if e.fields.contains(name) { found = true }
+    }
+    let valid_status = rule.status.is_empty() || (e.fields.contains(rule.status) && rule.values.contains(e.observed))
+    if !found || e.code != rule.success || !valid_status || e.evidence.trim().is_empty() ||
+        (rule.tracking && e.handle.trim().is_empty()) {
+        next.phase = .Uncertain
+        return flatline.state.accept_quiet(move next)
+    }
+    next.evidence = e.evidence.clone()
+    next.observed = e.observed.clone()
+    if rule.tracking {
+        next.phase = .Awaiting
+        next.handle = e.handle.clone()
+        return flatline.state.accept(move next, [OperationCommand.Watch { handle: e.handle.clone() }])
+    }
+    // The receipt proves acknowledgement only. Business completion is a
+    // separate transition in the consuming domain machine.
+    next.phase = .Acknowledged
+    flatline.state.accept_quiet(move next)
+}

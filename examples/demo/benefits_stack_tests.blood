@@ -1,0 +1,300 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum PayerNotice { Awaiting(u64), Issued(u64, u64), Cleared(u64), Held }
+
+@derive(Copy, Eq, Show)
+priv enum NoticeState { Issued, Cleared, Unknown, Invalidated }
+
+// The case pins the referenced PaymentReconciliation and currency.
+// Local mapping accepts issued and cleared only on active notices.
+priv fn PayerNotice.step(s: PayerNotice, reference: u64, amount: u64, e: NoticeState)
+    -> flatline.state.Transition<PayerNotice, u64> {
+    let zero: u64 = 0
+    let (expected, prior) = match s {
+        .Awaiting(id) => (id, zero)
+        .Issued(id, value) => (id, value)
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if reference == 0 || reference != expected { return flatline.state.reject(s, "unrelated notice") }
+    if e == .Invalidated || amount == 0 || (prior > 0 && prior != amount) {
+        return flatline.state.accept_quiet(PayerNotice.Held)
+    }
+    match e {
+        .Issued => flatline.state.accept_quiet(PayerNotice.Issued(reference, amount))
+        .Cleared => flatline.state.accept(PayerNotice.Cleared(amount), [amount])
+        _ => flatline.state.ignore(s, "no mapped clearing status")
+    }
+}
+
+test "PayerNotice distinguishes issue from clearing and blocks changed amounts" {
+    let open = PayerNotice.Awaiting(4)
+    assert open.step(5, 90, .Cleared).is_rejected()
+    assert open.step(4, 90, .Unknown).is_ignored()
+    let issued = open.step(4, 90, .Issued).state_cloned()
+    assert issued.step(5, 90, .Cleared).is_rejected()
+    assert issued.step(4, 91, .Cleared).state_cloned() == PayerNotice.Held
+    assert issued.step(4, 90, .Invalidated).state_cloned() == PayerNotice.Held
+    let cleared = issued.step(4, 90, .Cleared)
+    assert cleared == flatline.state.accept(PayerNotice.Cleared(90), [90])
+    assert cleared.state_cloned().step(4, 90, .Cleared).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum RemitEnvelope { Awaiting, Waiting, Eligible(u64), Held }
+
+@derive(Copy, Eq, Show)
+priv enum RemitOutcome { Queued, Partial, Complete, Missing, Error }
+
+priv fn RemitEnvelope.step(s: RemitEnvelope, active: bool, amount: u64, outcome: RemitOutcome)
+    -> flatline.state.Transition<RemitEnvelope, u64> {
+    if s == .Held || s is .Eligible(_) { return flatline.state.ignore(s, "revision sealed") }
+    if !active || amount == 0 || outcome == .Error || outcome == .Missing {
+        return flatline.state.accept_quiet(RemitEnvelope.Held)
+    }
+    if outcome == .Complete { return flatline.state.accept(RemitEnvelope.Eligible(amount), [amount]) }
+    flatline.state.accept_quiet(RemitEnvelope.Waiting)
+}
+
+test "RemitEnvelope requires an active complete resource under the local profile" {
+    let start = RemitEnvelope.Awaiting
+    let pending = start.step(true, 100, .Queued).state_cloned()
+    assert pending.step(true, 100, .Partial).state_cloned() == RemitEnvelope.Waiting
+    assert pending.step(true, 100, .Error).state_cloned() == RemitEnvelope.Held
+    assert start.step(false, 100, .Complete).state_cloned() == RemitEnvelope.Held
+    assert start.step(true, 100, .Missing).state_cloned() == RemitEnvelope.Held
+    assert start.step(true, 0, .Complete).state_cloned() == RemitEnvelope.Held
+    assert pending.step(true, 90, .Complete) == flatline.state.accept(RemitEnvelope.Eligible(90), [90])
+}
+
+@derive(Copy, Eq, Show)
+priv enum RemitLink { Expecting(u64, u64), Linked(u64), Review }
+
+@derive(Copy, Eq, Show)
+priv struct RemitDetail { id: u64, response: u64, payee: u64, predecessor: bool }
+
+priv fn RemitLink.step(s: RemitLink, item: RemitDetail)
+    -> flatline.state.Transition<RemitLink, u64> {
+    let .Expecting(response, payee) = s else { return flatline.state.ignore(s, "closed") }
+    if item.predecessor || item.id == 0 || response == 0 || payee == 0 ||
+        item.response != response || item.payee != payee {
+        return flatline.state.accept_quiet(RemitLink.Review)
+    }
+    flatline.state.accept(RemitLink.Linked(item.id), [item.id])
+}
+
+test "RemitLink checks commitment and payee and separates replacement details" {
+    let start = RemitLink.Expecting(8, 4)
+    let item = RemitDetail { id: 13, response: 8, payee: 4, predecessor: false }
+    assert start.step(item) == flatline.state.accept(RemitLink.Linked(13), [13])
+    assert RemitLink.Expecting(9, 4).step(item).state_cloned() == RemitLink.Review
+    assert RemitLink.Expecting(8, 5).step(item).state_cloned() == RemitLink.Review
+    item.predecessor = true
+    assert start.step(item).state_cloned() == RemitLink.Review
+}
+
+@derive(Copy, Eq, Show)
+priv enum RemitSum { Empty(u64), One(u64, u64, u64), Balanced(u64), Review }
+
+// A sealed profile with exactly two original positive details. Never add
+// unchecked integers. Compare the second amount with the remaining total.
+priv fn RemitSum.step(s: RemitSum, id: u64, amount: u64)
+    -> flatline.state.Transition<RemitSum, u64> {
+    match s {
+        .Empty(total) if id > 0 && amount > 0 && amount < total =>
+            flatline.state.accept_quiet(RemitSum.One(total, id, amount))
+        .One(_, prior, value) if prior == id && amount == value => flatline.state.ignore(s, "duplicate")
+        .One(total, prior, value) if id > 0 && id != prior && value < total && amount == total - value =>
+            flatline.state.accept(RemitSum.Balanced(total), [total])
+        .Balanced(_) | .Review => flatline.state.ignore(s, "closed")
+        _ => flatline.state.accept_quiet(RemitSum.Review)
+    }
+}
+
+test "RemitSum prevents duplicate allocations and arithmetic wrap" {
+    let start = RemitSum.Empty(90)
+    assert start.step(1, 90).state_cloned() == RemitSum.Review
+    let first = start.step(1, 35).state_cloned()
+    assert first.step(1, 35).is_ignored()
+    assert first.step(1, 55).state_cloned() == RemitSum.Review
+    assert first.step(2, std.u64.MAX).state_cloned() == RemitSum.Review
+    assert first.step(2, 54).state_cloned() == RemitSum.Review
+    assert first.step(2, 55) == flatline.state.accept(RemitSum.Balanced(90), [90])
+}
+
+@derive(Copy, Eq, Show)
+priv enum RemitMatch { Open, Notice(u64), Header(u64), Matched, Review }
+
+@derive(Copy, Eq, Show)
+priv enum RemitSignal { Notice(u64), Header(u64), Exception }
+
+@derive(Copy, Eq, Show)
+priv enum MatchAction { CheckDetails(u64), Refer }
+
+priv fn RemitMatch.step(s: RemitMatch, e: RemitSignal)
+    -> flatline.state.Transition<RemitMatch, MatchAction> {
+    if s == .Matched || s == .Review { return flatline.state.ignore(s, "closed") }
+    match e {
+        .Notice(v) if v > 0 && s == .Open => flatline.state.accept_quiet(RemitMatch.Notice(v))
+        .Header(v) if v > 0 && s == .Open => flatline.state.accept_quiet(RemitMatch.Header(v))
+        .Notice(v) if s == RemitMatch.Header(v) => flatline.state.accept(RemitMatch.Matched, [MatchAction.CheckDetails(v)])
+        .Header(v) if s == RemitMatch.Notice(v) => flatline.state.accept(RemitMatch.Matched, [MatchAction.CheckDetails(v)])
+        .Notice(v) if s == RemitMatch.Notice(v) => flatline.state.ignore(s, "same notice")
+        .Header(v) if s == RemitMatch.Header(v) => flatline.state.ignore(s, "same header")
+        _ => flatline.state.accept(RemitMatch.Review, [MatchAction.Refer])
+    }
+}
+
+test "RemitMatch joins independently received payer documents in either order" {
+    let notice = RemitMatch.Open.step(.Notice(90)).state_cloned()
+    let header = RemitMatch.Open.step(.Header(90)).state_cloned()
+    assert notice.step(.Notice(90)).is_ignored()
+    assert header.step(.Notice(91)).state_cloned() == RemitMatch.Review
+    assert header.step(.Exception).state_cloned() == RemitMatch.Review
+    assert notice.step(.Header(90)) == header.step(.Notice(90))
+    assert header.step(.Notice(90)) == flatline.state.accept(RemitMatch.Matched, [MatchAction.CheckDetails(90)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum AllocationReview { Linking(u64), First(u64, u64), Checking(u64), Verified, Review }
+
+@derive(Copy, Eq, Show)
+priv enum AllocationSignal { Linked(u64), Balanced(u64), Exception }
+
+@derive(Copy, Eq, Show)
+priv enum AllocationAction { Sum(u64, u64, u64), Report(u64), Refer }
+
+priv fn AllocationReview.step(s: AllocationReview, e: AllocationSignal)
+    -> flatline.state.Transition<AllocationReview, AllocationAction> {
+    if s == .Verified || s == .Review { return flatline.state.ignore(s, "closed") }
+    if e == .Exception { return flatline.state.accept(AllocationReview.Review, [AllocationAction.Refer]) }
+    match s {
+        .Linking(total) => match e {
+            .Linked(id) if id > 0 && total > 0 => flatline.state.accept_quiet(AllocationReview.First(total, id))
+            _ => flatline.state.reject(s, "need first link")
+        }
+        .First(total, first) => match e {
+            .Linked(id) if id == first => flatline.state.ignore(s, "same link")
+            .Linked(id) if id > 0 => flatline.state.accept(AllocationReview.Checking(total), [AllocationAction.Sum(total, first, id)])
+            _ => flatline.state.reject(s, "need second link")
+        }
+        .Checking(total) if e == AllocationSignal.Balanced(total) => flatline.state.accept(AllocationReview.Verified, [AllocationAction.Report(total)])
+        _ => flatline.state.reject(s, "invalid comparison")
+    }
+}
+
+test "AllocationReview requires two different verified detail references before comparison" {
+    let start = AllocationReview.Linking(90)
+    assert start.step(.Balanced(90)).is_rejected()
+    let first = start.step(.Linked(1)).state_cloned()
+    assert first.step(.Linked(1)).is_ignored()
+    assert first.step(.Balanced(90)).is_rejected()
+    let compare = first.step(.Linked(2))
+    assert compare == flatline.state.accept(AllocationReview.Checking(90), [AllocationAction.Sum(90, 1, 2)])
+    let checking = compare.state_cloned()
+    assert checking.step(.Balanced(91)).is_rejected()
+    assert checking.step(.Exception).state_cloned() == AllocationReview.Review
+    assert checking.step(.Balanced(90)).state_cloned() == AllocationReview.Verified
+}
+
+@derive(Copy, Eq, Show)
+priv enum RemittanceDesk { Matching(u64), Checking(u64, u64), Recorded, Held }
+
+@derive(Copy, Eq, Show)
+priv enum RemittanceInput { Matched(u64), Verified(u64), Refer }
+
+@derive(Copy, Eq, Show)
+priv enum RemittanceAction { Audit(u64, u64), Archive(u64), Investigate }
+
+priv fn RemittanceDesk.step(s: RemittanceDesk, revision: u64, current: bool, e: RemittanceInput)
+    -> flatline.state.Transition<RemittanceDesk, RemittanceAction> {
+    let expected = match s {
+        .Matching(k) | .Checking(k, _) => k
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if revision == 0 || expected != revision { return flatline.state.reject(s, "wrong revision") }
+    if !current || e == .Refer { return flatline.state.accept(RemittanceDesk.Held, [RemittanceAction.Investigate]) }
+    match e {
+        .Matched(v) if v > 0 && s is .Matching(_) =>
+            flatline.state.accept(RemittanceDesk.Checking(revision, v), [RemittanceAction.Audit(revision, v)])
+        .Verified(v) if s == RemittanceDesk.Checking(revision, v) =>
+            flatline.state.accept(RemittanceDesk.Recorded, [RemittanceAction.Archive(revision)])
+        _ => flatline.state.reject(s, "wrong phase or total")
+    }
+}
+
+test "RemittanceDesk requires a current matched revision before filing" {
+    let start = RemittanceDesk.Matching(5)
+    assert start.step(5, true, .Verified(90)).is_rejected()
+    assert start.step(6, true, .Matched(90)).is_rejected()
+    assert start.step(5, false, .Matched(90)).state_cloned() == RemittanceDesk.Held
+    let audit = start.step(5, true, .Matched(90)).state_cloned()
+    assert audit.step(5, true, .Verified(89)).is_rejected()
+    assert audit.step(5, true, .Refer).state_cloned() == RemittanceDesk.Held
+}
+
+test "RemittanceDesk integration checks both allocations and fences a replaced remittance" {
+    let issued = PayerNotice.Awaiting(4).step(4, 90, .Issued).state_cloned()
+    let .Accepted(notice) = issued.step(4, 90, .Cleared) else {
+        assert false
+        return
+    }
+    let .Accepted(header) = RemitEnvelope.Awaiting.step(true, 90, .Complete) else {
+        assert false
+        return
+    }
+    let first = RemitMatch.Open.step(.Notice(notice.commands[0])).state_cloned()
+    let .Accepted(match_result) = first.step(.Header(header.commands[0])) else {
+        assert false
+        return
+    }
+    let .CheckDetails(total) = match_result.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(job) = RemittanceDesk.Matching(5).step(5, true, .Matched(total)) else {
+        assert false
+        return
+    }
+    let .Audit(revision, amount) = job.commands[0] else {
+        assert false
+        return
+    }
+    let left = RemitDetail { id: 1, response: 7, payee: 4, predecessor: false }
+    let right = RemitDetail { id: 2, response: 8, payee: 4, predecessor: false }
+    let .Accepted(a) = RemitLink.Expecting(7, 4).step(left) else {
+        assert false
+        return
+    }
+    let .Accepted(b) = RemitLink.Expecting(8, 4).step(right) else {
+        assert false
+        return
+    }
+    let linked = AllocationReview.Linking(amount).step(.Linked(a.commands[0])).state_cloned()
+    let .Accepted(compare) = linked.step(.Linked(b.commands[0])) else {
+        assert false
+        return
+    }
+    let .Sum(expected, one, two) = compare.commands[0] else {
+        assert false
+        return
+    }
+    let partial = RemitSum.Empty(expected).step(one, 35).state_cloned()
+    let .Accepted(sum) = partial.step(two, 55) else {
+        assert false
+        return
+    }
+    let .Accepted(report) = compare.next.step(.Balanced(sum.commands[0])) else {
+        assert false
+        return
+    }
+    let .Report(value) = report.commands[0] else {
+        assert false
+        return
+    }
+    let signal = RemittanceInput.Verified(value)
+    assert job.next.step(revision, false, signal).state_cloned() == RemittanceDesk.Held
+    let done = job.next.step(revision, true, signal)
+    assert done == flatline.state.accept(RemittanceDesk.Recorded, [RemittanceAction.Archive(5)])
+    assert done.state_cloned().step(revision, true, signal).is_ignored()
+}

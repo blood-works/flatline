@@ -8,8 +8,15 @@ priv struct CatalogueRow {
     pattern: str
     summary: str
     keywords: str
+    evidence: str
+    level: str
+}
+
+@derive(Copy, std.Json)
+priv struct CatalogueLocation {
     block: u64
-    slot: u64
+    start: u64
+    end: u64
 }
 
 @derive(std.Json)
@@ -19,6 +26,8 @@ priv struct CatalogueHit {
     industry: str
     pattern: str
     summary: str
+    evidence: str
+    level: str
 }
 
 @derive(std.Json)
@@ -33,7 +42,8 @@ priv fn catalogue_block(block: u64) -> Vec<u8> fails { Error } {
     let bytes = std.enc.base64_decode_vec(catalogue_blob(block), .Standard) catch {
         _ => fail Error.Io("invalid embedded catalogue block")
     }
-    std.compress.zstd.decompress(bytes, CATALOGUE_BLOCK_CAP) catch {
+    let cap = if block < 2 { CATALOGUE_BLOCK_CAP } else { 4_194_304 }
+    std.compress.zstd.decompress(bytes, cap) catch {
         _ => fail Error.Io("could not unpack embedded catalogue block")
     }
 }
@@ -45,14 +55,50 @@ priv fn catalogue_index() -> Vec<CatalogueRow> fails { Error } {
     }
 }
 
-priv fn catalogue_detail(row: CatalogueRow, json: bool) -> str fails { Error } {
-    let bytes = catalogue_block(row.block)?
-    let item = std.json.Cursor.new(bytes).index(row.slot) catch {
-        _ => fail Error.Io("invalid embedded catalogue entry")
+// A lookup only inflates the compact ID table and one detail block. Offsets
+// are bytes in the decoded block, never offsets into a UTF-8 string.
+priv fn catalogue_location(bytes: [u8], id: str) -> CatalogueLocation fails { Error } {
+    let found = std.json.Cursor.new(bytes).get_field(id) catch {
+        _ => fail Error.Io("invalid catalogue lookup table")
     }
-    if json {
-        let raw = item.index(0).raw() catch {
-            _ => fail Error.Io("invalid catalogue JSON")
+    let .Some(location) = found else { fail Error.Usage("unknown catalogue ID") }
+    location.decode<CatalogueLocation>() catch {
+        _ => fail Error.Io("invalid catalogue location")
+    }
+}
+
+priv fn catalogue_detail(id: str, format: str) -> str fails { Error } {
+    let pos = catalogue_location(catalogue_block(1)?, id)?
+    catalogue_document(catalogue_block(pos.block)?, pos, id, format)?
+}
+
+priv fn catalogue_document(bytes: [u8], pos: CatalogueLocation, id: str, format: str)
+    -> str fails { Error } {
+    if pos.block < 2 || pos.start >= pos.end || pos.end > bytes.len() {
+        fail Error.Io("invalid catalogue entry range")
+    }
+    let item = std.json.Cursor.new(bytes[pos.start..pos.end])
+    let stored = item.index(0).field("id").as_str() catch {
+        _ => fail Error.Io("invalid catalogue entry")
+    }
+    if stored != id { fail Error.Io("catalogue ID mismatch") }
+    if format == "architecture" {
+        return item.index(0).field("architecture").field("mermaid").as_str() catch {
+            _ => fail Error.Usage("choose a system or workflow for an architecture diagram")
+        }
+    }
+    if format == "mermaid" {
+        return item.index(0).field("mermaid").as_str() catch {
+            _ => fail Error.Io("invalid catalogue statechart")
+        }
+    }
+    if format == "json" || format == "bundle" {
+        let slot: u64 = if format == "bundle" { 2 } else { 0 }
+        let raw = item.index(slot).raw() catch {
+            _ => {
+                if slot == 2 { fail Error.Usage("choose a system or workflow for a component bundle") }
+                fail Error.Io("invalid catalogue JSON")
+            }
         }
         return std.text.from_utf8_slice(raw) catch {
             _ => fail Error.Io("invalid catalogue encoding")
@@ -75,6 +121,7 @@ priv fn catalogue_terms(q: str) -> Vec<str> {
 
 // Keep scoring in step with the portal. Reserve zero for a missing term.
 priv fn catalogue_score(row: CatalogueRow, q: str, terms: Vec<str>) -> u64 {
+    if q.is_empty() { return 1 }
     let title = std.text.ascii_lower_str(row.title)
     let score: u64 = 1
     if row.id == q { score += 1000 }
@@ -84,6 +131,11 @@ priv fn catalogue_score(row: CatalogueRow, q: str, terms: Vec<str>) -> u64 {
     let industry = std.text.ascii_lower_str(row.industry)
     let pattern = std.text.ascii_lower_str(row.pattern)
     let keywords = std.text.ascii_lower_str(row.keywords)
+    if row.evidence != "API contract" && row.evidence != "Pagination" { score += 16 }
+    if row.evidence != "Design" { score += 6 }
+    if row.evidence == "Specification" { score += 5 }
+    if terms.len() > 1 && q.contains(" ") && " $keywords ".contains(" $q ") { score += 10 }
+    if q.contains("_") && keywords.contains(q) { score += 24 }
     for term in terms {
         if title.contains(term) { score += 8 }
         else if row.id.contains(term) { score += 4 }
@@ -97,7 +149,7 @@ priv fn catalogue_score(row: CatalogueRow, q: str, terms: Vec<str>) -> u64 {
 
 priv fn catalogue_search(
     rows: Vec<CatalogueRow>, query: str, industry: Option<str>, pattern: Option<str>,
-    limit: u64, offset: u64,
+    evidence: Option<str>, level: Option<str>, limit: u64, offset: u64,
 ) -> CataloguePage fails { Error } {
     if limit == 0 || limit > 100 {
         fail Error.Usage("limit must be between 1 and 100")
@@ -107,60 +159,70 @@ priv fn catalogue_search(
     let ranked: Vec<(u64, u64)> = []
     let known_industry = industry.is_none()
     let known_pattern = pattern.is_none()
+    let known_evidence = evidence.is_none()
+    let known_level = level.is_none()
     for i in 0..rows.len() {
         let .Some(row) = rows.get_view(i) else { continue }
         let matches_industry = if industry is .Some(name) { std.text.eq_ignore_ascii_case(row.industry, name) } else { true }
         let matches_pattern = if pattern is .Some(name) { std.text.eq_ignore_ascii_case(row.pattern, name) } else { true }
+        let matches_evidence = if evidence is .Some(name) { std.text.eq_ignore_ascii_case(row.evidence, name) } else { true }
+        let matches_level = if level is .Some(name) { std.text.eq_ignore_ascii_case(row.level, name) } else { true }
+        known_evidence = known_evidence || matches_evidence
+        known_level = known_level || matches_level
         known_industry = known_industry || matches_industry
         known_pattern = known_pattern || matches_pattern
-        if matches_industry && matches_pattern {
+        if matches_industry && matches_pattern && matches_evidence && matches_level {
             let score = catalogue_score(row, q, terms)
             if score > 0 { ranked.push((score, i)) }
         }
     }
     if !known_industry { fail Error.Usage("unknown industry") }
     if !known_pattern { fail Error.Usage("unknown pattern") }
-    ranked.sort_by { a, b => cmp_u64(b.0, a.0).then(cmp_u64(a.1, b.1)) }
+    if !known_evidence { fail Error.Usage("unknown evidence type") }
+    if !known_level { fail Error.Usage("unknown level") }
+    if !q.is_empty() {
+        ranked.sort_by { a, b => cmp_u64(b.0, a.0).then(cmp_u64(a.1, b.1)) }
+    }
     let results: Vec<CatalogueHit> = []
     let end = std.num.min(ranked.len(), std.u64.saturating_add(offset, limit))
     for i in offset..end {
         let row = rows[ranked[i].1]
         results.push(CatalogueHit {
             id: row.id.clone(), title: row.title.clone(), industry: row.industry.clone(),
-            pattern: row.pattern.clone(), summary: row.summary.clone(),
+            pattern: row.pattern.clone(), summary: row.summary.clone(), evidence: row.evidence.clone(), level: row.level.clone(),
         })
     }
     CataloguePage { total: ranked.len(), offset, limit, results }
 }
 
 priv fn catalogue_output(cmd: Subcommand, as_json: bool) -> str fails { Error } {
-    let .Catalogue { action, query, industry, pattern, limit, offset, format } = cmd else {
+    let .Catalogue { action, query, industry, pattern, evidence, level, limit, offset, format } = cmd else {
         fail Error.Usage("expected catalogue command")
     }
     if action == "show" {
-        if industry.is_some() || pattern.is_some() || limit.is_some() || offset.is_some() {
+        if industry.is_some() || pattern.is_some() || evidence.is_some() || level.is_some() || limit.is_some() || offset.is_some() {
             fail Error.Usage("search options are not valid for show")
         }
-        let json = match format {
-            .None => as_json
-            .Some("json") => true
-            .Some("markdown") if !as_json => false
-            _ => fail Error.Usage("choose --format markdown or --format json")
+        let output = match format {
+            .None => if as_json { "json" } else { "markdown" }
+            .Some("json") => "json"
+            .Some("bundle") => "bundle"
+            .Some("markdown") if !as_json => "markdown"
+            .Some("mermaid") if !as_json => "mermaid"
+            .Some("architecture") if !as_json => "architecture"
+            _ => fail Error.Usage("choose --format markdown, mermaid, architecture, bundle or json")
         }
-        for row in catalogue_index()? {
-            if row.id == query { return catalogue_detail(row, json)? }
-        }
-        fail Error.Usage("unknown catalogue ID")
+        return catalogue_detail(query, output)?
     }
     if action != "search" || format.is_some() {
-        fail Error.Usage("use catalogue search QUERY or catalogue show ID [--format markdown|json]")
+        fail Error.Usage("use catalogue search QUERY or catalogue show ID [--format markdown|mermaid|architecture|bundle|json]")
     }
     if query.len() > 256 { fail Error.Usage("query exceeds 256 bytes") }
-    let page = catalogue_search(catalogue_index()?, query, industry, pattern, limit ?? 25, offset ?? 0)?
+    let page = catalogue_search(catalogue_index()?, query, industry, pattern, evidence, level, limit ?? 25, offset ?? 0)?
     if as_json { return std.json.encode(page) }
     let text = "${page.total} matches (offset ${page.offset}, limit ${page.limit})\n"
     for hit in page.results {
-        text.push("\n${hit.id}  ${hit.title}  [${hit.industry} / ${hit.pattern}]\n  ${hit.summary}\n")
+        text.push("\n${hit.id}  ${hit.title}  [${hit.industry} / ${hit.pattern} / ${hit.level} / ${hit.evidence}]\n  ${hit.summary}\n")
     }
     text
 }

@@ -1,0 +1,194 @@
+namespace flatline.example.demo
+
+// A single unchanged order line. The first advice partitions its open units.
+@derive(Copy, Eq, Show)
+priv enum SupplyLot { Offered(u64), Confirmed(u64), Allocated(u64, u64, u64), Stopped }
+
+@derive(Copy, Eq, Show)
+priv enum SupplyNotice { AB, AP, RE, CA, Advice(u64, u64) }
+
+@derive(Copy, Eq, Show)
+priv enum SupplyAction { Track(u64, u64, u64), Renegotiate, Cancel }
+
+priv fn SupplyLot.step(s: SupplyLot, e: SupplyNotice) -> flatline.state.Transition<SupplyLot, SupplyAction> {
+    match s {
+        .Offered(open) => match e {
+            .AB => flatline.state.accept_quiet(s)
+            .AP => {
+                if open == 0 { return flatline.state.reject(s, "empty line") }
+                flatline.state.accept_quiet(SupplyLot.Confirmed(open))
+            }
+            .RE => flatline.state.accept(SupplyLot.Stopped, [SupplyAction.Cancel])
+            .CA => flatline.state.accept(SupplyLot.Stopped, [SupplyAction.Renegotiate])
+            .Advice(_, _) => flatline.state.reject(s, "no agreement")
+        }
+        .Confirmed(open) => {
+            let .Advice(sent, later) = e else { return flatline.state.reject(s, "agreement frozen") }
+            if sent == 0 || sent > open { return flatline.state.reject(s, "invalid shipment") }
+            let rest = open - sent
+            if later > rest { return flatline.state.reject(s, "excess promise") }
+            let gap = rest - later
+            flatline.state.accept(SupplyLot.Allocated(sent, later, gap), [SupplyAction.Track(sent, later, gap)])
+        }
+        _ => flatline.state.ignore(s, "lot closed")
+    }
+}
+
+test "SupplyLot permits one shipment against unchanged terms and preserves uncovered units" {
+    let offer = SupplyLot.Offered(10)
+    assert SupplyLot.Offered(0).step(.AP).is_rejected()
+    assert offer.step(.AB).state_cloned().step(.Advice(6, 3)).is_rejected()
+    assert offer.step(.CA) == flatline.state.accept(SupplyLot.Stopped, [SupplyAction.Renegotiate])
+    assert offer.step(.RE) == flatline.state.accept(SupplyLot.Stopped, [SupplyAction.Cancel])
+    let agreed = offer.step(.AP).state_cloned()
+    assert agreed.step(.Advice(11, 0)).is_rejected()
+    assert agreed.step(.Advice(0, 10)).is_rejected()
+    assert agreed.step(.Advice(6, 5)).is_rejected()
+    let allocation = agreed.step(.Advice(6, 3))
+    assert allocation == flatline.state.accept(SupplyLot.Allocated(6, 3, 1), [SupplyAction.Track(6, 3, 1)])
+    assert allocation.state_cloned().step(.Advice(6, 3)).is_ignored()
+    assert agreed.step(.Advice(10, 0)) == flatline.state.accept(SupplyLot.Allocated(10, 0, 0), [SupplyAction.Track(10, 0, 0)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum InvoiceJournal { Submitted(u64), Validated(u64), Approved(u64), Reported, Disputed }
+
+@derive(Copy, Eq, Show)
+priv enum InvoiceNotice { TechnicalAB, TechnicalAP, TechnicalRE, AP, RE, PD }
+
+@derive(Copy, Eq, Show)
+priv enum InvoiceAction { Correct(u64), Dispute(u64), RecordReport(u64) }
+
+priv fn InvoiceJournal.step(s: InvoiceJournal, invoice: u64, e: InvoiceNotice) -> flatline.state.Transition<InvoiceJournal, InvoiceAction> {
+    match s {
+        .Submitted(expected) => {
+            if invoice != expected { return flatline.state.reject(s, "wrong document") }
+            match e {
+                .TechnicalAB => flatline.state.accept_quiet(s)
+                .TechnicalAP => flatline.state.accept_quiet(InvoiceJournal.Validated(invoice))
+                .TechnicalRE => flatline.state.accept(InvoiceJournal.Disputed, [InvoiceAction.Correct(invoice)])
+                _ => flatline.state.reject(s, "defer until validation evidence")
+            }
+        }
+        .Validated(expected) => {
+            if invoice != expected { return flatline.state.reject(s, "wrong business response") }
+            match e {
+                .AP => flatline.state.accept_quiet(InvoiceJournal.Approved(invoice))
+                .RE => flatline.state.accept(InvoiceJournal.Disputed, [InvoiceAction.Dispute(invoice)])
+                .PD => flatline.state.accept(InvoiceJournal.Reported, [InvoiceAction.RecordReport(invoice)])
+                _ => flatline.state.reject(s, "validation already established")
+            }
+        }
+        .Approved(expected) => {
+            if invoice != expected || e != InvoiceNotice.PD { return flatline.state.reject(s, "require matching paid report") }
+            flatline.state.accept(InvoiceJournal.Reported, [InvoiceAction.RecordReport(invoice)])
+        }
+        _ => flatline.state.ignore(s, "journal closed")
+    }
+}
+
+test "InvoiceJournal distinguishes validation approval and reported payment" {
+    let sent = InvoiceJournal.Submitted(34)
+    assert sent.step(35, .TechnicalAP).is_rejected()
+    assert sent.step(34, .TechnicalAB).state_cloned().step(34, .PD).is_rejected()
+    assert sent.step(34, .TechnicalRE) == flatline.state.accept(InvoiceJournal.Disputed, [InvoiceAction.Correct(34)])
+    let valid = sent.step(34, .TechnicalAP).state_cloned()
+    assert valid == InvoiceJournal.Validated(34)
+    assert valid.step(35, .AP).is_rejected()
+    assert valid.step(34, .RE) == flatline.state.accept(InvoiceJournal.Disputed, [InvoiceAction.Dispute(34)])
+    assert valid.step(34, .PD) == flatline.state.accept(InvoiceJournal.Reported, [InvoiceAction.RecordReport(34)])
+    let approval = valid.step(34, .AP)
+    assert approval == flatline.state.accept_quiet(InvoiceJournal.Approved(34))
+    let approved = approval.state_cloned()
+    assert approved.step(34, .RE).is_rejected()
+    assert approved.step(35, .PD).is_rejected()
+    assert approved.step(34, .PD) == flatline.state.accept(InvoiceJournal.Reported, [InvoiceAction.RecordReport(34)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum TradeCase { Awaiting(u64), Matching(u64), Monitoring(u64), Review, HandedOff }
+
+@derive(Copy, Eq, Show)
+priv enum TradeSignal { Track(u64, u64, u64), Stop, Invoice(u64, u64), RecordReport(u64), Issue(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum TradeAction { ReserveLot(u64, u64, u64), Watch(u64), Investigate, ReconcileCash(u64) }
+
+priv fn TradeCase.step(s: TradeCase, e: TradeSignal) -> flatline.state.Transition<TradeCase, TradeAction> {
+    match s {
+        .Awaiting(open) => match e {
+            .Track(sent, later, gap) => {
+                if sent == 0 || sent > open { return flatline.state.reject(s, "invalid advised units") }
+                let rest = open - sent
+                if later > rest { return flatline.state.reject(s, "invalid promise") }
+                if gap != rest - later { return flatline.state.reject(s, "unbalanced line") }
+                flatline.state.accept(TradeCase.Matching(sent), [TradeAction.ReserveLot(sent, later, gap)])
+            }
+            .Stop => flatline.state.accept(TradeCase.Review, [TradeAction.Investigate])
+            _ => flatline.state.reject(s, "no shipment")
+        }
+        .Matching(sent) => {
+            let .Invoice(invoice, units) = e else { return flatline.state.reject(s, "invoice not bound") }
+            if invoice == 0 || units != sent { return flatline.state.reject(s, "invoice must match this lot") }
+            flatline.state.accept(TradeCase.Monitoring(invoice), [TradeAction.Watch(invoice)])
+        }
+        .Monitoring(invoice) => match e {
+            .Issue(id) => {
+                if id != invoice { return flatline.state.reject(s, "unrelated issue") }
+                flatline.state.accept(TradeCase.Review, [TradeAction.Investigate])
+            }
+            .RecordReport(id) => {
+                if id != invoice { return flatline.state.reject(s, "unrelated payment status") }
+                flatline.state.accept(TradeCase.HandedOff, [TradeAction.ReconcileCash(invoice)])
+            }
+            _ => flatline.state.reject(s, "invoice already bound")
+        }
+        _ => flatline.state.ignore(s, "case closed")
+    }
+}
+
+test "TradeCase isolates the current shipment from future supply and unrelated invoices" {
+    let start = TradeCase.Awaiting(10)
+    assert start.step(.Invoice(34, 6)).is_rejected()
+    assert start.step(.Track(6, 3, 0)).is_rejected()
+    assert start.step(.Track(6, 5, 0)).is_rejected()
+    assert start.step(.Stop) == flatline.state.accept(TradeCase.Review, [TradeAction.Investigate])
+    let lot = start.step(.Track(6, 3, 1))
+    assert lot == flatline.state.accept(TradeCase.Matching(6), [TradeAction.ReserveLot(6, 3, 1)])
+    let matching = lot.state_cloned()
+    assert matching.step(.Invoice(34, 9)).is_rejected()
+    let bound = matching.step(.Invoice(34, 6))
+    assert bound == flatline.state.accept(TradeCase.Monitoring(34), [TradeAction.Watch(34)])
+    let monitoring = bound.state_cloned()
+    assert monitoring.step(.RecordReport(35)).is_rejected()
+    assert monitoring.step(.Issue(35)).is_rejected()
+    assert monitoring.step(.Issue(34)) == flatline.state.accept(TradeCase.Review, [TradeAction.Investigate])
+    let report = monitoring.step(.RecordReport(34))
+    assert report == flatline.state.accept(TradeCase.HandedOff, [TradeAction.ReconcileCash(34)])
+    assert report.state_cloned().step(.RecordReport(34)).is_ignored()
+}
+
+test "TradeCase integration tracks only the dispatched lot through the buyer payment report" {
+    let agreed = SupplyLot.Offered(10).step(.AP).state_cloned()
+    let allocation = agreed.step(.Advice(6, 3))
+    let .Allocated(sent, later, gap) = allocation.state_cloned() else {
+        assert false
+        return
+    }
+    let lot = TradeCase.Awaiting(10).step(.Track(sent, later, gap)).state_cloned()
+    assert lot.step(.Invoice(34, 10)).is_rejected()
+    let bound = lot.step(.Invoice(34, 6)).state_cloned()
+    let .Monitoring(invoice) = bound else {
+        assert false
+        return
+    }
+    let valid = InvoiceJournal.Submitted(invoice).step(invoice, .TechnicalAP).state_cloned()
+    let approved = valid.step(invoice, .AP).state_cloned()
+    assert approved.step(invoice, .RE).is_rejected()
+    let .Accepted(report) = approved.step(invoice, .PD) else {
+        assert false
+        return
+    }
+    assert report.commands == [InvoiceAction.RecordReport(invoice)]
+    assert bound.step(.RecordReport(invoice)) == flatline.state.accept(TradeCase.HandedOff, [TradeAction.ReconcileCash(34)])
+}

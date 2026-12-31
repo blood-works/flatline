@@ -6,6 +6,8 @@
   <a href="#why-flatline">Why Flatline</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#try-it-in-60-seconds">Try It in 60s</a> ·
+  <a href="docs/handbook.md">Developer handbook</a> ·
+  <a href="docs/catalogue.md">Statechart catalogue</a> ·
   <a href="docs/vessel.md">Build the Vessel portal</a> ·
   <a href="docs/vessel.md#run-the-european-order-simulation">Run the ERP simulation</a> ·
   <a href="#proven-under-fire">VOPR Stress Proof</a> ·
@@ -18,18 +20,20 @@
 
 # Flatline `v0.1.0`
 
-**Native [Blood `0.0.28`](https://github.com/anomalyco/blood) crash-resilient state machine and durable multi-worker workflow engine** — formally model-checked (`pkg/verify`), compile-time linear-ticket enforced (`linear struct DispatchTicket`), power-cut durability proven (`std.sim.SimFs` SQLite WAL + `synchronous = FULL`), and battle-tested across **578 TigerBeetle-style multi-flow chaos campaigns** with **zero double executions, zero invariant violations, and zero leaked bytes**.
+Flatline is a state machine and durable workflow library for [Blood 0.0.28](https://github.com/anomalyco/blood). Use it to separate a decision from its external effects. If a worker disappears after sending a payment, another worker can continue processing unrelated orders while the uncertain charge waits for reconciliation.
 
-Flatline models long-running, side-effecting lifecycles — payment sagas, order fulfillment, paid AI document ingestion pipelines, and converging batch ETL — where a mid-flight worker crash, network partition, duplicate webhook, or sudden disk power cut must never corrupt state or silently re-run external side effects.
+**Start with the [developer handbook](docs/handbook.md).** Ask a coding agent to trace an approval, reproduce a lost reply and show the assertion that prevents a second publication. The [complete test](workflow/handbook_tests.blood) runs locally without provider credentials.
+
+The measurements below describe specific release runs. Simulated power cuts exercise the storage model. Availability and recovery targets need independent measurements on your deployment.
 
 | Metric | Verified `v0.1.0` Result |
 | --- | --- |
-| **Workspace** | **13 packages** (`v0.1.0`) — **8 of 13** completely free of crypto, TLS, HTTP, and TUI deps |
+| **Workspace** | **15 packages** (`v0.1.0`) — **10 of 15** completely free of crypto, TLS, HTTP, and TUI deps |
 | **VOPR Chaos Simulation (`flatline-sim`)** | **578 seeds** · **41,597** workflows · **144,482** transitions · **0** double executions · **0** violations |
 | **Power-Cut Durability (`SimFs` SQLite WAL+FULL)** | **300 sudden disk power cuts survived** (`220` primary soak + `80` heavy chaos) · **0** data loss |
 | **Native `-O3` Hot Paths (Blood `0.0.28`)** | **0.82 ns–1.53 µs/iter** (`1.9–2.1 MiB` RSS) · `@budget(max_heap_allocs: 0)` regression guards |
 | **Allocation & Live-Heap Profile** | **0B live heap at exit** (`count 0`, `peak 1.7 MiB`, `wall 9.37 ms`) |
-| **Verification & Hygiene** | **0** lint findings (`lexicon: true`) · **0** dead code · **198/198** offline tests (native + VM) · **10/10** live PostgreSQL 16 tests |
+| **Release verification baseline** | **0** lint findings (`lexicon: true`) · **0** dead code · **198/198** offline tests (native + VM) · **10/10** live PostgreSQL 16 tests |
 
 ---
 
@@ -251,7 +255,7 @@ Measured on Apple arm64 with Blood `0.0.28` (`blood --frozen bench --samples 5 -
 
 ## Workspace Packages
 
-Flatline `v0.1.0` ships **13 workspace members** — 10 platform packages plus `examples/demo`, `bench`, and `sim` — all stamped `version: "0.1.0"` and verified at `0` lint findings (`blood-lint.json`: `{"lexicon": true, "allow": ["lex_stutter_error"]}`) and `0` dead code:
+The [workspace](workspace.blood) contains 15 packages at version `0.1.0`. The [handbook](docs/handbook.md) explains how to regenerate the public API reference from their declarations.
 
 | Package | Path | Capabilities | Responsibility |
 | --- | --- | --- | --- |
@@ -267,6 +271,8 @@ Flatline `v0.1.0` ships **13 workspace members** — 10 platform packages plus `
 | `flatline.cli` | [`ops/cli/`](ops/cli/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Native SQLite/PostgreSQL operator CLI (`@derive(cli.Command)` with human text & `--json` output) and interactive `pkg/tui` + `pkg/terminal` dashboard with sanitized rendering and background `Store` worker fiber. Wires `crypto.awslc.{Sys, Live}` + `tls.awslc.{Sys, Live}` once at root `main()`. *(Pre-alpha caution below.)* |
 | `flatline.example.demo` | [`examples/demo/`](examples/demo/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Standalone order-fulfillment service (`OrderMachine`, `@derive(http.Api)` `Api` + `Api.Live`, offline dark-mode Live Web Control Room at `GET /` in `ui.blood`) wiring SQLite/PostgreSQL, `Store.Instrumented` (`/metrics`), `flatline.runner`, `/health`, deduplicated `POST /orders`, and mounted `/admin` (`--sqlite`, `--pg`, `--port`, `--seed-demo`). Wires AWS-LC once at root `main()`. *(Pre-alpha caution below.)* |
 | `flatline.bench` | [`bench/`](bench/) | `caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]` | Dedicated microbenchmark and allocation-profiling package (`entry: "flatline.bench.profile_main"`) containing 8 pure `blood bench` hot-path benchmarks and deterministic `blood profile --alloc --heap-live` workload (`0B` live heap at exit). Free of `http`, `tls`, and crypto deps. |
+| `flatline.sim.core` | [`sim-core/`](sim-core/) | `caps: [.Clock, .Scheduler]` | Shared workflow models, simulation world, invariant checks and interactive sessions for native and browser runs. |
+| `flatline.sim.wasm` | [`sim-wasm/`](sim-wasm/) | `caps: [.Clock, .Scheduler]` | Browser ABI for simulation sessions, actions, statecharts and result buffers. |
 | `flatline.sim` | [`sim/`](sim/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Deterministic VOPR multi-workflow simulator, `flatline-sim` CLI (`run`, `tui`, `statecharts`), and TigerBeetle-style interactive `pkg/tui` + `pkg/terminal` cockpit (live sparklines, 8-account bank & 6-SKU conservation bars, rolling chaos event feed, `SimOp.CutState`-verified `d` power cut). Drives 4 workflow families across `Memory`, `Sqlite`, `SimFs` (`SimOp.Cut`/`CutCrash` + `SimFsFaults`), and dual-pool `Postgres` while checking 6 continuous invariants. Wires AWS-LC once at root `main()`. *(Pre-alpha caution below.)* |
 
 ---
@@ -327,7 +333,7 @@ FLATLINE_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/flatline_test?sslmo
 
 Flatline **`v0.1.0`** targets **Blood `0.0.28`**, which is early pre-alpha with no backward-compatibility guarantee before `1.0`, and whose crypto and TLS packages and bindings (`crypto.awslc`, `tls.awslc`, `std.crypto`, `pkg/tls`) remain unaudited.
 
-- **8 of 13 workspace packages** (`flatline.state`, `flatline.patterns`, `flatline.workflow`, `flatline.store.conformance`, `flatline.store.sqlite`, `flatline.runner`, `flatline.telemetry`, and `flatline.bench`) are **completely free of crypto, TLS, HTTP, and TUI dependencies**.
+- **10 of 15 workspace packages** (`flatline.state`, `flatline.patterns`, `flatline.workflow`, `flatline.store.conformance`, `flatline.store.sqlite`, `flatline.runner`, `flatline.telemetry`, `flatline.bench`, `flatline.sim.core`, and `flatline.sim.wasm`) are **completely free of crypto, TLS, HTTP, and TUI dependencies**.
 - **5 optional transport, ops, example, and simulation packages** use Blood `0.0.28`'s `pkg/pg` + `pkg/crypto` + `pkg/tls` (`flatline.store.pg` stays FFI-free and threads `needs { crypto.Crypto, tls.Tls }`), `pkg/http` (`flatline.admin`, `flatline.example.demo`), `pkg/tui` + `pkg/terminal` (`flatline.cli`, `flatline.sim`), and AWS-LC static bindings (`crypto.awslc` / `tls.awslc` wired once at root `main()` in `flatline.cli`, `flatline.example.demo`, and `flatline.sim`, while plaintext tests provide fail-closed `tls.Disabled`).
 - Although `crypto.awslc` / `tls.awslc` back live binaries with AWS-LC v5.19.0 + Argon2 static archives, Blood `0.0.28` and its crypto/TLS bindings remain early pre-alpha and unaudited. **Keep production TLS termination and external API workloads behind established proxies/runtimes until Blood matures.**
 

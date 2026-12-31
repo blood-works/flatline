@@ -1,0 +1,317 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum StripeInbox { Missing, Queued(u64), Applied(u64), Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum StripeInboxEvent { Webhook(u64, bool), Backfill(u64), Commit(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum StripeInboxEffect { Enqueue, Acknowledge, Investigate }
+
+// One account, destination and event ID. The number denotes a canonical
+// content digest. Send HTTP responses only after the inbox transaction commits.
+priv fn StripeInbox.step(s: StripeInbox, e: StripeInboxEvent)
+    -> flatline.state.Transition<StripeInbox, StripeInboxEffect> {
+    if e is .Webhook(_, false) { return flatline.state.reject(s, "unverified delivery") }
+    if s == .Conflict { return flatline.state.ignore(s, "manual resolution required") }
+    if e is .Commit(digest) {
+        if s == StripeInbox.Queued(digest) {
+            return flatline.state.accept_quiet(StripeInbox.Applied(digest))
+        }
+        if s == StripeInbox.Applied(digest) { return flatline.state.ignore(s, "already applied") }
+        return flatline.state.reject(s, "no matching inbox claim")
+    }
+    let digest = match e {
+        .Webhook(value, _) | .Backfill(value) => value
+        .Commit(_) => return flatline.state.reject(s, "expected delivery")
+    }
+    let effects: Vec<StripeInboxEffect> = []
+    if s == .Missing {
+        effects.push(StripeInboxEffect.Enqueue)
+    } else if s != StripeInbox.Queued(digest) && s != StripeInbox.Applied(digest) {
+        return flatline.state.accept(StripeInbox.Conflict, [StripeInboxEffect.Investigate])
+    }
+    if e is .Webhook(_, true) { effects.push(StripeInboxEffect.Acknowledge) }
+    if s == .Missing { return flatline.state.accept(StripeInbox.Queued(digest), move effects) }
+    flatline.state.accept(s, move effects)
+}
+
+test "StripeInbox shares one durable claim across outage repair and automatic retries" {
+    let empty = StripeInbox.Missing
+    assert empty.step(.Webhook(91, false)).is_rejected()
+    assert empty.step(.Commit(91)).is_rejected()
+    let live = empty.step(.Webhook(91, true))
+    assert live == flatline.state.accept(StripeInbox.Queued(91), [StripeInboxEffect.Enqueue, StripeInboxEffect.Acknowledge])
+    let claimed = empty.step(.Backfill(91))
+    assert claimed == flatline.state.accept(StripeInbox.Queued(91), [StripeInboxEffect.Enqueue])
+    let queued = claimed.state_cloned()
+    assert queued.step(.Backfill(91)) == flatline.state.accept_quiet(queued)
+    assert queued.step(.Webhook(91, true)) == flatline.state.accept(queued, [StripeInboxEffect.Acknowledge])
+    assert queued.step(.Commit(92)).is_rejected()
+    let done = queued.step(.Commit(91)).state_cloned()
+    assert done == StripeInbox.Applied(91)
+    assert done.step(.Webhook(91, false)).is_rejected()
+    assert done.step(.Webhook(91, true)) == flatline.state.accept(done, [StripeInboxEffect.Acknowledge])
+    assert done.step(.Backfill(92)) == flatline.state.accept(StripeInbox.Conflict, [StripeInboxEffect.Investigate])
+}
+
+@derive(Copy, Eq, Show)
+priv enum GithubRepair { Failed, Requesting, Checking, Waiting, Recovered, Escalated }
+
+@derive(Copy, Eq, Show)
+priv enum GithubProbe { Receipt, Request(bool), Lost, Accepted, Verified, Unclear, Exhausted }
+
+@derive(Copy, Eq, Show)
+priv enum GithubEffect { Redeliver, Escalate }
+
+// One original failed delivery, one bounded repair. Request(true) requires
+// confirmed receiver deduplication, even if the original remains in transit.
+priv fn GithubRepair.step(s: GithubRepair, e: GithubProbe)
+    -> flatline.state.Transition<GithubRepair, GithubEffect> {
+    if s == .Recovered || s == .Escalated { return flatline.state.ignore(s, "repair closed") }
+    if e == .Exhausted { return flatline.state.accept(GithubRepair.Escalated, [GithubEffect.Escalate]) }
+    if e == .Receipt { return flatline.state.accept_quiet(GithubRepair.Recovered) }
+    match s {
+        .Failed if e == .Request(true) => flatline.state.accept(GithubRepair.Requesting, [GithubEffect.Redeliver])
+        .Requesting if e == .Lost => flatline.state.accept_quiet(GithubRepair.Checking)
+        .Requesting if e == .Accepted => flatline.state.accept_quiet(GithubRepair.Waiting)
+        .Checking if e == .Verified => flatline.state.accept_quiet(GithubRepair.Waiting)
+        .Checking if e == .Unclear => flatline.state.ignore(s, "hold uncertain repair")
+        _ => flatline.state.reject(s, "no safe transition")
+    }
+}
+
+test "GithubRepair distinguishes redelivery acceptance from a committed inbox receipt" {
+    let failed = GithubRepair.Failed
+    assert failed.step(.Request(false)).is_rejected()
+    assert failed.step(.Receipt) == flatline.state.accept_quiet(GithubRepair.Recovered)
+    let request = failed.step(.Request(true))
+    assert request == flatline.state.accept(GithubRepair.Requesting, [GithubEffect.Redeliver])
+    let sent = request.state_cloned()
+    assert sent.step(.Request(true)).is_rejected()
+    let waiting = sent.step(.Accepted).state_cloned()
+    assert waiting == GithubRepair.Waiting
+    assert waiting.step(.Receipt).state_cloned() == GithubRepair.Recovered
+    let uncertain = sent.step(.Lost).state_cloned()
+    assert uncertain.step(.Accepted).is_rejected()
+    assert uncertain.step(.Request(true)).is_rejected()
+    assert uncertain.step(.Unclear).is_ignored()
+    assert uncertain.step(.Verified) == flatline.state.accept_quiet(waiting)
+    assert uncertain.step(.Exhausted) == flatline.state.accept(GithubRepair.Escalated, [GithubEffect.Escalate])
+    assert waiting.step(.Exhausted).state_cloned().step(.Request(true)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum XeroRecovery { Retry, Disabled, Validating, Replaying, Rebuilding, Current }
+
+@derive(Copy, Eq, Show)
+priv enum XeroSignal { Disabled, Reenabled, Probe(bool), Healthy(bool), Checked(bool), Restored }
+
+@derive(Copy, Eq, Show)
+priv enum XeroAction { Alert, Reply204, Reply401, Compare, Rebuild }
+
+// One subscription outage and one pinned set of connected organisations.
+// Healthy(true) means recovery is inside the known replay horizon.
+priv fn XeroRecovery.step(s: XeroRecovery, e: XeroSignal)
+    -> flatline.state.Transition<XeroRecovery, XeroAction> {
+    if s == .Current { return flatline.state.ignore(s, "outage closed") }
+    if e == .Disabled && s != .Disabled {
+        return flatline.state.accept(XeroRecovery.Disabled, [XeroAction.Alert])
+    }
+    match e {
+        .Reenabled if s == .Disabled => flatline.state.accept_quiet(XeroRecovery.Validating)
+        .Probe(valid) if s == .Validating =>
+            flatline.state.accept(s, [if valid { XeroAction.Reply204 } else { XeroAction.Reply401 }])
+        .Healthy(true) if s == .Retry || s == .Validating =>
+            flatline.state.accept(XeroRecovery.Replaying, [XeroAction.Compare])
+        .Healthy(false) if s == .Retry || s == .Validating =>
+            flatline.state.accept(XeroRecovery.Rebuilding, [XeroAction.Rebuild])
+        .Checked(false) if s == .Replaying =>
+            flatline.state.accept(XeroRecovery.Rebuilding, [XeroAction.Rebuild])
+        .Checked(true) if s == .Replaying => flatline.state.accept_quiet(XeroRecovery.Current)
+        .Restored if s == .Rebuilding => flatline.state.accept_quiet(XeroRecovery.Current)
+        _ => flatline.state.reject(s, "missing subscription or organisation evidence")
+    }
+}
+
+test "XeroRecovery separates validation probes from recovery of all connected organisations" {
+    let retry = XeroRecovery.Retry
+    assert retry.step(.Probe(true)).is_rejected()
+    let disabled = retry.step(.Disabled)
+    assert disabled == flatline.state.accept(XeroRecovery.Disabled, [XeroAction.Alert])
+    assert disabled.state_cloned().step(.Healthy(true)).is_rejected()
+    let verifying = disabled.state_cloned().step(.Reenabled).state_cloned()
+    assert verifying.step(.Probe(false)) == flatline.state.accept(verifying, [XeroAction.Reply401])
+    assert verifying.step(.Probe(true)) == flatline.state.accept(verifying, [XeroAction.Reply204])
+    assert verifying.step(.Checked(true)).is_rejected()
+    let replay = verifying.step(.Healthy(true))
+    assert replay == flatline.state.accept(XeroRecovery.Replaying, [XeroAction.Compare])
+    assert retry.step(.Healthy(true)) == replay
+    let resync = replay.state_cloned().step(.Checked(false))
+    assert resync == flatline.state.accept(XeroRecovery.Rebuilding, [XeroAction.Rebuild])
+    assert retry.step(.Healthy(false)) == resync
+    assert verifying.step(.Healthy(false)) == resync
+    assert resync.state_cloned().step(.Checked(true)).is_rejected()
+    assert resync.state_cloned().step(.Restored).state_cloned() == XeroRecovery.Current
+    assert replay.state_cloned().step(.Checked(true)).state_cloned() == XeroRecovery.Current
+}
+
+@derive(Copy, Eq, Show)
+priv enum SqsPair { Sending, Uncertain, Accepted, Review(bool, bool), Escalated }
+
+@derive(Copy, Eq, Show)
+priv enum SqsReport { Response(u64, bool, u64, bool), Lost, Reconciled(bool, bool), Inconclusive }
+
+@derive(Copy, Eq, Show)
+priv enum SqsAction { InspectFailure(u64), Hold }
+
+// Exactly two independent entries with IDs 1 and 2. True denotes a validated
+// Successful entry with a stored MessageId. False requires explicit failure.
+priv fn SqsPair.results(left: bool, right: bool)
+    -> flatline.state.Transition<SqsPair, SqsAction> {
+    if left && right { return flatline.state.accept_quiet(SqsPair.Accepted) }
+    let actions: Vec<SqsAction> = []
+    if !left { actions.push(SqsAction.InspectFailure(1)) }
+    if !right { actions.push(SqsAction.InspectFailure(2)) }
+    flatline.state.accept(SqsPair.Review(left, right), move actions)
+}
+
+priv fn SqsPair.step(s: SqsPair, e: SqsReport)
+    -> flatline.state.Transition<SqsPair, SqsAction> {
+    match s {
+        .Sending => match e {
+            .Response(1, a, 2, b) => SqsPair.results(a, b)
+            .Response(2, b, 1, a) => SqsPair.results(a, b)
+            .Lost | .Response(_, _, _, _) => flatline.state.accept(SqsPair.Uncertain, [SqsAction.Hold])
+            _ => flatline.state.reject(s, "unexpected reconciliation")
+        }
+        .Uncertain => match e {
+            .Reconciled(a, b) => SqsPair.results(a, b)
+            .Inconclusive => flatline.state.accept_quiet(SqsPair.Escalated)
+            _ => flatline.state.reject(s, "resolve both items explicitly")
+        }
+        _ => flatline.state.ignore(s, "send closed")
+    }
+}
+
+test "SqsPair preserves successful sends and does not repeat an ambiguous batch" {
+    let sent = SqsPair.Sending
+    let mixed = sent.step(.Response(2, false, 1, true))
+    assert mixed == flatline.state.accept(SqsPair.Review(true, false), [SqsAction.InspectFailure(2)])
+    assert sent.step(.Response(1, false, 2, true)) == flatline.state.accept(SqsPair.Review(false, true), [SqsAction.InspectFailure(1)])
+    assert sent.step(.Response(1, false, 2, false)) == flatline.state.accept(SqsPair.Review(false, false), [SqsAction.InspectFailure(1), SqsAction.InspectFailure(2)])
+    assert sent.step(.Response(2, true, 1, true)).state_cloned() == SqsPair.Accepted
+    assert sent.step(.Reconciled(true, true)).is_rejected()
+    let held = sent.step(.Lost)
+    assert held == flatline.state.accept(SqsPair.Uncertain, [SqsAction.Hold])
+    assert sent.step(.Response(1, true, 1, false)) == held
+    assert sent.step(.Response(0, true, 2, true)) == held
+    let pending = held.state_cloned()
+    assert pending.step(.Response(1, true, 2, true)).is_rejected()
+    assert pending.step(.Reconciled(true, false)) == mixed
+    assert pending.step(.Reconciled(true, true)).state_cloned() == SqsPair.Accepted
+    assert pending.step(.Inconclusive).state_cloned() == SqsPair.Escalated
+    assert mixed.state_cloned().step(.Lost).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum GraphRead { Requested(u64), Cooling(u64, u64), Complete, Stopped }
+
+@derive(Copy, Eq, Show)
+priv enum GraphObservation { Limited(u64, u64, u64), Wake(u64, u64), Success(u64), Ambiguous(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum GraphEffect { Schedule(u64, u64), Read(u64), Review }
+
+// One safe GET with two more permitted attempts. Zero delay denotes an
+// absent Retry-After. Reject malformed values in the HTTP adapter.
+priv fn GraphRead.step(s: GraphRead, e: GraphObservation)
+    -> flatline.state.Transition<GraphRead, GraphEffect> {
+    match s {
+        .Requested(turn) => match e {
+            .Success(n) if n == turn => flatline.state.accept_quiet(GraphRead.Complete)
+            .Ambiguous(n) if n == turn => flatline.state.accept(GraphRead.Stopped, [GraphEffect.Review])
+            .Limited(n, now, delay) if n == turn => {
+                let seconds = if delay > 0 { delay } else if turn == 1 { 2 } else { 4 }
+                if turn >= 3 || now > std.u64.MAX - seconds {
+                    return flatline.state.accept(GraphRead.Stopped, [GraphEffect.Review])
+                }
+                flatline.state.accept(GraphRead.Cooling(turn, now + seconds), [GraphEffect.Schedule(turn, now + seconds)])
+            }
+            _ => flatline.state.reject(s, "unexpected response or wake")
+        }
+        .Cooling(turn, due) => match e {
+            .Wake(n, now) if n == turn && now >= due && turn < 3 =>
+                flatline.state.accept(GraphRead.Requested(turn + 1), [GraphEffect.Read(turn + 1)])
+            .Wake(_, _) => flatline.state.ignore(s, "early or stale timer")
+            _ => flatline.state.reject(s, "wait for the matching timer")
+        }
+        _ => flatline.state.ignore(s, "read closed")
+    }
+}
+
+test "GraphRead obeys Retry-After and fences stale timers within a bounded read budget" {
+    let first = GraphRead.Requested(1)
+    assert first.step(.Limited(1, 10, 0)).state_cloned() == GraphRead.Cooling(1, 12)
+    assert first.step(.Limited(1, std.u64.MAX, 2)).state_cloned() == GraphRead.Stopped
+    assert first.step(.Ambiguous(1)) == flatline.state.accept(GraphRead.Stopped, [GraphEffect.Review])
+    let wait = first.step(.Limited(1, 100, 60))
+    assert wait == flatline.state.accept(GraphRead.Cooling(1, 160), [GraphEffect.Schedule(1, 160)])
+    let timer = wait.state_cloned()
+    assert timer.step(.Wake(1, 159)).is_ignored()
+    assert timer.step(.Success(1)).is_rejected()
+    let read = timer.step(.Wake(1, 160))
+    assert read == flatline.state.accept(GraphRead.Requested(2), [GraphEffect.Read(2)])
+    let second = read.state_cloned()
+    assert second.step(.Wake(1, 160)).is_rejected()
+    assert second.step(.Success(1)).is_rejected()
+    assert second.step(.Success(2)).state_cloned() == GraphRead.Complete
+    let later = second.step(.Limited(2, 180, 0)).state_cloned()
+    assert later == GraphRead.Cooling(2, 184)
+    assert later.step(.Wake(1, 184)).is_ignored()
+    let last = later.step(.Wake(2, 185)).state_cloned()
+    assert last.step(.Limited(3, 200, 5)) == flatline.state.accept(GraphRead.Stopped, [GraphEffect.Review])
+}
+
+@derive(Copy, Eq, Show)
+priv enum GridHandshake { Pending, Responded, Enabled, Failed }
+
+@derive(Copy, Eq, Show)
+priv enum GridInput { Challenge(bool, bool, u64), Provisioned, Expired, Data }
+
+@derive(Copy, Eq, Show)
+priv enum GridReply { Echo200(u64), Activate }
+
+// Challenge carries expected owner and subscription, matching header and
+// event schema, and an opaque handle to the nonempty validation code.
+priv fn GridHandshake.step(s: GridHandshake, e: GridInput)
+    -> flatline.state.Transition<GridHandshake, GridReply> {
+    if s == .Enabled || s == .Failed { return flatline.state.ignore(s, "handshake closed") }
+    match e {
+        .Challenge(true, true, code) if code > 0 =>
+            flatline.state.accept(GridHandshake.Responded, [GridReply.Echo200(code)])
+        .Provisioned if s == .Responded =>
+            flatline.state.accept(GridHandshake.Enabled, [GridReply.Activate])
+        .Expired => flatline.state.accept_quiet(GridHandshake.Failed)
+        _ => flatline.state.reject(s, "unexpected challenge or premature data")
+    }
+}
+
+test "GridHandshake echoes only intended subscriptions and gates activation on provisioning" {
+    let start = GridHandshake.Pending
+    assert start.step(.Provisioned).is_rejected()
+    assert start.step(.Data).is_rejected()
+    assert start.step(.Challenge(false, true, 10)).is_rejected()
+    assert start.step(.Challenge(true, false, 10)).is_rejected()
+    assert start.step(.Challenge(true, true, 0)).is_rejected()
+    let reply = start.step(.Challenge(true, true, 10))
+    assert reply == flatline.state.accept(GridHandshake.Responded, [GridReply.Echo200(10)])
+    let waiting = reply.state_cloned()
+    assert waiting.step(.Challenge(true, true, 10)) == reply
+    assert waiting.step(.Challenge(true, true, 11)) == flatline.state.accept(GridHandshake.Responded, [GridReply.Echo200(11)])
+    assert waiting.step(.Data).is_rejected()
+    assert waiting.step(.Provisioned) == flatline.state.accept(GridHandshake.Enabled, [GridReply.Activate])
+    assert waiting.step(.Expired).state_cloned() == GridHandshake.Failed
+    assert start.step(.Expired).state_cloned().step(.Challenge(true, true, 10)).is_ignored()
+}

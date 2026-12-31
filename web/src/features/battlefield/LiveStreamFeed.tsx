@@ -395,7 +395,7 @@ export function LiveStreamFeed({
         type="button"
         className={styles.minimizedBtn}
         onClick={() => setMinimized(false)}
-        aria-label="Expand Stream Log and zero-loss accounting panel"
+        aria-label="Expand stream log and message totals"
       >
         <span
           className={`${styles.liveDot}${
@@ -407,7 +407,7 @@ export function LiveStreamFeed({
           }`}
           aria-hidden="true"
         />
-        <span>Stream Log</span>
+        <span>Stream log</span>
         <span className={hasFault ? styles.minimizedFail : styles.minimizedZero}>
           LOST:{lostCount} · DUP:{dupCount}
         </span>
@@ -457,7 +457,7 @@ export function LiveStreamFeed({
   return (
     <aside
       className={`${styles.panel}${hasFault ? ` ${styles.panelAlert}` : ""}`}
-      aria-label="Live message stream and zero-loss proof log"
+      aria-label="Message stream and totals"
     >
       <div className={styles.header}>
         <div className={styles.headerLeft}>
@@ -471,13 +471,14 @@ export function LiveStreamFeed({
             }`}
             aria-hidden="true"
           />
-          <h3 className={styles.title}>Stream Log</h3>
-          <span className={styles.headerMeta}>
-            {isLive ? "Live Events" : "WASM Events"} · {rows.length}
-          </span>
-          {isHovered && pendingCount > 0 && (
-            <span className={styles.hoverPausedBadge}>
-              PAUSED ON HOVER · {pendingCount} NEW
+          <h3 className={styles.title}>Stream log</h3>
+          {isHovered && pendingCount > 0 ? (
+            <span className={styles.hoverPausedBadge} title="Move the pointer away to resume updates">
+              Paused · {pendingCount} new
+            </span>
+          ) : (
+            <span className={styles.headerMeta}>
+              {rows.length} {isLive ? "live" : "WASM"} {rows.length === 1 ? "event" : "events"}
             </span>
           )}
         </div>
@@ -485,8 +486,7 @@ export function LiveStreamFeed({
           type="button"
           className={styles.toggleBtn}
           onClick={() => setMinimized(true)}
-          aria-label="Minimize Stream Log"
-          title="Minimize Stream Log"
+          aria-label="Hide stream log"
         >
           Hide
         </button>
@@ -588,12 +588,12 @@ export function LiveStreamFeed({
           const label = isPaused
             ? held > 0
               ? `${held} HELD`
-              : "PAUSED"
+              : "Paused"
             : isDraining
               ? held > 0
                 ? `DRAIN ${held}`
-                : "DRAINING"
-              : "0 ✓";
+                : "Draining"
+              : "0";
           return (
             <div
               key={pod.id}
@@ -647,7 +647,7 @@ export function LiveStreamFeed({
             const content = (
               <>
                 <span className={styles.seq}>#{row.seq}</span>
-                <span className={`${styles.pill} ${styles[`pill_${row.tone}`]}`}>{row.tag}</span>
+                <span className={`${styles.eventName} ${styles[`event_${row.tone}`]}`}>{row.tag}</span>
                 <span
                   className={hasWf ? styles.wfId : styles.wfIdEmpty}
                   title={hasWf ? `Inspect ${row.workflowId}` : undefined}

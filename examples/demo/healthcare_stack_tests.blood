@@ -1,0 +1,570 @@
+namespace flatline.example.demo
+
+// All identifiers are opaque fixture handles, never patient data.
+@derive(Copy, Eq, Show)
+priv enum ReferralTask { Requested, Received(u64), Accepted(u64), Rejected }
+
+@derive(Copy, Eq, Show)
+priv enum ReferralDecision { Receive, Accept, Reject }
+
+@derive(Copy, Eq, Show)
+priv enum ReferralOutcome { Assign(u64), ReturnToSender }
+
+priv fn ReferralTask.step(s: ReferralTask, performer: u64, e: ReferralDecision) -> flatline.state.Transition<ReferralTask, ReferralOutcome> {
+    match s {
+        .Requested => {
+            if performer == 0 || e != ReferralDecision.Receive { return flatline.state.reject(s, "claim ownership first") }
+            flatline.state.accept_quiet(ReferralTask.Received(performer))
+        }
+        .Received(owner) => {
+            if performer != owner { return flatline.state.reject(s, "another performer owns this task") }
+            match e {
+                .Accept => flatline.state.accept(ReferralTask.Accepted(owner), [ReferralOutcome.Assign(owner)])
+                .Reject => flatline.state.accept(ReferralTask.Rejected, [ReferralOutcome.ReturnToSender])
+                .Receive => flatline.state.ignore(s, "already received")
+            }
+        }
+        _ => flatline.state.ignore(s, "intake decided")
+    }
+}
+
+test "ReferralTask requires the receiving performer to decide" {
+    let start = ReferralTask.Requested
+    assert start.step(8, .Accept).is_rejected()
+    let receipt = start.step(8, .Receive)
+    assert receipt == flatline.state.accept_quiet(ReferralTask.Received(8))
+    let held = receipt.state_cloned()
+    assert held.step(8, .Receive).is_ignored()
+    assert held.step(7, .Accept).is_rejected()
+    assert held.step(8, .Accept) == flatline.state.accept(ReferralTask.Accepted(8), [ReferralOutcome.Assign(8)])
+    assert held.step(8, .Reject) == flatline.state.accept(ReferralTask.Rejected, [ReferralOutcome.ReturnToSender])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScheduleHold { Free, Tentative(u64, u64), Busy, Released }
+
+@derive(Copy, Eq, Show)
+priv enum HoldChange { Reserve(u64), Confirm, Expire, Withdraw }
+
+@derive(Copy, Eq, Show)
+priv enum SlotHoldEffect { Arm(u64, u64), CommitSlot(u64), FreeSlot(u64) }
+
+priv fn ScheduleHold.step(s: ScheduleHold, lease: u64, now: u64, e: HoldChange) -> flatline.state.Transition<ScheduleHold, SlotHoldEffect> {
+    match s {
+        .Free => {
+            let .Reserve(end) = e else { return flatline.state.reject(s, "no tentative allocation") }
+            if end <= now || lease == 0 { return flatline.state.reject(s, "invalid hold") }
+            flatline.state.accept(ScheduleHold.Tentative(lease, end), [SlotHoldEffect.Arm(lease, end)])
+        }
+        .Tentative(token, end) => {
+            if token != lease { return flatline.state.ignore(s, "old hold") }
+            match e {
+                .Confirm => {
+                    if now >= end { return flatline.state.reject(s, "expired") }
+                    flatline.state.accept(ScheduleHold.Busy, [SlotHoldEffect.CommitSlot(token)])
+                }
+                .Expire => {
+                    if now < end { return flatline.state.reject(s, "premature expiry") }
+                    flatline.state.accept(ScheduleHold.Released, [SlotHoldEffect.FreeSlot(token)])
+                }
+                .Withdraw => flatline.state.accept(ScheduleHold.Released, [SlotHoldEffect.FreeSlot(token)])
+                .Reserve(_) => flatline.state.reject(s, "occupied")
+            }
+        }
+        _ => flatline.state.ignore(s, "hold closed")
+    }
+}
+
+test "ScheduleHold resolves confirmation and expiry on opposite sides of one deadline" {
+    let free = ScheduleHold.Free
+    assert free.step(6, 10, .Reserve(10)).is_rejected()
+    let grant = free.step(6, 10, .Reserve(20))
+    assert grant == flatline.state.accept(ScheduleHold.Tentative(6, 20), [SlotHoldEffect.Arm(6, 20)])
+    let held = grant.state_cloned()
+    assert held.step(5, 20, .Expire).is_ignored()
+    assert held.step(6, 19, .Expire).is_rejected()
+    assert held.step(6, 20, .Confirm).is_rejected()
+    let busy = held.step(6, 19, .Confirm)
+    assert busy == flatline.state.accept(ScheduleHold.Busy, [SlotHoldEffect.CommitSlot(6)])
+    assert busy.state_cloned().step(6, 20, .Expire).is_ignored()
+    assert held.step(6, 20, .Expire) == flatline.state.accept(ScheduleHold.Released, [SlotHoldEffect.FreeSlot(6)])
+    assert held.step(6, 11, .Withdraw) == flatline.state.accept(ScheduleHold.Released, [SlotHoldEffect.FreeSlot(6)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum EncounterDesk { Planned(u64), Arrived, Cancelled, Invalid }
+
+@derive(Copy, Eq, Show)
+priv enum DeskRecord { Arrival, Cancellation, EnteredInError }
+
+@derive(Copy, Eq, Show)
+priv enum DeskEffect { QueueReception(u64), CancelPlan(u64), Quarantine(u64) }
+
+priv fn EncounterDesk.step(s: EncounterDesk, encounter: u64, e: DeskRecord) -> flatline.state.Transition<EncounterDesk, DeskEffect> {
+    let .Planned(expected) = s else { return flatline.state.ignore(s, "registration closed") }
+    if expected != encounter { return flatline.state.reject(s, "unrelated encounter") }
+    match e {
+        .Arrival => flatline.state.accept(EncounterDesk.Arrived, [DeskEffect.QueueReception(encounter)])
+        .Cancellation => flatline.state.accept(EncounterDesk.Cancelled, [DeskEffect.CancelPlan(encounter)])
+        .EnteredInError => flatline.state.accept(EncounterDesk.Invalid, [DeskEffect.Quarantine(encounter)])
+    }
+}
+
+test "EncounterDesk separates a cancelled plan from a record entered in error" {
+    let planned = EncounterDesk.Planned(61)
+    assert planned.step(62, .Arrival).is_rejected()
+    let result = planned.step(61, .Arrival)
+    assert result == flatline.state.accept(EncounterDesk.Arrived, [DeskEffect.QueueReception(61)])
+    assert result.state_cloned().step(61, .Arrival).is_ignored()
+    assert planned.step(61, .Cancellation) == flatline.state.accept(EncounterDesk.Cancelled, [DeskEffect.CancelPlan(61)])
+    assert planned.step(61, .EnteredInError) == flatline.state.accept(EncounterDesk.Invalid, [DeskEffect.Quarantine(61)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum CoverWindow { Inspect(u64), Candidate, Outside, Uncertain }
+
+@derive(Copy, Eq, Show)
+priv enum CoverRecord { Active(Option<u64>, Option<u64>), Invalid }
+
+@derive(Copy, Eq, Show)
+priv enum CoverRoute { Enquire(u64), DateMismatch, CheckRecord }
+
+priv fn CoverWindow.step(s: CoverWindow, e: CoverRecord) -> flatline.state.Transition<CoverWindow, CoverRoute> {
+    let .Inspect(day) = s else { return flatline.state.ignore(s, "record evaluated") }
+    let .Active(start, end) = e else { return flatline.state.accept(CoverWindow.Uncertain, [CoverRoute.CheckRecord]) }
+    let .Some(first) = start else { return flatline.state.accept(CoverWindow.Uncertain, [CoverRoute.CheckRecord]) }
+    if end is .Some(last) {
+        if last < first { return flatline.state.reject(s, "inverted period") }
+        if day > last { return flatline.state.accept(CoverWindow.Outside, [CoverRoute.DateMismatch]) }
+    }
+    if day < first { return flatline.state.accept(CoverWindow.Outside, [CoverRoute.DateMismatch]) }
+    flatline.state.accept(CoverWindow.Candidate, [CoverRoute.Enquire(day)])
+}
+
+test "CoverWindow treats unknown starts differently from continuing coverage" {
+    let check = CoverWindow.Inspect(15)
+    assert check.step(.Active(.Some(16), .Some(14))).is_rejected()
+    assert check.step(.Active(.Some(15), .None)) == flatline.state.accept(CoverWindow.Candidate, [CoverRoute.Enquire(15)])
+    assert check.step(.Active(.Some(1), .Some(15))).state_cloned() == CoverWindow.Candidate
+    assert check.step(.Active(.Some(16), .None)).state_cloned() == CoverWindow.Outside
+    assert check.step(.Active(.Some(1), .Some(14))) == flatline.state.accept(CoverWindow.Outside, [CoverRoute.DateMismatch])
+    assert check.step(.Active(.None, .Some(18))) == flatline.state.accept(CoverWindow.Uncertain, [CoverRoute.CheckRecord])
+    assert check.step(.Invalid).state_cloned() == CoverWindow.Uncertain
+}
+
+@derive(Copy, Eq, Show)
+priv enum InsurerReply { Awaiting(u64), InForce, NotInForce, Review }
+
+@derive(Copy, Eq, Show)
+priv enum InsurerResult { Queued, Partial, Error, Complete(Option<bool>) }
+
+@derive(Copy, Eq, Show)
+priv enum InsurerAction { RetainEvidence(u64), CheckException(u64) }
+
+priv fn InsurerReply.step(s: InsurerReply, request: u64, e: InsurerResult) -> flatline.state.Transition<InsurerReply, InsurerAction> {
+    let .Awaiting(expected) = s else { return flatline.state.ignore(s, "enquiry closed") }
+    if expected != request { return flatline.state.reject(s, "unrelated enquiry") }
+    match e {
+        .Queued | .Partial => flatline.state.accept_quiet(s)
+        .Complete(.Some(true)) => flatline.state.accept(InsurerReply.InForce, [InsurerAction.RetainEvidence(request)])
+        .Complete(.Some(false)) => flatline.state.accept(InsurerReply.NotInForce, [InsurerAction.RetainEvidence(request)])
+        .Complete(.None) | .Error => flatline.state.accept(InsurerReply.Review, [InsurerAction.CheckException(request)])
+    }
+}
+
+test "InsurerReply distinguishes missing evidence from an explicit negative" {
+    let pending = InsurerReply.Awaiting(33)
+    assert pending.step(34, .Complete(.Some(true))).is_rejected()
+    assert pending.step(33, .Queued).state_cloned() == pending
+    assert pending.step(33, .Partial).state_cloned() == pending
+    assert pending.step(33, .Complete(.Some(true))) == flatline.state.accept(InsurerReply.InForce, [InsurerAction.RetainEvidence(33)])
+    assert pending.step(33, .Complete(.Some(false))).state_cloned() == InsurerReply.NotInForce
+    assert pending.step(33, .Complete(.None)) == flatline.state.accept(InsurerReply.Review, [InsurerAction.CheckException(33)])
+    assert pending.step(33, .Error).state_cloned() == InsurerReply.Review
+}
+
+@derive(Copy, Eq, Show)
+priv enum ClaimProgress { Pending(u64), Complete(u64), Correction }
+
+@derive(Copy, Eq, Show)
+priv enum PayerOutcome { Queued, Partial, Error, Complete(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum PayerAction { CheckLines(u64), InspectErrors(u64) }
+
+priv fn ClaimProgress.step(s: ClaimProgress, claim: u64, e: PayerOutcome) -> flatline.state.Transition<ClaimProgress, PayerAction> {
+    let .Pending(expected) = s else { return flatline.state.ignore(s, "response selected") }
+    if claim != expected { return flatline.state.reject(s, "wrong original claim") }
+    match e {
+        .Queued | .Partial => flatline.state.accept_quiet(s)
+        .Error => flatline.state.accept(ClaimProgress.Correction, [PayerAction.InspectErrors(claim)])
+        .Complete(response) => {
+            if response == 0 { return flatline.state.reject(s, "missing response handle") }
+            flatline.state.accept(ClaimProgress.Complete(response), [PayerAction.CheckLines(response)])
+        }
+    }
+}
+
+test "ClaimProgress requires a complete response tied to the original claim" {
+    let waiting = ClaimProgress.Pending(75)
+    assert waiting.step(76, .Complete(91)).is_rejected()
+    assert waiting.step(75, .Queued).state_cloned() == waiting
+    assert waiting.step(75, .Partial).state_cloned() == waiting
+    assert waiting.step(75, .Complete(0)).is_rejected()
+    assert waiting.step(75, .Error) == flatline.state.accept(ClaimProgress.Correction, [PayerAction.InspectErrors(75)])
+    let selected = waiting.step(75, .Complete(91))
+    assert selected == flatline.state.accept(ClaimProgress.Complete(91), [PayerAction.CheckLines(91)])
+    assert selected.state_cloned().step(75, .Complete(91)).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ClaimLines { Reading(bool, bool), Matched, Exception }
+
+@derive(Copy, Eq, Show)
+priv enum LineFact { Item(u64), End }
+
+@derive(Copy, Eq, Show)
+priv enum LineEffect { IndexResponse, FlagMismatch }
+
+priv fn ClaimLines.step(s: ClaimLines, e: LineFact) -> flatline.state.Transition<ClaimLines, LineEffect> {
+    let .Reading(first, second) = s else { return flatline.state.ignore(s, "line audit closed") }
+    match e {
+        .Item(sequence) => {
+            if sequence == 1 && !first { return flatline.state.accept_quiet(ClaimLines.Reading(true, second)) }
+            if sequence == 2 && !second { return flatline.state.accept_quiet(ClaimLines.Reading(first, true)) }
+            flatline.state.accept(ClaimLines.Exception, [LineEffect.FlagMismatch])
+        }
+        .End => {
+            if first && second { return flatline.state.accept(ClaimLines.Matched, [LineEffect.IndexResponse]) }
+            flatline.state.accept(ClaimLines.Exception, [LineEffect.FlagMismatch])
+        }
+    }
+}
+
+test "ClaimLines matches by sequence independent of order and waits for document end" {
+    let start = ClaimLines.Reading(false, false)
+    let second = start.step(.Item(2)).state_cloned()
+    assert second.step(.End).state_cloned() == ClaimLines.Exception
+    assert second.step(.Item(2)) == flatline.state.accept(ClaimLines.Exception, [LineEffect.FlagMismatch])
+    assert second.step(.Item(3)).state_cloned() == ClaimLines.Exception
+    let full = second.step(.Item(1))
+    assert full == flatline.state.accept_quiet(ClaimLines.Reading(true, true))
+    assert full.state_cloned().step(.Item(1)).state_cloned() == ClaimLines.Exception
+    assert full.state_cloned().step(.End) == flatline.state.accept(ClaimLines.Matched, [LineEffect.IndexResponse])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReferralBooking { Intake, Selecting, Holding(u64), Reserved(u64), Returned }
+
+@derive(Copy, Eq, Show)
+priv enum BookingNotice { Accepted, Rejected, Held(u64), Expired(u64), Busy(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum BookingEffect { FindSlot, Invite(u64), HandOff(u64), ReturnTask }
+
+priv fn ReferralBooking.step(s: ReferralBooking, e: BookingNotice) -> flatline.state.Transition<ReferralBooking, BookingEffect> {
+    match s {
+        .Intake => match e {
+            .Accepted => flatline.state.accept(ReferralBooking.Selecting, [BookingEffect.FindSlot])
+            .Rejected => flatline.state.accept(ReferralBooking.Returned, [BookingEffect.ReturnTask])
+            _ => flatline.state.reject(s, "referral unassigned")
+        }
+        .Selecting => {
+            let .Held(id) = e else { return flatline.state.reject(s, "require live hold") }
+            if id == 0 { return flatline.state.reject(s, "empty occurrence") }
+            flatline.state.accept(ReferralBooking.Holding(id), [BookingEffect.Invite(id)])
+        }
+        .Holding(id) => {
+            if e == BookingNotice.Expired(id) { return flatline.state.accept(ReferralBooking.Selecting, [BookingEffect.FindSlot]) }
+            if e != BookingNotice.Busy(id) { return flatline.state.reject(s, "wrong reservation") }
+            flatline.state.accept(ReferralBooking.Reserved(id), [BookingEffect.HandOff(id)])
+        }
+        _ => flatline.state.ignore(s, "selection closed")
+    }
+}
+
+test "ReferralBooking discards a late confirmation after a change of slot" {
+    let start = ReferralBooking.Intake
+    assert start.step(.Held(5)).is_rejected()
+    assert start.step(.Rejected) == flatline.state.accept(ReferralBooking.Returned, [BookingEffect.ReturnTask])
+    let held = start.step(.Accepted).state_cloned().step(.Held(5))
+    assert held == flatline.state.accept(ReferralBooking.Holding(5), [BookingEffect.Invite(5)])
+    let retry = held.state_cloned().step(.Expired(5))
+    assert retry == flatline.state.accept(ReferralBooking.Selecting, [BookingEffect.FindSlot])
+    let fresh = retry.state_cloned().step(.Held(6)).state_cloned()
+    assert fresh.step(.Busy(5)).is_rejected()
+    assert fresh.step(.Busy(6)) == flatline.state.accept(ReferralBooking.Reserved(6), [BookingEffect.HandOff(6)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReceptionCheck { Booked(u64), Verifying(u64), Registered, Absent, Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum ReceptionFact { Arrival, Missed, EncounterArrived, InvalidPlan }
+
+@derive(Copy, Eq, Show)
+priv enum ReceptionCommand { CheckPlan(u64), Register(u64), ReviewPlan(u64), ReportAbsence(u64) }
+
+priv fn ReceptionCheck.step(s: ReceptionCheck, occurrence: u64, e: ReceptionFact) -> flatline.state.Transition<ReceptionCheck, ReceptionCommand> {
+    match s {
+        .Booked(id) => {
+            if id != occurrence { return flatline.state.reject(s, "wrong appointment") }
+            match e {
+                .Arrival => flatline.state.accept(ReceptionCheck.Verifying(id), [ReceptionCommand.CheckPlan(id)])
+                .Missed => flatline.state.accept(ReceptionCheck.Absent, [ReceptionCommand.ReportAbsence(id)])
+                _ => flatline.state.reject(s, "await scheduling evidence")
+            }
+        }
+        .Verifying(id) => {
+            if id != occurrence { return flatline.state.reject(s, "wrong link") }
+            match e {
+                .EncounterArrived => flatline.state.accept(ReceptionCheck.Registered, [ReceptionCommand.Register(id)])
+                .InvalidPlan => flatline.state.accept(ReceptionCheck.Conflict, [ReceptionCommand.ReviewPlan(id)])
+                _ => flatline.state.reject(s, "arrival already recorded")
+            }
+        }
+        _ => flatline.state.ignore(s, "attendance closed")
+    }
+}
+
+test "ReceptionCheck requires matching independent arrival records" {
+    let start = ReceptionCheck.Booked(6)
+    assert start.step(6, .EncounterArrived).is_rejected()
+    assert start.step(6, .Missed) == flatline.state.accept(ReceptionCheck.Absent, [ReceptionCommand.ReportAbsence(6)])
+    let check = start.step(6, .Arrival)
+    assert check == flatline.state.accept(ReceptionCheck.Verifying(6), [ReceptionCommand.CheckPlan(6)])
+    let waiting = check.state_cloned()
+    assert waiting.step(7, .EncounterArrived).is_rejected()
+    assert waiting.step(6, .Missed).is_rejected()
+    assert waiting.step(6, .InvalidPlan) == flatline.state.accept(ReceptionCheck.Conflict, [ReceptionCommand.ReviewPlan(6)])
+    assert waiting.step(6, .EncounterArrived) == flatline.state.accept(ReceptionCheck.Registered, [ReceptionCommand.Register(6)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReferralRegister { Scheduling, Tracking(u64), Received, Review, Returned }
+
+@derive(Copy, Eq, Show)
+priv enum RegisterSignal { Reserved(u64), Returned, Registered(u64), Exception(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum RegisterAction { Watch(u64), NotifyDesk(u64), Investigate(u64), NotifyOrigin }
+
+priv fn ReferralRegister.step(s: ReferralRegister, e: RegisterSignal) -> flatline.state.Transition<ReferralRegister, RegisterAction> {
+    match s {
+        .Scheduling => match e {
+            .Reserved(id) => {
+                if id == 0 { return flatline.state.reject(s, "missing booking") }
+                flatline.state.accept(ReferralRegister.Tracking(id), [RegisterAction.Watch(id)])
+            }
+            .Returned => flatline.state.accept(ReferralRegister.Returned, [RegisterAction.NotifyOrigin])
+            _ => flatline.state.reject(s, "missing reservation")
+        }
+        .Tracking(id) => {
+            if e == RegisterSignal.Exception(id) { return flatline.state.accept(ReferralRegister.Review, [RegisterAction.Investigate(id)]) }
+            if e != RegisterSignal.Registered(id) { return flatline.state.reject(s, "mismatched reception") }
+            flatline.state.accept(ReferralRegister.Received, [RegisterAction.NotifyDesk(id)])
+        }
+        _ => flatline.state.ignore(s, "handoff closed")
+    }
+}
+
+test "ReferralRegister isolates exceptions and queues the correct desk once" {
+    let open = ReferralRegister.Scheduling
+    assert open.step(.Registered(6)).is_rejected()
+    assert open.step(.Returned) == flatline.state.accept(ReferralRegister.Returned, [RegisterAction.NotifyOrigin])
+    let watch = open.step(.Reserved(6))
+    assert watch == flatline.state.accept(ReferralRegister.Tracking(6), [RegisterAction.Watch(6)])
+    let pending = watch.state_cloned()
+    assert pending.step(.Registered(5)).is_rejected()
+    assert pending.step(.Exception(6)) == flatline.state.accept(ReferralRegister.Review, [RegisterAction.Investigate(6)])
+    let done = pending.step(.Registered(6))
+    assert done == flatline.state.accept(ReferralRegister.Received, [RegisterAction.NotifyDesk(6)])
+    assert done.state_cloned().step(.Registered(6)).is_ignored()
+}
+
+test "ReferralRegister integration changes the allocation before recording reception" {
+    let initial = ReferralBooking.Intake.step(.Accepted).state_cloned().step(.Held(5)).state_cloned()
+    let next = initial.step(.Expired(5)).state_cloned().step(.Held(6)).state_cloned()
+    assert next.step(.Busy(5)).is_rejected()
+    let .Reserved(id) = next.step(.Busy(6)).state_cloned() else {
+        assert false
+        return
+    }
+    let register = ReferralRegister.Scheduling.step(.Reserved(id)).state_cloned()
+    let .Tracking(active) = register else {
+        assert false
+        return
+    }
+    let check = ReceptionCheck.Booked(active).step(id, .Arrival).state_cloned()
+    assert check.step(5, .EncounterArrived).is_rejected()
+    let .Accepted(result) = check.step(id, .EncounterArrived) else {
+        assert false
+        return
+    }
+    assert result.commands == [ReceptionCommand.Register(id)]
+    assert register.step(.Registered(id)) == flatline.state.accept(ReferralRegister.Received, [RegisterAction.NotifyDesk(6)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum EligibilityFile { Screening, Enquiring(u64), Evidenced(u64), Exception }
+
+@derive(Copy, Eq, Show)
+priv enum EligibilitySignal { Mismatch, Candidate(u64), Confirmed(u64), Flagged(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum EligibilityWork { Enquire(u64), Archive(u64), Inspect }
+
+priv fn EligibilityFile.step(s: EligibilityFile, e: EligibilitySignal) -> flatline.state.Transition<EligibilityFile, EligibilityWork> {
+    match s {
+        .Screening => match e {
+            .Mismatch => flatline.state.accept(EligibilityFile.Exception, [EligibilityWork.Inspect])
+            .Candidate(query) => {
+                if query == 0 { return flatline.state.reject(s, "no enquiry key") }
+                flatline.state.accept(EligibilityFile.Enquiring(query), [EligibilityWork.Enquire(query)])
+            }
+            _ => flatline.state.reject(s, "coverage unscreened")
+        }
+        .Enquiring(query) => {
+            if e == EligibilitySignal.Flagged(query) { return flatline.state.accept(EligibilityFile.Exception, [EligibilityWork.Inspect]) }
+            if e != EligibilitySignal.Confirmed(query) { return flatline.state.reject(s, "wrong enquiry") }
+            flatline.state.accept(EligibilityFile.Evidenced(query), [EligibilityWork.Archive(query)])
+        }
+        _ => flatline.state.ignore(s, "file closed")
+    }
+}
+
+test "EligibilityFile accepts a positive reply only for its own screened request" {
+    let start = EligibilityFile.Screening
+    assert start.step(.Confirmed(4)).is_rejected()
+    assert start.step(.Mismatch) == flatline.state.accept(EligibilityFile.Exception, [EligibilityWork.Inspect])
+    let request = start.step(.Candidate(4))
+    assert request == flatline.state.accept(EligibilityFile.Enquiring(4), [EligibilityWork.Enquire(4)])
+    let pending = request.state_cloned()
+    assert pending.step(.Confirmed(3)).is_rejected()
+    assert pending.step(.Flagged(4)).state_cloned() == EligibilityFile.Exception
+    assert pending.step(.Confirmed(4)) == flatline.state.accept(EligibilityFile.Evidenced(4), [EligibilityWork.Archive(4)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum AdjudicationAudit { Following(u64), CheckingLines(u64), Indexed(u64), Review }
+
+@derive(Copy, Eq, Show)
+priv enum AuditNotice { Error, Complete(u64), Matched, Mismatch }
+
+@derive(Copy, Eq, Show)
+priv enum AuditWork { ReadItems(u64), Attach(u64), Investigate }
+
+priv fn AdjudicationAudit.step(s: AdjudicationAudit, handle: u64, e: AuditNotice) -> flatline.state.Transition<AdjudicationAudit, AuditWork> {
+    match s {
+        .Following(claim) => {
+            if handle != claim { return flatline.state.reject(s, "wrong claim") }
+            match e {
+                .Complete(response) => {
+                    if response == 0 { return flatline.state.reject(s, "empty response") }
+                    flatline.state.accept(AdjudicationAudit.CheckingLines(response), [AuditWork.ReadItems(response)])
+                }
+                .Error => flatline.state.accept(AdjudicationAudit.Review, [AuditWork.Investigate])
+                _ => flatline.state.reject(s, "no final response")
+            }
+        }
+        .CheckingLines(response) => {
+            if handle != response { return flatline.state.reject(s, "wrong response version") }
+            match e {
+                .Matched => flatline.state.accept(AdjudicationAudit.Indexed(response), [AuditWork.Attach(response)])
+                .Mismatch => flatline.state.accept(AdjudicationAudit.Review, [AuditWork.Investigate])
+                _ => flatline.state.reject(s, "response already pinned")
+            }
+        }
+        _ => flatline.state.ignore(s, "audit closed")
+    }
+}
+
+test "AdjudicationAudit binds the item check to the selected response" {
+    let start = AdjudicationAudit.Following(41)
+    assert start.step(41, .Matched).is_rejected()
+    assert start.step(41, .Error) == flatline.state.accept(AdjudicationAudit.Review, [AuditWork.Investigate])
+    let items = start.step(41, .Complete(70))
+    assert items == flatline.state.accept(AdjudicationAudit.CheckingLines(70), [AuditWork.ReadItems(70)])
+    let checking = items.state_cloned()
+    assert checking.step(71, .Matched).is_rejected()
+    assert checking.step(70, .Mismatch).state_cloned() == AdjudicationAudit.Review
+    assert checking.step(70, .Matched) == flatline.state.accept(AdjudicationAudit.Indexed(70), [AuditWork.Attach(70)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ClaimDossier { Awaiting(u64), NeedEligibility(u64, u64), NeedResponse(u64, u64), Assembled(u64, u64), Review }
+
+@derive(Copy, Eq, Show)
+priv enum DossierNotice { Evidence(u64), Response(u64), Exception }
+
+@derive(Copy, Eq, Show)
+priv enum DossierAction { SendForReview(u64, u64), Investigate }
+
+priv fn ClaimDossier.step(s: ClaimDossier, claim: u64, e: DossierNotice) -> flatline.state.Transition<ClaimDossier, DossierAction> {
+    match s {
+        .Awaiting(expected) => {
+            if claim != expected { return flatline.state.reject(s, "unrelated case") }
+            match e {
+                .Evidence(query) => flatline.state.accept_quiet(ClaimDossier.NeedResponse(claim, query))
+                .Response(reply) => flatline.state.accept_quiet(ClaimDossier.NeedEligibility(claim, reply))
+                .Exception => flatline.state.accept(ClaimDossier.Review, [DossierAction.Investigate])
+            }
+        }
+        .NeedEligibility(expected, reply) => {
+            if claim != expected { return flatline.state.reject(s, "wrong evidence case") }
+            match e {
+                .Evidence(query) => flatline.state.accept(ClaimDossier.Assembled(query, reply), [DossierAction.SendForReview(query, reply)])
+                .Response(id) => {
+                    if id != reply { return flatline.state.reject(s, "conflicting reply") }
+                    flatline.state.ignore(s, "already attached")
+                }
+                .Exception => flatline.state.accept(ClaimDossier.Review, [DossierAction.Investigate])
+            }
+        }
+        .NeedResponse(expected, query) => {
+            if claim != expected { return flatline.state.reject(s, "wrong response case") }
+            match e {
+                .Response(reply) => flatline.state.accept(ClaimDossier.Assembled(query, reply), [DossierAction.SendForReview(query, reply)])
+                .Evidence(id) => {
+                    if id != query { return flatline.state.reject(s, "conflicting evidence") }
+                    flatline.state.ignore(s, "already attached")
+                }
+                .Exception => flatline.state.accept(ClaimDossier.Review, [DossierAction.Investigate])
+            }
+        }
+        _ => flatline.state.ignore(s, "case closed")
+    }
+}
+
+test "ClaimDossier joins distinct evidence streams exactly once in either order" {
+    let open = ClaimDossier.Awaiting(41)
+    assert open.step(41, .Exception) == flatline.state.accept(ClaimDossier.Review, [DossierAction.Investigate])
+    let claim = open.step(41, .Response(70)).state_cloned()
+    let eligibility = open.step(41, .Evidence(4)).state_cloned()
+    assert claim.step(41, .Response(70)).is_ignored()
+    assert eligibility.step(41, .Evidence(5)).is_rejected()
+    assert eligibility.step(40, .Response(70)).is_rejected()
+    assert claim.step(41, .Exception).state_cloned() == ClaimDossier.Review
+    assert eligibility.step(41, .Exception).state_cloned() == ClaimDossier.Review
+    let joined = claim.step(41, .Evidence(4))
+    assert joined == eligibility.step(41, .Response(70))
+    assert joined == flatline.state.accept(ClaimDossier.Assembled(4, 70), [DossierAction.SendForReview(4, 70)])
+    assert joined.state_cloned().step(41, .Evidence(4)).is_ignored()
+}
+
+test "ClaimDossier integration indexes an existing claim before the enquiry completes" {
+    let query = EligibilityFile.Screening.step(.Candidate(4)).state_cloned()
+    let checking = AdjudicationAudit.Following(41).step(41, .Complete(70)).state_cloned()
+    assert checking.step(69, .Matched).is_rejected()
+    let .Indexed(reply) = checking.step(70, .Matched).state_cloned() else {
+        assert false
+        return
+    }
+    let pending = ClaimDossier.Awaiting(41).step(41, .Response(reply)).state_cloned()
+    assert pending.step(41, .Response(reply)).is_ignored()
+    let .Evidenced(request) = query.step(.Confirmed(4)).state_cloned() else {
+        assert false
+        return
+    }
+    assert pending.step(41, .Evidence(request)) == flatline.state.accept(ClaimDossier.Assembled(4, 70), [DossierAction.SendForReview(4, 70)])
+}

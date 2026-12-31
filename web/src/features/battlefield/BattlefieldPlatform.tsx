@@ -427,82 +427,81 @@ function BattlefieldInteractive({
 
   return (
     <section className={styles.stage} aria-label="Flatline workflow network">
-      <ErrorBoundary fallbackTitle="3D viewport unavailable">
-        <Suspense fallback={<div className={styles.ssrBackdrop} role="status">Loading 3D view…</div>}>
-          <ViewportCanvas
-            controller={controller}
-            viewportRef={viewportRef}
-            initialQuality={quality}
-            onClickPod={handleClickPod}
-            onClickResumePod={handleResumeQueueAt}
-            onClickVault={handleClickVault}
-            onClickConsumer={handleClickConsumer}
-            onClickResumeConsumer={handleResumeQueueAt}
-            onSelectMission={handleSelectMission}
-            onTelemetry={handleTelemetry}
-            onHeldCounts={handleHeldCounts}
-            onNarrative={handleNarrative}
-          />
-        </Suspense>
-      </ErrorBoundary>
-
       <ClusterRibbon hud={hud} counters={counters} onHighlightService={handleHighlightService} />
 
-      <div className={styles.leftOverlayStack}>
-        <div className={styles.cornerBrand} aria-live="polite">
-          <div className={styles.cornerHeader}>
-            <p className={styles.cornerTitle}>FLATLINE</p>
-            <p className={styles.cornerHint}>Select a node to test</p>
+      <div className={styles.viewport}>
+        <ErrorBoundary fallbackTitle="3D viewport unavailable">
+          <Suspense fallback={<div className={styles.ssrBackdrop} role="status">Loading 3D view…</div>}>
+            <ViewportCanvas
+              controller={controller}
+              viewportRef={viewportRef}
+              initialQuality={quality}
+              onClickPod={handleClickPod}
+              onClickResumePod={handleResumeQueueAt}
+              onClickVault={handleClickVault}
+              onClickConsumer={handleClickConsumer}
+              onClickResumeConsumer={handleResumeQueueAt}
+              onSelectMission={handleSelectMission}
+              onTelemetry={handleTelemetry}
+              onHeldCounts={handleHeldCounts}
+              onNarrative={handleNarrative}
+            />
+          </Suspense>
+        </ErrorBoundary>
+
+        <div className={styles.leftOverlayStack}>
+          <div className={styles.cornerBrand} aria-live="polite">
+            <p className={styles.cornerTitle}>Network activity</p>
+            <div className={styles.legendRow} aria-label="Pathway visual legend">
+              <span className={styles.legendItem}>
+                <span className={styles.legendDot} aria-hidden="true">●</span>
+                <span>Packet</span>
+              </span>
+              <span className={styles.legendItem}>
+                <span className={styles.legendActive} aria-hidden="true">━━</span>
+                <span>Active</span>
+              </span>
+              <span className={styles.legendItem}>
+                <span className={styles.legendHeld} aria-hidden="true">━━</span>
+                <span>Held</span>
+              </span>
+              <span className={styles.legendItem}>
+                <span className={styles.legendRecovered} aria-hidden="true">━━</span>
+                <span>Recovered</span>
+              </span>
+            </div>
+            <p className={`${styles.narrativeBanner} ${styles[`narrative_${narrative.tone}`]}`}>
+              {narrative.text}
+            </p>
           </div>
-          <div className={styles.legendRow} aria-label="Pathway visual legend">
-            <span className={styles.legendItem}>
-              <span className={styles.legendDot} aria-hidden="true">●</span>
-              <span>Data Packet</span>
-            </span>
-            <span className={styles.legendItem}>
-              <span className={styles.legendActive} aria-hidden="true">━━</span>
-              <span>Active Pathway</span>
-            </span>
-            <span className={styles.legendItem}>
-              <span className={styles.legendHeld} aria-hidden="true">━━</span>
-              <span>Offline / Held</span>
-            </span>
-            <span className={styles.legendItem}>
-              <span className={styles.legendRecovered} aria-hidden="true">━━</span>
-              <span>Recovered</span>
-            </span>
-          </div>
-          <p className={`${styles.narrativeBanner} ${styles[`narrative_${narrative.tone}`]}`}>
-            {narrative.text}
-          </p>
         </div>
+
+        {!inspectorOpen && (
+          <div className={styles.rightOverlayStack}>
+            <ChallengeChecklist
+              steps={localSteps}
+              dismissed={checklistDismissed}
+              onDismiss={() => setChecklistDismissed(true)}
+              onReopen={() => setChecklistDismissed(false)}
+            />
+          </div>
+        )}
+
+        {hud.error && (
+          <div className={styles.errorToast} role="status">
+            <span>{hud.error}</span>
+            {hud.mode === "live" && (
+              <button
+                type="button"
+                className={styles.toastBtn}
+                onClick={() => handleModeChange("wasm")}
+              >
+                Switch to WASM Sandbox
+              </button>
+            )}
+          </div>
+        )}
       </div>
-
-      {!inspectorOpen && (
-        <div className={styles.rightOverlayStack}>
-          <ChallengeChecklist
-            steps={localSteps}
-            dismissed={checklistDismissed}
-            onDismiss={() => setChecklistDismissed(true)}
-            onReopen={() => setChecklistDismissed(false)}
-          />
-        </div>
-      )}
-
-      {hud.error && (
-        <div className={styles.errorToast} role="status">
-          <span>{hud.error}</span>
-          {hud.mode === "live" && (
-            <button
-              type="button"
-              className={styles.toastBtn}
-              onClick={() => handleModeChange("wasm")}
-            >
-              Switch to WASM Sandbox
-            </button>
-          )}
-        </div>
-      )}
 
       <LiveStreamFeed
         hud={hud}
@@ -554,10 +553,9 @@ export function BattlefieldLoading({ online }: { online?: boolean }) {
   return (
     <section className={styles.stage} aria-label="Flatline workflow network">
       <div className={styles.ssrBackdrop}>
-        <div className={styles.ssrCard}>
-          <div className={styles.ssrEyebrow}>{status}</div>
-          <p className={styles.ssrTitle}>Crash-resilient durable workflows, visualized.</p>
-          <p className={styles.ssrSub}>Loading the interactive simulation…</p>
+        <div className={styles.ssrMessage}>
+          <p className={styles.ssrTitle}>Workflow console</p>
+          <p className={styles.ssrSub} role="status">{status}</p>
           <noscript>Enable JavaScript for the simulation or <a href="/docs">read the documentation</a>.</noscript>
         </div>
       </div>

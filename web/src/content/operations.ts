@@ -15,7 +15,7 @@ export const operations: DocPage = {
     {
       id: "triage", heading: "Find the affected work",
       paragraphs: [
-        "Start with read-only checks on the [local demo](/docs#demo). Compare workflow progress with the health response. A listener can respond while a queue is stalled. Separate an ambiguous external effect from a known failure that exhausted its retries.",
+        "Start with read-only checks on the [local demo](/docs/payment-recovery#demo). Compare workflow progress with the health response. A listener can respond while a queue is stalled. Separate an ambiguous external effect from a known failure that exhausted its retries.",
       ],
       code: shell("Inspect the local worker and queues", `base=http://127.0.0.1:8080
 curl -fsS "$base/health"
@@ -59,10 +59,31 @@ curl -fsS "$base/admin/v1/intents/dead-letters?queue=payments"`),
       callout: { tone: "info", title: "Acceptance criteria", body: "The drain leaves the next intent unclaimed. The reopened store retains the workflow, signals and progress. After receipt loss the intent remains InFlight until expiry and recovery mark it UnknownOutcome. [Run simulated power cuts separately](/docs/workflows#oracles)." },
     },
     {
+      id: "partition", heading: "When the network drops a reply",
+      paragraphs: [
+        "A timeout can mean the request never arrived or the remote system committed and lost its response. Preserve the original key, stop dispatch for that effect and check the receiver’s durable record. If the lookup itself fails, keep the case open and assign an owner.",
+        "The order simulator models a bank commit followed by a lost reply. Both ledgers round-trip through JSON. The receiver recognises the same packet and its balance stays unchanged. This tests the simulator’s receipt protocol. A Flatline activity in UnknownOutcome still requires [explicit reconciliation](/docs/payment-recovery#unknown).",
+      ],
+      diagram: { caption: "Recover a missing acknowledgement", paths: [
+        ["Receipt matches", "Verify amount and key", "Reconcile once"],
+        ["Receipt unavailable", "Keep effect parked", "Review again"],
+      ] },
+      examples: [source.lostResponse, test("Restart both simulated endpoints", "sim/rail_delivery_tests.blood", "rail bank commit")],
+    },
+    {
+      id: "rollout", heading: "Plan a rolling update",
+      paragraphs: [
+        "Rehearse with a copy of each supported snapshot version. The example reads version 1 into version 2 and preserves the queued step. A future version must fail explicitly. Decoding an older record does not make an older worker able to read new writes.",
+        "Start a small group of compatible readers while writers still use the old format. Compare completions, oldest queue age and decode errors with the previous workers. Drain incompatible workers before enabling new writes. If errors rise, stop the rollout and isolate affected records. Roll back only to a build that can read every persisted version.",
+      ],
+      examples: [source.upcast, test("Exercise upgrades and rejected versions", "workflow/workflow_tests.blood", "decode_snapshot_with_upcast")],
+    },
+    {
       id: "availability", heading: "Measure service availability separately",
       paragraphs: [
         "Define a successful user operation and its deadline before the drill. For example, count unique accepted orders that finish within the agreed window. Measure failed submissions separately so an intake outage cannot disappear from the denominator.",
         "Use an external probe from the user’s network. Record the first failed probe, the first sustained recovery, the oldest unfinished order and when the backlog returns to baseline. Compare a restored copy with committed receipts to measure any data loss. Keep gaps visible.",
+        "Set a recovery time objective (RTO) and a recovery point objective (RPO). Suppose the outage starts at 09:00, the last consistent restore point is 08:58, service recovers at 09:07 and the queue clears at 09:19. Compare seven minutes of downtime and a two-minute window of potential loss with your targets. Report the additional twelve minutes of backlog separately. Reconcile missing receipts before declaring the records complete.",
       ],
       diagram: { caption: "Record separate times during a drill", paths: [
         ["First failed probe", "Service responds", "Backlog clears"],
@@ -82,6 +103,7 @@ Next decision, owner and review time:` },
         "Check that `sampled_ms` advances, `reporting` reaches 11, `gaps` is zero and `lifetime.verified` rises as work completes. Inspect overdue evidence and mismatches. A missing feed, JSON null or a stale timestamp means coverage is uncertain. The regional auditor cannot establish external uptime.",
       ],
       code: shell("Read aggregate data from the local portal", `curl -fsS http://127.0.0.1:3000/api/reliability
+echo
 curl -fsS http://127.0.0.1:3000/api/history`),
       callout: { tone: "warn", title: "Check the recovery boundary.", body: "Restoring the auditor does not restore the order journals. Preserve each service’s evidence and verify complete cursor coverage before resuming a claim of continuous verification. See the [restore drill](https://github.com/blood-works/flatline/blob/main/docs/auditor-recovery-2026-12-31.md)." },
     },

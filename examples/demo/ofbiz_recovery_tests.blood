@@ -1,0 +1,92 @@
+namespace flatline.example.demo
+
+// SQLite fixture for one inbox owner. Each status is already authenticated,
+// linked to the correct sales record and pinned to a frozen revision.
+@derive(Eq, Show, std.Json)
+priv struct SalesCut {
+    key: u64
+    origin: str
+    status: str
+    version: u64
+}
+
+priv fn SalesCut.notice(c: SalesCut) -> (u64, str, str, u64) {
+    (c.key, c.origin.clone(), c.status.clone(), c.version)
+}
+
+priv fn sales_encode(cmd: (u64, str, str, u64)) -> flatline.workflow.CommandSpec {
+    let (key, origin, status, version) = cmd
+    let payload = SalesCut { key, origin: origin.clone(), status: status.clone(), version }
+    flatline.workflow.CommandSpec { activity_name: "sales-observation", payload_json: std.json.encode(payload) }
+}
+
+priv fn sales_read(_version: u32, raw: str) -> str { raw.clone() }
+
+priv fn sales_apply(m: ObSalesClose, cut: SalesCut, ack: Option<str>)
+    -> flatline.workflow.AppliedTransition<ObSalesCloseSnapshot, (u64, str, str, u64)>
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.apply_event<ObSalesClose, ObSalesCloseSnapshot, (u64, str, str, u64), (u64, str, str, u64)>(
+        m, "sale-7", 1, cut.notice(), flatline.workflow.ApplyEventOptions { ack_signal_id: ack.clone() },
+        sales_read, sales_encode,
+    )?
+}
+
+test "SalesCut recovers an early delivery notice and refuses a changed binding across SQLite reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("sales-cut")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("sales.db")?
+        let m = ObSalesClose { key: 7, first_version: 2, second_version: 2 }
+        let order_check = SalesCut { key: 7, origin: "ofbiz.order-audit", status: "LineMatched", version: 2 }
+        let delivery = SalesCut { key: 7, origin: "ofbiz.delivery-audit", status: "Observed", version: 2 }
+        let request = flatline.workflow.SignalRequest {
+            workflow_id: "sale-7", signal_id: "sale-7/dispatch/2", signal_name: "delivery",
+            payload_json: std.json.encode(delivery),
+        }
+        {
+            let store = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                let _ = flatline.workflow.init_workflow<ObSalesClose, ObSalesCloseSnapshot, (u64, str, str, u64), (u64, str, str, u64)>(m, "sale-7", 1)?
+                assert flatline.workflow.send_signal(request)?
+                let early = flatline.workflow.claim_signals(.Some("sale-7"), "first", 1_000_000_000, 1)?
+                assert early.len() == 1 && early[0].signal_id == request.signal_id
+                // A no-op commit can acknowledge a signal. Leave this premature
+                // report unacknowledged so the next owner can reclaim it.
+                let received = std.json.decode<SalesCut>(early[0].payload_json)?
+                let deferred = sales_apply(m, received, .None)?
+                assert deferred.transition.is_rejected() && deferred.scheduled_keys.is_empty()
+                let applied = sales_apply(m, order_check, .None)?
+                assert applied.revision == 1 && applied.scheduled_keys.len() == 1
+            }
+        }
+        let reopened = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move reopened)
+        provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+            let (rev, saved) = flatline.workflow.load_state<ObSalesCloseSnapshot>("sale-7", 1, sales_read)?
+            assert rev == 1 && saved.binding == m && saved.phase == "CheckDelivery"
+            assert saved.first == "LineMatched" && saved.second.is_empty()
+            assert !flatline.workflow.send_signal(request)?
+            assert flatline.workflow.claim_signals(.Some("sale-7"), "second", 1_000_000_000, 1)?.is_empty()
+            let changed = ObSalesClose { key: 7, first_version: 3, second_version: 2 }
+            assert sales_apply(changed, delivery, .None)?.transition.is_rejected()
+            assert sales_apply(m, order_check, .None)?.transition.is_ignored()
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            let claims = flatline.workflow.claim_signals(.Some("sale-7"), "second", 1_000_000_000, 1)?
+            assert claims.len() == 1 && claims[0].signal_id == request.signal_id
+            let message = std.json.decode<SalesCut>(claims[0].payload_json)?
+            assert message == delivery
+            let closed = sales_apply(m, message, .Some(claims[0].signal_id.clone()))?
+            assert closed.revision == 2 && closed.scheduled_keys.len() == 1
+            let intent = flatline.workflow.Store.load_intent(closed.scheduled_keys[0])?
+            let result = std.json.decode<SalesCut>(intent.payload_json)?
+            assert result == SalesCut { key: 7, origin: "ofbiz.sales-close", status: "Closed", version: 2 }
+            let replay = sales_apply(m, message, .None)?
+            assert replay.transition.is_ignored() && replay.scheduled_keys.is_empty()
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            assert flatline.workflow.claim_signals(.Some("sale-7"), "third", 1_000_000_000, 1)?.is_empty()
+            let (last, final) = flatline.workflow.load_state<ObSalesCloseSnapshot>("sale-7", 1, sales_read)?
+            assert last == 2 && final.phase == "Closed" && final.second == "Observed"
+        }
+    }
+}

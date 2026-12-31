@@ -188,56 +188,11 @@ function ViewportCanvasInner({
 
   if (webglError) {
     return (
-      <div
-        role="alert"
-        style={{
-          position: "absolute",
-          inset: 0,
-          display: "grid",
-          placeItems: "center",
-          padding: "2rem",
-          background:
-            "radial-gradient(900px 480px at 50% 42%, rgba(34,211,238,0.12), transparent 65%), #05080f",
-          color: "#cbd5e1",
-          textAlign: "center",
-        }}
-      >
-        <div
-          style={{
-            maxWidth: "460px",
-            padding: "1.5rem",
-            borderRadius: "12px",
-            border: "1px solid rgba(245, 158, 11, 0.36)",
-            background: "rgba(6, 11, 20, 0.88)",
-            backdropFilter: "blur(12px)",
-          }}
-        >
-          <p
-            style={{
-              margin: "0 0 0.5rem",
-              fontFamily: "var(--font-mono)",
-              fontSize: "0.75rem",
-              letterSpacing: "0.1em",
-              textTransform: "uppercase",
-              color: "#fcd34d",
-            }}
-          >
-            WebGL2 Viewport Unavailable
-          </p>
-          <p style={{ margin: "0 0 0.75rem", fontSize: "0.95rem", color: "#e6edf7" }}>
-            Your browser could not start the 3D workflow network. You can still use the
-            simulation controls, test faults and inspect the workflow.
-          </p>
-          <p
-            style={{
-              margin: 0,
-              fontFamily: "var(--font-mono)",
-              fontSize: "0.78rem",
-              color: "#94a3b8",
-            }}
-          >
-            {webglError}
-          </p>
+      <div role="alert" className="viewport-error">
+        <div>
+          <h2>3D view unavailable</h2>
+          <p>You can still run the simulation, test a fault and inspect a workflow.</p>
+          <details><summary>WebGL error</summary><code>{webglError}</code></details>
         </div>
       </div>
     );

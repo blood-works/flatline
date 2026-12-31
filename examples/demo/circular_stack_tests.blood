@@ -1,0 +1,342 @@
+namespace flatline.example.demo
+
+// Unclassified administrative circular, one primary address, no copies.
+// Versions, recipient IDs and message handles refer to immutable local rows.
+@derive(Copy, Eq, Show)
+priv enum CircularHeading { Received, Dated(u64), Prepared(u64), Manual }
+
+@derive(Copy, Eq, Show)
+priv enum HeadingInput { Authorisation(u64), DateOnly(u64), Primary(bool) }
+
+priv fn CircularHeading.step(s: CircularHeading, e: HeadingInput) -> flatline.state.Transition<CircularHeading, u64> {
+    match s {
+        .Received => match e {
+            .Authorisation(n) | .DateOnly(n) if n > 0 => flatline.state.accept_quiet(CircularHeading.Dated(n))
+            _ => flatline.state.reject(s, "validate authorisation date first")
+        }
+        .Dated(n) => match e {
+            .Primary(true) => flatline.state.accept(CircularHeading.Prepared(n), [n])
+            .Primary(false) => flatline.state.accept_quiet(CircularHeading.Manual)
+            _ => flatline.state.reject(s, "cannot replace the date")
+        }
+        _ => flatline.state.ignore(s, "heading decision recorded")
+    }
+}
+
+test "CircularHeading preserves the authorisation date and holds missing primary precedence" {
+    let start = CircularHeading.Received
+    assert start.step(.DateOnly(0)).is_rejected()
+    assert start.step(.Primary(true)).is_rejected()
+    let dated = start.step(.Authorisation(12)).state_cloned()
+    assert dated.step(.DateOnly(13)).is_rejected()
+    assert dated.step(.Primary(false)) == flatline.state.accept_quiet(CircularHeading.Manual)
+    let fallback = start.step(.DateOnly(13)).state_cloned()
+    let ready = fallback.step(.Primary(true))
+    assert ready == flatline.state.accept(CircularHeading.Prepared(13), [13])
+    assert ready.state_cloned().step(.Primary(true)).is_ignored()
+    assert dated.step(.Primary(true)) == flatline.state.accept(CircularHeading.Prepared(12), [12])
+}
+
+@derive(Copy, Eq, Show)
+priv enum NoticeRequest { Draft, Requested(bool, bool, bool), Suppressed, Invalid }
+
+@derive(Copy, Eq, Show)
+priv struct NotifyFlags {
+    never: bool
+    success: bool
+    failure: bool
+    delay: bool
+}
+
+priv fn NoticeRequest.step(s: NoticeRequest, flags: NotifyFlags) -> flatline.state.Transition<NoticeRequest, NotifyFlags> {
+    if s != .Draft { return flatline.state.ignore(s, "recipient already decided") }
+    let selected = flags.success || flags.failure || flags.delay
+    if flags.never == selected { return flatline.state.accept_quiet(NoticeRequest.Invalid) }
+    if flags.never { return flatline.state.accept(NoticeRequest.Suppressed, [flags]) }
+    flatline.state.accept(NoticeRequest.Requested(flags.success, flags.failure, flags.delay), [flags])
+}
+
+test "NoticeRequest refuses mixed NEVER and preserves independently requested reports" {
+    let start = NoticeRequest.Draft
+    let flags = NotifyFlags { never: true, success: false, failure: false, delay: false }
+    assert start.step(flags) == flatline.state.accept(NoticeRequest.Suppressed, [flags])
+    flags.success = true
+    assert start.step(flags) == flatline.state.accept_quiet(NoticeRequest.Invalid)
+    flags.never = false
+    flags.delay = true
+    let ready = start.step(flags)
+    assert ready == flatline.state.accept(NoticeRequest.Requested(true, false, true), [flags])
+    flags.failure = true
+    assert ready.state_cloned().step(flags).is_ignored()
+    flags = NotifyFlags { never: false, success: false, failure: false, delay: false }
+    assert start.step(flags) == flatline.state.accept_quiet(NoticeRequest.Invalid)
+}
+
+@derive(Copy, Eq, Show)
+priv enum RecipientReport { Open(u64), Deferred(u64), Delivered, Abandoned, Forwarded, Expanded }
+
+@derive(Copy, Eq, Show)
+priv enum ReportAction { Delayed, Delivered, Failed, Relayed, Expanded }
+
+priv fn RecipientReport.step(s: RecipientReport, recipient: u64, action: ReportAction)
+    -> flatline.state.Transition<RecipientReport, ReportAction> {
+    match s {
+        .Open(id) | .Deferred(id) => {
+            if id == 0 || id != recipient { return flatline.state.reject(s, "other recipient") }
+            match action {
+                .Delayed => flatline.state.accept_quiet(RecipientReport.Deferred(id))
+                .Delivered => flatline.state.accept(RecipientReport.Delivered, [action])
+                .Failed => flatline.state.accept(RecipientReport.Abandoned, [action])
+                .Relayed => flatline.state.accept(RecipientReport.Forwarded, [action])
+                .Expanded => flatline.state.accept(RecipientReport.Expanded, [action])
+            }
+        }
+        _ => flatline.state.ignore(s, "final for this reporting hop")
+    }
+}
+
+test "RecipientReport distinguishes a delayed attempt from a relay or a final delivery" {
+    let start = RecipientReport.Open(7)
+    assert start.step(8, .Delivered).is_rejected()
+    let delayed = start.step(7, .Delayed)
+    assert delayed == flatline.state.accept_quiet(RecipientReport.Deferred(7))
+    for s in [start, delayed.state_cloned()] {
+        assert s.step(7, .Delayed) == delayed
+        assert s.step(7, .Relayed) == flatline.state.accept(RecipientReport.Forwarded, [ReportAction.Relayed])
+        assert s.step(7, .Expanded) == flatline.state.accept(RecipientReport.Expanded, [ReportAction.Expanded])
+        assert s.step(7, .Failed) == flatline.state.accept(RecipientReport.Abandoned, [ReportAction.Failed])
+        let done = s.step(7, .Delivered)
+        assert done == flatline.state.accept(RecipientReport.Delivered, [ReportAction.Delivered])
+        assert done.state_cloned().step(7, .Delayed).is_ignored()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DispositionRecord { Waiting(u64), Shown, Processed, Dispatched, Deleted }
+
+@derive(Copy, Eq, Show)
+priv enum DispositionSignal { Displayed, Processed, Dispatched, Deleted }
+
+priv fn DispositionRecord.step(s: DispositionRecord, id: u64, e: DispositionSignal)
+    -> flatline.state.Transition<DispositionRecord, DispositionSignal> {
+    let .Waiting(expected) = s else { return flatline.state.ignore(s, "disposition recorded") }
+    if id == 0 || id != expected { return flatline.state.reject(s, "unknown original") }
+    let state = match e {
+        .Displayed => DispositionRecord.Shown
+        .Processed => DispositionRecord.Processed
+        .Dispatched => DispositionRecord.Dispatched
+        .Deleted => DispositionRecord.Deleted
+    }
+    flatline.state.accept(state, [e])
+}
+
+test "DispositionRecord retains the client action without inferring human acknowledgement" {
+    let s = DispositionRecord.Waiting(9)
+    assert s.step(10, .Displayed).is_rejected()
+    let shown = s.step(9, .Displayed)
+    assert shown == flatline.state.accept(DispositionRecord.Shown, [DispositionSignal.Displayed])
+    assert shown.state_cloned().step(9, .Deleted).is_ignored()
+    assert s.step(9, .Processed) == flatline.state.accept(DispositionRecord.Processed, [DispositionSignal.Processed])
+    assert s.step(9, .Dispatched) == flatline.state.accept(DispositionRecord.Dispatched, [DispositionSignal.Dispatched])
+    assert s.step(9, .Deleted) == flatline.state.accept(DispositionRecord.Deleted, [DispositionSignal.Deleted])
+}
+
+@derive(Copy, Eq, Show)
+priv enum CircularSubmission { Review(u64), Sending(u64), Investigating(u64), Accepted, Held }
+
+@derive(Copy, Eq, Show)
+priv enum SubmissionSignal { Release(bool, bool), Refuse, Lost, Accepted, Reconciled, Inconclusive }
+
+@derive(Copy, Eq, Show)
+priv enum SubmissionAction { Send(u64), Inspect(u64), Track(u64), Hold(u64) }
+
+priv fn CircularSubmission.step(s: CircularSubmission, id: u64, e: SubmissionSignal)
+    -> flatline.state.Transition<CircularSubmission, SubmissionAction> {
+    match s {
+        .Review(k) | .Sending(k) | .Investigating(k) => {
+            if id != k || id == 0 { return flatline.state.reject(s, "wrong envelope") }
+        }
+        _ => return flatline.state.ignore(s, "submission closed")
+    }
+    match s {
+        .Review(_) if e == SubmissionSignal.Release(true, true) =>
+            flatline.state.accept(CircularSubmission.Sending(id), [SubmissionAction.Send(id)])
+        .Review(_) if e is .Release(_, _) =>
+            flatline.state.accept(CircularSubmission.Held, [SubmissionAction.Hold(id)])
+        .Sending(_) if e == .Lost =>
+            flatline.state.accept(CircularSubmission.Investigating(id), [SubmissionAction.Inspect(id)])
+        .Sending(_) if e == .Refuse =>
+            flatline.state.accept(CircularSubmission.Held, [SubmissionAction.Hold(id)])
+        .Sending(_) if e == .Accepted =>
+            flatline.state.accept(CircularSubmission.Accepted, [SubmissionAction.Track(id)])
+        .Investigating(_) if e == .Reconciled =>
+            flatline.state.accept(CircularSubmission.Accepted, [SubmissionAction.Track(id)])
+        .Investigating(_) if e == .Inconclusive => flatline.state.ignore(s, "remain parked")
+        _ => flatline.state.reject(s, "wrong submission phase")
+    }
+}
+
+test "CircularSubmission isolates an uncertain final relay response without a repeat send" {
+    let s = CircularSubmission.Review(9)
+    assert s.step(8, .Release(true, true)).is_rejected()
+    assert s.step(9, .Release(false, true)) == flatline.state.accept(CircularSubmission.Held, [SubmissionAction.Hold(9)])
+    assert s.step(9, .Release(true, false)) == flatline.state.accept(CircularSubmission.Held, [SubmissionAction.Hold(9)])
+    let send = s.step(9, .Release(true, true))
+    assert send == flatline.state.accept(CircularSubmission.Sending(9), [SubmissionAction.Send(9)])
+    let pending = send.state_cloned()
+    assert pending.step(9, .Refuse).state_cloned() == .Held
+    assert pending.step(9, .Accepted) == flatline.state.accept(CircularSubmission.Accepted, [SubmissionAction.Track(9)])
+    let lost = pending.step(9, .Lost)
+    assert lost == flatline.state.accept(CircularSubmission.Investigating(9), [SubmissionAction.Inspect(9)])
+    let parked = lost.state_cloned()
+    assert parked.step(9, .Accepted).is_rejected()
+    assert parked.step(9, .Inconclusive).is_ignored()
+    assert parked.step(9, .Release(true, true)).is_rejected()
+    assert parked.step(9, .Reconciled) == flatline.state.accept(CircularSubmission.Accepted, [SubmissionAction.Track(9)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum CircularEvidence { Watching(u64), ShownFirst(u64), DeliveredFirst(u64), Paired, Held }
+
+@derive(Copy, Eq, Show)
+priv enum CircularProof { Report(ReportAction), Disposition(DispositionSignal), Expired }
+
+@derive(Copy, Eq, Show)
+priv enum CircularDecision { Pair(u64), Refer(u64) }
+
+priv fn CircularEvidence.step(s: CircularEvidence, id: u64, e: CircularProof)
+    -> flatline.state.Transition<CircularEvidence, CircularDecision> {
+    match s {
+        .Watching(k) | .ShownFirst(k) | .DeliveredFirst(k) => {
+            if id == 0 || k != id { return flatline.state.reject(s, "wrong evidence key") }
+        }
+        _ => return flatline.state.ignore(s, "evidence closed")
+    }
+    match e {
+        .Report(.Delayed) => flatline.state.ignore(s, "no final report yet")
+        .Report(.Delivered) => match s {
+            .Watching(_) => flatline.state.accept_quiet(CircularEvidence.DeliveredFirst(id))
+            .ShownFirst(_) => flatline.state.accept(CircularEvidence.Paired, [CircularDecision.Pair(id)])
+            _ => flatline.state.ignore(s, "delivery recorded")
+        }
+        .Disposition(.Displayed) => match s {
+            .Watching(_) => flatline.state.accept_quiet(CircularEvidence.ShownFirst(id))
+            .DeliveredFirst(_) => flatline.state.accept(CircularEvidence.Paired, [CircularDecision.Pair(id)])
+            _ => flatline.state.ignore(s, "display recorded")
+        }
+        _ => flatline.state.accept(CircularEvidence.Held, [CircularDecision.Refer(id)])
+    }
+}
+
+test "CircularEvidence pairs reports once in either order and refers unresolved cases" {
+    let s = CircularEvidence.Watching(9)
+    let display = CircularProof.Disposition(.Displayed)
+    let delivery = CircularProof.Report(.Delivered)
+    let shown = s.step(9, display).state_cloned()
+    let delivered = s.step(9, delivery).state_cloned()
+    assert shown == .ShownFirst(9)
+    assert delivered == .DeliveredFirst(9)
+    assert shown.step(9, display).is_ignored()
+    assert delivered.step(9, delivery).is_ignored()
+    let pair = shown.step(9, delivery)
+    assert pair == flatline.state.accept(CircularEvidence.Paired, [CircularDecision.Pair(9)])
+    assert delivered.step(9, display) == pair
+    assert pair.state_cloned().step(9, display).is_ignored()
+    for state in [s, shown, delivered] {
+        assert state.step(8, delivery).is_rejected()
+        assert state.step(9, .Report(.Delayed)).is_ignored()
+        for issue in [CircularProof.Expired, .Report(.Failed), .Report(.Relayed), .Report(.Expanded),
+            .Disposition(.Deleted), .Disposition(.Processed), .Disposition(.Dispatched)] {
+            assert state.step(9, issue) == flatline.state.accept(CircularEvidence.Held, [CircularDecision.Refer(9)])
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CircularRegister { Pending(u64), Tracking(u64), Filed, Held }
+
+@derive(Copy, Eq, Show)
+priv enum CircularHandoff { Submission(SubmissionAction), Evidence(CircularDecision) }
+
+@derive(Copy, Eq, Show)
+priv enum CircularRegisterAction { Observe(u64), File(u64), Review(u64) }
+
+priv fn CircularRegister.step(s: CircularRegister, e: CircularHandoff)
+    -> flatline.state.Transition<CircularRegister, CircularRegisterAction> {
+    match s {
+        .Pending(k) => match e {
+            .Submission(.Track(id)) if k > 0 && id == k =>
+                flatline.state.accept(CircularRegister.Tracking(id), [CircularRegisterAction.Observe(id)])
+            .Submission(.Hold(id)) if k > 0 && id == k =>
+                flatline.state.accept(CircularRegister.Held, [CircularRegisterAction.Review(id)])
+            _ => flatline.state.reject(s, "require a submission decision for this envelope")
+        }
+        .Tracking(k) => match e {
+            .Evidence(.Pair(id)) if k > 0 && id == k =>
+                flatline.state.accept(CircularRegister.Filed, [CircularRegisterAction.File(id)])
+            .Evidence(.Refer(id)) if k > 0 && id == k =>
+                flatline.state.accept(CircularRegister.Held, [CircularRegisterAction.Review(id)])
+            .Submission(.Track(id)) if k > 0 && id == k => flatline.state.ignore(s, "already observing")
+            _ => flatline.state.reject(s, "require a matching evidence decision")
+        }
+        _ => flatline.state.ignore(s, "closed register")
+    }
+}
+
+test "CircularRegister fences the recipient and refuses to file an early decision" {
+    let s = CircularRegister.Pending(3)
+    assert s.step(.Evidence(.Pair(3))).is_rejected()
+    assert s.step(.Submission(.Track(4))).is_rejected()
+    assert s.step(.Submission(.Send(3))).is_rejected()
+    assert s.step(.Submission(.Hold(3))) == flatline.state.accept(CircularRegister.Held, [CircularRegisterAction.Review(3)])
+    let tracking = s.step(.Submission(.Track(3)))
+    assert tracking == flatline.state.accept(CircularRegister.Tracking(3), [CircularRegisterAction.Observe(3)])
+    let active = tracking.state_cloned()
+    assert active.step(.Submission(.Track(3))).is_ignored()
+    assert active.step(.Evidence(.Pair(4))).is_rejected()
+    assert active.step(.Evidence(.Refer(3))) == flatline.state.accept(CircularRegister.Held, [CircularRegisterAction.Review(3)])
+}
+
+test "CircularRegister integration reconciles an uncertain relay and files only paired evidence" {
+    let heading = CircularHeading.Received.step(.DateOnly(30)).state_cloned().step(.Primary(true))
+    let flags = NotifyFlags { never: false, success: true, failure: true, delay: true }
+    let request = NoticeRequest.Draft.step(flags)
+    let sent = CircularSubmission.Review(7).step(7, .Release(heading.state_cloned() == .Prepared(30),
+        request.state_cloned() == .Requested(true, true, true)))
+    assert sent == flatline.state.accept(CircularSubmission.Sending(7), [SubmissionAction.Send(7)])
+    let parked = sent.state_cloned().step(7, .Lost).state_cloned()
+    assert parked.step(7, .Inconclusive).is_ignored()
+    let .Accepted(resumed) = parked.step(7, .Reconciled) else {
+        assert false
+        return
+    }
+    let started = CircularRegister.Pending(7).step(.Submission(resumed.commands[0]))
+    assert started == flatline.state.accept(CircularRegister.Tracking(7), [CircularRegisterAction.Observe(7)])
+    let register = started.state_cloned()
+    let .Accepted(display) = DispositionRecord.Waiting(7).step(7, .Displayed) else {
+        assert false
+        return
+    }
+    let shown = CircularEvidence.Watching(7).step(7, .Disposition(display.commands[0])).state_cloned()
+    assert shown == .ShownFirst(7)
+    let waiting = RecipientReport.Open(7).step(7, .Delayed).state_cloned()
+    assert waiting.step(6, .Delivered).is_rejected()
+    for action in [ReportAction.Delivered, .Relayed] {
+        let .Accepted(report) = waiting.step(7, action) else {
+            assert false
+            return
+        }
+        let .Accepted(decision) = shown.step(7, .Report(report.commands[0])) else {
+            assert false
+            return
+        }
+        let handoff = CircularHandoff.Evidence(decision.commands[0])
+        let result = register.step(handoff)
+        if action == .Delivered {
+            assert result == flatline.state.accept(CircularRegister.Filed, [CircularRegisterAction.File(7)])
+        } else {
+            assert result == flatline.state.accept(CircularRegister.Held, [CircularRegisterAction.Review(7)])
+        }
+        assert result.state_cloned().step(handoff).is_ignored()
+    }
+}

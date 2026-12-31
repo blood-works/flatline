@@ -1,0 +1,309 @@
+namespace flatline.example.demo
+
+// One serialised case, one immutable history cut. Handles are repository-local.
+@derive(Copy, Eq, Show)
+priv enum PalletHistory { Tracking(Option<u64>), Finished, Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum PalletRecord { Add(u64), Observe, Remove(u64), Clear(u64), End }
+
+@derive(Copy, Eq, Show)
+priv enum PalletEvidence { Membership(Option<u64>), Inspect }
+
+priv fn PalletHistory.step(s: PalletHistory, e: PalletRecord) -> flatline.state.Transition<PalletHistory, PalletEvidence> {
+    let .Tracking(parent) = s else { return flatline.state.ignore(s, "history closed") }
+    match e {
+        .Add(id) => {
+            if id == 0 { return flatline.state.reject(s, "missing parent") }
+            if parent is .Some(prior) {
+                if prior != id { return flatline.state.accept(PalletHistory.Conflict, [PalletEvidence.Inspect]) }
+                return flatline.state.ignore(s, "already linked")
+            }
+            flatline.state.accept_quiet(PalletHistory.Tracking(.Some(id)))
+        }
+        .Observe => flatline.state.accept_quiet(s)
+        .Remove(id) => {
+            if parent != Option.Some(id) { return flatline.state.reject(s, "unmatched removal") }
+            flatline.state.accept_quiet(PalletHistory.Tracking(.None))
+        }
+        .Clear(id) => {
+            if id == 0 { return flatline.state.reject(s, "missing parent") }
+            if parent != Option.Some(id) { return flatline.state.ignore(s, "other pallet") }
+            flatline.state.accept_quiet(PalletHistory.Tracking(.None))
+        }
+        .End => flatline.state.accept(PalletHistory.Finished, [PalletEvidence.Membership(parent)])
+    }
+}
+
+test "PalletHistory preserves membership on partial observation and checks the parent on removal" {
+    let open = PalletHistory.Tracking(.None)
+    assert open.step(.Add(0)).is_rejected()
+    let linked = open.step(.Add(17)).state_cloned()
+    assert linked.step(.Observe).state_cloned() == linked
+    assert linked.step(.Remove(18)).is_rejected()
+    assert linked.step(.Clear(18)).is_ignored()
+    assert linked.step(.Clear(17)).state_cloned() == open
+    assert linked.step(.Remove(17)).state_cloned() == open
+    assert linked.step(.Add(18)) == flatline.state.accept(PalletHistory.Conflict, [PalletEvidence.Inspect])
+    assert linked.step(.End) == flatline.state.accept(PalletHistory.Finished, [PalletEvidence.Membership(.Some(17))])
+    assert open.step(.End) == flatline.state.accept(PalletHistory.Finished, [PalletEvidence.Membership(.None)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum OrderAssociation { Unknown, Linked, Removed, Closed, Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum AssociationFact { Add, Observe, Delete, End }
+
+@derive(Copy, Eq, Show)
+priv enum AssociationResult { Evidence(bool), CheckHistory }
+
+priv fn OrderAssociation.step(s: OrderAssociation, e: AssociationFact) -> flatline.state.Transition<OrderAssociation, AssociationResult> {
+    if s == OrderAssociation.Closed || s == OrderAssociation.Conflict { return flatline.state.ignore(s, "association closed") }
+    match e {
+        .Add => flatline.state.accept_quiet(OrderAssociation.Linked)
+        .Observe => {
+            if s == OrderAssociation.Removed { return flatline.state.accept(OrderAssociation.Conflict, [AssociationResult.CheckHistory]) }
+            flatline.state.accept_quiet(OrderAssociation.Linked)
+        }
+        .Delete => flatline.state.accept_quiet(OrderAssociation.Removed)
+        .End => flatline.state.accept(OrderAssociation.Closed, [AssociationResult.Evidence(s == OrderAssociation.Linked)])
+    }
+}
+
+test "OrderAssociation distinguishes a confirmed link from a contradictory observation" {
+    let start = OrderAssociation.Unknown
+    let linked = start.step(.Observe).state_cloned()
+    assert linked == OrderAssociation.Linked
+    assert linked.step(.End) == flatline.state.accept(OrderAssociation.Closed, [AssociationResult.Evidence(true)])
+    let removed = linked.step(.Delete).state_cloned()
+    assert removed.step(.End) == flatline.state.accept(OrderAssociation.Closed, [AssociationResult.Evidence(false)])
+    assert removed.step(.Observe) == flatline.state.accept(OrderAssociation.Conflict, [AssociationResult.CheckHistory])
+    assert removed.step(.Add).state_cloned() == linked
+    assert start.step(.Add).state_cloned() == linked
+    assert start.step(.End) == flatline.state.accept(OrderAssociation.Closed, [AssociationResult.Evidence(false)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum CaseLocation { Following(Option<u64>), Sealed }
+
+@derive(Copy, Eq, Show)
+priv enum LocationFact { ReadPoint(u64), Business(u64), Contradicted, End }
+
+@derive(Copy, Eq, Show)
+priv enum LocationEvidence { LastKnown(Option<u64>) }
+
+priv fn CaseLocation.step(s: CaseLocation, e: LocationFact) -> flatline.state.Transition<CaseLocation, LocationEvidence> {
+    let .Following(current) = s else { return flatline.state.ignore(s, "location closed") }
+    match e {
+        .ReadPoint(_) => flatline.state.accept_quiet(s)
+        .Business(site) => {
+            if site == 0 { return flatline.state.reject(s, "missing business location") }
+            flatline.state.accept_quiet(CaseLocation.Following(.Some(site)))
+        }
+        .Contradicted => flatline.state.accept_quiet(CaseLocation.Following(.None))
+        .End => flatline.state.accept(CaseLocation.Sealed, [LocationEvidence.LastKnown(current)])
+    }
+}
+
+test "CaseLocation keeps the scan point separate from the last known business location" {
+    let start = CaseLocation.Following(.None)
+    assert start.step(.ReadPoint(41)).state_cloned() == start
+    assert start.step(.Business(0)).is_rejected()
+    let site = start.step(.Business(5)).state_cloned().step(.ReadPoint(51)).state_cloned()
+    assert site.step(.End) == flatline.state.accept(CaseLocation.Sealed, [LocationEvidence.LastKnown(.Some(5))])
+    assert site.step(.Business(6)).state_cloned() == CaseLocation.Following(.Some(6))
+    assert site.step(.Contradicted).state_cloned().step(.End) == flatline.state.accept(CaseLocation.Sealed, [LocationEvidence.LastKnown(.None)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum PersistentFlag { Reading(Option<bool>), Sealed }
+
+@derive(Copy, Eq, Show)
+priv enum FlagNotice { Lists(bool, bool), End }
+
+@derive(Copy, Eq, Show)
+priv enum FlagEvidence { Condition(Option<bool>) }
+
+priv fn PersistentFlag.step(s: PersistentFlag, e: FlagNotice) -> flatline.state.Transition<PersistentFlag, FlagEvidence> {
+    let .Reading(prior) = s else { return flatline.state.ignore(s, "flag closed") }
+    match e {
+        .Lists(added, removed) => {
+            if added && removed { return flatline.state.reject(s, "ambiguous condition") }
+            if !added && !removed { return flatline.state.accept_quiet(s) }
+            flatline.state.accept_quiet(PersistentFlag.Reading(.Some(added)))
+        }
+        .End => flatline.state.accept(PersistentFlag.Sealed, [FlagEvidence.Condition(prior)])
+    }
+}
+
+test "PersistentFlag distinguishes an unknown condition from explicit removal" {
+    let start = PersistentFlag.Reading(.None)
+    assert start.step(.End) == flatline.state.accept(PersistentFlag.Sealed, [FlagEvidence.Condition(.None)])
+    let set_flag = start.step(.Lists(true, false)).state_cloned()
+    assert set_flag.step(.Lists(false, false)).state_cloned() == set_flag
+    assert set_flag.step(.Lists(true, true)).is_rejected()
+    assert set_flag.step(.End) == flatline.state.accept(PersistentFlag.Sealed, [FlagEvidence.Condition(.Some(true))])
+    let cleared = set_flag.step(.Lists(false, true)).state_cloned()
+    assert cleared.step(.End) == flatline.state.accept(PersistentFlag.Sealed, [FlagEvidence.Condition(.Some(false))])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ShipmentScope { Membership(u64), Association(u64, u64), Bound(u64), Unresolved }
+
+@derive(Copy, Eq, Show)
+priv enum ScopeRecord { Parent(u64), NoParent, Linked, NoLink, Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum ScopeWork { CheckOrder(u64), Include(u64), Hold }
+
+priv fn ShipmentScope.step(s: ShipmentScope, revision: u64, e: ScopeRecord) -> flatline.state.Transition<ShipmentScope, ScopeWork> {
+    match s {
+        .Membership(active) => {
+            if active != revision { return flatline.state.reject(s, "wrong cut") }
+            match e {
+                .Parent(id) => {
+                    if id == 0 { return flatline.state.reject(s, "missing parent") }
+                    flatline.state.accept(ShipmentScope.Association(active, id), [ScopeWork.CheckOrder(id)])
+                }
+                .NoParent | .Conflict => flatline.state.accept(ShipmentScope.Unresolved, [ScopeWork.Hold])
+                _ => flatline.state.reject(s, "parent required")
+            }
+        }
+        .Association(active, id) => {
+            if active != revision { return flatline.state.reject(s, "old transaction evidence") }
+            match e {
+                .Linked => flatline.state.accept(ShipmentScope.Bound(id), [ScopeWork.Include(id)])
+                .NoLink | .Conflict => flatline.state.accept(ShipmentScope.Unresolved, [ScopeWork.Hold])
+                _ => flatline.state.reject(s, "require direct transaction evidence")
+            }
+        }
+        _ => flatline.state.ignore(s, "scope closed")
+    }
+}
+
+test "ShipmentScope never infers a direct purchase order link from pallet membership" {
+    let initial = ShipmentScope.Membership(4)
+    assert initial.step(4, .Linked).is_rejected()
+    assert initial.step(4, .NoParent).state_cloned() == ShipmentScope.Unresolved
+    let selected = initial.step(4, .Parent(17))
+    assert selected == flatline.state.accept(ShipmentScope.Association(4, 17), [ScopeWork.CheckOrder(17)])
+    let pending = selected.state_cloned()
+    assert pending.step(3, .Linked).is_rejected()
+    assert pending.step(4, .NoLink) == flatline.state.accept(ShipmentScope.Unresolved, [ScopeWork.Hold])
+    assert pending.step(4, .Linked) == flatline.state.accept(ShipmentScope.Bound(17), [ScopeWork.Include(17)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum CaseObservation { Locating(u64), CheckingFlag(u64, u64), Recorded(u64, bool), Incomplete }
+
+@derive(Copy, Eq, Show)
+priv enum ObservationRecord { Location(u64), Condition(bool), Missing }
+
+@derive(Copy, Eq, Show)
+priv enum ObservationWork { CheckCondition, Record(u64, bool), RequestEvidence }
+
+priv fn CaseObservation.step(s: CaseObservation, revision: u64, e: ObservationRecord) -> flatline.state.Transition<CaseObservation, ObservationWork> {
+    match s {
+        .Locating(active) => {
+            if revision != active { return flatline.state.reject(s, "wrong location revision") }
+            if e == ObservationRecord.Missing { return flatline.state.accept(CaseObservation.Incomplete, [ObservationWork.RequestEvidence]) }
+            let .Location(site) = e else { return flatline.state.reject(s, "missing site evidence") }
+            if site == 0 { return flatline.state.reject(s, "invalid site") }
+            flatline.state.accept(CaseObservation.CheckingFlag(active, site), [ObservationWork.CheckCondition])
+        }
+        .CheckingFlag(active, site) => {
+            if revision != active { return flatline.state.reject(s, "wrong condition revision") }
+            if e == ObservationRecord.Missing { return flatline.state.accept(CaseObservation.Incomplete, [ObservationWork.RequestEvidence]) }
+            let .Condition(value) = e else { return flatline.state.reject(s, "require explicit condition") }
+            flatline.state.accept(CaseObservation.Recorded(site, value), [ObservationWork.Record(site, value)])
+        }
+        _ => flatline.state.ignore(s, "observation closed")
+    }
+}
+
+test "CaseObservation pairs a business location with explicit condition evidence" {
+    let start = CaseObservation.Locating(4)
+    assert start.step(4, .Condition(false)).is_rejected()
+    assert start.step(4, .Missing).state_cloned() == CaseObservation.Incomplete
+    let check = start.step(4, .Location(5)).state_cloned()
+    assert check.step(3, .Condition(false)).is_rejected()
+    assert check.step(4, .Missing) == flatline.state.accept(CaseObservation.Incomplete, [ObservationWork.RequestEvidence])
+    assert check.step(4, .Condition(true)) == flatline.state.accept(CaseObservation.Recorded(5, true), [ObservationWork.Record(5, true)])
+    assert check.step(4, .Condition(false)) == flatline.state.accept(CaseObservation.Recorded(5, false), [ObservationWork.Record(5, false)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum TraceReport { Scoping(u64), Collecting(u64, u64), Issued, Held }
+
+@derive(Copy, Eq, Show)
+priv enum TraceReportSignal { Include(u64), Evidence(u64, bool), Unresolved, Corrected }
+
+@derive(Copy, Eq, Show)
+priv enum TraceAction { ReadCase(u64), SaveReport(u64, u64, u64, bool), Inspect, Rebuild }
+
+priv fn TraceReport.step(s: TraceReport, revision: u64, e: TraceReportSignal) -> flatline.state.Transition<TraceReport, TraceAction> {
+    match s {
+        .Scoping(active) => {
+            if active != revision { return flatline.state.reject(s, "wrong scope") }
+            match e {
+                .Include(parent) => {
+                    if parent == 0 { return flatline.state.reject(s, "invalid pallet") }
+                    flatline.state.accept(TraceReport.Collecting(active, parent), [TraceAction.ReadCase(active)])
+                }
+                .Unresolved => flatline.state.accept(TraceReport.Held, [TraceAction.Inspect])
+                .Corrected => flatline.state.accept(TraceReport.Held, [TraceAction.Rebuild])
+                _ => flatline.state.reject(s, "unbound case")
+            }
+        }
+        .Collecting(active, parent) => {
+            if active != revision { return flatline.state.reject(s, "mixed cut") }
+            match e {
+                .Evidence(site, value) => {
+                    if site == 0 { return flatline.state.reject(s, "missing site") }
+                    flatline.state.accept(TraceReport.Issued, [TraceAction.SaveReport(active, parent, site, value)])
+                }
+                .Unresolved => flatline.state.accept(TraceReport.Held, [TraceAction.Inspect])
+                .Corrected => flatline.state.accept(TraceReport.Held, [TraceAction.Rebuild])
+                _ => flatline.state.reject(s, "scope fixed")
+            }
+        }
+        _ => flatline.state.ignore(s, "report cut closed")
+    }
+}
+
+test "TraceReport fences both joins and invalidates a corrected history" {
+    let start = TraceReport.Scoping(4)
+    assert start.step(4, .Evidence(5, true)).is_rejected()
+    assert start.step(4, .Unresolved) == flatline.state.accept(TraceReport.Held, [TraceAction.Inspect])
+    assert start.step(4, .Corrected).state_cloned() == TraceReport.Held
+    let scope = start.step(4, .Include(17))
+    assert scope == flatline.state.accept(TraceReport.Collecting(4, 17), [TraceAction.ReadCase(4)])
+    let pending = scope.state_cloned()
+    assert pending.step(3, .Evidence(5, true)).is_rejected()
+    assert pending.step(4, .Unresolved).state_cloned() == TraceReport.Held
+    assert pending.step(4, .Corrected) == flatline.state.accept(TraceReport.Held, [TraceAction.Rebuild])
+    let saved = pending.step(4, .Evidence(5, true))
+    assert saved == flatline.state.accept(TraceReport.Issued, [TraceAction.SaveReport(4, 17, 5, true)])
+    assert saved.state_cloned().step(4, .Evidence(5, true)).is_ignored()
+}
+
+test "TraceReport integration rejects mixed history before reporting an explicitly unset flag" {
+    let pending = ShipmentScope.Membership(4).step(4, .Parent(17)).state_cloned()
+    let .Bound(parent) = pending.step(4, .Linked).state_cloned() else {
+        assert false
+        return
+    }
+    let report = TraceReport.Scoping(4).step(4, .Include(parent)).state_cloned()
+    let .Collecting(cut, _) = report else {
+        assert false
+        return
+    }
+    let located = CaseObservation.Locating(cut).step(cut, .Location(5)).state_cloned()
+    assert located.step(3, .Condition(false)).is_rejected()
+    let .Recorded(site, flag) = located.step(cut, .Condition(false)).state_cloned() else {
+        assert false
+        return
+    }
+    assert report.step(cut, .Evidence(site, flag)) == flatline.state.accept(TraceReport.Issued, [TraceAction.SaveReport(4, 17, 5, false)])
+}

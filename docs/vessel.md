@@ -23,6 +23,7 @@ npm run --silent explain -- / --json
 npm run --silent explain -- /why --json
 npm run --silent explain -- /performance --json
 npm run test:flows
+npm run test:lab
 npm run test:portal
 npm run test:proxy
 node scripts/test-scene-math.mjs
@@ -40,15 +41,30 @@ The first build writes `web/public/flatline_sim.wasm`. Vessel copies public file
 - **HTML pages.** Direct visits to [Why Flatline](../web/app/why/page.tsx) at `/why`, `/performance`, `/docs` and its reference guides use zero initial JavaScript. The [payment guide](../web/app/docs/page.tsx) links into the reference pages. The catch-all route uses `loadDoc` and lists paths with `generateStaticParams`. Keep private fields out of the entire loader result because navigation JSON also exposes it.
 - **Proxy.** Keep the hub URL in server code and use request handlers for the existing JSON API. Live frames and health checks must reflect the current hub, so leave shared loader caching off.
 
+## Interactive Blood editor
+
+[State Academy](../web/src/content/academy.ts) pairs questions with named catalogue scenarios. Pin the event, occurrence and expected state. The public lesson, editor, JSON checkpoint and Markdown use the same decision. The course and [developer handbook](../web/src/content/start.ts) are separate entries in `/docs.json`. Run `npm run test:portal` after building to check answers, links and delivery, and `npm run test:docs` for the native reference tests.
+
+From any replay, choose **Edit chart in Blood**. The [editor](../web/src/features/lab/Lab.tsx) runs on its own interactive route so the guides stay HTML-only. The [compiler adapter](../web/src/server/compiler.server.ts) rebuilds a validated decision function from catalogue variants, embeds the generated copy of `state/machine.blood`, then calls the pinned compiler with a frozen, dependency-free package and no host capabilities. It uses a private temporary store per job and a temporary compiler cache per process. The server never executes the WebAssembly. The browser checks every transition, including absent pairs, and all named scenario paths. See [the exercise and agent command](handbook.md#edit-a-failure-rule).
+
+- GET `/api/lab/{id}` returns the starter function, allowed names, guards and expected paths. POST a JSON object containing only `source` to the same URL. The limit is 8,192 characters, 64 rules and 16 KiB per request. Never submit credentials. The service discards comments and constructs the compiler input from known identifiers.
+- A 202 response means repeat the same request after `retryAfterMs`. A 200 includes the compiler version and base64 module. The import-free `chart_step` export takes zero-based indices in `states` and `events`. Zero means no rule. Positive results are one-based state indices. Compilation alone says nothing about correctness.
+- Invalid rules return 422 with the line. Each process admits one build at a time, keeps 32 recent modules and permits 30 new builds per minute. Handle 429 with backoff. A missing or mismatched toolchain returns 503. Set CPU, memory and request limits at the hosting boundary before enabling public compilation.
+- The runtime needs Blood 0.0.28, its matching standard store, wasm32 Clang, wasm-ld and writable temporary storage. The Docker build includes those tools. Direct local starts should use `web/` as the working directory. The full-file endpoint selects public Blood files from the parent directory by catalogue ID. A file that lacks the current excerpt cannot replace it in the viewer.
+
 ## Run locally
 
-From `web/`, run `npm run dev -- --no-open` for development. To inspect the production build, start a fresh process after the build succeeds.
+From `web/`, run `npm run dev -- --no-open` and open the address printed by Vessel. The home page and `/reliability` can display the public [Railway demo](https://flatline-erp.up.railway.app/reliability) without a local ERP or credentials. The development server polls the public, read-only `/api/reliability`, `/api/deployment` and `/api/history` feeds. Only validated sample and history cursors go upstream. The demo processes synthetic orders. The console hub at `/console` is configured separately.
+
+To opt out for one session, run `FLATLINE_ERP_URL='' npm run dev -- --no-open`. The live feeds will be unavailable unless you supply local services. Setting either `FLATLINE_ERP_URL` or `FLATLINE_AUDITOR_URL` disables the public fallback for all three feeds so local and public results stay separate. The fallback is disabled in production and when a Railway project ID is present. Test the routing offline with `node --test scripts/test-railway-preview.mjs` in `web/`.
+
+To inspect the production build, start a fresh process after the build succeeds.
 
 ```sh
 FLATLINE_BACKEND_URL=http://127.0.0.1:8081 npm start -- --host 127.0.0.1 --port 3000
 ```
 
-Open [the portal](http://127.0.0.1:3000/), [the statecharts](http://127.0.0.1:3000/statecharts), [the console](http://127.0.0.1:3000/console) or [the docs](http://127.0.0.1:3000/docs). The browser sandbox works with the hub offline. For a local live cluster, start the following in a second terminal from the repository root using disposable SQLite data.
+Open [the portal](http://127.0.0.1:3000/), [the statecharts](http://127.0.0.1:3000/statecharts), [State Academy](http://127.0.0.1:3000/academy), [the console](http://127.0.0.1:3000/console) or [the docs](http://127.0.0.1:3000/docs). The browser sandbox works with the hub offline. For a local live cluster, start the following in a second terminal from the repository root using disposable SQLite data.
 
 ```sh
 blood --frozen run flatline.sim.main -- serve --host 127.0.0.1 --port 8081 --sqlite :memory:

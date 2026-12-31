@@ -1,0 +1,157 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum LineReview { Selecting, Cancelling, Reinstating, Closed }
+
+@derive(Copy, Eq, Show)
+priv enum LineEvidence { PendingCancellation, ConfirmedBS, Interim, Cancelled, Unsuccessful, Requested, Exception }
+
+@derive(Copy, Eq, Show)
+priv enum LineReply { TrackCancellation, CheckEligibility, Stop, Continue, AwaitDecision, Refer }
+
+// Each case owns one immutable line. BQ and BS are different entry paths.
+// Requested means a request was recorded, never that it was granted.
+priv fn LineReview.step(s: LineReview, e: LineEvidence)
+    -> flatline.state.Transition<LineReview, LineReply> {
+    if s == .Closed { return flatline.state.ignore(s, "review complete") }
+    if e == .Exception { return flatline.state.accept(LineReview.Closed, [LineReply.Refer]) }
+    match s {
+        .Selecting if e == .PendingCancellation => flatline.state.accept(LineReview.Cancelling, [LineReply.TrackCancellation])
+        .Selecting if e == .ConfirmedBS => flatline.state.accept(LineReview.Reinstating, [LineReply.CheckEligibility])
+        .Cancelling if e == .Interim => flatline.state.ignore(s, "await final status")
+        .Cancelling if e == .Cancelled => flatline.state.accept(LineReview.Closed, [LineReply.Stop])
+        .Cancelling if e == .Unsuccessful => flatline.state.accept(LineReview.Closed, [LineReply.Continue])
+        .Reinstating if e == .Requested => flatline.state.accept(LineReview.Closed, [LineReply.AwaitDecision])
+        _ => flatline.state.reject(s, "wrong cancellation episode")
+    }
+}
+
+test "LineReview never turns a cancellation confirmation into reinstatement authority" {
+    let start = LineReview.Selecting
+    assert start.step(.Requested).is_rejected()
+    let pending = start.step(.PendingCancellation).state_cloned()
+    assert pending.step(.Interim).is_ignored()
+    assert pending.step(.ConfirmedBS).is_rejected()
+    assert pending.step(.Requested).is_rejected()
+    assert pending.step(.Unsuccessful) == flatline.state.accept(LineReview.Closed, [LineReply.Continue])
+    let done = pending.step(.Cancelled)
+    assert done == flatline.state.accept(LineReview.Closed, [LineReply.Stop])
+    assert done.state_cloned().step(.ConfirmedBS).is_ignored()
+    let bs = start.step(.ConfirmedBS).state_cloned()
+    assert bs.step(.Cancelled).is_rejected()
+    assert bs.step(.Requested) == flatline.state.accept(LineReview.Closed, [LineReply.AwaitDecision])
+    assert bs.step(.Exception) == flatline.state.accept(LineReview.Closed, [LineReply.Refer])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptFile { Both, AwaitReceipt, AwaitNotice, Filed, Held }
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptProof { Matched, Filed143, Partial, Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum ReceiptReply { Complete, Refer }
+
+// Start in Both for one linked cancellation notice, otherwise AwaitReceipt.
+// Only a sealed in-scope whole shipment match counts as Matched.
+priv fn ReceiptFile.step(s: ReceiptFile, e: ReceiptProof)
+    -> flatline.state.Transition<ReceiptFile, ReceiptReply> {
+    if s == .Filed || s == .Held { return flatline.state.ignore(s, "file closed") }
+    if e == .Conflict { return flatline.state.accept(ReceiptFile.Held, [ReceiptReply.Refer]) }
+    if e == .Partial { return flatline.state.ignore(s, "incomplete evidence") }
+    match s {
+        .Both if e == .Matched => flatline.state.accept_quiet(ReceiptFile.AwaitNotice)
+        .Both if e == .Filed143 => flatline.state.accept_quiet(ReceiptFile.AwaitReceipt)
+        .AwaitReceipt if e == .Matched => flatline.state.accept(ReceiptFile.Filed, [ReceiptReply.Complete])
+        .AwaitNotice if e == .Filed143 => flatline.state.accept(ReceiptFile.Filed, [ReceiptReply.Complete])
+        _ => flatline.state.ignore(s, "no outstanding matching requirement")
+    }
+}
+
+test "ReceiptFile joins independent receipt and notice records in either order" {
+    let both = ReceiptFile.Both
+    let shipment = both.step(.Matched).state_cloned()
+    assert shipment == ReceiptFile.AwaitNotice
+    assert shipment.step(.Matched).is_ignored()
+    assert shipment.step(.Partial).is_ignored()
+    let notice = both.step(.Filed143).state_cloned()
+    assert notice == ReceiptFile.AwaitReceipt
+    assert notice.step(.Filed143).is_ignored()
+    let completed = notice.step(.Matched)
+    assert completed == flatline.state.accept(ReceiptFile.Filed, [ReceiptReply.Complete])
+    assert shipment.step(.Filed143) == completed
+    assert completed.state_cloned().step(.Matched).is_ignored()
+    assert notice.step(.Conflict) == flatline.state.accept(ReceiptFile.Held, [ReceiptReply.Refer])
+}
+
+@derive(Copy, Eq, Show)
+priv enum RequisitionDesk { Review(u64), Decision(u64), Receiving(u64), Filed, Cancelled, Held }
+
+@derive(Copy, Eq, Show)
+priv enum DeskSignal { Stop, Continue, AwaitDecision, Granted, Complete, Refer }
+
+@derive(Copy, Eq, Show)
+priv enum DeskAction { OpenFile(u64), Archive(u64), Refer(u64) }
+
+// The key binds the case to a specific document, suffix and line revision.
+// Granted needs a separate positive decision for the full original quantity.
+priv fn RequisitionDesk.step(s: RequisitionDesk, key: u64, e: DeskSignal)
+    -> flatline.state.Transition<RequisitionDesk, DeskAction> {
+    let expected = match s {
+        .Review(n) | .Decision(n) | .Receiving(n) => n
+        _ => return flatline.state.ignore(s, "desk case closed")
+    }
+    if key == 0 || key != expected { return flatline.state.reject(s, "different line") }
+    if e == .Refer { return flatline.state.accept(RequisitionDesk.Held, [DeskAction.Refer(key)]) }
+    if (s is .Review(_) && e == .Continue) || (s is .Decision(_) && e == .Granted) {
+        return flatline.state.accept(RequisitionDesk.Receiving(key), [DeskAction.OpenFile(key)])
+    }
+    match s {
+        .Review(_) if e == .Stop => flatline.state.accept_quiet(RequisitionDesk.Cancelled)
+        .Review(_) if e == .AwaitDecision => flatline.state.accept_quiet(RequisitionDesk.Decision(key))
+        .Receiving(_) if e == .Complete => flatline.state.accept(RequisitionDesk.Filed, [DeskAction.Archive(key)])
+        _ => flatline.state.reject(s, "wrong stage")
+    }
+}
+
+test "RequisitionDesk requires an independent grant and a matched receiving file" {
+    let desk = RequisitionDesk.Review(8)
+    assert desk.step(8, .Granted).is_rejected()
+    assert desk.step(8, .Stop).state_cloned().step(8, .Continue).is_ignored()
+    let waiting = desk.step(8, .AwaitDecision).state_cloned()
+    assert waiting.step(8, .Continue).is_rejected()
+    assert waiting.step(8, .Complete).is_rejected()
+    assert waiting.step(9, .Granted).is_rejected()
+    assert waiting.step(8, .Refer) == flatline.state.accept(RequisitionDesk.Held, [DeskAction.Refer(8)])
+    let active = waiting.step(8, .Granted)
+    assert active == desk.step(8, .Continue)
+    assert active.state_cloned().step(8, .Granted).is_rejected()
+    assert active.state_cloned().step(9, .Complete).is_rejected()
+}
+
+test "RequisitionDesk integration joins failed cancellation and receiving paperwork" {
+    let line = LineReview.Selecting.step(.PendingCancellation).state_cloned()
+    let .Accepted(status) = line.step(.Unsuccessful) else {
+        assert false
+        return
+    }
+    assert status.commands == [LineReply.Continue]
+    let .Accepted(job) = RequisitionDesk.Review(8).step(8, .Continue) else {
+        assert false
+        return
+    }
+    let .OpenFile(key) = job.commands[0] else {
+        assert false
+        return
+    }
+    let receipt = ReceiptFile.Both.step(.Matched).state_cloned()
+    assert receipt.step(.Partial).is_ignored()
+    let .Accepted(report) = receipt.step(.Filed143) else {
+        assert false
+        return
+    }
+    assert report.commands == [ReceiptReply.Complete]
+    let result = job.next.step(key, .Complete)
+    assert result == flatline.state.accept(RequisitionDesk.Filed, [DeskAction.Archive(8)])
+    assert result.state_cloned().step(key, .Complete).is_ignored()
+}

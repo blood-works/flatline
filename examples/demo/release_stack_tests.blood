@@ -1,0 +1,314 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum CheckVerdict { Watching(u64, u64), Passed, Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum CheckResult { Running, Success, Other, Missing }
+
+// The adapter verifies repository, check name, provider app and run identity.
+// Missing denotes a completed run with no usable conclusion.
+priv fn CheckVerdict.step(s: CheckVerdict, commit: u64, run: u64, e: CheckResult)
+    -> flatline.state.Transition<CheckVerdict, u64> {
+    let .Watching(sha, id) = s else { return flatline.state.ignore(s, "run sealed") }
+    if commit == 0 || run == 0 || commit != sha || run != id { return flatline.state.reject(s, "foreign run") }
+    match e {
+        .Running => flatline.state.ignore(s, "not concluded")
+        .Success => flatline.state.accept(CheckVerdict.Passed, [commit])
+        .Other => flatline.state.accept_quiet(CheckVerdict.Blocked)
+        .Missing => flatline.state.reject(s, "missing conclusion")
+    }
+}
+
+test "CheckVerdict excludes neutral or skipped checks under an explicit success policy" {
+    let open = CheckVerdict.Watching(7, 44)
+    assert open.step(8, 44, .Success).is_rejected()
+    assert open.step(7, 45, .Success).is_rejected()
+    assert open.step(7, 44, .Missing).is_rejected()
+    assert open.step(7, 44, .Running).is_ignored()
+    assert open.step(7, 44, .Other).state_cloned() == CheckVerdict.Blocked
+    let success = open.step(7, 44, .Success)
+    assert success == flatline.state.accept(CheckVerdict.Passed, [7])
+    assert success.state_cloned().step(7, 44, .Success).is_ignored()
+}
+
+@derive(Copy, Eq, Show)
+priv enum CommitContexts { Inspecting(u64), Passed, Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum ContextResult { Absent, Pending, Failed, Success }
+
+// Each observation is a full snapshot. Check two locally required contexts
+// as well as the provider's combined state across all reported contexts.
+priv fn CommitContexts.step(s: CommitContexts, commit: u64, build: ContextResult, tests: ContextResult, combined: ContextResult)
+    -> flatline.state.Transition<CommitContexts, u64> {
+    let .Inspecting(sha) = s else { return flatline.state.ignore(s, "sealed snapshot") }
+    if commit == 0 || commit != sha { return flatline.state.reject(s, "wrong commit") }
+    if build == .Failed || tests == .Failed || combined == .Failed {
+        return flatline.state.accept_quiet(CommitContexts.Blocked)
+    }
+    if build != .Success || tests != .Success || combined != .Success {
+        return flatline.state.ignore(s, "pending or missing evidence")
+    }
+    flatline.state.accept(CommitContexts.Passed, [commit])
+}
+
+test "CommitContexts never treats a missing required context as success" {
+    let inspect = CommitContexts.Inspecting(7)
+    assert inspect.step(7, .Absent, .Absent, .Pending).is_ignored()
+    assert inspect.step(7, .Success, .Absent, .Success).is_ignored()
+    assert inspect.step(7, .Pending, .Success, .Pending).is_ignored()
+    assert inspect.step(7, .Success, .Success, .Failed).state_cloned() == CommitContexts.Blocked
+    assert inspect.step(7, .Success, .Failed, .Failed).state_cloned() == CommitContexts.Blocked
+    assert inspect.step(8, .Success, .Success, .Success).is_rejected()
+    assert inspect.step(7, .Success, .Success, .Success) == flatline.state.accept(CommitContexts.Passed, [7])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DeploymentBinding { Looking(ReleaseTarget), Matched(u64), Mismatch }
+
+@derive(Copy, Eq, Show)
+priv struct ReleaseTarget { commit: u64, environment: u64, task: u64 }
+
+// Validate the selected deployment record itself, independent of a mutable ref.
+priv fn DeploymentBinding.step(s: DeploymentBinding, id: u64, actual: ReleaseTarget)
+    -> flatline.state.Transition<DeploymentBinding, u64> {
+    let .Looking(wanted) = s else { return flatline.state.ignore(s, "bound") }
+    if id == 0 || actual.commit == 0 || actual.environment == 0 || actual.task == 0 {
+        return flatline.state.reject(s, "incomplete record")
+    }
+    if actual != wanted { return flatline.state.accept_quiet(DeploymentBinding.Mismatch) }
+    flatline.state.accept(DeploymentBinding.Matched(id), [id])
+}
+
+test "DeploymentBinding rejects a different commit, environment or task behind the same ref" {
+    let target = ReleaseTarget { commit: 7, environment: 6, task: 2 }
+    let search = DeploymentBinding.Looking(target)
+    assert search.step(0, target).is_rejected()
+    assert search.step(31, target) == flatline.state.accept(DeploymentBinding.Matched(31), [31])
+    let actual = target
+    actual.commit = 8
+    assert search.step(31, actual).state_cloned() == DeploymentBinding.Mismatch
+    actual = target
+    actual.task = 3
+    assert search.step(31, actual).state_cloned() == DeploymentBinding.Mismatch
+    actual = target
+    actual.environment = 1
+    assert search.step(31, actual).state_cloned() == DeploymentBinding.Mismatch
+}
+
+@derive(Copy, Eq, Show)
+priv enum DeploymentHistory { Empty, Current(u64, DeploymentState), Conflict }
+
+@derive(Copy, Eq, Show)
+priv enum DeploymentState { Progress, Success, Failed, Inactive }
+
+// Version is a local monotonically ordered observation of the provider's
+// current status, not the event delivery sequence or the status ID.
+priv fn DeploymentHistory.step(s: DeploymentHistory, version: u64, value: DeploymentState)
+    -> flatline.state.Transition<DeploymentHistory, bool> {
+    if version == 0 { return flatline.state.reject(s, "unknown observation") }
+    if s == .Conflict { return flatline.state.ignore(s, "rebuild required") }
+    if s is .Current(prior, current) {
+        if version < prior { return flatline.state.reject(s, "stale snapshot") }
+        if version == prior && current == value { return flatline.state.ignore(s, "duplicate") }
+        if version == prior { return flatline.state.accept_quiet(DeploymentHistory.Conflict) }
+    }
+    flatline.state.accept(DeploymentHistory.Current(version, value), [value == .Success])
+}
+
+test "DeploymentHistory replaces a prior success when the deployment becomes inactive" {
+    let current = DeploymentHistory.Empty.step(1, .Progress).state_cloned()
+    let ok = current.step(2, .Success)
+    assert ok == flatline.state.accept(DeploymentHistory.Current(2, .Success), [true])
+    let live = ok.state_cloned()
+    assert live.step(2, .Success).is_ignored()
+    assert live.step(2, .Failed).state_cloned() == DeploymentHistory.Conflict
+    let retired = live.step(3, .Inactive)
+    assert retired == flatline.state.accept(DeploymentHistory.Current(3, .Inactive), [false])
+    assert retired.state_cloned().step(2, .Success).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum RevisionAudit { Both(u64), NeedRun(u64), NeedStatuses(u64), Verified, Held }
+
+@derive(Copy, Eq, Show)
+priv enum RevisionEvent { Run, Statuses, Problem }
+
+@derive(Copy, Eq, Show)
+priv enum RevisionSignal { Verified(u64), Refer }
+
+priv fn RevisionAudit.step(s: RevisionAudit, commit: u64, e: RevisionEvent)
+    -> flatline.state.Transition<RevisionAudit, RevisionSignal> {
+    let expected = match s {
+        .Both(k) | .NeedRun(k) | .NeedStatuses(k) => k
+        _ => return flatline.state.ignore(s, "closed")
+    }
+    if commit == 0 || commit != expected { return flatline.state.reject(s, "wrong commit") }
+    if e == .Problem { return flatline.state.accept(RevisionAudit.Held, [RevisionSignal.Refer]) }
+    match s {
+        .Both(_) if e == .Run => flatline.state.accept_quiet(RevisionAudit.NeedStatuses(commit))
+        .Both(_) => flatline.state.accept_quiet(RevisionAudit.NeedRun(commit))
+        .NeedRun(_) if e == .Run => flatline.state.accept(RevisionAudit.Verified, [RevisionSignal.Verified(commit)])
+        .NeedStatuses(_) if e == .Statuses => flatline.state.accept(RevisionAudit.Verified, [RevisionSignal.Verified(commit)])
+        _ => flatline.state.ignore(s, "already received")
+    }
+}
+
+test "RevisionAudit joins separately verified check and status resources" {
+    let open = RevisionAudit.Both(7)
+    let run = open.step(7, .Run).state_cloned()
+    assert run.step(7, .Run).is_ignored()
+    assert run.step(8, .Statuses).is_rejected()
+    assert run.step(7, .Problem).state_cloned() == RevisionAudit.Held
+    let statuses = open.step(7, .Statuses).state_cloned()
+    assert statuses.step(7, .Run) == run.step(7, .Statuses)
+    assert run.step(7, .Statuses) == flatline.state.accept(RevisionAudit.Verified, [RevisionSignal.Verified(7)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum EnvironmentAudit { Selecting(u64), Observing(u64, u64), Reported, Held }
+
+@derive(Copy, Eq, Show)
+priv enum EnvironmentEvent { Bound(u64), Progress(u64), Successful(u64, u64), Problem }
+
+@derive(Copy, Eq, Show)
+priv enum EnvironmentSignal { Observe(u64), Evidence(u64, u64, u64), Refer }
+
+priv fn EnvironmentAudit.step(s: EnvironmentAudit, e: EnvironmentEvent)
+    -> flatline.state.Transition<EnvironmentAudit, EnvironmentSignal> {
+    if s == .Reported || s == .Held { return flatline.state.ignore(s, "closed") }
+    if e == .Problem { return flatline.state.accept(EnvironmentAudit.Held, [EnvironmentSignal.Refer]) }
+    match s {
+        .Selecting(sha) => match e {
+            .Bound(id) if id > 0 => flatline.state.accept(EnvironmentAudit.Observing(sha, id), [EnvironmentSignal.Observe(id)])
+            _ => flatline.state.reject(s, "bind deployment first")
+        }
+        .Observing(sha, id) => match e {
+            .Progress(n) if n == id => flatline.state.ignore(s, "no success")
+            .Successful(n, version) if n == id && version > 0 =>
+                flatline.state.accept(EnvironmentAudit.Reported, [EnvironmentSignal.Evidence(sha, id, version)])
+            _ => flatline.state.reject(s, "wrong deployment or observation")
+        }
+        _ => flatline.state.reject(s, "wrong stage")
+    }
+}
+
+test "EnvironmentAudit correlates the latest observation to the selected deployment" {
+    let start = EnvironmentAudit.Selecting(7)
+    assert start.step(.Successful(31, 1)).is_rejected()
+    let checking = start.step(.Bound(31)).state_cloned()
+    assert checking.step(.Progress(31)).is_ignored()
+    assert checking.step(.Successful(32, 1)).is_rejected()
+    assert checking.step(.Successful(31, 0)).is_rejected()
+    assert checking.step(.Problem).state_cloned() == EnvironmentAudit.Held
+    assert checking.step(.Successful(31, 1)) == flatline.state.accept(EnvironmentAudit.Reported, [EnvironmentSignal.Evidence(7, 31, 1)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReleaseEvidence { Revision(u64), Environment(u64), Candidate(u64, u64, u64), Filed, Held }
+
+@derive(Copy, Eq, Show)
+priv enum ReleaseObservation { Verified(u64), Evidence(u64, u64, u64), Seal(u64, u64, u64, bool), Refer }
+
+@derive(Copy, Eq, Show)
+priv enum ReleaseRecord { Inspect(u64), Recheck(u64, u64), File(u64, u64, u64), Investigate }
+
+// This service records a point-in-time comparison. No action changes a
+// repository, triggers a deployment or approves an environment.
+priv fn ReleaseEvidence.step(s: ReleaseEvidence, e: ReleaseObservation)
+    -> flatline.state.Transition<ReleaseEvidence, ReleaseRecord> {
+    if s == .Filed || s == .Held { return flatline.state.ignore(s, "report closed") }
+    if e == .Refer { return flatline.state.accept(ReleaseEvidence.Held, [ReleaseRecord.Investigate]) }
+    match e {
+        .Verified(sha) if sha > 0 && s == ReleaseEvidence.Revision(sha) =>
+            flatline.state.accept(ReleaseEvidence.Environment(sha), [ReleaseRecord.Inspect(sha)])
+        .Evidence(sha, id, v) if id > 0 && v > 0 && s == ReleaseEvidence.Environment(sha) =>
+            flatline.state.accept(ReleaseEvidence.Candidate(sha, id, v), [ReleaseRecord.Recheck(id, v)])
+        .Seal(sha, id, v, true) if s == ReleaseEvidence.Candidate(sha, id, v) =>
+            flatline.state.accept(ReleaseEvidence.Filed, [ReleaseRecord.File(sha, id, v)])
+        .Seal(_, _, _, _) if s is .Candidate(_, _, _) =>
+            flatline.state.accept(ReleaseEvidence.Held, [ReleaseRecord.Investigate])
+        _ => flatline.state.reject(s, "incorrect revision or phase")
+    }
+}
+
+test "ReleaseEvidence requires a fresh comparison of both sources before filing" {
+    let start = ReleaseEvidence.Revision(7)
+    assert start.step(.Verified(8)).is_rejected()
+    assert start.step(.Evidence(7, 31, 2)).is_rejected()
+    let scan = start.step(.Verified(7)).state_cloned()
+    assert scan.step(.Evidence(8, 31, 2)).is_rejected()
+    let ready = scan.step(.Evidence(7, 31, 2)).state_cloned()
+    assert ready.step(.Seal(7, 31, 2, false)).state_cloned() == ReleaseEvidence.Held
+    assert ready.step(.Seal(7, 31, 3, true)).state_cloned() == ReleaseEvidence.Held
+    assert ready.step(.Seal(7, 32, 2, true)).state_cloned() == ReleaseEvidence.Held
+    assert scan.step(.Refer).state_cloned() == ReleaseEvidence.Held
+}
+
+test "ReleaseEvidence integration invalidates a report when a later status retires the deployment" {
+    let .Accepted(run) = CheckVerdict.Watching(7, 44).step(7, 44, .Success) else {
+        assert false
+        return
+    }
+    let .Accepted(contexts) = CommitContexts.Inspecting(7).step(7, .Success, .Success, .Success) else {
+        assert false
+        return
+    }
+    let first = RevisionAudit.Both(7).step(run.commands[0], .Run).state_cloned()
+    let .Accepted(commit) = first.step(contexts.commands[0], .Statuses) else {
+        assert false
+        return
+    }
+    let .Verified(sha) = commit.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(job) = ReleaseEvidence.Revision(7).step(.Verified(sha)) else {
+        assert false
+        return
+    }
+    let .Inspect(revision) = job.commands[0] else {
+        assert false
+        return
+    }
+    let target = ReleaseTarget { commit: revision, environment: 6, task: 2 }
+    let .Accepted(binding) = DeploymentBinding.Looking(target).step(31, target) else {
+        assert false
+        return
+    }
+    let .Accepted(watch) = EnvironmentAudit.Selecting(revision).step(.Bound(binding.commands[0])) else {
+        assert false
+        return
+    }
+    let .Observe(id) = watch.commands[0] else {
+        assert false
+        return
+    }
+    let .Accepted(status) = DeploymentHistory.Empty.step(2, .Success) else {
+        assert false
+        return
+    }
+    let .Current(version, _) = status.next else {
+        assert false
+        return
+    }
+    assert status.commands == [true]
+    let .Accepted(report) = watch.next.step(.Successful(id, version)) else {
+        assert false
+        return
+    }
+    let .Evidence(key, deployment, v) = report.commands[0] else {
+        assert false
+        return
+    }
+    let pending = job.next.step(.Evidence(key, deployment, v)).state_cloned()
+    let .Accepted(retired) = status.next.step(3, .Inactive) else {
+        assert false
+        return
+    }
+    assert pending.step(.Seal(key, deployment, v, retired.commands[0])).state_cloned() == ReleaseEvidence.Held
+    let done = pending.step(.Seal(key, deployment, v, status.commands[0]))
+    assert done == flatline.state.accept(ReleaseEvidence.Filed, [ReleaseRecord.File(7, 31, 2)])
+    assert done.state_cloned().step(.Seal(key, deployment, v, true)).is_ignored()
+}

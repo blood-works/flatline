@@ -1,0 +1,290 @@
+namespace flatline.example.demo
+
+// Opaque provider values are represented by local handles. Each command to
+// checkpoint a page requires the corresponding effects to be durable first.
+@derive(Copy, Eq, Show)
+priv enum GraphRound { Reading(u64), Complete(u64), Rebuild }
+
+@derive(Copy, Eq, Show)
+priv enum GraphResult { Next(u64), Delta(u64), Reset, InvalidLinks }
+
+@derive(Copy, Eq, Show)
+priv enum GraphCommand { Follow(u64), SaveDelta(u64) }
+
+priv fn GraphRound.step(s: GraphRound, request: u64, e: GraphResult) -> flatline.state.Transition<GraphRound, GraphCommand> {
+    let .Reading(expected) = s else { return flatline.state.ignore(s, "round closed") }
+    if request != expected { return flatline.state.ignore(s, "obsolete request generation") }
+    match e {
+        .Next(handle) => flatline.state.accept(GraphRound.Reading(handle), [GraphCommand.Follow(handle)])
+        .Delta(handle) => flatline.state.accept(GraphRound.Complete(handle), [GraphCommand.SaveDelta(handle)])
+        .Reset => flatline.state.accept_quiet(GraphRound.Rebuild)
+        .InvalidLinks => flatline.state.reject(s, "expected one continuation or checkpoint")
+    }
+}
+
+test "GraphRound never saves a continuation as a delta checkpoint" {
+    let read = GraphRound.Reading(1)
+    let next = read.step(1, .Next(2))
+    assert next == flatline.state.accept(GraphRound.Reading(2), [GraphCommand.Follow(2)])
+    let pending = next.state_cloned()
+    assert pending.step(1, .Delta(3)).is_ignored()
+    assert pending.step(2, .InvalidLinks).is_rejected()
+    assert pending.step(2, .Delta(4)) == flatline.state.accept(GraphRound.Complete(4), [GraphCommand.SaveDelta(4)])
+    assert pending.step(2, .Reset) == flatline.state.accept_quiet(GraphRound.Rebuild)
+}
+
+@derive(Copy, Eq, Show)
+priv enum CalendarReplica { Delta(u64), Initial, Published(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum CalendarResult { Page(u64), Last(u64), Gone }
+
+@derive(Copy, Eq, Show)
+priv enum CalendarCommand { NextDelta(u64, u64), ClearAndList, NextInitial(u64), Commit(u64) }
+
+priv fn CalendarReplica.step(s: CalendarReplica, e: CalendarResult) -> flatline.state.Transition<CalendarReplica, CalendarCommand> {
+    match s {
+        .Published(_) => flatline.state.ignore(s, "generation closed")
+        .Delta(token) => match e {
+            .Page(page) => flatline.state.accept(s, [CalendarCommand.NextDelta(token, page)])
+            .Last(next) => flatline.state.accept(CalendarReplica.Published(next), [CalendarCommand.Commit(next)])
+            .Gone => flatline.state.accept(CalendarReplica.Initial, [CalendarCommand.ClearAndList])
+        }
+        .Initial => match e {
+            .Page(page) => flatline.state.accept(s, [CalendarCommand.NextInitial(page)])
+            .Last(next) => flatline.state.accept(CalendarReplica.Published(next), [CalendarCommand.Commit(next)])
+            .Gone => flatline.state.reject(s, "no incremental token in use")
+        }
+    }
+}
+
+test "CalendarReplica holds the original sync token through pagination and clears it on 410" {
+    let read = CalendarReplica.Delta(9)
+    assert read.step(.Page(17)) == flatline.state.accept(read, [CalendarCommand.NextDelta(9, 17)])
+    assert read.step(.Last(12)) == flatline.state.accept(CalendarReplica.Published(12), [CalendarCommand.Commit(12)])
+    assert read.step(.Gone) == flatline.state.accept(CalendarReplica.Initial, [CalendarCommand.ClearAndList])
+    let initial = CalendarReplica.Initial
+    assert initial.step(.Page(3)) == flatline.state.accept(initial, [CalendarCommand.NextInitial(3)])
+    assert initial.step(.Gone).is_rejected()
+    assert initial.step(.Last(12)) == read.step(.Last(12))
+}
+
+@derive(Copy, Eq, Show)
+priv enum MailboxHistory { Watching(u64), Reading(u64), Checkpoint(u64), Rebuild }
+
+@derive(Copy, Eq, Show)
+priv enum MailboxSignal { Push(u64), Poll, Page(u64), Last(u64), Missing }
+
+@derive(Copy, Eq, Show)
+priv enum MailboxAction { List(u64), Continue(u64, u64), Save(u64) }
+
+priv fn MailboxHistory.step(s: MailboxHistory, e: MailboxSignal) -> flatline.state.Transition<MailboxHistory, MailboxAction> {
+    match s {
+        .Watching(start) => match e {
+            .Push(_) | .Poll => flatline.state.accept(MailboxHistory.Reading(start), [MailboxAction.List(start)])
+            _ => flatline.state.reject(s, "not listing history")
+        }
+        .Reading(start) => match e {
+            .Page(token) => flatline.state.accept(s, [MailboxAction.Continue(start, token)])
+            .Last(id) if id >= start => flatline.state.accept(MailboxHistory.Checkpoint(id), [MailboxAction.Save(id)])
+            .Missing => flatline.state.accept_quiet(MailboxHistory.Rebuild)
+            _ => flatline.state.reject(s, "do not advance from this event")
+        }
+        _ => flatline.state.ignore(s, "cycle closed")
+    }
+}
+
+test "MailboxHistory treats push as a wakeup and tolerates non-contiguous history IDs" {
+    let start = MailboxHistory.Watching(12)
+    let wake = start.step(.Push(85))
+    assert wake == flatline.state.accept(MailboxHistory.Reading(12), [MailboxAction.List(12)])
+    assert start.step(.Poll) == wake
+    let reading = wake.state_cloned()
+    assert reading.step(.Page(6)) == flatline.state.accept(reading, [MailboxAction.Continue(12, 6)])
+    assert reading.step(.Last(7)).is_rejected()
+    assert reading.step(.Last(91)) == flatline.state.accept(MailboxHistory.Checkpoint(91), [MailboxAction.Save(91)])
+    assert reading.step(.Missing) == flatline.state.accept_quiet(MailboxHistory.Rebuild)
+}
+
+@derive(Copy, Eq, Show)
+priv enum FolderCursor { Polling(u64), Listing, Current(u64), Missing }
+
+@derive(Copy, Eq, Show)
+priv enum FolderResult { More(u64), Last(u64), Reset, Path }
+
+@derive(Copy, Eq, Show)
+priv enum FolderAction { Continue(u64), Save(u64), ListFolder }
+
+priv fn FolderCursor.step(s: FolderCursor, e: FolderResult) -> flatline.state.Transition<FolderCursor, FolderAction> {
+    match s {
+        .Polling(_) | .Listing => match e {
+            .More(cursor) => flatline.state.accept(FolderCursor.Polling(cursor), [FolderAction.Continue(cursor)])
+            .Last(cursor) => flatline.state.accept(FolderCursor.Current(cursor), [FolderAction.Save(cursor)])
+            .Reset if s is .Polling(_) => flatline.state.accept(FolderCursor.Listing, [FolderAction.ListFolder])
+            .Path => flatline.state.accept_quiet(FolderCursor.Missing)
+            .Reset => flatline.state.reject(s, "not a continuation request")
+        }
+        _ => flatline.state.ignore(s, "poll complete")
+    }
+}
+
+test "FolderCursor distinguishes Dropbox reset from path loss and saves empty-page cursors" {
+    let poll = FolderCursor.Polling(5)
+    assert poll.step(.More(8)) == flatline.state.accept(FolderCursor.Polling(8), [FolderAction.Continue(8)])
+    assert poll.step(.Last(10)) == flatline.state.accept(FolderCursor.Current(10), [FolderAction.Save(10)])
+    assert poll.step(.Path) == flatline.state.accept_quiet(FolderCursor.Missing)
+    assert poll.step(.Reset) == flatline.state.accept(FolderCursor.Listing, [FolderAction.ListFolder])
+    let listing = FolderCursor.Listing
+    assert listing.step(.Reset).is_rejected()
+    assert listing.step(.Last(10)) == poll.step(.Last(10))
+    assert listing.step(.Path) == poll.step(.Path)
+    assert listing.step(.More(8)) == poll.step(.More(8))
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReplayWindow { Disconnected(u64), Listening, Applying(u64), Saved(u64), Backfill }
+
+@derive(Copy, Eq, Show)
+priv enum ReplaySignal { Resume, Change(u64), AlreadyApplied(u64), Committed, Gap }
+
+@derive(Copy, Eq, Show)
+priv enum ReplayAction { SubscribeAfter(u64), Apply, Save(u64) }
+
+priv fn ReplayWindow.step(s: ReplayWindow, e: ReplaySignal) -> flatline.state.Transition<ReplayWindow, ReplayAction> {
+    match s {
+        .Disconnected(cursor) => match e {
+            .Resume => flatline.state.accept(ReplayWindow.Listening, [ReplayAction.SubscribeAfter(cursor)])
+            .Gap => flatline.state.accept_quiet(ReplayWindow.Backfill)
+            _ => flatline.state.reject(s, "not subscribed")
+        }
+        .Listening => match e {
+            .Change(cursor) => flatline.state.accept(ReplayWindow.Applying(cursor), [ReplayAction.Apply])
+            .AlreadyApplied(cursor) => flatline.state.accept(ReplayWindow.Saved(cursor), [ReplayAction.Save(cursor)])
+            .Gap => flatline.state.accept_quiet(ReplayWindow.Backfill)
+            _ => flatline.state.reject(s, "no change received")
+        }
+        .Applying(cursor) => match e {
+            .Committed => flatline.state.accept(ReplayWindow.Saved(cursor), [ReplayAction.Save(cursor)])
+            _ => flatline.state.reject(s, "earlier effect unresolved")
+        }
+        _ => flatline.state.ignore(s, "cycle closed")
+    }
+}
+
+test "ReplayWindow uses replay handles only for position and fences unresolved changes" {
+    let old = ReplayWindow.Disconnected(70)
+    assert old.step(.Resume) == flatline.state.accept(ReplayWindow.Listening, [ReplayAction.SubscribeAfter(70)])
+    let live = ReplayWindow.Listening
+    assert live.step(.Change(7)) == flatline.state.accept(ReplayWindow.Applying(7), [ReplayAction.Apply])
+    let busy = ReplayWindow.Applying(7)
+    assert busy.step(.Change(8)).is_rejected()
+    assert busy.step(.Committed) == flatline.state.accept(ReplayWindow.Saved(7), [ReplayAction.Save(7)])
+    assert live.step(.AlreadyApplied(7)) == busy.step(.Committed)
+    assert live.step(.Gap) == flatline.state.accept_quiet(ReplayWindow.Backfill)
+    assert old.step(.Gap) == live.step(.Gap)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ChangeBatch { Reading, Pending(u64, u64), Saved(u64), Blocked }
+
+@derive(Copy, Eq, Show)
+priv enum DatabaseSignal { EndOfPage(u64, u64), Applied, Failed }
+
+priv fn ChangeBatch.step(s: ChangeBatch, e: DatabaseSignal) -> flatline.state.Transition<ChangeBatch, u64> {
+    match s {
+        .Reading => match e {
+            .EndOfPage(seq, 0) => flatline.state.accept(ChangeBatch.Saved(seq), [seq])
+            .EndOfPage(seq, count) => flatline.state.accept_quiet(ChangeBatch.Pending(seq, count))
+            _ => flatline.state.reject(s, "no page loaded")
+        }
+        .Pending(seq, left) => match e {
+            .Applied if left == 1 => flatline.state.accept(ChangeBatch.Saved(seq), [seq])
+            .Applied if left > 1 => flatline.state.accept_quiet(ChangeBatch.Pending(seq, left - 1))
+            .Failed => flatline.state.accept_quiet(ChangeBatch.Blocked)
+            _ => flatline.state.reject(s, "cannot skip this page")
+        }
+        _ => flatline.state.ignore(s, "batch ended")
+    }
+}
+
+test "ChangeBatch checkpoints last_seq only after all distinct CouchDB rows are durable" {
+    let read = ChangeBatch.Reading
+    assert read.step(.EndOfPage(4, 0)) == flatline.state.accept(ChangeBatch.Saved(4), [4])
+    let page = read.step(.EndOfPage(5, 2))
+    assert page == flatline.state.accept_quiet(ChangeBatch.Pending(5, 2))
+    let first = page.state_cloned().step(.Applied)
+    assert first == flatline.state.accept_quiet(ChangeBatch.Pending(5, 1))
+    assert first.state_cloned().step(.Applied) == flatline.state.accept(ChangeBatch.Saved(5), [5])
+    assert first.state_cloned().step(.Failed) == flatline.state.accept_quiet(ChangeBatch.Blocked)
+    assert first.state_cloned().step(.EndOfPage(9, 0)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum BoxPosition { Polling, Buffered(u64), Saved(u64), Reconcile }
+
+@derive(Copy, Eq, Show)
+priv enum BoxResult { Duplicate(u64), NewEvent(u64), Applied, Collision, RetentionGap }
+
+priv fn BoxPosition.step(s: BoxPosition, e: BoxResult) -> flatline.state.Transition<BoxPosition, u64> {
+    match s {
+        .Polling => match e {
+            .Duplicate(pos) => flatline.state.accept(BoxPosition.Saved(pos), [pos])
+            .NewEvent(pos) => flatline.state.accept_quiet(BoxPosition.Buffered(pos))
+            .Collision | .RetentionGap => flatline.state.accept_quiet(BoxPosition.Reconcile)
+            _ => flatline.state.reject(s, "no buffered event")
+        }
+        .Buffered(pos) => match e {
+            .Applied => flatline.state.accept(BoxPosition.Saved(pos), [pos])
+            _ => flatline.state.reject(s, "resolve buffered event first")
+        }
+        _ => flatline.state.ignore(s, "cycle ended")
+    }
+}
+
+test "BoxPosition separates event deduplication from page position" {
+    let read = BoxPosition.Polling
+    assert read.step(.Duplicate(9)) == flatline.state.accept(BoxPosition.Saved(9), [9])
+    assert read.step(.Collision) == flatline.state.accept_quiet(BoxPosition.Reconcile)
+    assert read.step(.RetentionGap) == read.step(.Collision)
+    let buffered = read.step(.NewEvent(10))
+    assert buffered == flatline.state.accept_quiet(BoxPosition.Buffered(10))
+    assert buffered.state_cloned().step(.NewEvent(11)).is_rejected()
+    assert buffered.state_cloned().step(.Applied) == flatline.state.accept(BoxPosition.Saved(10), [10])
+}
+
+@derive(Copy, Eq, Show)
+priv enum DriveCatchup { Captured(u64), Draining(u64), Current(u64), Restart }
+
+@derive(Copy, Eq, Show)
+priv enum DriveSignal { Snapshot, More(u64), End(u64), Removed, WrongScope }
+
+@derive(Copy, Eq, Show)
+priv enum DriveAction { ListChanges(u64), Hide, Publish(u64) }
+
+priv fn DriveCatchup.step(s: DriveCatchup, e: DriveSignal) -> flatline.state.Transition<DriveCatchup, DriveAction> {
+    match s {
+        .Captured(token) => match e {
+            .Snapshot => flatline.state.accept(DriveCatchup.Draining(token), [DriveAction.ListChanges(token)])
+            _ => flatline.state.reject(s, "inventory incomplete")
+        }
+        .Draining(_) => match e {
+            .More(token) => flatline.state.accept(DriveCatchup.Draining(token), [DriveAction.ListChanges(token)])
+            .End(start) => flatline.state.accept(DriveCatchup.Current(start), [DriveAction.Publish(start)])
+            .Removed => flatline.state.accept(s, [DriveAction.Hide])
+            .WrongScope => flatline.state.accept_quiet(DriveCatchup.Restart)
+            _ => flatline.state.reject(s, "already draining")
+        }
+        _ => flatline.state.ignore(s, "round closed")
+    }
+}
+
+test "DriveCatchup drains changes captured during the inventory before publishing" {
+    let captured = DriveCatchup.Captured(4)
+    assert captured.step(.End(7)).is_rejected()
+    assert captured.step(.Snapshot) == flatline.state.accept(DriveCatchup.Draining(4), [DriveAction.ListChanges(4)])
+    let draining = DriveCatchup.Draining(4)
+    assert draining.step(.Removed) == flatline.state.accept(draining, [DriveAction.Hide])
+    assert draining.step(.More(6)) == flatline.state.accept(DriveCatchup.Draining(6), [DriveAction.ListChanges(6)])
+    assert draining.step(.WrongScope) == flatline.state.accept_quiet(DriveCatchup.Restart)
+    assert draining.step(.End(7)) == flatline.state.accept(DriveCatchup.Current(7), [DriveAction.Publish(7)])
+}

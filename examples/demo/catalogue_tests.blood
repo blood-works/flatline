@@ -12,7 +12,7 @@ priv enum RefundMachine {
 }
 
 @derive(Copy, Eq, Show)
-priv enum RefundInput { Request(u64), Uncertain, Paid, Refused }
+priv enum RefundInput { Request(u64), Uncertain, ConfirmedNotExecuted, Paid, Refused }
 
 priv fn RefundMachine.step(s: RefundMachine, e: RefundInput) -> flatline.state.Transition<RefundMachine, u64> {
     match s {
@@ -27,6 +27,8 @@ priv fn RefundMachine.step(s: RefundMachine, e: RefundInput) -> flatline.state.T
         .Held(left, held) | .Investigating(left, held) => match e {
             .Request(_) => flatline.state.ignore(s, "defer until the current request is resolved")
             .Uncertain => flatline.state.accept_quiet(RefundMachine.Investigating(left, held))
+            .ConfirmedNotExecuted if s is .Investigating(_, _) => flatline.state.accept_quiet(RefundMachine.Held(left, held))
+            .ConfirmedNotExecuted => flatline.state.reject(s, "no pending investigation")
             .Paid => flatline.state.accept_quiet(RefundMachine.Settled(left))
             .Refused => flatline.state.accept_quiet(RefundMachine.Declined(left + held))
         }
@@ -44,6 +46,7 @@ test "RefundMachine preserves the reservation until a definitive decision" {
     assert held.step(.Paid).state_cloned() == RefundMachine.Settled(40)
     let check = held.step(.Uncertain).state_cloned()
     assert check.step(.Uncertain) == flatline.state.accept_quiet(RefundMachine.Investigating(40, 60))
+    assert check.step(.ConfirmedNotExecuted) == flatline.state.accept_quiet(held)
     assert check.step(.Refused).state_cloned() == RefundMachine.Declined(100)
     assert check.step(.Paid) == flatline.state.accept_quiet(RefundMachine.Settled(40))
 }
@@ -123,7 +126,7 @@ test "AllocationMachine serves older demand first and rejects disputed stock" {
 priv enum HandoverMachine { Packed(u64), HandingOver(u64), Checking(u64), Collected, Returned }
 
 @derive(Copy, Eq, Show)
-priv enum CustodyInput { Book, Lost, Scan(u64), VerifiedReturn }
+priv enum CustodyInput { Book, Lost, Scan(u64), ConfirmedNotExecuted, VerifiedReturn }
 
 priv fn HandoverMachine.step(s: HandoverMachine, e: CustodyInput) -> flatline.state.Transition<HandoverMachine, u64> {
     match s {
@@ -134,6 +137,7 @@ priv fn HandoverMachine.step(s: HandoverMachine, e: CustodyInput) -> flatline.st
         .HandingOver(parcel) | .Checking(parcel) => match e {
             .Scan(serial) if serial == parcel => flatline.state.accept_quiet(HandoverMachine.Collected)
             .Lost => flatline.state.accept_quiet(HandoverMachine.Checking(parcel))
+            .ConfirmedNotExecuted if s is .Checking(_) => flatline.state.accept_quiet(HandoverMachine.HandingOver(parcel))
             .VerifiedReturn if s is .Checking(_) => flatline.state.accept_quiet(HandoverMachine.Returned)
             _ => flatline.state.reject(s, "keep parcel locked")
         }
@@ -151,5 +155,184 @@ test "HandoverMachine requires a matching scan before closing a missing receipt"
     assert checking.step(.Book).is_rejected()
     assert checking.step(.Lost) == flatline.state.accept_quiet(HandoverMachine.Checking(42))
     assert checking.step(.Scan(42)) == flatline.state.accept_quiet(HandoverMachine.Collected)
+    assert checking.step(.ConfirmedNotExecuted) == flatline.state.accept_quiet(handover)
     assert checking.step(.VerifiedReturn) == flatline.state.accept_quiet(HandoverMachine.Returned)
+}
+
+// One grant per immutable revision. A decision is already authenticated by
+// the review service. The only command is to request review of a revision.
+@derive(Copy, Eq, Show)
+priv enum ApprovalMachine { Draft, Review(u64), Approved(u64), Rejected(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum ApprovalInput { Submit(u64), Approve(u64), Reject(u64) }
+
+priv fn ApprovalMachine.step(s: ApprovalMachine, e: ApprovalInput) -> flatline.state.Transition<ApprovalMachine, u64> {
+    match s {
+        .Draft => match e {
+            .Submit(v) if v > 0 => flatline.state.accept(ApprovalMachine.Review(v), [v])
+            _ => flatline.state.reject(s, "no current assignment")
+        }
+        .Review(version) => match e {
+            .Submit(v) if v > version => flatline.state.accept(ApprovalMachine.Review(v), [v])
+            .Submit(v) if v == version => flatline.state.ignore(s, "review already requested")
+            .Approve(v) if v == version => flatline.state.accept_quiet(ApprovalMachine.Approved(v))
+            .Reject(v) if v == version => flatline.state.accept_quiet(ApprovalMachine.Rejected(v))
+            _ => flatline.state.reject(s, "revision mismatch")
+        }
+        .Approved(_) | .Rejected(_) => flatline.state.ignore(s, "review closed")
+    }
+}
+
+test "ApprovalMachine binds each decision to the reviewed revision" {
+    let start = ApprovalMachine.Draft.step(.Submit(7))
+    assert start == flatline.state.accept(ApprovalMachine.Review(7), [7])
+    let review = start.state_cloned()
+    assert review.step(.Approve(7)) == flatline.state.accept_quiet(ApprovalMachine.Approved(7))
+    assert review.step(.Submit(7)).is_ignored()
+    assert review.step(.Reject(7)) == flatline.state.accept_quiet(ApprovalMachine.Rejected(7))
+    let revised = review.step(.Submit(8))
+    assert revised == flatline.state.accept(ApprovalMachine.Review(8), [8])
+    let current = revised.state_cloned()
+    assert current.step(.Approve(7)).is_rejected()
+    assert current.step(.Reject(7)).is_rejected()
+    assert current.step(.Submit(7)).is_rejected()
+    assert current.step(.Approve(8)) == flatline.state.accept_quiet(ApprovalMachine.Approved(8))
+}
+
+// Destination record for one publication lifecycle. An adapter must commit
+// this record and visibility atomically, including on a never-seen withdrawal.
+@derive(Copy, Eq, Show)
+priv enum WithdrawalMachine { Hidden, Visible(u64), Withdrawn(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum VisibilityInput { Publish(u64), Withdraw(u64) }
+
+priv fn WithdrawalMachine.step(s: WithdrawalMachine, e: VisibilityInput) -> flatline.state.Transition<WithdrawalMachine, u64> {
+    match s {
+        .Hidden => match e {
+            .Publish(seq) if seq > 0 => flatline.state.accept_quiet(WithdrawalMachine.Visible(seq))
+            .Withdraw(seq) if seq > 0 => flatline.state.accept_quiet(WithdrawalMachine.Withdrawn(seq))
+            _ => flatline.state.reject(s, "zero sequence")
+        }
+        .Visible(last) => match e {
+            .Publish(seq) if seq == last => flatline.state.ignore(s, "duplicate")
+            .Withdraw(seq) if seq > last => flatline.state.accept_quiet(WithdrawalMachine.Withdrawn(seq))
+            _ => flatline.state.reject(s, "conflicting sequence")
+        }
+        .Withdrawn(last) => match e {
+            .Withdraw(seq) if seq == last => flatline.state.ignore(s, "already withdrawn")
+            _ => flatline.state.reject(s, "withdrawal is final for this lifecycle")
+        }
+    }
+}
+
+test "WithdrawalMachine cannot resurrect a withdrawn edition" {
+    let hidden = WithdrawalMachine.Hidden
+    let visible = hidden.step(.Publish(3)).state_cloned()
+    assert visible == WithdrawalMachine.Visible(3)
+    assert visible.step(.Publish(3)).is_ignored()
+    assert visible.step(.Withdraw(3)).is_rejected()
+    let fence = hidden.step(.Withdraw(4))
+    assert visible.step(.Withdraw(4)) == fence
+    assert fence == flatline.state.accept_quiet(WithdrawalMachine.Withdrawn(4))
+    let closed = fence.state_cloned()
+    assert closed.step(.Publish(3)).is_rejected()
+    assert closed.step(.Publish(5)).is_rejected()
+    assert closed.step(.Withdraw(4)).is_ignored()
+}
+
+// One dense source partition and one write at a time. A command carries the
+// next offset. The pending intent survives explicit non-execution, so that
+// transition must not issue a second command.
+@derive(Copy, Eq, Show)
+priv enum SyncMachine { Ready(u64), Writing(u64), Checking(u64), Committed(u64), Blocked(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum SyncInput { Receive(u64), Lost, Receipt(u64), ConfirmedNotExecuted, Failed }
+
+priv fn SyncMachine.step(s: SyncMachine, e: SyncInput) -> flatline.state.Transition<SyncMachine, u64> {
+    match s {
+        .Ready(cursor) => match e {
+            .Receive(n) if n <= cursor => flatline.state.ignore(s, "already committed")
+            .Receive(n) if n - cursor == 1 => flatline.state.accept(SyncMachine.Writing(cursor), [n])
+            _ => flatline.state.reject(s, "expected next contiguous input")
+        }
+        .Writing(cursor) | .Checking(cursor) => match e {
+            .Receipt(n) if n > cursor && n - cursor == 1 => flatline.state.accept_quiet(SyncMachine.Committed(n))
+            .Lost => flatline.state.accept_quiet(SyncMachine.Checking(cursor))
+            .ConfirmedNotExecuted if s is .Checking(_) => flatline.state.accept_quiet(SyncMachine.Writing(cursor))
+            .Failed => flatline.state.accept_quiet(SyncMachine.Blocked(cursor))
+            _ => flatline.state.reject(s, "no matching result")
+        }
+        .Committed(_) | .Blocked(_) => flatline.state.ignore(s, "closed")
+    }
+}
+
+test "SyncMachine never advances beyond the last contiguous receipt" {
+    let open = SyncMachine.Ready(9)
+    assert open.step(.Receive(9)).is_ignored()
+    assert open.step(.Receive(11)).is_rejected()
+    assert SyncMachine.Ready(std.u64.MAX).step(.Receive(0)).is_ignored()
+    let start = open.step(.Receive(10))
+    assert start == flatline.state.accept(SyncMachine.Writing(9), [10])
+    let writing = start.state_cloned()
+    assert writing.step(.Failed) == flatline.state.accept_quiet(SyncMachine.Blocked(9))
+    assert writing.step(.Receipt(10)) == flatline.state.accept_quiet(SyncMachine.Committed(10))
+    let checking = writing.step(.Lost).state_cloned()
+    assert checking == SyncMachine.Checking(9)
+    assert checking.step(.Receipt(9)).is_rejected()
+    assert checking.step(.Receipt(11)).is_rejected()
+    assert checking.step(.Receive(10)).is_rejected()
+    assert checking.step(.ConfirmedNotExecuted) == flatline.state.accept_quiet(writing)
+    assert checking.step(.Receipt(10)) == writing.step(.Receipt(10))
+}
+
+// One candidate and one stream. The caller supplies a verified source fence
+// and atomically checks its epoch and old pointer on Switch.
+@derive(Copy, Eq, Show)
+priv enum ProjectionMachine { Building, CatchingUp(u64), Frozen(u64, u64), Active(u64), Aborted }
+
+@derive(Copy, Eq, Show)
+priv enum ProjectionInput { Snapshot(u64), Apply(u64), Fence(u64), Switch, Abort }
+
+priv fn ProjectionMachine.step(
+    s: ProjectionMachine,
+    e: ProjectionInput,
+) -> flatline.state.Transition<ProjectionMachine, u64> {
+    match s {
+        .Building => match e {
+            .Snapshot(offset) => flatline.state.accept_quiet(ProjectionMachine.CatchingUp(offset))
+            _ => flatline.state.reject(s, "snapshot required")
+        }
+        .CatchingUp(offset) => match e {
+            .Apply(n) if n > offset && n - offset == 1 => flatline.state.accept_quiet(ProjectionMachine.CatchingUp(n))
+            .Fence(high) if high >= offset => flatline.state.accept_quiet(ProjectionMachine.Frozen(offset, high))
+            _ => flatline.state.reject(s, "gap, stale fence or premature switch")
+        }
+        .Frozen(offset, high) => match e {
+            .Apply(n) if n > offset && n - offset == 1 && n <= high => flatline.state.accept_quiet(ProjectionMachine.Frozen(n, high))
+            .Switch if offset == high => flatline.state.accept_quiet(ProjectionMachine.Active(high))
+            .Abort => flatline.state.accept_quiet(ProjectionMachine.Aborted)
+            _ => flatline.state.reject(s, "candidate and watermark do not agree")
+        }
+        .Active(_) | .Aborted => flatline.state.ignore(s, "closed")
+    }
+}
+
+test "ProjectionMachine requires a sealed watermark and no missing change" {
+    let baseline = ProjectionMachine.Building.step(.Snapshot(8)).state_cloned()
+    assert baseline == ProjectionMachine.CatchingUp(8)
+    assert baseline.step(.Switch).is_rejected()
+    assert baseline.step(.Fence(7)).is_rejected()
+    let early = baseline.step(.Fence(10)).state_cloned()
+    assert early.step(.Apply(10)).is_rejected()
+    assert early.step(.Switch).is_rejected()
+    assert early.step(.Abort) == flatline.state.accept_quiet(ProjectionMachine.Aborted)
+    let progress = baseline.step(.Apply(9)).state_cloned()
+    let frozen = progress.step(.Fence(10)).state_cloned()
+    assert frozen == ProjectionMachine.Frozen(9, 10)
+    let caught_up = frozen.step(.Apply(10)).state_cloned()
+    assert caught_up.step(.Apply(11)).is_rejected()
+    assert caught_up.step(.Switch) == flatline.state.accept_quiet(ProjectionMachine.Active(10))
 }

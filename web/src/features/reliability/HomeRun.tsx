@@ -1,6 +1,6 @@
 import { createContext, memo, useContext, useRef, type ReactNode } from "react";
 import { AnimatedReading, FittedCount } from "./AnimatedNumber";
-import { duration } from "./metrics";
+import { duration, utc } from "./metrics";
 import { DeploymentProvider, Observed, RailwayBadge } from "./RailwayBadge";
 import { Throughput } from "./Throughput";
 import { useFeed, type Feed } from "./useFeed";
@@ -53,7 +53,8 @@ const ProjectMarks = memo(function ProjectMarks() {
 
 function HomeHeadline({ feed }: { feed: Feed }) {
   const { data, stale } = useContext(Observed);
-  const frame = feed.live ? feed.frame : undefined;
+  const frame = feed.frame;
+  const lastSample = !feed.live && frame ? frame.sampled_ms : undefined;
   // The ERP's boot clock is independent of the ledger, which survives restarts.
   const uptime = !stale && data ? duration(data.relay.uptime * 1000) : undefined;
   const readings = [
@@ -68,20 +69,39 @@ function HomeHeadline({ feed }: { feed: Feed }) {
     ["Receipts reconciled", frame?.reconciled],
   ] as const;
   return (
-    <section className="demoSummary" aria-label="Live ERP simulation">
+    <section className="demoSummary" aria-label="ERP simulation">
       <div className="demoBar">
-        <dl className="size">
-          <div title="Time since the demo ERP process last started">
-            <dt>ERP uptime</dt>
-            <dd><AnimatedReading value={uptime} /></dd>
+        {feed.status === "offline" && !frame ? (
+          <div className="size demoUnavailable" role="status">
+            <span>
+              Live order totals are unavailable.{" "}
+              {uptime ? <>ERP uptime <AnimatedReading value={uptime} /></> : "We’ll keep checking."}
+            </span>
+            <a className="line" href="/reliability">View the order network</a>
           </div>
-          {readings.map(([label, value]) => (
-            <div key={label}>
-              <dt>{label}</dt>
-              <dd><FittedCount value={value} label={label} /></dd>
-            </div>
-          ))}
-        </dl>
+        ) : (
+          <dl className="size">
+            {lastSample !== undefined ? (
+              <div className="lastSample">
+                <dt>Last sample (UTC)</dt>
+                <dd>
+                  <time dateTime={new Date(lastSample).toISOString()}>{utc(lastSample)}</time>
+                </dd>
+              </div>
+            ) : (
+              <div title="Time since the demo ERP process last started">
+                <dt>ERP uptime</dt>
+                <dd><AnimatedReading value={uptime} /></dd>
+              </div>
+            )}
+            {readings.map(([label, value]) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd><FittedCount value={value} label={label} /></dd>
+              </div>
+            ))}
+          </dl>
+        )}
       </div>
       <ProjectMarks />
     </section>
@@ -97,13 +117,13 @@ export function HomeRun() {
         <h3>European order flow</h3>
         <RailwayBadge feed={feed} toSimulation />
       </div>
-      <div className="homePlot">
+      <div className={feed.status === "offline" && feed.frames.length < 2 ? undefined : "homePlot"}>
         {feed.frames.length > 1 ? (
           <Throughput frames={feed.frames} compact live={feed.live} />
         ) : (
           <p>
             {feed.status === "offline"
-              ? "The simulation feed is offline."
+              ? "Throughput will appear here when the simulation feed reconnects."
               : "The simulation follows stock reservations, payments and dispatch across three European warehouses."}
           </p>
         )}

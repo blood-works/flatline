@@ -3,6 +3,7 @@ export interface DocCodeExample {
   language: string;
   code: string;
   source?: string;
+  declaration?: boolean;
 }
 
 export interface DocTable {

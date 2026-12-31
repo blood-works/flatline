@@ -1,58 +1,91 @@
 // Regenerate the offline CLI from the same records that serve the website.
-// Keep index and detail blocks separate so search never inflates the full library.
+// Block 0 is the search index. Block 1 maps stable IDs to byte ranges in the
+// remaining blocks. Showing one workflow never parses unrelated documents.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { entry, index, markdown } from "../src/catalogue/library.ts";
+import { bundle, entry, index, markdown } from "../src/catalogue/library.ts";
 
 const target = new URL("../../ops/cli/catalogue_pack.blood", import.meta.url);
-const cap = 4 * 1024 * 1024;
-function pack(index, entry, markdown) {
-  const blocks = [];
-  const rows = [];
-  const ordinal = new Map(index.map(({ id }, i) => [id, i]));
-  const docs = [];
-  // Group related workflows for compression. Block coordinates travel with the index.
-  for (const { id, title, pattern, industry, summary, keywords } of [...index].sort((a,b) =>
-      a.pattern < b.pattern ? -1 : a.pattern > b.pattern ? 1 : 0)) {
-    if (docs.length === 64) blocks.push(docs.splice(0));
-    const item = entry(id);
-    if (!item || item.id !== id) throw new Error(`Missing entry ${id}`);
-    rows.push({ id, title, pattern, industry, summary, keywords, block: blocks.length + 1, slot: docs.length });
-    docs.push([item, markdown(id)]);
-  }
-  if (docs.length) blocks.push(docs);
-  rows.sort((a, b) => ordinal.get(a.id) - ordinal.get(b.id));
-  blocks.unshift(rows);
-  return blocks.map((data) => {
-    const bytes = Buffer.from(JSON.stringify(data));
-    if (bytes.length > cap) throw new Error("Reduce catalogue block size");
-    return bytes;
-  });
+const mib = 1024 * 1024;
+const indexCap = Math.max(12, Math.ceil(Buffer.byteLength(JSON.stringify(index)) / mib)) * mib;
+const blockCap = 4 * 1024 * 1024;
+const options = { params: {
+  [constants.ZSTD_c_compressionLevel]: 12,
+  // Blood's one-shot Zstandard decoder accepts windows up to 4 MiB.
+  [constants.ZSTD_c_windowLog]: 21,
+} };
+const encode = value => Buffer.from(JSON.stringify(value));
+function bounded(bytes, cap, label) {
+  if (bytes.length > cap) throw Error(`${label} exceeds catalogue limit (${bytes.length} > ${cap} bytes)`);
+  return bytes;
 }
 
-const plain = pack(index, entry, markdown);
-function checkScale() {
-  // The original 2,000-row sizing fixture belongs in checks, never in the shipped index.
-  const fixture = Array.from({length: 2000}, (_, i) => ({
-    id: `payments.account-transfer${i}`, title: `Account transfer ${i}`,
-    pattern: "Saga", industry: "Payments", summary: "Resolve lost debit", keywords: "debit transfer",
-  }));
-  const blocks = pack(fixture, (id) => ({id}), (id) => `# ${id}`)
-    .map((bytes) => JSON.parse(zstdDecompressSync(zstdCompressSync(bytes))));
-  assert.equal(blocks.length, 33);
-  assert.equal(blocks[0].length, fixture.length);
-  for (const [i, {block, slot, ...row}] of blocks[0].entries()) {
-    assert.deepEqual(row, fixture[i]);
-    assert.deepEqual(blocks[block][slot], [{id: row.id}, `# ${row.id}`]);
+function pack(rows, detail, text, consume) {
+  consume(0, bounded(encode(rows), indexCap, "Search index"));
+  const positions = Object.create(null);
+  let block = 2;
+  const parts = [];
+  let size = 0;
+  function flush() {
+    if (!size) return;
+    consume(block++, Buffer.concat(parts, size));
+    parts.length = 0;
+    size = 0;
   }
+  for (const { id } of [...rows].sort((a,b) =>
+    a.pattern < b.pattern ? -1 : a.pattern > b.pattern ? 1 : 0)) {
+    const item = detail(id);
+    assert.ok(item && item.id === id && !positions[id], `Missing or duplicate entry ${id}`);
+    const pair = bounded(encode(item.composition ? [item, text(id), bundle(id)] : [item, text(id)]), blockCap, id);
+    if (parts.length === 64 || size + pair.length > blockCap) flush();
+    positions[id] = { block, start: size, end: size + pair.length };
+    parts.push(pair);
+    size += pair.length;
+  }
+  flush();
+  consume(1, bounded(encode(positions), indexCap, "Lookup table"));
+  return block;
+}
+
+function checkScale() {
+  // Exercise an index over 4 MiB, category reordering, partial blocks and UTF-8
+  // byte offsets. The synthetic content is never shipped.
+  const rows = Array.from({ length: 5500 }, (_, i) => ({
+    id: `sizing.item-${i}`, title: `Sizing entry ${i}`, pattern: String(i % 7),
+    industry: "Test", evidence: "Test", level: "Machine", summary: "Size fixture", keywords: "term ".repeat(135),
+  }));
+  const detail = id => ({ id, note: "é".repeat(1500) });
+  const text = id => id === rows[0].id ? "x".repeat(blockCap - 4096) : `# ${id} → fixture`;
+  const blocks = [];
+  pack(rows, detail, text, (i, bytes) => { blocks[i] = bytes; });
+  const search = blocks[0];
+  assert.ok(search.length > blockCap);
+  assert.ok(zstdDecompressSync(zstdCompressSync(search, options)).equals(search));
+  const table = JSON.parse(blocks[1]);
+  const ids = Object.keys(table);
+  assert.equal(ids.length, rows.length);
+  let i = 0;
+  let block = 2;
+  for (const data of blocks.slice(2)) {
+    assert.ok(data.length <= blockCap);
+    while (i < ids.length && table[ids[i]].block === block) {
+      const id = ids[i++];
+      const { start, end } = table[id];
+      assert.deepEqual(JSON.parse(data.subarray(start, end)), [detail(id), text(id)]);
+    }
+    block++;
+  }
+  assert.equal(i, rows.length);
+  assert.equal(table[ids[1]].block, 3, "new block on byte budget before the 64-entry cap");
+  assert.throws(() => pack(rows.slice(0, 1), detail, () => "x".repeat(blockCap), () => {}), /exceeds/);
 }
 
 function render(blobs) {
   return `namespace flatline.cli
 
 // Generated by web/scripts/build-catalogue-cli.mjs. Bounded Zstandard blocks.
-priv const CATALOGUE_BLOCK_CAP: u64 = ${cap}
+priv const CATALOGUE_BLOCK_CAP: u64 = ${indexCap}
 priv fn catalogue_blob(block: u64) -> str {
     match block {
 ${blobs.map((blob, i) => `        ${i} => "${blob}"`).join("\n")}
@@ -61,6 +94,7 @@ ${blobs.map((blob, i) => `        ${i} => "${blob}"`).join("\n")}
 }
 `;
 }
+
 if (process.argv.includes("--check")) {
   checkScale();
   for (const {id} of index) {
@@ -75,14 +109,22 @@ if (process.argv.includes("--check")) {
       assert.equal(state, scenario.end, `${id} ${scenario.name}`);
     }
   }
-  // Equivalent zstd streams may differ between Node releases.
+  // Different Node releases may compress identically sourced blocks differently.
   const current = readFileSync(target, "utf8");
   const blobs = [...current.matchAll(/=> "(.+)"/g)].map((match) => match[1]);
-  if (blobs.length !== plain.length || render(blobs) !== current ||
-      blobs.some((blob,i) => !zstdDecompressSync(Buffer.from(blob, "base64")).equals(plain[i]))) {
-    throw new Error("Stale offline catalogue. Run node web/scripts/build-catalogue-cli.mjs");
-  }
+  const stale = "Stale offline catalogue. Run node web/scripts/build-catalogue-cli.mjs";
+  assert.ok(render(blobs) === current, stale);
+  const count = pack(index, entry, markdown, (i, plain) => {
+    const blob = blobs[i];
+    assert.ok(blob && zstdDecompressSync(Buffer.from(blob, "base64"), {
+      maxOutputLength: i < 2 ? indexCap : blockCap,
+    }).equals(plain), stale + " (block " + i + ")");
+  });
+  assert.equal(count, blobs.length, stale);
 } else {
-  const options = { params: { [constants.ZSTD_c_compressionLevel]: 15 } };
-  writeFileSync(target, render(plain.map((data) => zstdCompressSync(data, options).toString("base64"))));
+  const blobs = [];
+  pack(index, entry, markdown, (i, plain) => {
+    blobs[i] = zstdCompressSync(plain, options).toString("base64");
+  });
+  writeFileSync(target, render(blobs));
 }

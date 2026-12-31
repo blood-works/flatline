@@ -1,0 +1,458 @@
+namespace flatline.example.demo
+
+@derive(Copy, Eq, Show)
+priv enum MqttSession {
+    Waiting
+    New
+    Resumed
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttSessionEvent {
+    Accepted(bool, bool, bool)
+    Refused
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttSessionEffect {
+    Reset
+    Restore
+    Close
+}
+
+priv fn MqttSession.step(s: MqttSession, e: MqttSessionEvent)
+    -> flatline.state.Transition<MqttSession, MqttSessionEffect> {
+    match (s, e) {
+        (.Waiting, .Accepted(_, _, false)) =>
+            flatline.state.accept(MqttSession.New, [MqttSessionEffect.Reset])
+        (.Waiting, .Accepted(false, true, true)) =>
+            flatline.state.accept(MqttSession.Resumed, [MqttSessionEffect.Restore])
+        (.Waiting, .Accepted(false, false, true)) =>
+            flatline.state.accept(MqttSession.Closed, [MqttSessionEffect.Close])
+        (.Waiting, .Refused) =>
+            flatline.state.accept(MqttSession.Closed, [MqttSessionEffect.Close])
+        _ => flatline.state.reject(s, "unexpected phase or inconsistent evidence")
+    }
+}
+
+test "MqttSession rejects impossible clean starts and closes on missing local session state" {
+    assert MqttSession.Waiting.step(.Accepted(true, false, true)).is_rejected()
+    assert MqttSession.Waiting.step(.Accepted(false, true, false)) == flatline.state.accept(MqttSession.New, [MqttSessionEffect.Reset])
+    assert MqttSession.Waiting.step(.Accepted(true, false, false)) == flatline.state.accept(MqttSession.New, [MqttSessionEffect.Reset])
+    assert MqttSession.Waiting.step(.Accepted(false, true, true)) == flatline.state.accept(MqttSession.Resumed, [MqttSessionEffect.Restore])
+    assert MqttSession.Waiting.step(.Accepted(false, false, true)) == flatline.state.accept(MqttSession.Closed, [MqttSessionEffect.Close])
+    assert MqttSession.Waiting.step(.Refused) == flatline.state.accept(MqttSession.Closed, [MqttSessionEffect.Close])
+    assert MqttSession.Closed.step(.Accepted(false, true, true)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttGrants {
+    Open
+    Pending(u64)
+    Ready
+    Limited
+    Denied
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttGrantsEvent {
+    Request(u64)
+    Reply(u64, u64, u64)
+    Error(u64, u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttGrantsEffect {
+    Track(u64)
+    Both
+    Review(u64, u64)
+    Rejected(u64)
+}
+
+priv fn MqttGrants.step(s: MqttGrants, e: MqttGrantsEvent)
+    -> flatline.state.Transition<MqttGrants, MqttGrantsEffect> {
+    match (s, e) {
+        (.Open, .Request(id)) if id > 0 && id <= 65535 =>
+            flatline.state.accept(MqttGrants.Pending(id), [MqttGrantsEffect.Track(id)])
+        (.Pending(id), .Reply(packet, 1, 1)) if packet == id =>
+            flatline.state.accept(MqttGrants.Ready, [MqttGrantsEffect.Both])
+        (.Pending(id), .Reply(packet, a, b)) if id == packet && a <= 1 && b <= 1 && (a == 0 || b == 0) =>
+            flatline.state.accept(MqttGrants.Limited, [MqttGrantsEffect.Review(a, b)])
+        (.Pending(id), .Error(packet, slot)) if packet == id && (slot == 1 || slot == 2) =>
+            flatline.state.accept(MqttGrants.Denied, [MqttGrantsEffect.Rejected(slot)])
+        _ => flatline.state.reject(s, "unexpected phase or inconsistent evidence")
+    }
+}
+
+test "MqttGrants checks ordered reason codes for two QoS one filters" {
+    assert MqttGrants.Open.step(.Request(0)).is_rejected()
+    assert MqttGrants.Open.step(.Request(22)) == flatline.state.accept(MqttGrants.Pending(22), [MqttGrantsEffect.Track(22)])
+    assert MqttGrants.Pending(22).step(.Reply(23, 1, 1)).is_rejected()
+    assert MqttGrants.Pending(22).step(.Reply(22, 1, 2)).is_rejected()
+    assert MqttGrants.Pending(22).step(.Reply(22, 1, 1)) == flatline.state.accept(MqttGrants.Ready, [MqttGrantsEffect.Both])
+    assert MqttGrants.Pending(22).step(.Reply(22, 1, 0)) == flatline.state.accept(MqttGrants.Limited, [MqttGrantsEffect.Review(1, 0)])
+    assert MqttGrants.Pending(22).step(.Reply(22, 0, 1)) == flatline.state.accept(MqttGrants.Limited, [MqttGrantsEffect.Review(0, 1)])
+    assert MqttGrants.Pending(22).step(.Error(22, 2)) == flatline.state.accept(MqttGrants.Denied, [MqttGrantsEffect.Rejected(2)])
+    assert MqttGrants.Denied.step(.Reply(22, 1, 1)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttAlias {
+    Empty
+    Mapped(u64)
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttAliasEvent {
+    Name(u64, u64)
+    Use(u64)
+    Disconnect
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttAliasEffect {
+    Resolve(u64)
+    Forget
+}
+
+priv fn MqttAlias.step(s: MqttAlias, e: MqttAliasEvent)
+    -> flatline.state.Transition<MqttAlias, MqttAliasEffect> {
+    match (s, e) {
+        (.Empty, .Name(1, topic)) if topic > 0 =>
+            flatline.state.accept(MqttAlias.Mapped(topic), [MqttAliasEffect.Resolve(topic)])
+        (.Mapped(_), .Name(1, topic)) if topic > 0 =>
+            flatline.state.accept(MqttAlias.Mapped(topic), [MqttAliasEffect.Resolve(topic)])
+        (.Mapped(topic), .Use(1)) =>
+            flatline.state.accept(MqttAlias.Mapped(topic), [MqttAliasEffect.Resolve(topic)])
+        (.Mapped(_), .Disconnect) =>
+            flatline.state.accept(MqttAlias.Closed, [MqttAliasEffect.Forget])
+        (.Empty, .Disconnect) =>
+            flatline.state.accept(MqttAlias.Closed, [MqttAliasEffect.Forget])
+        _ => flatline.state.reject(s, "unexpected phase or inconsistent evidence")
+    }
+}
+
+test "MqttAlias does not carry an alias across network connections" {
+    assert MqttAlias.Empty.step(.Name(0, 7)).is_rejected()
+    assert MqttAlias.Empty.step(.Use(1)).is_rejected()
+    assert MqttAlias.Empty.step(.Name(1, 7)) == flatline.state.accept(MqttAlias.Mapped(7), [MqttAliasEffect.Resolve(7)])
+    assert MqttAlias.Mapped(7).step(.Use(1)) == flatline.state.accept(MqttAlias.Mapped(7), [MqttAliasEffect.Resolve(7)])
+    assert MqttAlias.Mapped(7).step(.Name(1, 9)) == flatline.state.accept(MqttAlias.Mapped(9), [MqttAliasEffect.Resolve(9)])
+    assert MqttAlias.Mapped(9).step(.Use(2)).is_rejected()
+    assert MqttAlias.Mapped(9).step(.Disconnect) == flatline.state.accept(MqttAlias.Closed, [MqttAliasEffect.Forget])
+    assert MqttAlias.Empty.step(.Disconnect) == flatline.state.accept(MqttAlias.Closed, [MqttAliasEffect.Forget])
+    assert MqttAlias.Closed.step(.Use(1)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttOwnership {
+    Open
+    Saving(u64, u64)
+    Acknowledged
+    Held
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttOwnershipEvent {
+    Publish(u64, u64)
+    Owned(u64, u64)
+    Failed
+    Next(u64, u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum MqttOwnershipEffect {
+    Persist(u64, u64)
+    Puback(u64)
+    Investigate(u64)
+}
+
+priv fn MqttOwnership.step(s: MqttOwnership, e: MqttOwnershipEvent)
+    -> flatline.state.Transition<MqttOwnership, MqttOwnershipEffect> {
+    match (s, e) {
+        (.Open, .Publish(packet, event)) if packet > 0 && packet <= 65535 && event > 0 =>
+            flatline.state.accept(MqttOwnership.Saving(packet, event), [MqttOwnershipEffect.Persist(packet, event)])
+        (.Saving(packet, event), .Owned(id, key)) if id == packet && key == event =>
+            flatline.state.accept(MqttOwnership.Acknowledged, [MqttOwnershipEffect.Puback(packet)])
+        (.Saving(packet, _), .Failed) =>
+            flatline.state.accept(MqttOwnership.Held, [MqttOwnershipEffect.Investigate(packet)])
+        (.Acknowledged, .Next(packet, event)) if packet > 0 && packet <= 65535 && event > 0 =>
+            flatline.state.accept(MqttOwnership.Saving(packet, event), [MqttOwnershipEffect.Persist(packet, event)])
+        _ => flatline.state.reject(s, "unexpected phase or inconsistent evidence")
+    }
+}
+
+test "MqttOwnership separates packet reuse from application identity" {
+    assert MqttOwnership.Open.step(.Publish(65536, 8)).is_rejected()
+    assert MqttOwnership.Open.step(.Publish(4, 8)) == flatline.state.accept(MqttOwnership.Saving(4, 8), [MqttOwnershipEffect.Persist(4, 8)])
+    assert MqttOwnership.Saving(4, 8).step(.Owned(4, 9)).is_rejected()
+    assert MqttOwnership.Saving(4, 8).step(.Owned(5, 8)).is_rejected()
+    assert MqttOwnership.Saving(4, 8).step(.Owned(4, 8)) == flatline.state.accept(MqttOwnership.Acknowledged, [MqttOwnershipEffect.Puback(4)])
+    assert MqttOwnership.Saving(4, 8).step(.Failed) == flatline.state.accept(MqttOwnership.Held, [MqttOwnershipEffect.Investigate(4)])
+    assert MqttOwnership.Acknowledged.step(.Next(4, 9)) == flatline.state.accept(MqttOwnership.Saving(4, 9), [MqttOwnershipEffect.Persist(4, 9)])
+    assert MqttOwnership.Acknowledged.step(.Next(4, 8)) == flatline.state.accept(MqttOwnership.Saving(4, 8), [MqttOwnershipEffect.Persist(4, 8)])
+    assert MqttOwnership.Held.step(.Owned(4, 8)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TelemetryAdmission {
+    Open
+    Connecting(u64)
+    Subscribing(u64)
+    Ready
+    Held
+}
+
+@derive(Copy, Eq, Show)
+priv enum TelemetryAdmissionEvent {
+    Begin(u64)
+    Reset(u64)
+    Restored(u64, bool)
+    Granted(u64)
+    Blocked(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum TelemetryAdmissionEffect {
+    Inspect(u64)
+    Subscribe(u64)
+    Admit(u64)
+    Alert(u64)
+}
+
+priv fn TelemetryAdmission.step(s: TelemetryAdmission, e: TelemetryAdmissionEvent)
+    -> flatline.state.Transition<TelemetryAdmission, TelemetryAdmissionEffect> {
+    match (s, e) {
+        (.Open, .Begin(epoch)) if epoch > 0 =>
+            flatline.state.accept(TelemetryAdmission.Connecting(epoch), [TelemetryAdmissionEffect.Inspect(epoch)])
+        (.Connecting(epoch), .Reset(id)) if id == epoch =>
+            flatline.state.accept(TelemetryAdmission.Subscribing(epoch), [TelemetryAdmissionEffect.Subscribe(epoch)])
+        (.Connecting(epoch), .Restored(id, false)) if id == epoch =>
+            flatline.state.accept(TelemetryAdmission.Subscribing(epoch), [TelemetryAdmissionEffect.Subscribe(epoch)])
+        (.Connecting(epoch), .Restored(id, true)) if id == epoch =>
+            flatline.state.accept(TelemetryAdmission.Ready, [TelemetryAdmissionEffect.Admit(epoch)])
+        (.Connecting(epoch), .Blocked(id)) if id == epoch =>
+            flatline.state.accept(TelemetryAdmission.Held, [TelemetryAdmissionEffect.Alert(epoch)])
+        (.Subscribing(epoch), .Granted(id)) if id == epoch =>
+            flatline.state.accept(TelemetryAdmission.Ready, [TelemetryAdmissionEffect.Admit(epoch)])
+        (.Subscribing(epoch), .Blocked(id)) if id == epoch =>
+            flatline.state.accept(TelemetryAdmission.Held, [TelemetryAdmissionEffect.Alert(epoch)])
+        _ => flatline.state.reject(s, "unexpected phase or inconsistent evidence")
+    }
+}
+
+test "TelemetryAdmission requires current session and complete subscription evidence" {
+    assert TelemetryAdmission.Open.step(.Begin(18)) == flatline.state.accept(TelemetryAdmission.Connecting(18), [TelemetryAdmissionEffect.Inspect(18)])
+    assert TelemetryAdmission.Connecting(18).step(.Granted(18)).is_rejected()
+    assert TelemetryAdmission.Connecting(18).step(.Reset(18)) == flatline.state.accept(TelemetryAdmission.Subscribing(18), [TelemetryAdmissionEffect.Subscribe(18)])
+    assert TelemetryAdmission.Connecting(18).step(.Restored(18, false)) == flatline.state.accept(TelemetryAdmission.Subscribing(18), [TelemetryAdmissionEffect.Subscribe(18)])
+    assert TelemetryAdmission.Connecting(18).step(.Restored(18, true)) == flatline.state.accept(TelemetryAdmission.Ready, [TelemetryAdmissionEffect.Admit(18)])
+    assert TelemetryAdmission.Connecting(18).step(.Blocked(18)) == flatline.state.accept(TelemetryAdmission.Held, [TelemetryAdmissionEffect.Alert(18)])
+    assert TelemetryAdmission.Subscribing(18).step(.Granted(17)).is_rejected()
+    assert TelemetryAdmission.Subscribing(18).step(.Granted(18)) == flatline.state.accept(TelemetryAdmission.Ready, [TelemetryAdmissionEffect.Admit(18)])
+    assert TelemetryAdmission.Subscribing(18).step(.Blocked(18)) == flatline.state.accept(TelemetryAdmission.Held, [TelemetryAdmissionEffect.Alert(18)])
+}
+
+@derive(Copy, Eq, Show)
+priv enum SampleCapture {
+    Open
+    Resolving(u64, u64, u64)
+    Saving(u64, u64, u64)
+    Recorded
+    Held
+}
+
+@derive(Copy, Eq, Show)
+priv enum SampleCaptureEvent {
+    Begin(u64, u64, u64)
+    Topic(u64, u64, bool)
+    Owned(u64, u64, u64)
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+priv enum SampleCaptureEffect {
+    Resolve(u64)
+    Save(u64, u64, u64)
+    Receipt(u64, u64, u64)
+    Alert(u64)
+}
+
+priv fn SampleCapture.step(s: SampleCapture, e: SampleCaptureEvent)
+    -> flatline.state.Transition<SampleCapture, SampleCaptureEffect> {
+    match (s, e) {
+        (.Open, .Begin(epoch, packet, event)) if epoch > 0 && packet > 0 && packet <= 65535 && event > 0 =>
+            flatline.state.accept(SampleCapture.Resolving(epoch, packet, event), [SampleCaptureEffect.Resolve(epoch)])
+        (.Resolving(epoch, packet, event), .Topic(id, topic, true)) if id == epoch && topic > 0 =>
+            flatline.state.accept(SampleCapture.Saving(epoch, packet, event), [SampleCaptureEffect.Save(topic, packet, event)])
+        (.Resolving(epoch, _, _), .Topic(id, _, false)) if id == epoch =>
+            flatline.state.accept(SampleCapture.Held, [SampleCaptureEffect.Alert(epoch)])
+        (.Saving(epoch, packet, event), .Owned(id, p, key)) if id == epoch && p == packet && key == event =>
+            flatline.state.accept(SampleCapture.Recorded, [SampleCaptureEffect.Receipt(epoch, packet, event)])
+        (.Saving(epoch, _, _), .Failed) =>
+            flatline.state.accept(SampleCapture.Held, [SampleCaptureEffect.Alert(epoch)])
+        _ => flatline.state.reject(s, "unexpected phase or inconsistent evidence")
+    }
+}
+
+test "SampleCapture binds the resolved topic to a durable sample before signalling receipt" {
+    assert SampleCapture.Open.step(.Begin(18, 4, 8)) == flatline.state.accept(SampleCapture.Resolving(18, 4, 8), [SampleCaptureEffect.Resolve(18)])
+    assert SampleCapture.Resolving(18, 4, 8).step(.Topic(17, 7, true)).is_rejected()
+    assert SampleCapture.Resolving(18, 4, 8).step(.Topic(18, 7, true)) == flatline.state.accept(SampleCapture.Saving(18, 4, 8), [SampleCaptureEffect.Save(7, 4, 8)])
+    assert SampleCapture.Resolving(18, 4, 8).step(.Topic(18, 7, false)) == flatline.state.accept(SampleCapture.Held, [SampleCaptureEffect.Alert(18)])
+    assert SampleCapture.Saving(18, 4, 8).step(.Owned(18, 4, 9)).is_rejected()
+    assert SampleCapture.Saving(18, 4, 8).step(.Owned(18, 4, 8)) == flatline.state.accept(SampleCapture.Recorded, [SampleCaptureEffect.Receipt(18, 4, 8)])
+    assert SampleCapture.Saving(18, 4, 8).step(.Failed) == flatline.state.accept(SampleCapture.Held, [SampleCaptureEffect.Alert(18)])
+    assert SampleCapture.Recorded.step(.Owned(18, 4, 8)).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TelemetryJournal {
+    Open
+    Admitting(u64)
+    Listening(u64)
+    Capturing(u64, u64, u64)
+    Closed
+    Held
+}
+
+@derive(Copy, Eq, Show)
+priv enum TelemetryJournalEvent {
+    Connect(u64)
+    Ready(u64)
+    Sample(u64, u64, u64)
+    Receipt(u64, u64, u64)
+    Incident(u64)
+    Disconnect(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum TelemetryJournalEffect {
+    Admit(u64)
+    Listen(u64)
+    Capture(u64, u64, u64)
+    Ack(u64, u64)
+    Alert(u64)
+    Fence(u64)
+}
+
+priv fn TelemetryJournal.step(s: TelemetryJournal, e: TelemetryJournalEvent)
+    -> flatline.state.Transition<TelemetryJournal, TelemetryJournalEffect> {
+    match (s, e) {
+        (.Open, .Connect(epoch)) if epoch > 0 =>
+            flatline.state.accept(TelemetryJournal.Admitting(epoch), [TelemetryJournalEffect.Admit(epoch)])
+        (.Admitting(epoch), .Ready(id)) if id == epoch =>
+            flatline.state.accept(TelemetryJournal.Listening(epoch), [TelemetryJournalEffect.Listen(epoch)])
+        (.Admitting(epoch), .Incident(id)) if id == epoch =>
+            flatline.state.accept(TelemetryJournal.Held, [TelemetryJournalEffect.Alert(epoch)])
+        (.Listening(epoch), .Sample(id, packet, event)) if id == epoch && packet > 0 && packet <= 65535 && event > 0 =>
+            flatline.state.accept(TelemetryJournal.Capturing(epoch, packet, event), [TelemetryJournalEffect.Capture(epoch, packet, event)])
+        (.Listening(epoch), .Disconnect(id)) if id == epoch =>
+            flatline.state.accept(TelemetryJournal.Closed, [TelemetryJournalEffect.Fence(epoch)])
+        (.Capturing(epoch, packet, event), .Receipt(id, p, key)) if id == epoch && p == packet && key == event =>
+            flatline.state.accept(TelemetryJournal.Listening(epoch), [TelemetryJournalEffect.Ack(epoch, packet)])
+        (.Capturing(epoch, _, _), .Incident(id)) if id == epoch =>
+            flatline.state.accept(TelemetryJournal.Held, [TelemetryJournalEffect.Alert(epoch)])
+        (.Capturing(epoch, _, _), .Disconnect(id)) if id == epoch =>
+            flatline.state.accept(TelemetryJournal.Closed, [TelemetryJournalEffect.Fence(epoch)])
+        (.Admitting(epoch), .Disconnect(id)) if id == epoch =>
+            flatline.state.accept(TelemetryJournal.Closed, [TelemetryJournalEffect.Fence(epoch)])
+        _ => flatline.state.reject(s, "unexpected phase or inconsistent evidence")
+    }
+}
+
+test "TelemetryJournal fences old connections and allows packet reuse after acknowledgement" {
+    assert TelemetryJournal.Open.step(.Connect(18)) == flatline.state.accept(TelemetryJournal.Admitting(18), [TelemetryJournalEffect.Admit(18)])
+    assert TelemetryJournal.Admitting(18).step(.Sample(18, 4, 8)).is_rejected()
+    assert TelemetryJournal.Admitting(18).step(.Ready(18)) == flatline.state.accept(TelemetryJournal.Listening(18), [TelemetryJournalEffect.Listen(18)])
+    assert TelemetryJournal.Admitting(18).step(.Incident(18)) == flatline.state.accept(TelemetryJournal.Held, [TelemetryJournalEffect.Alert(18)])
+    assert TelemetryJournal.Listening(18).step(.Sample(17, 4, 8)).is_rejected()
+    assert TelemetryJournal.Listening(18).step(.Sample(18, 4, 8)) == flatline.state.accept(TelemetryJournal.Capturing(18, 4, 8), [TelemetryJournalEffect.Capture(18, 4, 8)])
+    assert TelemetryJournal.Capturing(18, 4, 8).step(.Receipt(17, 4, 8)).is_rejected()
+    assert TelemetryJournal.Capturing(18, 4, 8).step(.Receipt(18, 4, 8)) == flatline.state.accept(TelemetryJournal.Listening(18), [TelemetryJournalEffect.Ack(18, 4)])
+    assert TelemetryJournal.Capturing(18, 4, 8).step(.Incident(18)) == flatline.state.accept(TelemetryJournal.Held, [TelemetryJournalEffect.Alert(18)])
+    assert TelemetryJournal.Capturing(18, 4, 8).step(.Disconnect(18)) == flatline.state.accept(TelemetryJournal.Closed, [TelemetryJournalEffect.Fence(18)])
+    assert TelemetryJournal.Admitting(18).step(.Disconnect(18)) == flatline.state.accept(TelemetryJournal.Closed, [TelemetryJournalEffect.Fence(18)])
+    assert TelemetryJournal.Listening(18).step(.Disconnect(18)) == flatline.state.accept(TelemetryJournal.Closed, [TelemetryJournalEffect.Fence(18)])
+    assert TelemetryJournal.Closed.step(.Receipt(18, 4, 8)).is_rejected()
+}
+
+test "TelemetryJournal integration admits a fresh session and journals a replay before PUBACK" {
+    let .Accepted(start) = TelemetryJournal.Open.step(.Connect(18)) else {
+        assert false
+        return
+    }
+    let .Admit(epoch) = start.commands[0] else {
+        assert false
+        return
+    }
+    let connect = TelemetryAdmission.Open.step(.Begin(epoch)).state_cloned()
+    let session = MqttSession.Waiting.step(.Accepted(false, true, false))
+    assert session.state_cloned() == MqttSession.New
+    let subscribing = connect.step(.Reset(epoch)).state_cloned()
+    let filters = MqttGrants.Open.step(.Request(22)).state_cloned()
+    assert filters.step(.Reply(22, 1, 1)).state_cloned() == MqttGrants.Ready
+    let .Accepted(granted) = subscribing.step(.Granted(epoch)) else {
+        assert false
+        return
+    }
+    let .Admit(active) = granted.commands[0] else {
+        assert false
+        return
+    }
+    let listener = start.next.step(.Ready(active)).state_cloned()
+    let alias = MqttAlias.Empty
+    for delivery in 0u64..2 {
+        let .Accepted(sample) = listener.step(.Sample(epoch, 4, 8)) else {
+            assert false
+            return
+        }
+        let .Capture(connection, packet, event) = sample.commands[0] else {
+            assert false
+            return
+        }
+        let resolve = SampleCapture.Open.step(.Begin(connection, packet, event)).state_cloned()
+        let name = if delivery == 0 { MqttAliasEvent.Name(1, 7) } else { MqttAliasEvent.Use(1) }
+        let .Accepted(mapped) = alias.step(name) else {
+            assert false
+            return
+        }
+        alias = mapped.next
+        let .Resolve(topic) = mapped.commands[0] else {
+            assert false
+            return
+        }
+        let .Accepted(save) = resolve.step(.Topic(connection, topic, true)) else {
+            assert false
+            return
+        }
+        let .Save(target, p, key) = save.commands[0] else {
+            assert false
+            return
+        }
+        assert target == 7
+        let pending = MqttOwnership.Open.step(.Publish(p, key)).state_cloned()
+        // Synthetic ownership receipt for a new or identical existing row.
+        let .Accepted(proof) = pending.step(.Owned(p, key)) else {
+            assert false
+            return
+        }
+        let .Puback(ack) = proof.commands[0] else {
+            assert false
+            return
+        }
+        let .Accepted(done) = save.next.step(.Owned(connection, ack, key)) else {
+            assert false
+            return
+        }
+        let .Receipt(id, number, token) = done.commands[0] else {
+            assert false
+            return
+        }
+        let accepted = sample.next.step(.Receipt(id, number, token))
+        assert accepted == flatline.state.accept(TelemetryJournal.Listening(18), [TelemetryJournalEffect.Ack(18, 4)])
+        listener = accepted.state_cloned()
+    }
+}
