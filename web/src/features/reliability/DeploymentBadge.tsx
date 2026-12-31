@@ -61,16 +61,18 @@ function project(data: DeploymentInfo) {
   );
 }
 
-export function Deployment() {
-  const { data } = useContext(Observed);
-  if (!data) return null;
+export function Deployment({ notice }: { notice?: string }) {
+  const { data, stale } = useContext(Observed);
+  if (!data && !stale) return <>{notice ?? "Live ERP simulation"}</>;
+  const label = notice ?? (stale ? "Railway data stale" : "Live on Railway");
   return (
     <a
       className="railBadge"
       href="#deployment"
-      aria-label="Deployed on Railway. Inspect the deployment and service uptime"
+      data-live={!notice && !stale}
+      aria-label={`${label}. Inspect the Railway deployment and service uptime`}
     >
-      <span><span className="railBadgePrefix">Deployed on </span>Railway</span>
+      {label}
       <Icon name="arrow-right" />
     </a>
   );

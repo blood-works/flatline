@@ -138,27 +138,20 @@ function explanation(feed: Feed) {
 
 function Topology({ feed }: { feed: Feed }) {
   const { frame: f, rate, live, status, accounted, unbalanced, fault } = feed;
-  const scheduled = drill(feed.frames);
-  const activity = scheduled
-    ? `Live · ${service[scheduled]} outage test`
-    : fault
-      ? `Live · ${service[fault]} delayed`
-      : feed.recentlyUp && f?.open && rate((s) => s.completed)
-        ? "Live · Flow resumed"
-        : "Live ERP simulation";
+  const notice = live
+    ? feed.alert ?? (fault && !drill(feed.frames) ? `${service[fault]} delayed` : undefined)
+    : status === "offline"
+      ? "Feed unavailable"
+      : f ? "Reconnecting" : "Connecting";
   const warning = f && (feed.alert || !accounted || unbalanced || f.overdue > 0 || f.audit_failures > 0);
   return (
     <section aria-labelledby="run-heading" className="size">
       <div className="runIntro">
         <div className="runTitle">
           <h1 id="run-heading">European order flow</h1>
-          <div className="runOrigin" data-live={live} data-alert={!!feed.alert}>
+          <div className="runOrigin">
             <span role="status">
-              {live
-                ? (feed.alert ?? activity)
-                : status === "connecting"
-                  ? f ? "Reconnecting to feed" : "Connecting to simulation"
-                  : "Feed unavailable"}
+              <Deployment notice={notice} />
             </span>
             {f && (
               <time dateTime={new Date(f.sampled_ms).toISOString()}>
@@ -166,7 +159,6 @@ function Topology({ feed }: { feed: Feed }) {
                 <AnimatedReading value={utc(f.sampled_ms)} instant={!live} /> UTC
               </time>
             )}
-            <Deployment />
           </div>
         </div>
         <dl className="rateFigures">
