@@ -127,9 +127,9 @@ export const databaseIndex = {
   recovery:"Preserve the raw observation and journal per origin. A closed stop requires explicit recovery. Never retry an uncertain operation automatically.",
   example:"/catalogue/v1/db.pg-write-verdict.bundle.json",
   probes:[
-    {engine:"PostgreSQL",file:"apps/web/scripts/test-database-postgres.py",scope:"Selected serializable writes, online migration and logical replication in a disposable PostgreSQL 17 instance."},
-    {engine:"SQLite",file:"apps/web/scripts/test-database-sqlite.py",scope:"Selected write conflicts, recovery, schema change and backup outcomes in temporary files."},
-    {engine:"Redis",file:"apps/web/scripts/test-database-document.py",scope:"Selected stream recovery and key transfer outcomes in two disposable Redis 7 instances."},
+    {engine:"PostgreSQL",file:"apps/web/scripts/test-database-postgres.ts",scope:"Selected serializable writes, online migration and logical replication in a disposable PostgreSQL 17 instance."},
+    {engine:"SQLite",file:"apps/web/scripts/test-database-sqlite.ts",scope:"Selected write conflicts, recovery, schema change and backup outcomes in temporary files."},
+    {engine:"Redis",file:"apps/web/scripts/test-database-document.ts",scope:"Selected stream recovery and key transfer outcomes in two disposable Redis 7 instances."},
   ],
   systems:specs.map(({engine,edition,slug,title,workflows})=>({engine,edition,title,id:"db."+slug,
     bundle:"/catalogue/v1/db."+slug+".bundle.json",

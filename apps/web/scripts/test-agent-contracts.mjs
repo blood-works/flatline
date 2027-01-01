@@ -35,10 +35,10 @@ for (const name of [...kit.discoverySkills, "flatline-patterns", "flatline-revie
   const skill = read(".agents/skills/" + name + "/SKILL.md");
   assert.ok(skill.includes("name: " + name + "\n") && read("docs/agents.md").includes(name));
 }
-assert.deepEqual(kit.bootstrap, ["python3", "tools/agents/install.py", "--json"]);
+assert.deepEqual(kit.bootstrap, ["bun", "tools/agents/install.ts", "--json"]);
 assert.deepEqual(kit.codex.events, ["SessionStart", "SubagentStart", "UserPromptSubmit"]);
 assert.ok(read("docs/agents.md").includes(kit.codex.review));
-assert.ok(read("tools/agents/install.py").includes(kit.codex.skip));
+assert.ok(read("tools/agents/install.ts").includes(kit.codex.skip));
 assert.deepEqual(kit.recommend, ["flatline", "--json", "recommend", "TASK"]);
 assert.deepEqual(kit.preview, ["flatline", "--json", "init", "--profile", "PROFILE", "--dry-run"]);
 assert.ok(read("workspace.blood").includes('toolchain: "' + version.blood + '"'));

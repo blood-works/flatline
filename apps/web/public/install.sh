@@ -5,7 +5,7 @@ install_flatline() (
     set -eu
     umask 077
     origin=https://flatline-erp.up.railway.app
-    for tool in curl openssl tar python3; do
+    for tool in curl openssl tar bun; do
         command -v "$tool" >/dev/null 2>&1 || {
             printf 'Flatline needs %s on PATH.\n' "$tool" >&2
             exit 1
@@ -29,6 +29,11 @@ install_flatline() (
 #!/bin/sh
 # Installed only beside a managed binary. The verification key never comes from the feed.
 set -eu
+orig_path=$PATH
+bun_bin=$(command -v bun 2>/dev/null || true)
+for candidate in "$HOME/.bun/bin/bun" /opt/homebrew/bin/bun /usr/local/bin/bun /usr/bin/bun; do
+  if [ -z "$bun_bin" ] && [ -x "$candidate" ]; then bun_bin=$candidate; fi
+done
 PATH=/usr/bin:/bin
 export PATH
 umask 077
@@ -39,19 +44,29 @@ now=$(date +%s)
 if [ "$mode" = auto ]; then
   last=$(cat last-check 2>/dev/null || echo 0)
   if [ "$((now-last))" -ge 86400 ]; then
-    nohup /bin/sh "$0" "$root" scheduled </dev/null >last-update.log 2>&1 &
+    PATH="$orig_path" /usr/bin/nohup /bin/sh "$0" "$root" scheduled </dev/null >last-update.log 2>&1 &
   fi
   exit 0
 fi
 case "$mode" in scheduled|apply|check) ;; *) exit 2;; esac
 # The kernel drops the exclusive lock even after a crash.
 if [ "${3:-}" != locked ]; then
-  exec python3 -I -S -c '
-import fcntl, os, sys
-fd=os.open("update.lock",os.O_CREAT|os.O_RDWR,0o600)
-fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-os.set_inheritable(fd,True)
-os.execv("/bin/sh",["/bin/sh",*sys.argv[1:],"locked"])' "$0" "$root" "$mode"
+  [ -n "$bun_bin" ] && [ -x "$bun_bin" ] || exit 1
+  exec "$bun_bin" -e '
+import { dlopen, FFIType } from "bun:ffi";
+import { openSync } from "node:fs";
+const lib = dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", {
+  flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+});
+const fd = openSync("update.lock", "a+", 0o600);
+if (lib.symbols.flock(fd, 6) !== 0) process.exit(1);
+const res = Bun.spawnSync(["/bin/sh", ...process.argv.slice(1), "locked"], {
+  stdin: "inherit",
+  stdout: "inherit",
+  stderr: "inherit",
+});
+process.exit(res.exitCode ?? 1);
+' -- "$0" "$root" "$mode"
 fi
 if [ "$mode" = scheduled ]; then
   last=$(cat last-check 2>/dev/null || echo 0)
@@ -93,7 +108,7 @@ tar -xzf "$work/$seq.tar.gz" -C "$work/new"
 [ "$(cat "$work/new/version")" = "$version" ]
 [ "$("$work/new/flatline" --version)" = "$version" ]
 "$work/new/flatline" --json recommend --in-memory "repeat events" >/dev/null
-test -f "$work/new/kit/tools/agents/setup.py"
+test -f "$work/new/kit/tools/agents/setup.ts" || test -f "$work/new/kit/tools/agents/setup.py"
 test -f "$work/new/update.sh"
 echo "$seq" > "$work/new/sequence"
 cp "$work/manifest" "$work/new/manifest"

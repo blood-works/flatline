@@ -153,7 +153,7 @@ try {
   await result(await post("/api/access/revoke",{},local.access_token));
   await result(await post("/mcp",{},local.access_token),401);
   if(process.env.FLATLINE_ACCEPTANCE_RUNNER && process.env.FLATLINE_ACCEPTANCE_CLI){
-    const child=spawn("python3",[process.env.FLATLINE_ACCEPTANCE_RUNNER,process.env.FLATLINE_ACCEPTANCE_CLI],{
+    const child=spawn("bun",[process.env.FLATLINE_ACCEPTANCE_RUNNER,process.env.FLATLINE_ACCEPTANCE_CLI],{
       env:{...process.env,FLATLINE_ORIGIN:base,FLATLINE_PASSKEY_FIXTURE:join(process.cwd(),"scripts/test-passkey.mjs")},stdio:"inherit"});
     assert.equal((await once(child,"exit"))[0],0);
   }
