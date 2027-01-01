@@ -3799,3 +3799,90 @@ test "memory store commit_transition preserves immutable dedupe_key and rejects 
         assert Store.load_workflow("wf-mem-nodedupe")?.revision == 0
     }
 }
+
+priv layer InspectSignalTimestampStore(
+    move seen_created: std.sync.Shared<std.sync.Mutex<Option<u64>>>,
+): Store needs { Store } {
+    fn enqueue_signal(signal: SignalRecord) -> bool fails { StoreError } {
+        std.sync.Shared.with_mutex(seen_created) { mut slot =>
+            slot = .Some(signal.created_at_ns)
+        }
+        Store.enqueue_signal(signal)?
+    }
+    ..
+}
+
+test "send_signal delegates creation timestamp to store and prepare_intent_update normalizes zero updated_at_ns" {
+    let mem = MemoryStore.new()
+    defer MemoryStore.close(move mem)
+    let seen_created = std.sync.Shared.new_mutex(Option.None<u64>)
+    defer std.sync.Shared.release_mutex(move seen_created)
+
+    provide {
+        std.sys.Clock.Test
+        Store.Memory(mem.handle())
+        InspectSignalTimestampStore(seen_created.share())
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(42))
+        let t0 = wall_now_ns()
+        let _ = Store.create_workflow(
+            SnapshotEnvelope {
+                workflow_id: "wf-clock-norm"
+                workflow_type: "clock.test"
+                status_tag: "Init"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            },
+            .None,
+            AuditEntry {
+                seq: 0
+                workflow_id: "wf-clock-norm"
+                revision: 0
+                at_ns: t0
+                kind: AuditKind.Initialized
+            },
+        )?
+
+        assert send_signal(SignalRequest {
+            workflow_id: "wf-clock-norm"
+            signal_id: "sig-zero-ts"
+            signal_name: "wake"
+        })?
+        assert std.sync.Shared.with_mutex(seen_created) { mut slot => slot } == .Some(0u64)
+        let claimed_sigs = Store.claim_pending_signals(.Some("wf-clock-norm"), "w1", t0, 1_000_000_000, 1)?
+        assert claimed_sigs.len() == 1
+        assert claimed_sigs[0].created_at_ns == t0
+
+        // prepare_intent_update fills updated_at_ns from decision_ns when 0, preserving explicit timestamps.
+        let active = ActivityIntent {
+            idempotency_key: "13:wf-clock-norm/1/0/4:work"
+            workflow_id: "wf-clock-norm"
+            workflow_revision: 1
+            cmd_index: 0
+            queue: "q"
+            activity_name: "work"
+            payload_json: r#"{}"#
+            status: ActivityStatus.InFlight
+            attempt: 1
+            lease_owner: "w1"
+            lease_expires_at_ns: t0 + 1_000_000_000
+            created_at_ns: t0
+            updated_at_ns: t0
+        }
+        let zero_ts = active.clone()
+        zero_ts.status = ActivityStatus.Succeeded
+        zero_ts.updated_at_ns = 0
+        let normalized = prepare_intent_update(active, 1, "w1", zero_ts, t0 + 500)?
+        assert normalized.updated_at_ns == t0 + 500
+        assert normalized.lease_owner == "" && normalized.lease_expires_at_ns == 0
+
+        let explicit_ts = active.clone()
+        explicit_ts.status = ActivityStatus.Succeeded
+        explicit_ts.updated_at_ns = t0 + 123
+        let preserved = prepare_intent_update(active, 1, "w1", explicit_ts, t0 + 500)?
+        assert preserved.updated_at_ns == t0 + 123
+    }
+}

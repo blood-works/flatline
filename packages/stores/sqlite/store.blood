@@ -771,8 +771,7 @@ priv fn insert_signal_tx(
     signal: flatline.workflow.SignalRecord,
     default_created_at_ns: u64 = 0,
 ) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    sql_exec_params(
-        mut tx,
+    let _ = tx.exec_params(
         "INSERT INTO signals (signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(signal.signal_id),
@@ -785,7 +784,22 @@ priv fn insert_signal_tx(
             encode_u64(if signal.created_at_ns == 0 { default_created_at_ns } else { signal.created_at_ns }),
             encode_u64(signal.processed_at_ns),
         ],
-    )?
+    ) catch {
+        bsqlite.Error.Constraint => {
+            let dup = sql_query_params(
+                mut tx,
+                "SELECT 1 FROM signals WHERE signal_id = ?",
+                [bsqlite.OwnedVal.text(signal.signal_id)],
+            )?
+            if !dup.is_empty() {
+                fail flatline.workflow.StoreError.AlreadyExists {
+                    key: signal.signal_id.clone()
+                }
+            }
+            fail map_bsqlite_err(bsqlite.Error.Constraint)
+        }
+        err => fail map_bsqlite_err(err)
+    }
 }
 
 priv fn is_queue_paused_db(
@@ -1247,12 +1261,13 @@ priv fn claim_intent_tx(
     }
     let binding = sql_query_params(
         mut tx,
-        "SELECT definition_version FROM workflows WHERE workflow_id = ?",
+        "SELECT definition_version, closure FROM workflows WHERE workflow_id = ?",
         [bsqlite.OwnedVal.text(initial.workflow_id)],
     )?
     if binding.is_empty() {
         fail flatline.workflow.StoreError.NotFound { key: initial.workflow_id.clone() }
     }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(binding, 0, 1, "closure")?)?)?
     flatline.workflow.require_definition(cell_u32(binding, 0, 0, "definition_version")?, definition_version)?
     if is_queue_paused_db(mut tx, initial.queue)? {
         fail flatline.workflow.StoreError.QueuePaused { queue: initial.queue.clone() }
@@ -1885,20 +1900,34 @@ priv fn record_child_outcome_tx(
         "SELECT outcome FROM barrier_children WHERE barrier_id = ? AND child_workflow_id = ?",
         [bsqlite.OwnedVal.text(barrier_id), bsqlite.OwnedVal.text(child_workflow_id)],
     )?
-    let member = sql_query_params(mut tx, "SELECT workflow_id, parent_workflow_id, barrier_id, closure FROM workflows WHERE workflow_id = ? OR (barrier_id = ? AND parent_workflow_id = ?) ORDER BY CASE WHEN workflow_id = ? THEN 0 ELSE 1 END LIMIT 1", [bsqlite.OwnedVal.text(child_workflow_id), bsqlite.OwnedVal.text(barrier_id), bsqlite.OwnedVal.text(next.parent_workflow_id), bsqlite.OwnedVal.text(child_workflow_id)])?
-    let registered = !member.is_empty()
-    flatline.workflow.validate_membership(flatline.workflow.ChildMembership {
-        required: registered || !next.required_children.is_empty(),
-        matches: registered
-            && cell_str(member, 0, 0, "workflow_id")? == child_workflow_id
-            && cell_str(member, 0, 1, "parent_workflow_id")? == next.parent_workflow_id
-            && cell_str(member, 0, 2, "barrier_id")? == barrier_id
-    })?
-    let closure = if registered {
-        flatline.workflow.parse_closure(cell_str(member, 0, 3, "closure")?)?
+    let member = sql_query_params(
+        mut tx,
+        "SELECT parent_workflow_id, barrier_id, closure FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(child_workflow_id)],
+    )?
+    let (registered, matches, closure) = if !member.is_empty() {
+        let same_barrier = cell_str(member, 0, 0, "parent_workflow_id")? == next.parent_workflow_id
+            && cell_str(member, 0, 1, "barrier_id")? == barrier_id
+        let cl = if same_barrier {
+            flatline.workflow.parse_closure(cell_str(member, 0, 2, "closure")?)?
+        } else {
+            flatline.workflow.Closure.Open
+        }
+        (true, same_barrier, cl)
+    } else if !next.required_children.is_empty() {
+        (true, false, flatline.workflow.Closure.Open)
     } else {
-        flatline.workflow.Closure.Open
+        let peer = sql_query_params(
+            mut tx,
+            "SELECT 1 FROM workflows WHERE barrier_id = ? AND parent_workflow_id = ? LIMIT 1",
+            [bsqlite.OwnedVal.text(barrier_id), bsqlite.OwnedVal.text(next.parent_workflow_id)],
+        )?
+        (!peer.is_empty(), false, flatline.workflow.Closure.Open)
     }
+    flatline.workflow.validate_membership(flatline.workflow.ChildMembership {
+        required: registered || !next.required_children.is_empty()
+        matches
+    })?
     flatline.workflow.validate_reporter(next, child_workflow_id, outcome, closure)?
     let previous: Option<flatline.workflow.ChildOutcome> = if child_rs.is_empty() {
         .None

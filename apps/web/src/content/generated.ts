@@ -156,7 +156,7 @@ export const handbook = {
         {
           "name": "flatline.cli.Subcommand",
           "kind": "enum",
-          "sig": "pub enum flatline.cli.Subcommand {\n    Recommend {\n        external_effects: bool = false\n        concurrent: bool = false\n        in_memory: bool = false\n        durable: bool = false\n        json: bool = false\n        task: Vec<str>\n    }\n    Init {\n        profile: str = \"state\"\n        project: str = \".\"\n        dry_run: bool = false\n        json: bool = false\n    }\n    Catalogue {\n        action: str\n        query: str\n        format: Option<str> = .None\n        industry: Option<str> = .None\n        pattern: Option<str> = .None\n        evidence: Option<str> = .None\n        level: Option<str> = .None\n        offset: Option<u64> = .None\n        limit: Option<u64> = .None\n    }\n    Workflows {\n        workflow_type: Option<str> = .None\n        status_tag: Option<str> = .None\n        parent_workflow_id: Option<str> = .None\n        limit: u64 = 100\n    }\n    Inspect {\n        workflow_id: str\n    }\n    Barrier {\n        barrier_id: str\n    }\n    Dlq {\n        cursor: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n    }\n    Unknown {\n        cursor: Option<str> = .None\n        workflow_id: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n    }\n    Reconcile {\n        actor: str\n        evidence: str\n        late_effect_excluded: bool = false\n        idempotency_key: str\n        expected_attempt: u64\n        outcome: str\n        output_json: str = \"\"\n        detail: str = \"\"\n    }\n    Replay {\n        actor: str\n        evidence: str\n        expected_attempt: u64\n        idempotency_key: str\n        reason: str = \"\"\n    }\n    ReplayDlq {\n        actor: str = \"\"\n        evidence: str = \"\"\n        reviewed: str = \"\"\n        cursor: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n        reason: str = \"\"\n        dry_run: bool = false\n    }\n    QueuePause {\n        queue: str\n    }\n    QueueResume {\n        queue: str\n    }\n    QueueStatus {\n        queue: str\n    }\n    Tui {\n        actor: str = \"\"\n        evidence: str = \"\"\n        late_effect_excluded: bool = false\n        queue: Option<str> = .None\n        barrier_id: Option<str> = .None\n    }\n}",
+          "sig": "pub enum flatline.cli.Subcommand {\n    Recommend {\n        external_effects: bool = false\n        concurrent: bool = false\n        in_memory: bool = false\n        durable: bool = false\n        json: bool = false\n        task: Vec<str>\n    }\n    Init {\n        profile: str = \"state\"\n        project: str = \".\"\n        dry_run: bool = false\n        json: bool = false\n    }\n    Catalogue {\n        action: str\n        query: str\n        format: Option<str> = .None\n        industry: Option<str> = .None\n        pattern: Option<str> = .None\n        evidence: Option<str> = .None\n        level: Option<str> = .None\n        offset: Option<u64> = .None\n        limit: Option<u64> = .None\n    }\n    Workflows {\n        workflow_type: Option<str> = .None\n        definition_version: Option<u32> = .None\n        status_tag: Option<str> = .None\n        parent_workflow_id: Option<str> = .None\n        limit: u64 = 100\n    }\n    Inspect {\n        workflow_id: str\n    }\n    Barrier {\n        barrier_id: str\n    }\n    Dlq {\n        cursor: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n    }\n    Unknown {\n        cursor: Option<str> = .None\n        workflow_id: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n    }\n    Reconcile {\n        actor: str\n        evidence: str\n        late_effect_excluded: bool = false\n        idempotency_key: str\n        expected_attempt: u64\n        outcome: str\n        output_json: str = \"\"\n        detail: str = \"\"\n    }\n    Replay {\n        actor: str\n        evidence: str\n        expected_attempt: u64\n        idempotency_key: str\n        reason: str = \"\"\n    }\n    ReplayDlq {\n        actor: str = \"\"\n        evidence: str = \"\"\n        reviewed: str = \"\"\n        cursor: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n        reason: str = \"\"\n        dry_run: bool = false\n    }\n    QueuePause {\n        queue: str\n    }\n    QueueResume {\n        queue: str\n    }\n    QueueStatus {\n        queue: str\n    }\n    Tui {\n        actor: str = \"\"\n        evidence: str = \"\"\n        late_effect_excluded: bool = false\n        queue: Option<str> = .None\n        barrier_id: Option<str> = .None\n    }\n}",
           "file": "apps/cli/commands.blood",
           "doc": "Development and operator subcommands supported by `flatline`."
         },
@@ -1234,7 +1234,7 @@ export const handbook = {
         {
           "name": "flatline.admin.WorkflowListQuery",
           "kind": "struct",
-          "sig": "pub struct flatline.admin.WorkflowListQuery {\n    pub workflow_type: Option<str> = .None\n    pub status_tag: Option<str> = .None\n    pub parent_workflow_id: Option<str> = .None\n    pub limit: Option<u64> = .None\n}",
+          "sig": "pub struct flatline.admin.WorkflowListQuery {\n    pub workflow_type: Option<str> = .None\n    pub definition_version: Option<u32> = .None\n    pub status_tag: Option<str> = .None\n    pub parent_workflow_id: Option<str> = .None\n    pub limit: Option<u64> = .None\n}",
           "file": "packages/admin/types.blood",
           "doc": "Query parameters for `GET /v1/workflows`."
         }
@@ -1736,16 +1736,30 @@ export const handbook = {
           "doc": "Drivers must distinguish a committed transition from a recognised event with no state change."
         },
         {
+          "name": "flatline.runner.SignalFailure",
+          "kind": "struct",
+          "sig": "pub struct flatline.runner.SignalFailure {\n    pub workflow_id: str\n    pub signal_id: str\n    pub claim_generation: u64\n    pub kind: SignalFailureKind\n}",
+          "file": "packages/runner/maintenance.blood",
+          "doc": "Identify one failed delivery without retaining its payload or driver error text."
+        },
+        {
+          "name": "flatline.runner.SignalFailureKind",
+          "kind": "enum",
+          "sig": "pub enum flatline.runner.SignalFailureKind {\n    LoadWorkflow\n    DefinitionMismatch\n    DriverError\n    Unsupported\n    Acknowledgement\n}",
+          "file": "packages/runner/maintenance.blood",
+          "doc": ""
+        },
+        {
           "name": "flatline.runner.SignalPumpResult",
           "kind": "struct",
-          "sig": "pub struct flatline.runner.SignalPumpResult {\n    pub claimed: u64 = 0\n    pub delivered: u64 = 0\n    pub failed: u64 = 0\n}",
+          "sig": "pub struct flatline.runner.SignalPumpResult {\n    pub claimed: u64 = 0\n    pub delivered: u64 = 0\n    pub failed: u64 = 0\n    pub first_failure: Option<SignalFailure> = .None\n}",
           "file": "packages/runner/maintenance.blood",
-          "doc": "Counters produced by a single `run_signal_pump_once` sweep."
+          "doc": "Counters and the first failure in delivery order for one sweep."
         },
         {
           "name": "flatline.runner.Stats",
           "kind": "struct",
-          "sig": "pub struct flatline.runner.Stats {\n    pub claimed: u64 = 0\n    pub succeeded: u64 = 0\n    pub retried: u64 = 0\n    pub failed: u64 = 0\n    pub dead_lettered: u64 = 0\n    pub unknown_outcomes: u64 = 0\n    pub heartbeats: u64 = 0\n    pub lease_losses: u64 = 0\n    pub rate_limited: u64 = 0\n    pub reaped: u64 = 0\n    pub timers_fired: u64 = 0\n    pub signals_delivered: u64 = 0\n    pub signal_errors: u64 = 0\n}",
+          "sig": "pub struct flatline.runner.Stats {\n    pub claimed: u64 = 0\n    pub succeeded: u64 = 0\n    pub retried: u64 = 0\n    pub failed: u64 = 0\n    pub dead_lettered: u64 = 0\n    pub unknown_outcomes: u64 = 0\n    pub heartbeats: u64 = 0\n    pub lease_losses: u64 = 0\n    pub rate_limited: u64 = 0\n    pub reaped: u64 = 0\n    pub timers_fired: u64 = 0\n    pub signals_delivered: u64 = 0\n    pub signal_errors: u64 = 0\n    pub first_signal_failure: Option<SignalFailure> = .None\n}",
           "file": "packages/runner/types.blood",
           "doc": "Cumulative counters emitted by runner polling and maintenance loops."
         },
@@ -2459,7 +2473,7 @@ export const handbook = {
         {
           "name": "flatline.sim.core.InteractiveSession.inject_duplicate_webhook",
           "kind": "fn",
-          "sig": "pub fn flatline.sim.core.InteractiveSession.inject_duplicate_webhook( mut s: InteractiveSession, ) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
+          "sig": "pub fn flatline.sim.core.InteractiveSession.inject_duplicate_webhook( mut s: InteractiveSession, ) -> FramePacket needs { flatline.workflow.Store } fails { Error }",
           "file": "packages/sim-core/session.blood",
           "doc": "Inject a duplicate webhook delivery against an existing payment or document workflow, preferring a workflow whose webhook has already been delivered and honoring the actual `inserted: bool` dedupe result (degrading cleanly when no matching workflow exists yet)."
         },
@@ -3166,14 +3180,14 @@ export const handbook = {
         {
           "name": "flatline.sim.core.send_clearing_webhook",
           "kind": "fn",
-          "sig": "pub fn flatline.sim.core.send_clearing_webhook( workflow_id: str, signal_id: str, settled: bool, reason: str, ) -> bool needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError }",
+          "sig": "pub fn flatline.sim.core.send_clearing_webhook( workflow_id: str, signal_id: str, settled: bool, reason: str, ) -> bool needs { flatline.workflow.Store } fails { flatline.workflow.WorkflowError }",
           "file": "packages/sim-core/flows.blood",
           "doc": "Idempotently enqueue an external clearing settlement/rejection webhook signal for Flow 1."
         },
         {
           "name": "flatline.sim.core.send_doc_review_webhook",
           "kind": "fn",
-          "sig": "pub fn flatline.sim.core.send_doc_review_webhook( workflow_id: str, signal_id: str, approved: bool, reviewer: str, text_or_reason: str, ) -> bool needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError }",
+          "sig": "pub fn flatline.sim.core.send_doc_review_webhook( workflow_id: str, signal_id: str, approved: bool, reviewer: str, text_or_reason: str, ) -> bool needs { flatline.workflow.Store } fails { flatline.workflow.WorkflowError }",
           "file": "packages/sim-core/flows.blood",
           "doc": "Idempotently enqueue an external human review approval/rejection webhook signal for Flow 3."
         },
@@ -3521,6 +3535,13 @@ export const handbook = {
           "doc": "Abstract durable lifecycle status of an `ActivityIntent` in the formal `Store` protocol model."
         },
         {
+          "name": "flatline.store.conformance.cancel_submissions",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.cancel_submissions() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError, flatline.workflow.KeyError }",
+          "file": "packages/stores/conformance/retention.blood",
+          "doc": ""
+        },
+        {
           "name": "flatline.store.conformance.check_inspection_start",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.check_inspection_start( manifest: flatline.workflow.BatchBarrier, first: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>, second: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>, wait: Result<(), flatline.workflow.StoreError>, ) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
@@ -3560,6 +3581,13 @@ export const handbook = {
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.competing_replay(row: flatline.workflow.ReviewedAttempt, actor: str) -> flatline.workflow.ActivityIntent needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/conformance/operator_race.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.defer_first_attempt",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.defer_first_attempt() -> flatline.workflow.ActivityIntent needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/fault_progress.blood",
           "doc": ""
         },
         {
@@ -3626,6 +3654,13 @@ export const handbook = {
           "doc": ""
         },
         {
+          "name": "flatline.store.conformance.move_definition_signal",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.move_definition_signal(id: str) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/definition_signal.blood",
+          "doc": "At exact expiry only a compatible definition or quarantine may take over."
+        },
+        {
           "name": "flatline.store.conformance.occupy_payment_signal",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.occupy_payment_signal() -> bool needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError }",
@@ -3675,6 +3710,13 @@ export const handbook = {
           "doc": "Abort the SQL transaction after each durable write, including both audit rows."
         },
         {
+          "name": "flatline.store.conformance.race_deferred_attempt",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.race_deferred_attempt(pending: flatline.workflow.ActivityIntent) needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/fault_progress.blood",
+          "doc": ""
+        },
+        {
           "name": "flatline.store.conformance.race_message",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.race_message(id: str, rival: bool) -> flatline.workflow.SignalRecord",
@@ -3712,7 +3754,7 @@ export const handbook = {
         {
           "name": "flatline.store.conformance.repeated_owner",
           "kind": "fn",
-          "sig": "pub fn flatline.store.conformance.repeated_owner() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "sig": "pub fn flatline.store.conformance.repeated_owner() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
           "file": "packages/stores/conformance/fault_progress.blood",
           "doc": ""
         },
@@ -3752,9 +3794,16 @@ export const handbook = {
           "doc": "A cold worker must use the persisted missed-tick rule for each timer."
         },
         {
+          "name": "flatline.store.conformance.seed_definition_signal",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.seed_definition_signal(id: str) -> flatline.workflow.SignalRecord needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/definition_signal.blood",
+          "doc": "A v1 consumer cannot decode this event."
+        },
+        {
           "name": "flatline.store.conformance.seed_operator_repair",
           "kind": "fn",
-          "sig": "pub fn flatline.store.conformance.seed_operator_repair() needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "sig": "pub fn flatline.store.conformance.seed_operator_repair() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
           "file": "packages/stores/conformance/operator_repair.blood",
           "doc": ""
         },
@@ -3764,6 +3813,13 @@ export const handbook = {
           "sig": "pub fn flatline.store.conformance.seed_protocol_fixture(now_ns: u64) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/conformance/conformance.blood",
           "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.seed_signal_progress",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.seed_signal_progress() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/signal_progress.blood",
+          "doc": "A consumer cannot decode the first message and lets its lease expire."
         },
         {
           "name": "flatline.store.conformance.start_inspection",
@@ -3815,6 +3871,20 @@ export const handbook = {
           "doc": "An already open worker must stop at every read or write boundary."
         },
         {
+          "name": "flatline.store.conformance.verify_claim_intent_refuses_quarantined",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_claim_intent_refuses_quarantined() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/closure.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.verify_count_only_barrier_membership",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_count_only_barrier_membership() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/membership.blood",
+          "doc": ""
+        },
+        {
           "name": "flatline.store.conformance.verify_definition_claims",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_definition_claims() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
@@ -3827,6 +3897,13 @@ export const handbook = {
           "sig": "pub fn flatline.store.conformance.verify_definition_migration() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/conformance/definition.blood",
           "doc": "Simulate a version change after a command is scheduled, before it is leased."
+        },
+        {
+          "name": "flatline.store.conformance.verify_definition_signal",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_definition_signal(old: flatline.workflow.SignalRecord) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/definition_signal.blood",
+          "doc": "Roll the clock back into the old lease after reopening."
         },
         {
           "name": "flatline.store.conformance.verify_exhausted_attempt",
@@ -3941,6 +4018,13 @@ export const handbook = {
           "doc": "Reopen once more just before UTC 00:20."
         },
         {
+          "name": "flatline.store.conformance.verify_retained_submissions",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_retained_submissions() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/retention.blood",
+          "doc": ""
+        },
+        {
           "name": "flatline.store.conformance.verify_retry_restart",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_retry_restart(expected: u64) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
@@ -3959,6 +4043,13 @@ export const handbook = {
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_signal_delivery_claim() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/conformance/signal_identity.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.verify_signal_progress",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_signal_progress() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/signal_progress.blood",
           "doc": ""
         },
         {
@@ -4501,6 +4592,13 @@ export const handbook = {
           "doc": "Optional metadata and deduplication configuration for workflow creation."
         },
         {
+          "name": "flatline.workflow.JournalColumn",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.JournalColumn {\n    pub table: str\n    pub name: str\n    pub storage: str\n    pub mandatory: bool\n    pub primary: i64\n}",
+          "file": "packages/workflow/journal_shape.blood",
+          "doc": "Metadata read inside the adapter's schema transaction."
+        },
+        {
           "name": "flatline.workflow.JournalProtocol",
           "kind": "struct",
           "sig": "pub struct flatline.workflow.JournalProtocol {\n    pub schema_version: str = \"\"\n    pub reader_version: str = \"\"\n    pub writer_version: str = \"\"\n    pub active_protocol: str = \"\"\n    pub migration_state: str = \"\"\n}",
@@ -4755,7 +4853,7 @@ export const handbook = {
         {
           "name": "flatline.workflow.Store",
           "kind": "service",
-          "sig": "pub shareable service flatline.workflow.Store {\n    fn start_workflow(req: StartWorkflowRequest) -> CreateWorkflowResult fails { StoreError }\n    fn create_workflow(\n        env: SnapshotEnvelope,\n        dedupe_key: Option<str>,\n        audit: AuditEntry,\n    ) -> CreateWorkflowResult fails { StoreError }\n    fn load_workflow(workflow_id: str) -> SnapshotEnvelope fails { StoreError }\n    fn find_by_dedupe_key(dedupe_key: str) -> Option<str> fails { StoreError }\n    fn list_workflows(filter: Filter) -> Vec<SnapshotEnvelope> fails { StoreError }\n    fn pending_delivery(now_ns: u64) -> Option<str> fails { StoreError }\n    fn migrate_definition(req: DefinitionMigration) fails { StoreError }\n    fn commit_transition(req: CommitTransitionRequest) fails { StoreError }\n    fn commit_noop_transition(\n        workflow_id: str,\n        expected_revision: u64,\n        ack_signal: Option<SignalRecord>,\n        audit: AuditEntry,\n        now_ns: u64,\n    ) fails { StoreError }\n    fn append_audit(workflow_id: str, audit: AuditEntry) fails { StoreError }\n    fn audit_log(workflow_id: str) -> Vec<AuditEntry> fails { StoreError }\n    fn load_intent(idempotency_key: str) -> ActivityIntent fails { StoreError }\n    fn list_intents(workflow_id: str) -> Vec<ActivityIntent> fails { StoreError }\n    fn list_dead_letters(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError }\n    fn list_unknown_outcomes(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError }\n    fn review_page(\n        status: ActivityStatus,\n        workflow_id: Option<str>,\n        queue: Option<str>,\n        after: Option<ReviewCursor>,\n        limit: u64,\n    ) -> Vec<ActivityIntent> fails { StoreError }\n    fn claim_intent(\n        idempotency_key: str,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        definition_version: u32 = 1,\n    ) -> ActivityIntent fails { StoreError }\n    fn claim_next_due(\n        queue: str,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        definition_version: u32 = 1,\n    ) -> Option<ActivityIntent> fails { StoreError }\n    fn heartbeat_intent(\n        idempotency_key: str,\n        expected_attempt: u64,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        progress_json: Option<str>,\n    ) -> ActivityIntent fails { StoreError }\n    fn update_intent(\n        expected_attempt: u64,\n        expected_owner: str,\n        intent: ActivityIntent,\n        audit: AuditEntry,\n    ) fails { StoreError }\n    fn reconcile_intent_record(\n        idempotency_key: str,\n        expected_attempt: u64,\n        outcome: ReconciliationOutcome,\n        now_ns: u64,\n        evidence: OperatorEvidence,\n    ) -> ActivityIntent fails { StoreError }\n    fn replay_dead_letter(\n        idempotency_key: str,\n        expected_attempt: u64,\n        now_ns: u64,\n        reason: str,\n        evidence: OperatorEvidence,\n    ) -> ActivityIntent fails { StoreError }\n    fn recover_expired(\n        workflow_id: Option<str>,\n        now_ns: u64,\n        limit: u64,\n    ) -> Vec<ActivityIntent> fails { StoreError }\n    fn set_queue_paused(queue: str, paused: bool, now_ns: u64) fails { StoreError }\n    fn is_queue_paused(queue: str) -> bool fails { StoreError }\n    fn schedule_timer(timer: TimerRecord) fails { StoreError }\n    fn cancel_timer(timer_id: str, now_ns: u64) -> bool fails { StoreError }\n    fn claim_due_timers(now_ns: u64, limit: u64, definition_version: u32 = 1) -> Vec<TimerRecord> fails { StoreError }\n    fn enqueue_signal(signal: SignalRecord) -> bool fails { StoreError }\n    fn claim_pending_signals(\n        workflow_id: Option<str>,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        limit: u64,\n        definition_version: u32 = 1,\n    ) -> Vec<SignalRecord> fails { StoreError }\n    fn ack_signal(claim: SignalRecord, now_ns: u64, confirm_only: bool = false) fails { StoreError }\n    fn create_barrier(barrier: BatchBarrier) fails { StoreError }\n    fn record_child_outcome(\n        barrier_id: str,\n        child_workflow_id: str,\n        outcome: ChildOutcome,\n        now_ns: u64,\n    ) -> BatchBarrier fails { StoreError }\n    fn load_barrier(barrier_id: str) -> BatchBarrier fails { StoreError }\n}",
+          "sig": "pub shareable service flatline.workflow.Store {\n    fn start_workflow(req: StartWorkflowRequest) -> CreateWorkflowResult fails { StoreError }\n    fn create_workflow(\n        env: SnapshotEnvelope,\n        dedupe_key: Option<str>,\n        audit: AuditEntry,\n    ) -> CreateWorkflowResult fails { StoreError }\n    fn load_workflow(workflow_id: str) -> SnapshotEnvelope fails { StoreError }\n    fn find_by_dedupe_key(dedupe_key: str) -> Option<str> fails { StoreError }\n    fn list_workflows(filter: Filter) -> Vec<SnapshotEnvelope> fails { StoreError }\n    fn pending_delivery(now_ns: u64) -> Option<str> fails { StoreError }\n    fn migrate_definition(req: DefinitionMigration) fails { StoreError }\n    fn commit_transition(req: CommitTransitionRequest) fails { StoreError }\n    fn commit_noop_transition(\n        workflow_id: str,\n        expected_revision: u64,\n        ack_signal: Option<SignalRecord>,\n        audit: AuditEntry,\n        now_ns: u64,\n    ) fails { StoreError }\n    fn append_audit(workflow_id: str, audit: AuditEntry, once_for_definition: Option<u32> = .None) fails { StoreError }\n    fn audit_log(workflow_id: str) -> Vec<AuditEntry> fails { StoreError }\n    fn load_intent(idempotency_key: str) -> ActivityIntent fails { StoreError }\n    fn list_intents(workflow_id: str) -> Vec<ActivityIntent> fails { StoreError }\n    fn list_dead_letters(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError }\n    fn list_unknown_outcomes(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError }\n    fn review_page(\n        status: ActivityStatus,\n        workflow_id: Option<str>,\n        queue: Option<str>,\n        after: Option<ReviewCursor>,\n        limit: u64,\n    ) -> Vec<ActivityIntent> fails { StoreError }\n    fn claim_intent(\n        idempotency_key: str,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        definition_version: u32 = 1,\n    ) -> ActivityIntent fails { StoreError }\n    fn claim_next_due(\n        queue: str,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        definition_version: u32 = 1,\n    ) -> Option<ActivityIntent> fails { StoreError }\n    fn heartbeat_intent(\n        idempotency_key: str,\n        expected_attempt: u64,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        progress_json: Option<str>,\n    ) -> ActivityIntent fails { StoreError }\n    fn update_intent(\n        expected_attempt: u64,\n        expected_owner: str,\n        intent: ActivityIntent,\n        audit: AuditEntry,\n    ) fails { StoreError }\n    fn reconcile_intent_record(\n        idempotency_key: str,\n        expected_attempt: u64,\n        outcome: ReconciliationOutcome,\n        now_ns: u64,\n        evidence: OperatorEvidence,\n    ) -> ActivityIntent fails { StoreError }\n    fn replay_dead_letter(\n        idempotency_key: str,\n        expected_attempt: u64,\n        now_ns: u64,\n        reason: str,\n        evidence: OperatorEvidence,\n    ) -> ActivityIntent fails { StoreError }\n    fn recover_expired(\n        workflow_id: Option<str>,\n        now_ns: u64,\n        limit: u64,\n    ) -> Vec<ActivityIntent> fails { StoreError }\n    fn set_queue_paused(queue: str, paused: bool, now_ns: u64) fails { StoreError }\n    fn is_queue_paused(queue: str) -> bool fails { StoreError }\n    fn schedule_timer(timer: TimerRecord) fails { StoreError }\n    fn cancel_timer(timer_id: str, now_ns: u64) -> bool fails { StoreError }\n    fn claim_due_timers(now_ns: u64, limit: u64, definition_version: u32 = 1) -> Vec<TimerRecord> fails { StoreError }\n    fn enqueue_signal(signal: SignalRecord) -> bool fails { StoreError }\n    fn claim_pending_signals(\n        workflow_id: Option<str>,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        limit: u64,\n        definition_version: u32 = 1,\n    ) -> Vec<SignalRecord> fails { StoreError }\n    fn ack_signal(claim: SignalRecord, now_ns: u64, confirm_only: bool = false) fails { StoreError }\n    fn create_barrier(barrier: BatchBarrier) fails { StoreError }\n    fn record_child_outcome(\n        barrier_id: str,\n        child_workflow_id: str,\n        outcome: ChildOutcome,\n        now_ns: u64,\n    ) -> BatchBarrier fails { StoreError }\n    fn load_barrier(barrier_id: str) -> BatchBarrier fails { StoreError }\n}",
           "file": "packages/workflow/store.blood",
           "doc": "Multi-worker durable workflow storage service protocol."
         },
@@ -5224,7 +5322,7 @@ export const handbook = {
         {
           "name": "flatline.workflow.send_signal",
           "kind": "fn",
-          "sig": "pub fn flatline.workflow.send_signal( req: SignalRequest, ) -> bool needs { Store, std.sys.Clock } fails { WorkflowError }",
+          "sig": "pub fn flatline.workflow.send_signal( req: SignalRequest, ) -> bool needs { Store } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
           "doc": "Idempotently enqueue a durable signal for `req.workflow_id`, returning `true` if newly inserted."
         },
@@ -5248,6 +5346,13 @@ export const handbook = {
           "sig": "pub fn flatline.workflow.validate_active_lease( cur: ActivityIntent, expected_attempt: u64, owner: str, now_ns: u64, ) fails { StoreError }",
           "file": "packages/workflow/store_rules.blood",
           "doc": "Check the persisted lease before renewal or settlement, even before recovery."
+        },
+        {
+          "name": "flatline.workflow.validate_audit_target",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_audit_target( workflow_id: str, audit: AuditEntry, expected_definition: u32, actual_definition: u32, revision: u64, ) fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": "An importer may report only on the exact workflow it inspected, including definition zero."
         },
         {
           "name": "flatline.workflow.validate_barrier",
@@ -5360,6 +5465,13 @@ export const handbook = {
           "sig": "pub fn flatline.workflow.verify_definition_command( recorded: ActivityIntent, revision: u64, index: u64, proposed: CommandSpec, ) fails { StoreError }",
           "file": "packages/workflow/definition.blood",
           "doc": "Check a candidate command against an immutable historical operation before binding a handler."
+        },
+        {
+          "name": "flatline.workflow.verify_journal_columns",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.verify_journal_columns( columns: Vec<JournalColumn>, counter: str, flag: str, legacy: bool, ) fails { StoreError }",
+          "file": "packages/workflow/journal_shape.blood",
+          "doc": "Physical encodings differ for durable counters and booleans."
         },
         {
           "name": "flatline.workflow.verify_journal_indexes",

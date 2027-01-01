@@ -1043,12 +1043,13 @@ priv fn claim_intent_tx(
     }
     let binding = pg_query(
         mut tx,
-        "SELECT definition_version FROM workflows WHERE workflow_id = $1 FOR KEY SHARE",
+        "SELECT definition_version, closure FROM workflows WHERE workflow_id = $1 FOR KEY SHARE",
         [param_text(cur.workflow_id)], 0, pg.PrepareMode.None,
     )?
     if binding.rows.is_empty() {
         fail flatline.workflow.StoreError.NotFound { key: cur.workflow_id.clone() }
     }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(binding, 0, 1, "closure")?)?)?
     flatline.workflow.require_definition(cell_u32(binding, 0, 0, "definition_version")?, definition_version)?
     if is_queue_paused_locked_tx(mut tx, cur.queue)? {
         fail flatline.workflow.StoreError.QueuePaused { queue: cur.queue.clone() }
@@ -1642,20 +1643,38 @@ priv fn record_child_outcome_tx(
         STMT_LOAD_BARRIER_CHILD,
         pg.PrepareMode.Auto,
     )?
-    let member = pg_query(mut tx, "SELECT workflow_id, parent_workflow_id, barrier_id, closure FROM workflows WHERE workflow_id = $1 OR (barrier_id = $2 AND parent_workflow_id = $3) ORDER BY CASE WHEN workflow_id = $1 THEN 0 ELSE 1 END LIMIT 1", [param_text(child_workflow_id), param_text(barrier_id), param_text(next.parent_workflow_id)], 0, pg.PrepareMode.None)?
-    let registered = !member.rows.is_empty()
-    flatline.workflow.validate_membership(flatline.workflow.ChildMembership {
-        required: registered || !next.required_children.is_empty(),
-        matches: registered
-            && cell_str(member, 0, 0, "workflow_id")? == child_workflow_id
-            && cell_str(member, 0, 1, "parent_workflow_id")? == next.parent_workflow_id
-            && cell_str(member, 0, 2, "barrier_id")? == barrier_id
-    })?
-    let closure = if registered {
-        flatline.workflow.parse_closure(cell_str(member, 0, 3, "closure")?)?
+    let member = pg_query(
+        mut tx,
+        "SELECT parent_workflow_id, barrier_id, closure FROM workflows WHERE workflow_id = $1 FOR KEY SHARE",
+        [param_text(child_workflow_id)],
+        0,
+        pg.PrepareMode.None,
+    )?
+    let (registered, matches, closure) = if !member.rows.is_empty() {
+        let same_barrier = cell_str(member, 0, 0, "parent_workflow_id")? == next.parent_workflow_id
+            && cell_str(member, 0, 1, "barrier_id")? == barrier_id
+        let cl = if same_barrier {
+            flatline.workflow.parse_closure(cell_str(member, 0, 2, "closure")?)?
+        } else {
+            flatline.workflow.Closure.Open
+        }
+        (true, same_barrier, cl)
+    } else if !next.required_children.is_empty() {
+        (true, false, flatline.workflow.Closure.Open)
     } else {
-        flatline.workflow.Closure.Open
+        let peer = pg_query(
+            mut tx,
+            "SELECT 1 FROM workflows WHERE barrier_id = $1 AND parent_workflow_id = $2 LIMIT 1",
+            [param_text(barrier_id), param_text(next.parent_workflow_id)],
+            0,
+            pg.PrepareMode.None,
+        )?
+        (!peer.rows.is_empty(), false, flatline.workflow.Closure.Open)
     }
+    flatline.workflow.validate_membership(flatline.workflow.ChildMembership {
+        required: registered || !next.required_children.is_empty()
+        matches
+    })?
     flatline.workflow.validate_reporter(next, child_workflow_id, outcome, closure)?
     let previous: Option<flatline.workflow.ChildOutcome> = if child_rs.rows.is_empty() {
         .None
@@ -2327,25 +2346,34 @@ pub layer Store.Postgres(
             conn.tx { mut conn =>
                 check_protocol(mut conn) catch { err => fail TxStoreError { err } }
                 try {
-                    let closure = receiver_tx(mut conn, signal.workflow_id)?
-                    let stamp = if closure == .Open && signal.created_at_ns == 0 {
-                        lease_now_tx(mut conn, store.injected_clock)?
-                    } else { 0u64 }
-                    if closure == .Open && try_insert_signal_tx(mut conn, signal, stamp)? == 1 {
-                        true
-                    } else {
-                        // The conflicting insert has finished. Read immutable columns
-                        // in a fresh statement so a concurrent winner is visible.
-                        let rs = pg_query(
-                            mut conn, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1",
-                            [param_text(signal.signal_id)], STMT_SIGNAL_DUPLICATE, pg.PrepareMode.Auto,
-                        )?
-                        if rs.rows.is_empty() {
-                            flatline.workflow.require_open(closure)?
-                            fail flatline.workflow.StoreError.AlreadyExists { key: signal.signal_id.clone() }
-                        }
-                        flatline.workflow.validate_signal_duplicate(decode_signal_row(rs, 0)?, signal)?
+                    let existing = pg_query(
+                        mut conn, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1",
+                        [param_text(signal.signal_id)], STMT_SIGNAL_DUPLICATE, pg.PrepareMode.Auto,
+                    )?
+                    if !existing.rows.is_empty() {
+                        flatline.workflow.validate_signal_duplicate(decode_signal_row(existing, 0)?, signal)?
                         false
+                    } else {
+                        let closure = receiver_tx(mut conn, signal.workflow_id)?
+                        let stamp = if closure == .Open && signal.created_at_ns == 0 {
+                            lease_now_tx(mut conn, store.injected_clock)?
+                        } else { 0u64 }
+                        if closure == .Open && try_insert_signal_tx(mut conn, signal, stamp)? == 1 {
+                            true
+                        } else {
+                            // The conflicting insert has finished. Read immutable columns
+                            // in a fresh statement so a concurrent winner is visible.
+                            let rs = pg_query(
+                                mut conn, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1",
+                                [param_text(signal.signal_id)], STMT_SIGNAL_DUPLICATE, pg.PrepareMode.Auto,
+                            )?
+                            if rs.rows.is_empty() {
+                                flatline.workflow.require_open(closure)?
+                                fail flatline.workflow.StoreError.AlreadyExists { key: signal.signal_id.clone() }
+                            }
+                            flatline.workflow.validate_signal_duplicate(decode_signal_row(rs, 0)?, signal)?
+                            false
+                        }
                     }
                 } catch { err => fail TxStoreError { err } }
             } catch {
