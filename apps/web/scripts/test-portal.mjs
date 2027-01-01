@@ -532,8 +532,17 @@ try {
   assert.doesNotMatch(results, /<script\b/i);
   assert.match(results, /href="\/docs\/api\/flatline-workflow#flatline.workflow.reconcile_intent"/);
   assert.match(await (await get("/search?q=zzzzmissingcase")).text(), /0(?:<!-- -->)? results/);
-  const decode = (s) => s.replace(/<[^>]+>/g, "").replaceAll("&quot;", '"').replaceAll("&#x27;", "'")
-    .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+  const entities = { "&quot;": '"', "&#x27;": "'", "&lt;": "<", "&gt;": ">", "&amp;": "&" };
+  const decode = (s) => {
+    let text = "", inTag = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === "<") inTag = true;
+      else if (ch === ">") inTag = false;
+      else if (!inTag) text += ch;
+    }
+    return text.replace(/&(?:quot|#x27|lt|gt|amp);/g, (m) => entities[m]);
+  };
   const normalise = (s) => s.trim().split("\n").map((line) => line.trimStart()).join("\n");
   const school = await prerendered("/academy");
   assert.ok(school.includes('href="/academy/history"'));
