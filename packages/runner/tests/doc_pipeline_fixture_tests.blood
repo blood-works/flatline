@@ -1,0 +1,549 @@
+namespace flatline.runner
+
+priv struct SignalIsolationState {
+    fail_workflow_id: str
+    delivered: Vec<str> = []
+}
+
+priv layer SignalIsolationDriver(
+    move state: std.sync.Shared<std.sync.Mutex<SignalIsolationState>>,
+): WorkflowDriver {
+    fn deliver_signal(
+        workflow_id: str,
+        workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        let should_fail = std.sync.Shared.with_mutex(state) { mut st =>
+            if workflow_id == st.fail_workflow_id {
+                true
+            } else {
+                st.delivered.push("$workflow_type:$workflow_id:${signal.signal_name}:${signal.signal_id}")
+                false
+            }
+        }
+        if should_fail {
+            fail flatline.workflow.WorkflowError.Store(
+                flatline.workflow.StoreError.Backend { detail: "simulated driver failure" }
+            )
+        }
+        .Handled
+    }
+}
+
+priv fn seed_typed_workflow_with_intent(
+    workflow_id: str,
+    workflow_type: str,
+    queue: str,
+    activity_name: str,
+) -> str needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    let now_ns = test_wall_now_ns()
+    let init_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: workflow_id.clone()
+        workflow_type: workflow_type.clone()
+        schema_version: 1
+        revision: 0
+        state_json: "{}"
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let init_audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision: 0
+        at_ns: now_ns
+        kind: flatline.workflow.AuditKind.Initialized
+    }
+    let _ = flatline.workflow.Store.create_workflow(init_env, .None, init_audit) catch {
+        err => fail flatline.workflow.WorkflowError.Store(err)
+    }
+
+    let key = flatline.workflow.new_idempotency_key(workflow_id, 1, 0, activity_name) catch {
+        err => fail flatline.workflow.WorkflowError.Key(err)
+    }
+    let intent = flatline.workflow.ActivityIntent {
+        idempotency_key: key.clone()
+        workflow_id: workflow_id.clone()
+        workflow_revision: 1
+        cmd_index: 0
+        queue: queue.clone()
+        priority: 0
+        activity_name: activity_name.clone()
+        payload_json: "{}"
+        status: flatline.workflow.ActivityStatus.Pending
+        next_attempt_at_ns: now_ns
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let next_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: workflow_id.clone()
+        workflow_type: workflow_type.clone()
+        schema_version: 1
+        revision: 1
+        state_json: "{}"
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let commit_audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision: 1
+        at_ns: now_ns
+        kind: flatline.workflow.AuditKind.TransitionAccepted
+        event_name: "Seed"
+    }
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: next_env
+        intents: [intent]
+        audit: commit_audit
+    }) catch {
+        err => fail flatline.workflow.WorkflowError.Store(err)
+    }
+    key
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum DocStage {
+    Queued
+    Ocr
+    Enrich
+    WaitingReconciliation
+    Completed
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DocState {
+    doc_id: str = ""
+    stage: DocStage = .Queued
+    second_queue: str = "enrich"
+    ocr_output: str = ""
+    final_output: str = ""
+}
+
+@derive(Eq, Show)
+priv enum DocEvent {
+    Start { doc_id: str, second_queue: str }
+    OcrSucceeded { output_json: str }
+    SecondStageSucceeded { output_json: str }
+    ActivityUnknown { detail: str }
+}
+
+@derive(Eq, Show)
+priv struct DocCommand {
+    queue: str
+    activity_name: str
+    payload_json: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct DocPipelineMachine {}
+
+impl flatline.state.Machine<DocState, DocEvent, DocCommand> for DocPipelineMachine {
+    fn initial(_m: DocPipelineMachine) -> DocState {
+        DocState {}
+    }
+
+    fn step(
+        _m: DocPipelineMachine,
+        s: DocState,
+        e: DocEvent,
+    ) -> flatline.state.Transition<DocState, DocCommand> {
+        match s.stage {
+            .Queued => match e {
+                .Start { doc_id, second_queue } => flatline.state.accept(
+                    DocState {
+                        doc_id: doc_id.clone()
+                        stage: DocStage.Ocr
+                        second_queue: second_queue.clone()
+                    },
+                    [DocCommand {
+                        queue: "ocr"
+                        activity_name: "run_ocr"
+                        payload_json: "{\"doc\":\"$doc_id\"}"
+                    }],
+                )
+                .OcrSucceeded { .. }
+                | .SecondStageSucceeded { .. }
+                | .ActivityUnknown { .. } => flatline.state.reject(s.clone(), "not started")
+            }
+            .Ocr => match e {
+                .OcrSucceeded { output_json } => {
+                    if s.second_queue.is_empty() {
+                        flatline.state.accept_quiet(DocState {
+                            doc_id: s.doc_id.clone()
+                            stage: DocStage.Completed
+                            second_queue: ""
+                            ocr_output: output_json.clone()
+                            final_output: output_json.clone()
+                        })
+                    } else {
+                        flatline.state.accept(
+                            DocState {
+                                doc_id: s.doc_id.clone()
+                                stage: DocStage.Enrich
+                                second_queue: s.second_queue.clone()
+                                ocr_output: output_json.clone()
+                            },
+                            [DocCommand {
+                                queue: s.second_queue.clone()
+                                activity_name: "run_second"
+                                payload_json: "{\"doc\":\"${s.doc_id}\"}"
+                            }],
+                        )
+                    }
+                }
+                .ActivityUnknown { .. } => flatline.state.accept_quiet(DocState {
+                    doc_id: s.doc_id.clone()
+                    stage: DocStage.WaitingReconciliation
+                    second_queue: s.second_queue.clone()
+                    ocr_output: s.ocr_output.clone()
+                })
+                .Start { .. } | .SecondStageSucceeded { .. } => {
+                    flatline.state.ignore(s.clone(), "unexpected event in Ocr")
+                }
+            }
+            .Enrich => match e {
+                .SecondStageSucceeded { output_json } => flatline.state.accept_quiet(DocState {
+                    doc_id: s.doc_id.clone()
+                    stage: DocStage.Completed
+                    second_queue: s.second_queue.clone()
+                    ocr_output: s.ocr_output.clone()
+                    final_output: output_json.clone()
+                })
+                .Start { .. }
+                | .OcrSucceeded { .. }
+                | .ActivityUnknown { .. } => {
+                    flatline.state.ignore(s.clone(), "unexpected event in Enrich")
+                }
+            }
+            .WaitingReconciliation => match e {
+                .OcrSucceeded { output_json } => {
+                    if s.second_queue.is_empty() {
+                        flatline.state.accept_quiet(DocState {
+                            doc_id: s.doc_id.clone()
+                            stage: DocStage.Completed
+                            second_queue: ""
+                            ocr_output: output_json.clone()
+                            final_output: output_json.clone()
+                        })
+                    } else {
+                        flatline.state.accept(
+                            DocState {
+                                doc_id: s.doc_id.clone()
+                                stage: DocStage.Enrich
+                                second_queue: s.second_queue.clone()
+                                ocr_output: output_json.clone()
+                            },
+                            [DocCommand {
+                                queue: s.second_queue.clone()
+                                activity_name: "run_second"
+                                payload_json: "{\"doc\":\"${s.doc_id}\"}"
+                            }],
+                        )
+                    }
+                }
+                .Start { .. }
+                | .SecondStageSucceeded { .. }
+                | .ActivityUnknown { .. } => {
+                    flatline.state.ignore(s.clone(), "awaiting reconciliation")
+                }
+            }
+            .Completed => flatline.state.ignore(s.clone(), "already completed")
+        }
+    }
+
+    fn events(_m: DocPipelineMachine, _s: DocState, mut _out: Vec<DocEvent>) {}
+
+    fn event_name(_m: DocPipelineMachine, e: DocEvent) -> str {
+        match e {
+            .Start { .. } => "Start"
+            .OcrSucceeded { .. } => "OcrSucceeded"
+            .SecondStageSucceeded { .. } => "SecondStageSucceeded"
+            .ActivityUnknown { .. } => "ActivityUnknown"
+        }
+    }
+}
+
+priv fn encode_doc_pipeline_cmd(cmd: DocCommand) -> flatline.workflow.CommandSpec {
+    flatline.workflow.CommandSpec {
+        queue: cmd.queue.clone()
+        priority: 0
+        activity_name: cmd.activity_name.clone()
+        payload_json: cmd.payload_json.clone()
+    }
+}
+
+priv fn start_doc_pipeline_workflow(
+    workflow_id: str,
+    doc_id: str,
+    second_queue: str,
+) -> Vec<str> needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} fails { flatline.workflow.WorkflowError } {
+    let _ = flatline.workflow.init_workflow_deduped<DocPipelineMachine, DocState, DocEvent, DocCommand>(
+        DocPipelineMachine {},
+        workflow_id,
+        1,
+        flatline.workflow.InitWorkflowOptions {
+            workflow_type: "doc.pipeline"
+            status_tag: "Queued"
+        },
+    )?
+    let applied = flatline.workflow.apply_event<DocPipelineMachine, DocState, DocEvent, DocCommand>(
+        DocPipelineMachine {},
+        workflow_id,
+        1,
+        DocEvent.Start { doc_id: doc_id.clone(), second_queue: second_queue.clone() },
+        flatline.workflow.ApplyEventOptions { status_tag: "Ocr" },
+        { _ver, raw => raw.clone() },
+        encode_doc_pipeline_cmd,
+    )?
+    applied.scheduled_keys
+}
+
+priv layer DocPipelineExecutor: ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        match ctx.activity_name {
+            "run_ocr" => ActivityOutcome.Succeeded {
+                output_json: "{\"stage\":\"ocr\",\"workflow\":\"${ctx.workflow_id}\"}"
+            }
+            "run_second" => ActivityOutcome.Succeeded {
+                output_json: "{\"stage\":\"${ctx.queue}\",\"workflow\":\"${ctx.workflow_id}\"}"
+            }
+            _ => ActivityOutcome.TerminalFailure { detail: "unknown activity ${ctx.activity_name}" }
+        }
+    }
+}
+
+priv layer CountingPipelineExecutor(
+    move calls: std.sync.Shared<std.sync.Mutex<u64>>,
+): ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        std.sync.Shared.with_mutex(calls) { mut n =>
+            n = std.u64.saturating_add(n, 1)
+        }
+        ActivityOutcome.Succeeded { output_json: "{\"called\":\"${ctx.activity_name}\"}" }
+    }
+}
+
+priv fn apply_doc_pipeline_signal(
+    workflow_id: str,
+    workflow_type: str,
+    signal: flatline.workflow.SignalRecord,
+) -> bool needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} fails { flatline.workflow.WorkflowError } {
+    if workflow_type != "doc.pipeline" {
+        return false
+    }
+    let intent = std.json.decode<flatline.workflow.ActivityIntent>(signal.payload_json) catch {
+        err => fail flatline.workflow.WorkflowError.Envelope(
+            flatline.workflow.EnvelopeError.DecodeFailed { detail: err.format() }
+        )
+    }
+    let event = match signal.signal_name {
+        "activity.succeeded" => {
+            if intent.activity_name == "run_ocr" {
+                DocEvent.OcrSucceeded { output_json: intent.output_json.clone() }
+            } else {
+                DocEvent.SecondStageSucceeded { output_json: intent.output_json.clone() }
+            }
+        }
+        "activity.unknown_outcome" => DocEvent.ActivityUnknown {
+            detail: intent.error_detail.clone()
+        }
+        _ => return false
+    }
+    let next_tag = match event {
+        .OcrSucceeded { .. } => "Enrich"
+        .SecondStageSucceeded { .. } => "Completed"
+        .ActivityUnknown { .. } => "WaitingReconciliation"
+        .Start { .. } => "Ocr"
+    }
+    let applied = flatline.workflow.apply_event<DocPipelineMachine, DocState, DocEvent, DocCommand>(
+        DocPipelineMachine {},
+        workflow_id,
+        1,
+        event,
+        flatline.workflow.ApplyEventOptions {
+            status_tag: next_tag
+            ack_signal: .Some(signal.clone())
+        },
+        { _ver, raw => raw.clone() },
+        encode_doc_pipeline_cmd,
+    )?
+    match applied.transition {
+        .Accepted(d) => d.next.stage == DocStage.Completed
+        .Ignored { .. } | .Rejected { .. } => false
+    }
+}
+
+priv layer DocPipelineDriver: WorkflowDriver needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} {
+    fn deliver_signal(
+        workflow_id: str,
+        workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        let _ = apply_doc_pipeline_signal(workflow_id, workflow_type, signal)?
+        .Committed
+    }
+}
+
+priv layer NotifyingDocPipelineDriver(
+    move completed_count: std.sync.Shared<std.sync.Mutex<u64>>,
+    move all_done: std.tasks.CancelSource,
+    target: u64,
+): WorkflowDriver needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} {
+    defer std.tasks.CancelSource.close(move all_done)
+
+    fn deliver_signal(
+        workflow_id: str,
+        workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        let became_completed = apply_doc_pipeline_signal(workflow_id, workflow_type, signal)?
+        if became_completed {
+            let reached = std.sync.Shared.with_mutex(completed_count) { mut n =>
+                n = std.u64.saturating_add(n, 1)
+                n >= target
+            }
+            if reached {
+                all_done.cancel()
+            }
+        }
+        .Committed
+    }
+}
+
+test "run_reaper_once, run_timer_sweep_once, and run_signal_pump_once isolate per-signal errors" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let driver_state = std.sync.Shared.new_mutex(SignalIsolationState {
+        fail_workflow_id: "wf-fail"
+    })
+    defer std.sync.Shared.release_mutex(move driver_state)
+
+    provide {
+        std.sys.Clock.Test,
+        flatline.workflow.Store.Memory(store.handle()),
+        SignalIsolationDriver(driver_state.share()),
+    } {
+        // Validate invalid signal pump arguments fail fast before claiming.
+        assert (try run_signal_pump_once("", 5_000_000_000, 10)) is .Err(RunnerError.InvalidConfig { .. })
+        assert (try run_signal_pump_once("pump-1", 0, 10)) is .Err(RunnerError.InvalidConfig { .. })
+
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let t0 = test_wall_now_ns()
+
+        // Seed wf-fail with a crashed InFlight intent whose 2s lease expires at t0 + 2s.
+        let fail_key = seed_typed_workflow_with_intent("wf-fail", "pipeline.fail", "ocr", "crashed_ocr")?
+        let _ = flatline.workflow.Store.claim_intent(fail_key, "dead-worker", t0, 2_000_000_000)?
+
+        // Seed wf-ok with a due timer at t0 + 4s and a later timer at t0 + 30s.
+        let _ = seed_typed_workflow_with_intent("wf-ok", "pipeline.ok", "ocr", "noop_ocr")?
+        flatline.workflow.schedule_timer(flatline.workflow.TimerRecord {
+            timer_id: "tmr-ok"
+            workflow_id: "wf-ok"
+            event_name: "TimerDue"
+            payload_json: "{\"seq\":1}"
+            kind: flatline.workflow.TimerKind.OneShot
+            fire_at_ns: t0 + 4_000_000_000
+            created_at_ns: t0
+            updated_at_ns: t0
+        })?
+        flatline.workflow.schedule_timer(flatline.workflow.TimerRecord {
+            timer_id: "tmr-later"
+            workflow_id: "wf-ok"
+            event_name: "TimerLater"
+            payload_json: "{}"
+            kind: flatline.workflow.TimerKind.OneShot
+            fire_at_ns: t0 + 30_000_000_000
+            created_at_ns: t0
+            updated_at_ns: t0
+        })?
+
+        // Before lease expiry / timer due: both sweeps return 0.
+        assert run_reaper_once(16)? == 0
+        assert run_timer_sweep_once(16)? == 0
+
+        // At t0 + 3s: reaper transitions crashed intent to UnknownOutcome and enqueues signal #1.
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        assert run_reaper_once(16)? == 1
+        assert flatline.workflow.Store.load_intent(fail_key)?.status
+            == flatline.workflow.ActivityStatus.UnknownOutcome
+        assert run_timer_sweep_once(16)? == 0
+
+        // At t0 + 5s: timer sweeper fires tmr-ok and enqueues signal #2 (created after signal #1).
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert run_timer_sweep_once(16)? == 1
+
+        // Signal pump claims both; signal #1 (wf-fail) errors, signal #2 (wf-ok) STILL delivers and acks.
+        let r1 = run_signal_pump_once("pump-1", 5_000_000_000, 16)?
+        assert r1 == SignalPumpResult {
+            claimed: 2, delivered: 1, failed: 1,
+            first_failure: .Some(SignalFailure {
+                workflow_id: "wf-fail", signal_id: flatline.workflow.new_intent_signal_id(fail_key, 1, "unknown_outcome")?,
+                claim_generation: 1, kind: .DriverError
+            })
+        }
+
+        let log1 = std.sync.Shared.with_mutex(driver_state) { mut st => st.delivered.clone() }
+        assert log1.len() == 1
+        assert log1[0].starts_with("pipeline.ok:wf-ok:TimerDue:")
+
+        // While signal #1's lease is still active, pumping claims nothing.
+        let r2 = run_signal_pump_once("pump-1", 5_000_000_000, 16)?
+        assert r2 == SignalPumpResult { claimed: 0, delivered: 0, failed: 0 }
+
+        // After signal #1's 5s lease expires and driver recovers, signal #1 is reclaimed and delivered;
+        // signal #2 stays Processed and is NOT redelivered.
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        std.sync.Shared.with_mutex(driver_state) { mut st =>
+            st.fail_workflow_id = ""
+        }
+        let r3 = run_signal_pump_once("pump-2", 5_000_000_000, 16)?
+        assert r3 == SignalPumpResult { claimed: 1, delivered: 1, failed: 0 }
+
+        let log2 = std.sync.Shared.with_mutex(driver_state) { mut st => st.delivered.clone() }
+        assert log2.len() == 2
+        assert log2[1].starts_with("pipeline.fail:wf-fail:activity.unknown_outcome:")
+
+        // Reject an absent receiver before accepting delivery. Other receivers still progress.
+        assert (try flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+            workflow_id: "wf-ghost"
+            signal_id: "sig-missing-1"
+            signal_name: "GhostEvent"
+            payload_json: "{}"
+        })) is .Err(.Store(.NotFound { .. }))
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+            workflow_id: "wf-ok"
+            signal_id: "sig-ok-2"
+            signal_name: "AfterGhost"
+            payload_json: "{}"
+        })?
+        let r4 = run_signal_pump_once("pump-3", 5_000_000_000, 16)?
+        assert r4 == SignalPumpResult { claimed: 1, delivered: 1, failed: 0 }
+
+        let log3 = std.sync.Shared.with_mutex(driver_state) { mut st => st.delivered.clone() }
+        assert log3.len() == 3
+        assert log3[2] == "pipeline.ok:wf-ok:AfterGhost:sig-ok-2"
+    }
+}

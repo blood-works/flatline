@@ -1,0 +1,207 @@
+namespace flatline.workflow
+
+test "compute_next_cron_ns parses cron expression and computes next tick" {
+    let first = compute_next_cron_ns("*/5 * * * *", 0)?
+    assert first == .Some(300_000_000_000)
+
+    let second = compute_next_cron_ns("*/5 * * * *", 300_000_000_000)?
+    assert second == .Some(600_000_000_000)
+
+    let hourly = compute_next_cron_ns("@hourly", 0)?
+    assert hourly == .Some(3_600_000_000_000)
+
+    let at_max = compute_next_cron_ns("*/5 * * * *", std.i64.MAX.to_u64())?
+    assert at_max == .None
+}
+
+test "compute_next_cron_ns rejects invalid cron expression" {
+    let res = try compute_next_cron_ns("not a cron", 0)
+    match res {
+        .Err(.InvalidCron { expr, detail }) => {
+            assert expr == "not a cron"
+            assert !detail.is_empty()
+            assert !std.text.show(CoordinationError.InvalidCron { expr, detail }).is_empty()
+        }
+        .Ok(_) | .Err(.Key(_)) | .Err(.InvalidTimestamp { .. }) => assert false
+    }
+
+    let empty = try compute_next_cron_ns("", 0)
+    assert empty is .Err(.InvalidCron { .. })
+
+    let impossible = try compute_next_cron_ns("0 0 30 2 *", 0)
+    assert impossible is .Err(.InvalidCron { .. })
+
+    let key_err = CoordinationError.Key(KeyError.EmptySegment { field: "timer_id" })
+    assert key_err == CoordinationError.Key(KeyError.EmptySegment { field: "timer_id" })
+    assert !std.text.show(key_err).is_empty()
+}
+
+test "compute_next_cron_ns rejects u64 timestamp exceeding i64 max" {
+    let res = try compute_next_cron_ns("*/5 * * * *", std.u64.MAX)
+    assert res == .Err(CoordinationError.InvalidTimestamp { value_ns: std.u64.MAX })
+
+    let just_over = std.i64.MAX.to_u64() + 1
+    let boundary = try compute_next_cron_ns("*/5 * * * *", just_over)
+    assert boundary == .Err(CoordinationError.InvalidTimestamp { value_ns: just_over })
+    assert !std.text.show(CoordinationError.InvalidTimestamp { value_ns: just_over }).is_empty()
+}
+
+test "next_cron_fire_ns respects SkipToNext vs CatchUp missed-tick policy" {
+    let skip = next_cron_fire_ns("*/5 * * * *", 0, 1_000_000_000_000, CronMissedPolicy.SkipToNext)?
+    assert skip == .Some(1_200_000_000_000)
+
+    let catch_up = next_cron_fire_ns("*/5 * * * *", 0, 1_000_000_000_000, CronMissedPolicy.CatchUp)?
+    assert catch_up == .Some(300_000_000_000)
+
+    let early = next_cron_fire_ns(
+        "*/5 * * * *",
+        600_000_000_000,
+        100_000_000_000,
+        CronMissedPolicy.SkipToNext,
+    )?
+    assert early == .Some(900_000_000_000)
+
+    let bad_skip = try next_cron_fire_ns("*/5 * * * *", 0, std.u64.MAX, CronMissedPolicy.SkipToNext)
+    assert bad_skip == .Err(CoordinationError.InvalidTimestamp { value_ns: std.u64.MAX })
+
+    let catch_up_ignores_now = next_cron_fire_ns("*/5 * * * *", 0, std.u64.MAX, CronMissedPolicy.CatchUp)?
+    assert catch_up_ignores_now == .Some(300_000_000_000)
+
+    let bad_catch_up = try next_cron_fire_ns("*/5 * * * *", std.u64.MAX, 0, CronMissedPolicy.CatchUp)
+    assert bad_catch_up == .Err(CoordinationError.InvalidTimestamp { value_ns: std.u64.MAX })
+
+    let bad_expr = try next_cron_fire_ns("bad expr", 0, 1_000, CronMissedPolicy.SkipToNext)
+    assert bad_expr is .Err(.InvalidCron { .. })
+}
+
+test "coordination records round-trip through json with defaults" {
+    let one_shot_timer = TimerRecord {
+        timer_id: "tmr-1"
+        workflow_id: "wf-1"
+        event_name: "Timeout"
+        kind: TimerKind.OneShot
+        fire_at_ns: 1_000
+    }
+    assert one_shot_timer.payload_json == ""
+    assert one_shot_timer.status == TimerStatus.Scheduled
+    assert one_shot_timer.created_at_ns == 0
+    assert one_shot_timer.updated_at_ns == 0
+    assert std.json.decode<TimerRecord>(std.json.encode(one_shot_timer))? == one_shot_timer
+    assert !std.text.show(one_shot_timer).is_empty()
+
+    let cron_default_kind = TimerKind.Cron { expr: "*/5 * * * *" }
+    assert cron_default_kind == TimerKind.Cron {
+        expr: "*/5 * * * *"
+        missed: CronMissedPolicy.SkipToNext
+    }
+
+    let cron_timer = TimerRecord {
+        timer_id: "tmr-cron"
+        workflow_id: "wf-1"
+        event_name: "Tick"
+        payload_json: "{\"source\":\"cron\"}"
+        kind: TimerKind.Cron { expr: "*/5 * * * *", missed: CronMissedPolicy.CatchUp }
+        fire_at_ns: 300_000_000_000
+        status: TimerStatus.Fired
+        created_at_ns: 10
+        updated_at_ns: 20
+    }
+    assert std.json.decode<TimerRecord>(std.json.encode(cron_timer))? == cron_timer
+    assert !std.text.show(cron_timer).is_empty()
+
+    let one_shot_kind_json = std.json.encode(TimerKind.OneShot)
+    let minimal_timer_json = "{\"timer_id\":\"tmr-min\",\"workflow_id\":\"wf-min\",\"event_name\":\"Wake\",\"kind\":$one_shot_kind_json,\"fire_at_ns\":42}"
+    let minimal_timer = std.json.decode<TimerRecord>(minimal_timer_json)?
+    assert minimal_timer == TimerRecord {
+        timer_id: "tmr-min"
+        workflow_id: "wf-min"
+        event_name: "Wake"
+        kind: TimerKind.OneShot
+        fire_at_ns: 42
+    }
+
+    for pol in [CronMissedPolicy.SkipToNext, CronMissedPolicy.CatchUp] {
+        assert std.json.decode<CronMissedPolicy>(std.json.encode(pol))? == pol
+    }
+    for st in [TimerStatus.Scheduled, TimerStatus.Fired, TimerStatus.Cancelled] {
+        assert std.json.decode<TimerStatus>(std.json.encode(st))? == st
+    }
+
+    let sig_default = SignalRecord {
+        signal_id: "sig-1"
+        workflow_id: "wf-1"
+        signal_name: "ActivityDone"
+    }
+    assert sig_default.payload_json == ""
+    assert sig_default.status == SignalStatus.Pending
+    assert sig_default.lease_owner == ""
+    assert sig_default.lease_expires_at_ns == 0
+    assert sig_default.created_at_ns == 0
+    assert sig_default.processed_at_ns == 0
+    assert std.json.decode<SignalRecord>(std.json.encode(sig_default))? == sig_default
+    assert !std.text.show(sig_default).is_empty()
+
+    let sig_full = SignalRecord {
+        signal_id: "sig-2"
+        workflow_id: "wf-1"
+        signal_name: "TimerFired"
+        payload_json: "{\"ok\":true}"
+        status: SignalStatus.InFlight
+        lease_owner: "worker-1"
+        lease_expires_at_ns: 9_000
+        created_at_ns: 100
+        processed_at_ns: 200
+    }
+    assert std.json.decode<SignalRecord>(std.json.encode(sig_full))? == sig_full
+    let minimal_sig_json = r#"{"signal_id":"sig-min","workflow_id":"wf-min","signal_name":"Wake"}"#
+    assert std.json.decode<SignalRecord>(minimal_sig_json)? == SignalRecord {
+        signal_id: "sig-min"
+        workflow_id: "wf-min"
+        signal_name: "Wake"
+    }
+    for st in [SignalStatus.Pending, SignalStatus.InFlight, SignalStatus.Processed] {
+        assert std.json.decode<SignalStatus>(std.json.encode(st))? == st
+    }
+
+    let barrier_default = BatchBarrier {
+        barrier_id: "bar-1"
+        parent_workflow_id: "wf-parent"
+        completion_event: "BatchDone"
+        total: 10
+    }
+    assert barrier_default.succeeded == 0
+    assert barrier_default.failed == 0
+    assert barrier_default.dead_lettered == 0
+    assert barrier_default.revision == 0
+    assert !barrier_default.completed
+    assert barrier_default.created_at_ns == 0
+    assert barrier_default.updated_at_ns == 0
+    assert std.json.decode<BatchBarrier>(std.json.encode(barrier_default))? == barrier_default
+    assert !std.text.show(barrier_default).is_empty()
+
+    let barrier_full = BatchBarrier {
+        barrier_id: "bar-2"
+        parent_workflow_id: "wf-parent"
+        completion_event: "BatchDone"
+        total: 10
+        succeeded: 8
+        failed: 1
+        dead_lettered: 1
+        revision: 3
+        completed: true
+        created_at_ns: 50
+        updated_at_ns: 150
+    }
+    assert std.json.decode<BatchBarrier>(std.json.encode(barrier_full))? == barrier_full
+    let minimal_barrier_json = r#"{"barrier_id":"bar-min","parent_workflow_id":"wf-p","completion_event":"Done","total":4}"#
+    assert std.json.decode<BatchBarrier>(minimal_barrier_json)? == BatchBarrier {
+        barrier_id: "bar-min"
+        parent_workflow_id: "wf-p"
+        completion_event: "Done"
+        total: 4
+    }
+    for out in [ChildOutcome.Succeeded, ChildOutcome.Failed, ChildOutcome.DeadLettered] {
+        assert std.json.decode<ChildOutcome>(std.json.encode(out))? == out
+        assert !std.text.show(out).is_empty()
+    }
+}

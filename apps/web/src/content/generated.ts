@@ -4378,14 +4378,14 @@ export const handbook = {
           "name": "flatline.workflow.AppliedTransition",
           "kind": "struct",
           "sig": "pub struct flatline.workflow.AppliedTransition<S, Cmd> {\n    pub revision: u64\n    pub transition: flatline.state.Transition<S, Cmd>\n    pub scheduled_keys: Vec<str>\n}",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/types.blood",
           "doc": "Result of applying an event to a durable workflow."
         },
         {
           "name": "flatline.workflow.ApplyEventOptions",
           "kind": "struct",
           "sig": "pub struct flatline.workflow.ApplyEventOptions {\n    pub closure: Closure = .Open\n    pub definition_version: u32 = 1\n    pub status_tag: str = \"\"\n    pub ack_signal: Option<SignalRecord> = .None\n    pub timers: Vec<TimerRecord> = []\n    pub cancel_timer_ids: Vec<str> = []\n    pub barrier: Option<BatchBarrier> = .None\n}",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/types.blood",
           "doc": "Optional coordination updates committed atomically alongside an applied workflow event."
         },
         {
@@ -4434,7 +4434,7 @@ export const handbook = {
           "name": "flatline.workflow.CommandSpec",
           "kind": "struct",
           "sig": "pub struct flatline.workflow.CommandSpec {\n    pub queue: str = \"default\"\n    pub priority: i32 = 0\n    pub activity_name: str\n    pub payload_json: str\n    pub retry_profile: Option<RetryProfile> = .None\n}",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/types.blood",
           "doc": "Durable activity dispatch specification produced by encoding a state machine command."
         },
         {
@@ -4588,7 +4588,7 @@ export const handbook = {
           "name": "flatline.workflow.InitWorkflowOptions",
           "kind": "struct",
           "sig": "pub struct flatline.workflow.InitWorkflowOptions {\n    pub definition_version: u32 = 1\n    pub workflow_type: str = \"\"\n    pub parent_workflow_id: str = \"\"\n    pub barrier_id: str = \"\"\n    pub dedupe_key: Option<str> = .None\n    pub status_tag: str = \"\"\n}",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/types.blood",
           "doc": "Optional metadata and deduplication configuration for workflow creation."
         },
         {
@@ -4616,70 +4616,70 @@ export const handbook = {
           "name": "flatline.workflow.MemoryState",
           "kind": "struct",
           "sig": "pub struct flatline.workflow.MemoryState",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/state.blood",
           "doc": "Deterministic `std.BTreeMap`-backed in-memory state for `Store.Memory`."
         },
         {
           "name": "flatline.workflow.MemoryState.new",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.MemoryState.new() -> MemoryState",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/state.blood",
           "doc": "Create an empty `MemoryState` for constructing or swapping into a `MemoryStore`."
         },
         {
           "name": "flatline.workflow.MemoryStore",
           "kind": "struct",
           "sig": "pub linear struct flatline.workflow.MemoryStore",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/state.blood",
           "doc": "Owned linear handle to a fault-injectable in-memory `Store`."
         },
         {
           "name": "flatline.workflow.MemoryStore.clear",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.MemoryStore.clear(s: MemoryStore)",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/state.blood",
           "doc": "Reset all in-memory workflow, intent, coordination, audit, and fault state to empty."
         },
         {
           "name": "flatline.workflow.MemoryStore.close",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.MemoryStore.close(move s: MemoryStore)",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/state.blood",
           "doc": "Release the underlying shared handle owned by `MemoryStore`."
         },
         {
           "name": "flatline.workflow.MemoryStore.fail_next",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.MemoryStore.fail_next(s: MemoryStore, op: str)",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/state.blood",
           "doc": "Arm a one-shot fault causing the next call to `op` to fail with `StoreError.FaultInjected`."
         },
         {
           "name": "flatline.workflow.MemoryStore.from_state",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.MemoryStore.from_state(move state: MemoryState) -> MemoryStore",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/state.blood",
           "doc": "Wrap an owned `MemoryState` in a `MemoryStore` handle."
         },
         {
           "name": "flatline.workflow.MemoryStore.handle",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.MemoryStore.handle(s: MemoryStore) -> std.sync.Shared<std.sync.Mutex<MemoryState>>",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/state.blood",
           "doc": "Share the underlying mutex handle for wiring `Store.Memory`."
         },
         {
           "name": "flatline.workflow.MemoryStore.into_state",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.MemoryStore.into_state(move s: MemoryStore) -> MemoryState",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/state.blood",
           "doc": "Unwrap the owned `MemoryState` from a `MemoryStore`, returning a non-destructive cloned snapshot if another handle still shares it."
         },
         {
           "name": "flatline.workflow.MemoryStore.new",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.MemoryStore.new() -> MemoryStore",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/state.blood",
           "doc": "Create a new empty fault-injectable in-memory store."
         },
         {
@@ -4826,7 +4826,7 @@ export const handbook = {
           "name": "flatline.workflow.SignalRequest",
           "kind": "struct",
           "sig": "pub struct flatline.workflow.SignalRequest {\n    pub workflow_id: str\n    pub signal_id: str\n    pub signal_name: str\n    pub payload_json: str = \"\"\n}",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/types.blood",
           "doc": "Request payload for idempotently enqueuing a durable workflow signal via `send_signal`."
         },
         {
@@ -4861,7 +4861,7 @@ export const handbook = {
           "name": "flatline.workflow.Store.Memory",
           "kind": "layer",
           "sig": "pub layer flatline.workflow.Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store needs { std.sys.Clock }",
-          "file": "packages/workflow/store.blood",
+          "file": "packages/workflow/memory/layer.blood",
           "doc": "Fault-injectable in-memory `Store` layer backed by `std.BTreeMap`."
         },
         {
@@ -4896,14 +4896,14 @@ export const handbook = {
           "name": "flatline.workflow.WorkflowError",
           "kind": "enum",
           "sig": "pub enum flatline.workflow.WorkflowError {\n    Store(StoreError)\n    Envelope(EnvelopeError)\n    Key(KeyError)\n    Coordination(CoordinationError)\n    IntentNotReady { idempotency_key: str, next_attempt_at_ns: u64 }\n    IntentNotClaimable { idempotency_key: str, status: ActivityStatus }\n    QueuePaused { queue: str }\n}",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/types.blood",
           "doc": "Errors returned by durable workflow engine operations."
         },
         {
           "name": "flatline.workflow.ack_signal",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.ack_signal(claim: SignalRecord) needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Mark a durable signal `Processed` so it will no longer be claimed or reclaimed."
         },
         {
@@ -4917,7 +4917,7 @@ export const handbook = {
           "name": "flatline.workflow.apply_event",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.apply_event<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json + std.Clone, Ev, Cmd>( m: M, workflow_id: str, schema_version: u32, event: Ev, options: ApplyEventOptions, upcast: (u32, str) -> str fails E, encode_cmd: Cmd -> CommandSpec, ) -> AppliedTransition<S, Cmd> needs { Store, std.sys.Clock } fails { WorkflowError, E }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/lifecycle.blood",
           "doc": "Apply one domain event to a durable workflow, committing accepted transitions atomically with intents and coordination updates."
         },
         {
@@ -4931,28 +4931,28 @@ export const handbook = {
           "name": "flatline.workflow.begin_activity",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.begin_activity( idempotency_key: str, owner: str, lease_ttl_ns: u64, definition_version: u32 = 1, ) -> DispatchTicket needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/activity.blood",
           "doc": "Claim a specific ready pending activity intent by idempotency key and return its linear `DispatchTicket`."
         },
         {
           "name": "flatline.workflow.cancel_timer",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.cancel_timer(timer_id: str) -> bool needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Cancel a scheduled durable timer if it has not yet fired or been cancelled."
         },
         {
           "name": "flatline.workflow.claim_next_activity",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.claim_next_activity( queue: str, owner: str, lease_ttl_ns: u64, definition_version: u32 = 1, ) -> Option<DispatchTicket> needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/activity.blood",
           "doc": "Claim the highest-priority due pending activity intent from `queue`, returning a linear `DispatchTicket` if any is available."
         },
         {
           "name": "flatline.workflow.claim_signals",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.claim_signals( workflow_id: Option<str>, owner: str, lease_ttl_ns: u64, limit: u64, definition_version: u32 = 1, ) -> Vec<SignalRecord> needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Claim pending or lease-expired durable signals for delivery with lease duration `lease_ttl_ns`."
         },
         {
@@ -4966,14 +4966,14 @@ export const handbook = {
           "name": "flatline.workflow.complete_activity",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.complete_activity( move ticket: DispatchTicket, output_json: str, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/activity.blood",
           "doc": "Consume `ticket` and mark the activity `Succeeded` with `output_json`, atomically emitting its outbox signal."
         },
         {
           "name": "flatline.workflow.complete_child_workflow",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.complete_child_workflow( barrier_id: str, child_workflow_id: str, outcome: ChildOutcome, ) -> BatchBarrier needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Record a child workflow's outcome against `barrier_id`, converging dead-lettered children and emitting completion/update signals atomically."
         },
         {
@@ -4987,7 +4987,7 @@ export const handbook = {
           "name": "flatline.workflow.create_batch_barrier",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.create_batch_barrier(barrier: BatchBarrier) needs { Store } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Persist a new parent-child `BatchBarrier`."
         },
         {
@@ -5001,7 +5001,7 @@ export const handbook = {
           "name": "flatline.workflow.dead_letter_activity",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.dead_letter_activity( move ticket: DispatchTicket, reason: str, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/activity.blood",
           "doc": "Consume `ticket` and move the activity directly to `DeadLetter` with `reason`."
         },
         {
@@ -5036,7 +5036,7 @@ export const handbook = {
           "name": "flatline.workflow.dispatch_refusal",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.dispatch_refusal<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd>( m: M, env: SnapshotEnvelope, schema_version: u32, ) -> Option<str>",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/lifecycle.blood",
           "doc": "Decode a run before resuming external activity."
         },
         {
@@ -5057,35 +5057,35 @@ export const handbook = {
           "name": "flatline.workflow.fail_activity",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.fail_activity( move ticket: DispatchTicket, policy: RetryPolicy, retryable: bool, on_exhausted: FailureAction, error_detail: str, entropy: u64, delay_hint_ns: Option<u64>, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/activity.blood",
           "doc": "Consume `ticket` and either schedule a backoff retry per `policy` or transition to `Failed`/`DeadLetter`."
         },
         {
           "name": "flatline.workflow.fail_activity_with_budget",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.fail_activity_with_budget( move ticket: DispatchTicket, policy: RetryPolicy, budget: schedule.RetryBudget, cost: u64, retryable: bool, on_exhausted: FailureAction, error_detail: str, entropy: u64, delay_hint_ns: Option<u64>, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/activity.blood",
           "doc": "Consume `ticket` and evaluate retry backoff against both `policy` and `budget` before persisting the next state."
         },
         {
           "name": "flatline.workflow.heartbeat_activity",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.heartbeat_activity( mut ticket: DispatchTicket, lease_ttl_ns: u64, progress_json: Option<str>, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/activity.blood",
           "doc": "Extend the active lease for `ticket` and optionally checkpoint `progress_json` without consuming the ticket."
         },
         {
           "name": "flatline.workflow.init_workflow",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.init_workflow<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd>( m: M, workflow_id: str, schema_version: u32, ) -> SnapshotEnvelope needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/lifecycle.blood",
           "doc": "Initialize and persist a new workflow at revision 0 using `m.initial()`."
         },
         {
           "name": "flatline.workflow.init_workflow_deduped",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.init_workflow_deduped<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd>( m: M, workflow_id: str, schema_version: u32, options: InitWorkflowOptions, ) -> CreateWorkflowResult needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/lifecycle.blood",
           "doc": "Initialize a new workflow with optional metadata and idempotent business-key deduplication."
         },
         {
@@ -5120,14 +5120,14 @@ export const handbook = {
           "name": "flatline.workflow.load_state",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.load_state<S: std.Json>( workflow_id: str, target_version: u32, upcast: (u32, str) -> str fails E, ) -> (u64, S) needs { Store } fails { WorkflowError, E }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/lifecycle.blood",
           "doc": "Load and decode a workflow's latest durable state, running `upcast` for older schema versions."
         },
         {
           "name": "flatline.workflow.mark_unknown_outcome",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.mark_unknown_outcome( move ticket: DispatchTicket, reason: str, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/activity.blood",
           "doc": "Consume `ticket` and mark the activity `UnknownOutcome` so explicit reconciliation is required before any retry."
         },
         {
@@ -5218,7 +5218,7 @@ export const handbook = {
           "name": "flatline.workflow.poll_due_timers",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.poll_due_timers(limit: u64, definition_version: u32 = 1) -> Vec<TimerRecord> needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Fire due durable timers up to `limit`, atomically emitting outbox signals and advancing cron timers."
         },
         {
@@ -5246,14 +5246,14 @@ export const handbook = {
           "name": "flatline.workflow.reconcile_intent",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.reconcile_intent( idempotency_key: str, expected_attempt: u64, outcome: ReconciliationOutcome, evidence: OperatorEvidence, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Explicitly resolve an `UnknownOutcome` activity intent using evidence for exactly the expected attempt."
         },
         {
           "name": "flatline.workflow.recover_expired_intents",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.recover_expired_intents( workflow_id: Option<str>, limit: u64, ) -> Vec<ActivityIntent> needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Sweep expired `InFlight` activity leases into `UnknownOutcome` and emit outbox signals atomically."
         },
         {
@@ -5267,7 +5267,7 @@ export const handbook = {
           "name": "flatline.workflow.replay_dead_letter",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.replay_dead_letter( idempotency_key: str, expected_attempt: u64, reason: str, evidence: OperatorEvidence, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Re-queue a `DeadLetter` activity intent with a fresh retry schedule while preserving monotonic `attempt` fencing."
         },
         {
@@ -5316,14 +5316,14 @@ export const handbook = {
           "name": "flatline.workflow.schedule_timer",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.schedule_timer(timer: TimerRecord) needs { Store } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Persist a durable one-shot or cron timer."
         },
         {
           "name": "flatline.workflow.send_signal",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.send_signal( req: SignalRequest, ) -> bool needs { Store } fails { WorkflowError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/coordination.blood",
           "doc": "Idempotently enqueue a durable signal for `req.workflow_id`, returning `true` if newly inserted."
         },
         {
@@ -5407,7 +5407,7 @@ export const handbook = {
           "name": "flatline.workflow.validate_machine_state",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.validate_machine_state<M: flatline.state.Machine<S, Ev, Cmd>, S, Ev, Cmd>( m: M, state: S, workflow_id: str, definition: u32, revision: u64, event: str, ) fails { StoreError }",
-          "file": "packages/workflow/engine.blood",
+          "file": "packages/workflow/engine/lifecycle.blood",
           "doc": "Typed execution boundary."
         },
         {

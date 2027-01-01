@@ -1,0 +1,362 @@
+namespace flatline.runner
+
+priv layer DispatchProbe(move calls: std.sync.Shared<std.sync.Mutex<u64>>): ActivityExecutor {
+    fn dispatch_refusal(env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        if env.workflow_type == "unpaid" { .Some("shipment_requires_payment") } else { .None }
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        std.sync.Shared.with_mutex(calls) { mut n =>
+            n = n + 1
+        }
+        ActivityOutcome.Succeeded { output_json: "{}" }
+    }
+}
+
+test "paused dispatch cannot invoke the executor after lease expiry" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide {
+        std.tasks.PoolTasks
+        std.sys.Clock.Test
+        flatline.workflow.Store.Memory(store.handle())
+        DispatchProbe(calls.share())
+    } {
+        let cfg = test_queue_config("ocr", test_retry_policy()?)
+        let keys = seed_workflow_with_intents("wf-paused", "ocr", ["charge"])?
+        let ticket = flatline.workflow.begin_activity(keys[0], "same-worker", 100)?
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        let report = execute_claimed_ticket(move ticket, cfg, .None, 1)?
+        assert report.lease_lost
+        assert std.sync.Shared.with_mutex(calls) { mut n => n } == 0
+        assert flatline.workflow.recover_expired_intents(.None, 1)?.len() == 1
+    }
+}
+
+priv layer RollbackExecutor: ActivityExecutor needs { std.sim.ClockCtrl } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        // Half a second of work, but the wall clock returns to its initial reading.
+        std.sim.ClockCtrl.advance(500_000_000)
+        std.sim.ClockCtrl.set_wall_skew(-500_000_000)
+        ActivityOutcome.Succeeded { output_json: "{}" }
+    }
+}
+
+test "wall clock rollback cannot hide a runner execution timeout" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide {
+        std.tasks.PoolTasks
+        std.sim.SimClockStore()
+        std.sim.SimClock
+        flatline.workflow.Store.Memory(store.handle())
+        RollbackExecutor
+    } {
+        std.sim.ClockCtrl.set_step(0)
+        std.sim.ClockCtrl.set_wall_base(10_000_000_000)
+        let cfg = test_queue_config("ocr", test_retry_policy()?)
+        cfg.max_execution_ns = 400_000_000
+        cfg.lease_ttl_ns = 3_000_000_000
+        cfg.heartbeat_interval_ns = 1_000_000_000
+        let keys = seed_workflow_with_intents("wf-rollback", "ocr", ["charge"])?
+        let ticket = flatline.workflow.begin_activity(keys[0], "worker", cfg.lease_ttl_ns)?
+        let initial = std.sys.Clock.wall()
+        let report = execute_claimed_ticket(move ticket, cfg, .None, 1)?
+        assert std.sys.Clock.wall() == initial
+        assert !report.lease_lost && report.final_status == .UnknownOutcome
+        assert flatline.workflow.Store.load_intent(keys[0])?.error_detail == "max_execution_ns exceeded"
+    }
+}
+
+// FL-07 / C010. Host suspension advances UTC without advancing elapsed time.
+priv layer SuspendedClock(utc: i64): std.sys.Clock {
+    fn now() -> u64 { 7 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: utc } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "first poll after suspension fires only overdue deadlines with elapsed time frozen" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { SuspendedClock(99), flatline.workflow.Store.Memory(store.handle()) } {
+        let _ = seed_workflow_with_intents("suspend", "orders", [])?
+        for due in [100u64, 201u64] {
+            flatline.workflow.schedule_timer(flatline.workflow.TimerRecord {
+                timer_id: "wake-$due", workflow_id: "suspend", event_name: "Wake",
+                kind: .OneShot, fire_at_ns: due, created_at_ns: 99, updated_at_ns: 99
+            })?
+        }
+        assert std.sys.Clock.now() == 7
+        assert run_timer_sweep_once(2)? == 0
+    }
+    provide { SuspendedClock(200), flatline.workflow.Store.Memory(store.handle()) } {
+        assert std.sys.Clock.now() == 7
+        assert run_timer_sweep_once(2)? == 1
+        assert run_timer_sweep_once(2)? == 0
+        let wakes = flatline.workflow.claim_signals(.Some("suspend"), "replacement", 10, 2)?
+        assert wakes.len() == 1
+        assert wakes[0].signal_id == flatline.workflow.new_timer_signal_id("wake-100", 100)?
+    }
+    provide { SuspendedClock(201), flatline.workflow.Store.Memory(store.handle()) } {
+        assert std.sys.Clock.now() == 7
+        assert run_timer_sweep_once(2)? == 1
+        let wakes = flatline.workflow.claim_signals(.Some("suspend"), "replacement", 10, 2)?
+        assert wakes.len() == 1
+        assert wakes[0].signal_id == flatline.workflow.new_timer_signal_id("wake-201", 201)?
+        assert run_timer_sweep_once(2)? == 0
+    }
+}
+
+priv layer MutableWallClock(
+    move utc: std.sync.Shared<std.sync.Mutex<i64>>,
+): std.sys.Clock {
+    fn now() -> u64 { 1 }
+    fn wall() -> std.time.Timestamp {
+        let ns = std.sync.Shared.with_mutex(utc) { mut cur => cur }
+        std.time.Timestamp { ns }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer NegativeClockHandledDriver(
+    move utc: std.sync.Shared<std.sync.Mutex<i64>>,
+): WorkflowDriver {
+    fn deliver_signal(
+        _workflow_id: str,
+        _workflow_type: str,
+        _signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        std.sync.Shared.with_mutex(utc) { mut cur =>
+            cur = -42
+        }
+        .Handled
+    }
+}
+
+priv layer NoopTimestampProbeStore(
+    move observed: std.sync.Shared<std.sync.Mutex<Option<(u64, u64)>>>,
+): flatline.workflow.Store needs { flatline.workflow.Store } {
+    fn commit_noop_transition(
+        workflow_id: str,
+        expected_revision: u64,
+        ack_signal: Option<flatline.workflow.SignalRecord>,
+        audit: flatline.workflow.AuditEntry,
+        now_ns: u64,
+    ) fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(observed) { mut slot =>
+            slot = .Some((audit.at_ns, now_ns))
+        }
+        flatline.workflow.Store.commit_noop_transition(
+            workflow_id,
+            expected_revision,
+            ack_signal,
+            audit,
+            now_ns,
+        )?
+    }
+    ..
+}
+
+test "signal pump clamps negative wall clock instead of wrapping noop audit timestamp" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let utc = std.sync.Shared.new_mutex(1_000_000_000i64)
+    defer std.sync.Shared.release_mutex(move utc)
+    let observed = std.sync.Shared.new_mutex(Option.None<(u64, u64)>)
+    defer std.sync.Shared.release_mutex(move observed)
+
+    provide {
+        MutableWallClock(utc.share())
+        flatline.workflow.Store.Memory(store.handle())
+        NoopTimestampProbeStore(observed.share())
+        NegativeClockHandledDriver(utc.share())
+    } {
+        let _ = seed_workflow_with_intents("wf-neg-clock", "orders", [])?
+        assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+            workflow_id: "wf-neg-clock"
+            signal_id: "sig-neg-1"
+            signal_name: "ping"
+        })?
+
+        let pump = run_signal_pump_once("pump-1", 5_000_000_000, 10)?
+        assert pump.claimed == 1
+        assert pump.delivered == 0
+        assert pump.failed == 1
+        assert pump.first_failure == .Some(SignalFailure {
+            workflow_id: "wf-neg-clock"
+            signal_id: "sig-neg-1"
+            claim_generation: 1
+            kind: .Acknowledgement
+        })
+        assert std.sync.Shared.with_mutex(observed) { mut slot => slot } == .Some((0u64, 0u64))
+    }
+}
+
+priv layer BlockedJournalStore(
+    move block_heartbeat: std.sync.Shared<std.sync.Mutex<bool>>,
+    move block_update: std.sync.Shared<std.sync.Mutex<bool>>,
+): flatline.workflow.Store needs { flatline.workflow.Store } {
+    fn heartbeat_intent(
+        idempotency_key: str,
+        expected_attempt: u64,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        progress_json: Option<str>,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        let is_blocked = std.sync.Shared.with_mutex(block_heartbeat) { mut armed => armed }
+        if is_blocked {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "blocked journal protocol mismatch; requires schema 2"
+            }
+        }
+        flatline.workflow.Store.heartbeat_intent(
+            idempotency_key,
+            expected_attempt,
+            owner,
+            now_ns,
+            lease_ttl_ns,
+            progress_json,
+        )?
+    }
+
+    fn update_intent(
+        expected_attempt: u64,
+        expected_owner: str,
+        intent: flatline.workflow.ActivityIntent,
+        audit: flatline.workflow.AuditEntry,
+    ) fails { flatline.workflow.StoreError } {
+        let is_blocked = std.sync.Shared.with_mutex(block_update) { mut armed => armed }
+        if is_blocked {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "blocked journal protocol mismatch; requires schema 2"
+            }
+        }
+        flatline.workflow.Store.update_intent(
+            expected_attempt,
+            expected_owner,
+            intent,
+            audit,
+        )?
+    }
+    ..
+}
+
+test "blocked journal InvalidState propagates as RunnerError instead of lease_lost" {
+    assert is_lease_lost_store_error(.StaleAttempt { expected_attempt: 1, actual_attempt: 2 })
+    assert is_lease_lost_store_error(.WrongLeaseOwner { expected_owner: "a", actual_owner: "b" })
+    assert is_lease_lost_store_error(.InvalidState { detail: "activity lease expired" })
+    assert is_lease_lost_store_error(.InvalidState { detail: "intent is not in flight" })
+    assert is_lease_lost_store_error(.InvalidState { detail: "lease clock moved backwards" })
+    assert !is_lease_lost_store_error(.InvalidState { detail: "blocked journal protocol mismatch" })
+    assert !is_lease_lost_store_error(.InvalidState { detail: "invalid retry profile" })
+
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    let block_hb = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move block_hb)
+    let block_upd = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move block_upd)
+
+    provide {
+        std.tasks.PoolTasks
+        std.sys.Clock.Test
+        flatline.workflow.Store.Memory(store.handle())
+        BlockedJournalStore(block_hb.share(), block_upd.share())
+        DispatchProbe(calls.share())
+    } {
+        let cfg = test_queue_config("pay", test_retry_policy()?)
+        let keys = seed_workflow_with_intents("wf-blocked-journal", "pay", ["charge", "refund"])?
+
+        // Case 1: protocol becomes blocked before commit (`update_intent`).
+        let ticket_1 = flatline.workflow.begin_activity(keys[0], "worker-a", cfg.lease_ttl_ns)?
+        std.sync.Shared.with_mutex(block_upd) { mut armed => armed = true }
+        let res_1 = try execute_claimed_ticket(move ticket_1, cfg, .None, 1)
+        match res_1 {
+            .Err(RunnerError.Workflow(flatline.workflow.WorkflowError.Store(flatline.workflow.StoreError.InvalidState { detail }))) => {
+                assert detail.starts_with("blocked journal")
+            }
+            _ => assert false
+        }
+        assert std.sync.Shared.with_mutex(calls) { mut n => n } == 1
+
+        // Case 2: protocol is already blocked at pre-dispatch heartbeat AND commit.
+        std.sync.Shared.with_mutex(block_upd) { mut armed => armed = false }
+        let ticket_2 = flatline.workflow.begin_activity(keys[1], "worker-a", cfg.lease_ttl_ns)?
+        std.sync.Shared.with_mutex(block_hb) { mut armed => armed = true }
+        std.sync.Shared.with_mutex(block_upd) { mut armed => armed = true }
+        let res_2 = try execute_claimed_ticket(move ticket_2, cfg, .None, 2)
+        match res_2 {
+            .Err(RunnerError.Workflow(flatline.workflow.WorkflowError.Store(flatline.workflow.StoreError.InvalidState { detail }))) => {
+                assert detail.starts_with("blocked journal")
+            }
+            _ => assert false
+        }
+        // Pre-dispatch heartbeat failed so the executor must not have run a second time.
+        assert std.sync.Shared.with_mutex(calls) { mut n => n } == 1
+    }
+}
+
+priv layer SlowBatchSignalDriver(
+    delivered_ids: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    advance_ns: u64,
+): WorkflowDriver needs { std.sys.Clock.TestControl } {
+    fn deliver_signal(
+        _workflow_id: str,
+        _workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        std.sync.Shared.with_mutex(delivered_ids) { mut ids =>
+            ids.push(signal.signal_id.clone())
+        }
+        std.sys.Clock.Test.advance(std.time.nanos(advance_ns))
+        .Handled
+    }
+}
+
+test "run_signal_pump_once stops batch delivery when monotonic elapsed time exceeds lease_ttl_ns" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let delivered_ids = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move delivered_ids)
+
+    provide { std.sys.Clock.Test } {
+        provide {
+            flatline.workflow.Store.Memory(store.handle())
+            SlowBatchSignalDriver(delivered_ids, 100_000_000)
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            let _ = seed_workflow_with_intents("wf-slow-batch", "pay", ["charge"])?
+            assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+                workflow_id: "wf-slow-batch"
+                signal_id: "sig-slow-1"
+                signal_name: "webhook"
+                payload_json: "{}"
+            })?
+            assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+                workflow_id: "wf-slow-batch"
+                signal_id: "sig-slow-2"
+                signal_name: "webhook"
+                payload_json: "{}"
+            })?
+
+            // Claim both signals with a 50ms lease. Delivering sig-slow-1 advances the clock by 100ms,
+            // so sig-slow-1's own ack expires and sig-slow-2 must NOT be dispatched on the expired batch.
+            let r1 = run_signal_pump_once("pump-slow", 50_000_000, 10)?
+            assert r1.claimed == 2
+            assert r1.delivered == 0
+            assert r1.failed == 1
+            assert std.sync.Shared.with_mutex(delivered_ids) { mut ids => ids.clone() } == ["sig-slow-1"]
+        }
+    }
+}

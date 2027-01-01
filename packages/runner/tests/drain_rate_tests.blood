@@ -1,0 +1,478 @@
+namespace flatline.runner
+
+priv layer BudgetRuntimeExecutor: ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        match ctx.activity_name {
+            "flaky_always" => ActivityOutcome.RetryableFailure { detail: "always-retryable" }
+            "flaky_once" => {
+                if ctx.attempt == 1 {
+                    ActivityOutcome.RetryableFailure { detail: "first-attempt" }
+                } else {
+                    ActivityOutcome.Succeeded { output_json: "{\"recovered\":true}" }
+                }
+            }
+            "ok_refill" => ActivityOutcome.Succeeded { output_json: "{\"refill\":true}" }
+            _ => ActivityOutcome.Succeeded { output_json: "{}" }
+        }
+    }
+}
+
+priv layer DrainSleepExecutor(
+    move started: std.tasks.CancelSource,
+    move saw_cancelled: std.sync.Shared<std.sync.Mutex<bool>>,
+): ActivityExecutor needs { std.tasks.Tasks } {
+    defer std.tasks.CancelSource.close(move started)
+
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        started.cancel()
+        let cancelled = ctx.cancel_token().wait_timeout(2_500_000_000)
+        if cancelled || ctx.is_cancelled() {
+            std.sync.Shared.with_mutex(saw_cancelled) { mut flag =>
+                flag = true
+            }
+        }
+        ActivityOutcome.Succeeded { output_json: "{\"drained\":true}" }
+    }
+}
+
+test "poll_queue_once_with_limiter refunds unused tokens on idle, paused, and error polls even if clock advances" {
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let lim_shared = std.sync.Shared.new_mutex(
+        ratelimit.Limiter.new(ratelimit.Config.per_second(1, 1))
+    )
+    defer std.sync.Shared.release_mutex(move lim_shared)
+    let opt_lim: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>> =
+        .Some(lim_shared.share())
+    defer close_optional_limiter(move opt_lim)
+
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Test,
+        flatline.workflow.Store.Memory(store.handle()),
+        OutcomeRouterExecutor,
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let t0 = test_wall_now_ns()
+        let queue_config = QueueConfig {
+            queue: "refund_q"
+            lease_ttl_ns: 3_000_000_000
+            heartbeat_interval_ns: 1_000_000_000
+            retry_policy: policy
+        }
+
+        // 1. Repeated idle polls never burn tokens or fabricate rate_limited counts.
+        for i in 0u64..5 {
+            let st = poll_queue_once_with_limiter(
+                queue_config,
+                "worker-refund",
+                opt_lim,
+                .None,
+                i,
+            )?
+            assert st == Stats {}
+            let avail = std.sync.Shared.with_mutex(lim_shared) { mut lim =>
+                lim.available_tokens(t0)
+            }
+            assert avail == 1
+        }
+
+        // 2. Paused queue with pending work refunds reserved tokens without draining burst.
+        let keys = seed_workflow_with_intents("wf-refund", "refund_q", ["ok"])?
+        flatline.workflow.Store.set_queue_paused("refund_q", true, t0)?
+        for i in 0u64..5 {
+            let st = poll_queue_once_with_limiter(
+                queue_config,
+                "worker-refund",
+                opt_lim,
+                .None,
+                10 + i,
+            )?
+            assert st == Stats {}
+            let avail = std.sync.Shared.with_mutex(lim_shared) { mut lim =>
+                lim.available_tokens(t0)
+            }
+            assert avail == 1
+        }
+
+        // 3. Store error on claim_next_due refunds the reserved token before propagating the error.
+        flatline.workflow.Store.set_queue_paused("refund_q", false, t0)?
+        store.fail_next("claim_next_due")
+        let err_res = try poll_queue_once_with_limiter(
+            queue_config,
+            "worker-refund",
+            opt_lim,
+            .None,
+            20,
+        )
+        assert err_res is .Err(RunnerError.Workflow(_))
+        let avail_after_err = std.sync.Shared.with_mutex(lim_shared) { mut lim =>
+            lim.available_tokens(t0)
+        }
+        assert avail_after_err == 1
+
+        // 4. Direct refund_limiter_reservation still refunds even after wall clock advances past ready_at_ns.
+        let reserved = std.sync.Shared.with_mutex(lim_shared) { mut lim =>
+            lim.reserve(t0, 0)
+        }
+        match reserved {
+            .Reserved(r) => {
+                assert std.sync.Shared.with_mutex(lim_shared) { mut lim =>
+                    lim.available_tokens(t0)
+                } == 0
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                refund_limiter_reservation(opt_lim, .Some(r))
+                assert std.sync.Shared.with_mutex(lim_shared) { mut lim =>
+                    lim.available_tokens(t0)
+                } == 1
+            }
+            .Denied { .. } | .ExceedsBurst => assert false
+        }
+
+        // 5. Preserved burst token immediately claims and completes the queued intent at t0 + 500ms.
+        let ok_st = poll_queue_once_with_limiter(
+            queue_config,
+            "worker-refund",
+            opt_lim,
+            .None,
+            21,
+        )?
+        assert ok_st.claimed == 1
+        assert ok_st.succeeded == 1
+        assert ok_st.rate_limited == 0
+        assert flatline.workflow.Store.load_intent(keys[0])?.status
+            == flatline.workflow.ActivityStatus.Succeeded
+    }
+}
+
+@tag("vm_only")
+test "run_until_cancelled enforces rate_limit throttling, refunds idle/paused polls, and manages Shared RetryBudget lifecycle" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let retry_policy = flatline.workflow.RetryPolicy.exponential_capped(
+        100_000_000,
+        100_000_000,
+        5,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        BudgetRuntimeExecutor,
+        NoopWorkflowDriver,
+    } {
+        // Phase A: Idle and paused queues under run_until_cancelled must not fabricate rate_limited
+        // counts or drain initial burst tokens.
+        let t_a_start = test_wall_now_ns()
+        let paused_keys = seed_workflow_with_intents("wf-paused-rl", "paused_q", ["ok_refill"])?
+        flatline.workflow.Store.set_queue_paused("paused_q", true, t_a_start)?
+
+        let shutdown_a = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move shutdown_a)
+
+        let config_a = Config {
+            worker_id: "runner-idle-paused"
+            queues: [
+                QueueConfig {
+                    queue: "idle_q"
+                    max_concurrency: 2
+                    lease_ttl_ns: 5_000_000_000
+                    heartbeat_interval_ns: 1_000_000_000
+                    retry_policy: retry_policy.clone()
+                    rate_limit: .Some(ratelimit.Config.per_second(1, 1))
+                    poll_interval_ns: 50_000_000
+                }
+                QueueConfig {
+                    queue: "paused_q"
+                    max_concurrency: 2
+                    lease_ttl_ns: 5_000_000_000
+                    heartbeat_interval_ns: 1_000_000_000
+                    retry_policy: retry_policy.clone()
+                    rate_limit: .Some(ratelimit.Config.per_second(1, 2))
+                    poll_interval_ns: 50_000_000
+                }
+            ]
+            reaper_interval_ns: 60_000_000_000
+            timer_interval_ns: 60_000_000_000
+            signal_interval_ns: 60_000_000_000
+            signal_lease_ttl_ns: 5_000_000_000
+        }
+
+        let stats_a = Stats {}
+        let resumed_completed_at_ns: u64 = 0
+
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown_a.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                run_until_cancelled(config_a, r_stop)?
+            }
+
+            let observer_task = fork {
+                let o_stop = shutdown_a.share()
+                defer std.tasks.CancelSource.close(move o_stop)
+                defer o_stop.cancel()
+
+                // Let both idle_q and paused_q poll repeatedly for 300ms (6+ intervals per worker).
+                let _ = try std.tasks.sleep(std.time.millis(300))
+                let still_pending = flatline.workflow.Store.load_intent(paused_keys[0]) catch {
+                    err => fail flatline.workflow.WorkflowError.Store(err)
+                }
+                assert still_pending.status == flatline.workflow.ActivityStatus.Pending
+                assert still_pending.attempt == 0
+
+                // Resume paused_q: preserved burst must run the queued intent well before 1s.
+                flatline.workflow.Store.set_queue_paused("paused_q", false, test_wall_now_ns()) catch {
+                    err => fail flatline.workflow.WorkflowError.Store(err)
+                }
+                let finished_at: u64 = 0
+                for _step in 0u64..40 {
+                    let cur = flatline.workflow.Store.load_intent(paused_keys[0]) catch {
+                        err => fail flatline.workflow.WorkflowError.Store(err)
+                    }
+                    if cur.status == flatline.workflow.ActivityStatus.Succeeded {
+                        finished_at = test_wall_now_ns()
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(25))
+                }
+                assert finished_at > 0
+
+                // Continue polling both now-idle queues for another 250ms before shutting down.
+                let _ = try std.tasks.sleep(std.time.millis(250))
+                finished_at
+            }
+
+            let obs_res = std.tasks.Task.join(move observer_task)
+            let run_res = std.tasks.Task.join(move runner_task)
+            resumed_completed_at_ns = obs_res?
+            stats_a = run_res?
+        }
+
+        assert stats_a.claimed == 1
+        assert stats_a.succeeded == 1
+        assert stats_a.rate_limited == 0
+        assert std.u64.saturating_sub(resumed_completed_at_ns, t_a_start) < 900_000_000
+
+        // Phase B: Tight rate_limit throttling + Shared<RetryBudget> (cost: 2, reward: 2)
+        // across max_concurrency == 2 workers.
+        // Priority order (30 > 20 > 10) + 1/s rate limit guarantees deterministic execution:
+        //   t+0s: k0 ("flaky_always", prio 30) -> RetryableFailure, spends cost=2 (budget 2->0), Pending
+        //   t+1s: k0 ("flaky_always", prio 30) -> RetryableFailure, budget 0<2 exhausted -> DeadLetter
+        //   t+2s: k1 ("ok_refill",    prio 20) -> Succeeded, refills reward=2 (budget 0->2)
+        //   t+3s: k2 ("flaky_once",   prio 10) -> RetryableFailure, spends refilled cost=2 (budget 2->0), Pending
+        //   t+4s: k2 ("flaky_once",   prio 10) -> Succeeded on attempt 2, refills reward=2 (budget 0->2)
+        let keys_b = seed_prioritized_intents(
+            "wf-rl-budget",
+            "rl_budget",
+            ["flaky_always", "ok_refill", "flaky_once"],
+            [30, 20, 10],
+        )?
+
+        let shutdown_b = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move shutdown_b)
+
+        let config_b = Config {
+            worker_id: "runner-rl-budget"
+            queues: [
+                QueueConfig {
+                    queue: "rl_budget"
+                    max_concurrency: 2
+                    lease_ttl_ns: 5_000_000_000
+                    heartbeat_interval_ns: 1_000_000_000
+                    retry_policy: retry_policy
+                    failure_action: .SendToDeadLetter
+                    rate_limit: .Some(ratelimit.Config.per_second(1, 1))
+                    retry_budget: .Some(RetryBudgetConfig {
+                        capacity: 4
+                        initial: 2
+                        reward: 2
+                        cost: 2
+                    })
+                    poll_interval_ns: 100_000_000
+                }
+            ]
+            reaper_interval_ns: 60_000_000_000
+            timer_interval_ns: 60_000_000_000
+            signal_interval_ns: 60_000_000_000
+            signal_lease_ttl_ns: 5_000_000_000
+        }
+
+        let stats_b = Stats {}
+        let phase_b_done = false
+
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown_b.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                run_until_cancelled(config_b, r_stop)?
+            }
+
+            let observer_task = fork {
+                let o_stop = shutdown_b.share()
+                defer std.tasks.CancelSource.close(move o_stop)
+                defer o_stop.cancel()
+
+                let done = false
+                for _step in 0u64..120 {
+                    let i0 = flatline.workflow.Store.load_intent(keys_b[0]) catch {
+                        err => fail flatline.workflow.WorkflowError.Store(err)
+                    }
+                    let i1 = flatline.workflow.Store.load_intent(keys_b[1]) catch {
+                        err => fail flatline.workflow.WorkflowError.Store(err)
+                    }
+                    let i2 = flatline.workflow.Store.load_intent(keys_b[2]) catch {
+                        err => fail flatline.workflow.WorkflowError.Store(err)
+                    }
+                    if i0.status == flatline.workflow.ActivityStatus.DeadLetter
+                        && i1.status == flatline.workflow.ActivityStatus.Succeeded
+                        && i2.status == flatline.workflow.ActivityStatus.Succeeded
+                    {
+                        done = true
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(100))
+                }
+                // Remain idle for 1.5s after completion so post-completion idle polling runs too.
+                let _ = try std.tasks.sleep(std.time.millis(1_500))
+                done
+            }
+
+            let obs_res = std.tasks.Task.join(move observer_task)
+            let run_res = std.tasks.Task.join(move runner_task)
+            phase_b_done = obs_res?
+            stats_b = run_res?
+        }
+
+        assert phase_b_done
+        assert stats_b.claimed == 5
+        assert stats_b.retried == 2
+        assert stats_b.dead_lettered == 1
+        assert stats_b.succeeded == 2
+        assert stats_b.failed == 0
+        assert stats_b.unknown_outcomes == 0
+        assert stats_b.rate_limited > 0
+
+        let final_k0 = flatline.workflow.Store.load_intent(keys_b[0])?
+        assert final_k0.status == flatline.workflow.ActivityStatus.DeadLetter
+        assert final_k0.attempt == 2
+        assert final_k0.retry_attempt == 1
+
+        let final_k1 = flatline.workflow.Store.load_intent(keys_b[1])?
+        assert final_k1.status == flatline.workflow.ActivityStatus.Succeeded
+        assert final_k1.attempt == 1
+
+        let final_k2 = flatline.workflow.Store.load_intent(keys_b[2])?
+        assert final_k2.status == flatline.workflow.ActivityStatus.Succeeded
+        assert final_k2.attempt == 2
+        assert final_k2.retry_attempt == 1
+    }
+}
+
+@tag("vm_only")
+test "run_until_cancelled drains mid-flight activity cleanly on shutdown without cancelling ctx or claiming next intent" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    let started = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move started)
+
+    let saw_cancelled = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move saw_cancelled)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        DrainSleepExecutor(started.share(), saw_cancelled.share()),
+        NoopWorkflowDriver,
+    } {
+        let keys = seed_workflow_with_intents("wf-drain", "drain_q", ["first_slow", "second_queued"])?
+        let start_ns = test_wall_now_ns()
+
+        let runner_config = Config {
+            worker_id: "runner-drain"
+            queues: [
+                QueueConfig {
+                    queue: "drain_q"
+                    max_concurrency: 1
+                    lease_ttl_ns: 3_000_000_000
+                    heartbeat_interval_ns: 1_000_000_000
+                    retry_policy: policy
+                    poll_interval_ns: 50_000_000
+                }
+            ]
+            reaper_interval_ns: 60_000_000_000
+            timer_interval_ns: 60_000_000_000
+            signal_interval_ns: 60_000_000_000
+            signal_lease_ttl_ns: 5_000_000_000
+        }
+
+        let stats = Stats {}
+        let saw_started = false
+
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                run_until_cancelled(runner_config, r_stop)?
+            }
+
+            let observer_task = fork {
+                let o_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move o_stop)
+                defer o_stop.cancel()
+                let o_started = started.share()
+                defer std.tasks.CancelSource.close(move o_started)
+
+                // Wait until activity #1 enters execute(), then trigger graceful shutdown immediately.
+                o_started.token().wait_timeout(5_000_000_000)
+            }
+
+            saw_started = std.tasks.Task.join_ok(move observer_task)
+            stats = std.tasks.Task.join(move runner_task)?
+        }
+
+        let end_ns = test_wall_now_ns()
+        let ctx_was_cancelled = std.sync.Shared.with_mutex(saw_cancelled) { mut flag => flag }
+
+        assert saw_started
+        assert !ctx_was_cancelled
+        assert std.u64.saturating_sub(end_ns, start_ns) >= 2_500_000_000
+        assert stats.claimed == 1
+        assert stats.succeeded == 1
+        assert stats.heartbeats >= 2
+        assert stats.unknown_outcomes == 0
+        assert stats.lease_losses == 0
+        assert stats.failed == 0
+        assert stats.dead_lettered == 0
+
+        let first = flatline.workflow.Store.load_intent(keys[0])?
+        assert first.status == flatline.workflow.ActivityStatus.Succeeded
+        assert first.attempt == 1
+        assert first.output_json == "{\"drained\":true}"
+
+        let second = flatline.workflow.Store.load_intent(keys[1])?
+        assert second.status == flatline.workflow.ActivityStatus.Pending
+        assert second.attempt == 0
+        assert second.lease_owner == ""
+    }
+}

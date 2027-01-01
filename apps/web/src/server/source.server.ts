@@ -10,7 +10,7 @@ export async function sourceResponse(id:string, sandbox:boolean) {
   const missing = () => new Response("Source unavailable",{status:404});
   if (!item || (sandbox && !crashFamilies[id])) return missing();
   const file = sandbox ? "packages/sim-core/session.blood" : item.excerpt ? item.reference.file : item.reference.test;
-  if (!/^(?:apps\/demo\/tests\/(?:app|db|lifecycles|stacks|domains)\/[a-z0-9_]+_tests|packages\/patterns\/(?:waiter|page|operation|saga_tests)|packages\/workflow\/workflow_tests|packages\/sim-core\/(?:session|flows))\.blood$/.test(file)) return missing();
+  if (!/^(?:apps\/demo\/tests\/(?:app|db|lifecycles|stacks|domains)\/[a-z0-9_]+_tests|packages\/patterns\/(?:waiter|page|operation|saga_tests)|packages\/workflow\/tests\/[a-z0-9_]+_tests|packages\/sim-core\/(?:session|flows))\.blood$/.test(file)) return missing();
   try {
     const text = await readFile(resolve("../..",file),"utf8");
     return new Response(text,{headers:{"content-type":"text/plain; charset=utf-8","x-content-type-options":"nosniff","cache-control":"no-cache"}});

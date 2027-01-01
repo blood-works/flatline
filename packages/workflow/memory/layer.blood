@@ -1,0 +1,470 @@
+namespace flatline.workflow
+
+/// Fault-injectable in-memory `Store` layer backed by `std.BTreeMap`.
+pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store needs { std.sys.Clock } {
+    fn start_workflow(req: StartWorkflowRequest) -> CreateWorkflowResult fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            start_workflow_in_state(mut st, req)?
+        }
+    }
+
+    fn create_workflow(
+        env: SnapshotEnvelope,
+        dedupe_key: Option<str>,
+        audit: AuditEntry,
+    ) -> CreateWorkflowResult fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            create_workflow_in_state(mut st, env, dedupe_key, audit, creation_identity(env))?
+        }
+    }
+
+    fn load_workflow(workflow_id: str) -> SnapshotEnvelope fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "load_workflow")?
+            let .Some(env) = st.workflows.get_view(workflow_id) else {
+                fail StoreError.NotFound { key: workflow_id.clone() }
+            }
+            env.to_owned()
+        }
+    }
+
+    fn find_by_dedupe_key(dedupe_key: str) -> Option<str> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "find_by_dedupe_key")?
+            match st.dedupe_index.get_view(dedupe_key) {
+                .Some(id) => .Some(id.to_owned())
+                .None => .None
+            }
+        }
+    }
+
+    fn list_workflows(filter: Filter) -> Vec<SnapshotEnvelope> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            list_workflows_in_state(mut st, filter)?
+        }
+    }
+
+    fn pending_delivery(now_ns: u64) -> Option<str> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            let pending: Option<str> = .None
+            st.signals.for_each { _key, sig =>
+                if pending is .None && sig.status != SignalStatus.Processed {
+                    pending = .Some(sig.workflow_id.clone())
+                }
+            }
+            st.timers.for_each { _key, timer =>
+                if pending is .None && timer.status == TimerStatus.Scheduled && timer.fire_at_ns <= now_ns {
+                    pending = .Some(timer.workflow_id.clone())
+                }
+            }
+            pending
+        }
+    }
+
+    fn migrate_definition(req: DefinitionMigration) fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "migrate_definition")?
+            let .Some(cur) = st.workflows.get_view(req.workflow_id) else {
+                fail StoreError.NotFound { key: req.workflow_id.clone() }
+            }
+            let now = lease_clock_ns()?
+            let busy = false
+            let resume: Vec<SignalRecord> = []
+            st.intents.for_each { _key, intent =>
+                if intent.workflow_id == req.workflow_id && intent.status == .InFlight {
+                    busy = true
+                }
+            }
+            st.signals.for_each { _key, signal =>
+                if signal.workflow_id == req.workflow_id {
+                    if signal.status == .InFlight && cur.definition_version != 0 {
+                        if signal.lease_expires_at_ns > now {
+                            busy = true
+                        } else {
+                            resume.push(signal.clone())
+                        }
+                    } else if signal.status == .Parked && !req.quarantine {
+                        resume.push(signal.clone())
+                    }
+                }
+            }
+            let (next, receipt) = plan_definition_migration(cur, req, busy, now)?
+            if !req.quarantine {
+                st.intents.for_each { _key, intent =>
+                    if intent.workflow_id == req.workflow_id && intent.status != .Succeeded && intent.status != .Failed {
+                        require_definition_binding(req, "activity", intent.activity_name)?
+                    }
+                }
+                st.signals.for_each { _key, signal =>
+                    if signal.workflow_id == req.workflow_id && signal.status != .Processed {
+                        require_definition_binding(req, "event", signal.signal_name)?
+                    }
+                }
+                st.timers.for_each { _key, timer =>
+                    if timer.workflow_id == req.workflow_id && timer.status == .Scheduled {
+                        require_definition_binding(req, "event", timer.event_name)?
+                    }
+                }
+                st.barriers.for_each { _key, barrier =>
+                    if barrier.parent_workflow_id == req.workflow_id && (!barrier.completed || barrier.dead_lettered > 0) {
+                        require_definition_binding(req, "event", barrier.completion_event)?
+                    }
+                }
+            }
+            // Publish only after every binding check. Keep the generation for redelivery.
+            for sig in move resume {
+                sig.status = .Pending
+                sig.lease_owner = ""
+                sig.lease_expires_at_ns = 0
+                st.signals.insert(sig.signal_id.clone(), move sig)
+            }
+            st.workflows.insert(req.workflow_id.clone(), move next)
+            push_audit(mut st, req.workflow_id, move receipt)
+        }
+    }
+
+    fn commit_transition(req: CommitTransitionRequest) fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            commit_transition_in_state(mut st, req)?
+        }
+    }
+
+    fn commit_noop_transition(
+        workflow_id: str,
+        expected_revision: u64,
+        ack_signal: Option<SignalRecord>,
+        audit: AuditEntry,
+        now_ns: u64,
+    ) fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            commit_noop_transition_in_state(
+                mut st,
+                workflow_id,
+                expected_revision,
+                ack_signal,
+                audit,
+                now_ns,
+            )?
+        }
+    }
+
+    fn append_audit(workflow_id: str, audit: AuditEntry, once_for_definition: Option<u32>) fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "append_audit")?
+            let .Some(current) = st.workflows.get_view(workflow_id) else {
+                fail StoreError.NotFound { key: workflow_id.clone() }
+            }
+            let recorded = false
+            if once_for_definition is .Some(version) {
+                validate_audit_target(workflow_id, audit, version, current.definition_version, current.revision)?
+                if st.audits.get_view(workflow_id) is .Some(entries) {
+                    for prior in entries {
+                        if prior.revision == audit.revision && prior.kind == audit.kind
+                            && prior.event_name == audit.event_name && prior.detail == audit.detail
+                            && prior.idempotency_key == audit.idempotency_key
+                        {
+                            recorded = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !recorded {
+                push_audit(mut st, workflow_id, audit.clone())
+            }
+        }
+    }
+
+    fn audit_log(workflow_id: str) -> Vec<AuditEntry> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "audit_log")?
+            match st.audits.get_view(workflow_id) {
+                .Some(entries) => entries.to_owned()
+                .None => []
+            }
+        }
+    }
+
+    fn load_intent(idempotency_key: str) -> ActivityIntent fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "load_intent")?
+            let .Some(intent) = st.intents.get_view(idempotency_key) else {
+                fail StoreError.NotFound { key: idempotency_key.clone() }
+            }
+            intent.to_owned()
+        }
+    }
+
+    fn list_intents(workflow_id: str) -> Vec<ActivityIntent> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            list_intents_in_state(mut st, workflow_id)?
+        }
+    }
+
+    fn list_dead_letters(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "list_dead_letters")?
+            list_outcomes_in_state(st, .DeadLetter, .None, queue, .None, limit)
+        }
+    }
+
+    fn list_unknown_outcomes(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "list_unknown_outcomes")?
+            list_outcomes_in_state(st, .UnknownOutcome, .None, queue, .None, limit)
+        }
+    }
+
+    fn review_page(
+        status: ActivityStatus,
+        workflow_id: Option<str>,
+        queue: Option<str>,
+        after: Option<ReviewCursor>,
+        limit: u64,
+    ) -> Vec<ActivityIntent> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "review_page")?
+            list_outcomes_in_state(st, status, workflow_id, queue, after, limit)
+        }
+    }
+
+    fn claim_intent(
+        idempotency_key: str,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        definition_version: u32,
+    ) -> ActivityIntent fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            claim_intent_in_state(mut st, idempotency_key, owner, lease_clock_ns()?, lease_ttl_ns, definition_version)?
+        }
+    }
+
+    fn claim_next_due(
+        queue: str,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        definition_version: u32,
+    ) -> Option<ActivityIntent> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            claim_next_due_in_state(mut st, queue, owner, lease_clock_ns()?, lease_ttl_ns, definition_version)?
+        }
+    }
+
+    fn heartbeat_intent(
+        idempotency_key: str,
+        expected_attempt: u64,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        progress_json: Option<str>,
+    ) -> ActivityIntent fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            heartbeat_intent_in_state(
+                mut st,
+                idempotency_key,
+                expected_attempt,
+                owner,
+                lease_clock_ns()?,
+                lease_ttl_ns,
+                progress_json,
+            )?
+        }
+    }
+
+    fn update_intent(
+        expected_attempt: u64,
+        expected_owner: str,
+        intent: ActivityIntent,
+        audit: AuditEntry,
+    ) fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            update_intent_in_state(mut st, expected_attempt, expected_owner, intent, audit)?
+        }
+    }
+
+    fn reconcile_intent_record(
+        idempotency_key: str,
+        expected_attempt: u64,
+        outcome: ReconciliationOutcome,
+        now_ns: u64,
+        evidence: OperatorEvidence,
+    ) -> ActivityIntent fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            reconcile_intent_in_state(mut st, idempotency_key, expected_attempt, outcome, now_ns, evidence)?
+        }
+    }
+
+    fn replay_dead_letter(
+        idempotency_key: str,
+        expected_attempt: u64,
+        now_ns: u64,
+        reason: str,
+        evidence: OperatorEvidence,
+    ) -> ActivityIntent fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            replay_dead_letter_in_state(mut st, idempotency_key, expected_attempt, now_ns, reason, evidence)?
+        }
+    }
+
+    fn recover_expired(
+        workflow_id: Option<str>,
+        now_ns: u64,
+        limit: u64,
+    ) -> Vec<ActivityIntent> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            recover_expired_in_state(mut st, workflow_id, lease_clock_ns()?, limit)?
+        }
+    }
+
+    fn set_queue_paused(queue: str, paused: bool, now_ns: u64) fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "set_queue_paused")?
+            let _ = now_ns
+            if queue.is_empty() {
+                fail StoreError.InvalidState { detail: "queue name must not be empty" }
+            }
+            if paused {
+                st.paused_queues.insert(queue.clone(), true)
+            } else {
+                let _ = st.paused_queues.remove(queue)
+            }
+        }
+    }
+
+    fn is_queue_paused(queue: str) -> bool fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "is_queue_paused")?
+            is_queue_paused_state(st, queue)
+        }
+    }
+
+    fn schedule_timer(timer: TimerRecord) fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "schedule_timer")?
+            validate_timer(timer)?
+            require_receiver(st, timer.workflow_id)?
+            if st.timers.contains(timer.timer_id) {
+                fail StoreError.AlreadyExists { key: timer.timer_id.clone() }
+            }
+            st.timers.insert(timer.timer_id.clone(), timer.clone())
+        }
+    }
+
+    fn cancel_timer(timer_id: str, now_ns: u64) -> bool fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "cancel_timer")?
+            let can_cancel = match st.timers.get_view(timer_id) {
+                .Some(t) => t.status == TimerStatus.Scheduled
+                .None => false
+            }
+            if !can_cancel {
+                return false
+            }
+            let .Some(timer) = st.timers.remove(timer_id) else {
+                return false
+            }
+            timer.status = TimerStatus.Cancelled
+            timer.updated_at_ns = now_ns
+            let wf_id = timer.workflow_id.clone()
+            let wf_rev = workflow_revision_or_zero(st, wf_id)
+            let event_name = timer.event_name.clone()
+            let tid = timer.timer_id.clone()
+            st.timers.insert(tid.clone(), move timer)
+            push_audit(
+                mut st,
+                wf_id,
+                AuditEntry {
+                    seq: 0
+                    workflow_id: wf_id.clone()
+                    revision: wf_rev
+                    at_ns: now_ns
+                    kind: AuditKind.TimerCancelled
+                    event_name
+                    detail: tid
+                },
+            )
+            true
+        }
+    }
+
+    fn claim_due_timers(now_ns: u64, limit: u64, definition_version: u32) -> Vec<TimerRecord> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            claim_due_timers_in_state(mut st, now_ns, limit, definition_version)?
+        }
+    }
+
+    fn enqueue_signal(signal: SignalRecord) -> bool fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "enqueue_signal")?
+            validate_initial_signal(signal)?
+            if st.signals.get_view(signal.signal_id) is .Some(existing) {
+                validate_signal_duplicate(existing, signal)?
+                false
+            } else {
+                require_receiver(st, signal.workflow_id)?
+                let pending = signal.clone()
+                if pending.created_at_ns == 0 {
+                    pending.created_at_ns = lease_clock_ns()?
+                }
+                insert_signal_state(mut st, move pending)
+                true
+            }
+        }
+    }
+
+    fn claim_pending_signals(
+        workflow_id: Option<str>,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        limit: u64,
+        definition_version: u32,
+    ) -> Vec<SignalRecord> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            claim_pending_signals_in_state(mut st, workflow_id, owner, lease_clock_ns()?, lease_ttl_ns, limit, definition_version)?
+        }
+    }
+
+    fn ack_signal(claim: SignalRecord, now_ns: u64, confirm_only: bool) fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "ack_signal")?
+            acknowledge_in_state(mut st, claim.workflow_id, claim, true, confirm_only)?
+        }
+    }
+
+    fn create_barrier(barrier: BatchBarrier) fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "create_barrier")?
+            validate_barrier(barrier)?
+            require_receiver(st, barrier.parent_workflow_id)?
+            check_children(st, barrier)?
+            if st.barriers.contains(barrier.barrier_id) {
+                fail StoreError.AlreadyExists { key: barrier.barrier_id.clone() }
+            }
+            st.barriers.insert(barrier.barrier_id.clone(), barrier.clone())
+        }
+    }
+
+    fn record_child_outcome(
+        barrier_id: str,
+        child_workflow_id: str,
+        outcome: ChildOutcome,
+        now_ns: u64,
+    ) -> BatchBarrier fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            record_child_outcome_in_state(mut st, barrier_id, child_workflow_id, outcome, now_ns)?
+        }
+    }
+
+    fn load_barrier(barrier_id: str) -> BatchBarrier fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "load_barrier")?
+            let .Some(b) = st.barriers.get_view(barrier_id) else {
+                fail StoreError.NotFound { key: barrier_id.clone() }
+            }
+            b.to_owned()
+        }
+    }
+}

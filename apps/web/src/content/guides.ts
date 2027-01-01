@@ -161,11 +161,11 @@ export const durable: DocPage = {
     {
       id: "identity", heading: "Choose two kinds of identity",
       paragraphs: [
-        "The examples use the fixtures and imports in `packages/workflow/workflow_tests.blood`. In its happy path, a test clock and Store.Memory surround the calls. For a restart, use [file-backed storage](/docs/operations#restart).",
+        "The examples use the fixtures and imports under `packages/workflow/tests/`. In the happy path, a test clock and Store.Memory surround the calls. For a restart, use [file-backed storage](/docs/operations#restart).",
         "A submission key maps repeated requests to the same workflow. Submitting doc-hash-1 with a different proposed ID returns the original wf-1. In a real application, scope this key to the tenant and business operation and check that duplicate payloads agree.",
         "Each activity gets a separate idempotency key derived from workflow ID, revision, command index and activity name. Keep that key stable across attempts. The provider needs to honour it or supply an authoritative lookup.",
       ],
-      examples: [source.create, test("Check submission deduplication", "packages/workflow/workflow_tests.blood", "dedupes create_workflow")],
+      examples: [source.create, test("Check submission deduplication", "packages/workflow/tests/memory_core_tests.blood", "dedupes create_workflow")],
     },
     {
       id: "commit", heading: "Save a command and a deadline together",
@@ -173,7 +173,7 @@ export const durable: DocPage = {
         "The third argument to `apply_event` is the schema version. The engine loads the current revision and checks it on commit. An accepted Start moves the workflow from revision 0 to 1, schedules one extraction and records a one-minute timer.",
         "The command encoder translates the decision into work for a named queue. On a revision conflict, reload and re-evaluate the event. Calling the provider before the commit could leave an effect with no corresponding record.",
       ],
-      examples: [source.apply, test("Run the workflow from creation through the outbox", "packages/workflow/workflow_tests.blood", "happy path applies event")],
+      examples: [source.apply, test("Run the workflow from creation through the outbox", "packages/workflow/tests/doc_machine_tests.blood", "happy path applies event")],
     },
     {
       id: "ticket", heading: "Settle each dispatch ticket",
@@ -194,7 +194,7 @@ export const durable: DocPage = {
       paragraphs: [
         "Here the test establishes that attempt 1 never executed. Only then may a worker claim attempt 2. The first worker’s update now fails with `StaleAttempt`. The retry counter stays at zero. Dead-letter replay can reset the retry schedule while the attempt number continues to fence old claims.",
       ],
-      examples: [source.fence, test("Check both workers", "packages/workflow/workflow_tests.blood", "ConfirmedNotExecuted preserves"), test("Check the independent replay path", "packages/workflow/workflow_tests.blood", "DLQ replay grants")],
+      examples: [source.fence, test("Check both workers", "packages/workflow/tests/intent_recovery_tests.blood", "ConfirmedNotExecuted preserves"), test("Check the independent replay path", "packages/workflow/tests/intent_recovery_tests.blood", "DLQ replay grants")],
       callout: { tone: "warn", title: "A fence protects the store.", body: "A late worker may still reach an external service. Use the original provider key and [check the evidence](/docs#decision) before allowing a new dispatch." },
     },
   ],
@@ -238,7 +238,7 @@ export const routing: DocPage = {
       ],
       examples: [
         test("Run the native pipeline scenarios", "packages/patterns/e2e_legal_pipeline_tests.blood"),
-        test("Check convergence after a child replay", "packages/workflow/workflow_tests.blood", "parent-child batch barrier"),
+        test("Check convergence after a child replay", "packages/workflow/tests/concurrency_barrier_tests.blood", "parent-child batch barrier"),
       ],
     },
   ],

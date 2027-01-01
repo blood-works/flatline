@@ -1,0 +1,391 @@
+namespace flatline.runner
+
+@tag("vm_only")
+test "background heartbeater keeps slow activity alive past 2x lease TTL and checkpoints progress" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let saw_cancelled = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move saw_cancelled)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        SlowCheckpointExecutor(saw_cancelled.share()),
+    } {
+        let keys = seed_workflow_with_intents("wf-hb", "ocr", ["slow_ocr"])?
+        let key = keys[0].clone()
+
+        let maybe_ticket = flatline.workflow.claim_next_activity("ocr", "worker-hb", 3_000_000_000)?
+        let .Some(ticket) = move maybe_ticket else {
+            assert false
+            return
+        }
+
+        let queue_config = QueueConfig {
+            queue: "ocr"
+            lease_ttl_ns: 3_000_000_000
+            heartbeat_interval_ns: 1_000_000_000
+            retry_policy: policy
+        }
+
+        let report = ExecutionOutcomeReport {
+            final_status: flatline.workflow.ActivityStatus.Pending
+            heartbeats: 0
+            lease_lost: false
+            retried: false
+        }
+        let mid_reaped: u64 = 0
+
+        scope {
+            let reaper_task = fork {
+                let total: u64 = 0
+                let _ = try std.tasks.sleep(std.time.seconds(4))
+                let r1 = flatline.workflow.recover_expired_intents(.Some("wf-hb"), 16)?
+                total += r1.len()
+                let _ = try std.tasks.sleep(std.time.millis(2_500))
+                let r2 = flatline.workflow.recover_expired_intents(.Some("wf-hb"), 16)?
+                total += r2.len()
+                total
+            }
+            let exec_res = try execute_claimed_ticket(move ticket, queue_config, .None, 42)
+            mid_reaped = std.tasks.Task.join(move reaper_task)?
+            report = exec_res?
+        }
+
+        let cancelled_seen = std.sync.Shared.with_mutex(saw_cancelled) { mut f => f }
+        assert !cancelled_seen
+        assert mid_reaped == 0
+        assert report.final_status == flatline.workflow.ActivityStatus.Succeeded
+        assert report.heartbeats >= 5
+        assert !report.lease_lost
+        assert !report.retried
+
+        let post_recovered = flatline.workflow.recover_expired_intents(.Some("wf-hb"), 16)?
+        assert post_recovered.is_empty()
+
+        let final_intent = flatline.workflow.Store.load_intent(key)?
+        assert final_intent.status == flatline.workflow.ActivityStatus.Succeeded
+        assert final_intent.progress_json == "{\"page\":20}"
+        assert final_intent.output_json == "{\"pages\":20}"
+
+        let audit = flatline.workflow.Store.audit_log("wf-hb")?
+        let hb_audits: u64 = 0
+        for entry in audit {
+            if entry.kind == flatline.workflow.AuditKind.ActivityHeartbeated {
+                hb_audits += 1
+            }
+        }
+        assert hb_audits == 2
+    }
+}
+
+// Admit dispatch, drop three renewals and restore the connection after expiry.
+priv layer Store.PartitionAfterDispatch(
+    move calls: std.sync.Shared<std.sync.Mutex<u64>>,
+): flatline.workflow.Store needs { flatline.workflow.Store } {
+    fn heartbeat_intent(
+        idempotency_key: str,
+        expected_attempt: u64,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        progress_json: Option<str>,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        let call = std.sync.Shared.with_mutex(calls) { mut n =>
+            n = n + 1
+            n
+        }
+        if call > 1 && call <= 4 {
+            fail flatline.workflow.StoreError.FaultInjected { op: "heartbeat_intent" }
+        }
+        flatline.workflow.Store.heartbeat_intent(
+            idempotency_key, expected_attempt, owner, now_ns, lease_ttl_ns, progress_json,
+        )?
+    }
+    ..
+}
+
+@tag("vm_only")
+test "lease loss during execution cancels ActivityContext and prevents false Succeeded commit" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let saw_cancelled = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move saw_cancelled)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        Store.PartitionAfterDispatch(std.sync.Shared.new_mutex(0u64)),
+        LeaseLossFalseSuccessExecutor(saw_cancelled.share()),
+    } {
+        let keys = seed_workflow_with_intents("wf-loss", "ocr", ["partitioned_ocr"])?
+        let key = keys[0].clone()
+
+        let maybe_ticket = flatline.workflow.claim_next_activity("ocr", "worker-stale", 3_000_000_000)?
+        let .Some(ticket) = move maybe_ticket else {
+            assert false
+            return
+        }
+
+        let queue_config = QueueConfig {
+            queue: "ocr"
+            lease_ttl_ns: 3_000_000_000
+            heartbeat_interval_ns: 1_000_000_000
+            retry_policy: policy
+        }
+
+        let report = ExecutionOutcomeReport {
+            final_status: flatline.workflow.ActivityStatus.Pending
+            heartbeats: 0
+            lease_lost: false
+            retried: false
+        }
+        let reaped_count: u64 = 0
+
+        scope {
+            let reaper_task = fork {
+                let _ = try std.tasks.sleep(std.time.millis(3_500))
+                let recovered = flatline.workflow.recover_expired_intents(.Some("wf-loss"), 16)?
+                recovered.len()
+            }
+            let exec_res = try execute_claimed_ticket(move ticket, queue_config, .None, 7)
+            reaped_count = std.tasks.Task.join(move reaper_task)?
+            report = exec_res?
+        }
+
+        let cancelled_seen = std.sync.Shared.with_mutex(saw_cancelled) { mut f => f }
+        assert reaped_count == 1
+        assert cancelled_seen
+        assert report.lease_lost
+        assert report.final_status == flatline.workflow.ActivityStatus.UnknownOutcome
+        assert !report.retried
+
+        let final_intent = flatline.workflow.Store.load_intent(key)?
+        assert final_intent.status == flatline.workflow.ActivityStatus.UnknownOutcome
+        assert final_intent.output_json == ""
+        assert final_intent.error_detail == "lease expired"
+    }
+}
+
+@tag("vm_only")
+test "max_execution_ns stops lease renewal and cancels wedged handler" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let obs = std.sync.Shared.new_mutex(WedgedObservation {})
+    defer std.sync.Shared.release_mutex(move obs)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        WedgedExecutor(obs.share()),
+    } {
+        let keys = seed_workflow_with_intents("wf-max", "ocr", ["wedged_ocr"])?
+        let key = keys[0].clone()
+        let start_ns = test_wall_now_ns()
+
+        let maybe_ticket = flatline.workflow.claim_next_activity("ocr", "worker-max", 3_000_000_000)?
+        let .Some(ticket) = move maybe_ticket else {
+            assert false
+            return
+        }
+
+        let queue_config = QueueConfig {
+            queue: "ocr"
+            lease_ttl_ns: 3_000_000_000
+            heartbeat_interval_ns: 1_000_000_000
+            max_execution_ns: 4_000_000_000
+            retry_policy: policy
+        }
+
+        let report = execute_claimed_ticket(move ticket, queue_config, .None, 99)?
+
+        let observed = std.sync.Shared.with_mutex(obs) { mut st =>
+            WedgedObservation {
+                wait_returned_cancelled: st.wait_returned_cancelled
+                ctx_cancelled: st.ctx_cancelled
+                cancelled_at_ns: st.cancelled_at_ns
+            }
+        }
+        assert observed.wait_returned_cancelled
+        assert observed.ctx_cancelled
+        let elapsed = std.u64.saturating_sub(observed.cancelled_at_ns, start_ns)
+        assert elapsed >= 4_000_000_000
+        assert elapsed < 5_000_000_000
+
+        assert report.heartbeats == 3
+        assert report.final_status == flatline.workflow.ActivityStatus.UnknownOutcome
+        assert !report.lease_lost
+        assert !report.retried
+
+        let final_intent = flatline.workflow.Store.load_intent(key)?
+        assert final_intent.status == flatline.workflow.ActivityStatus.UnknownOutcome
+        assert final_intent.output_json == ""
+        assert final_intent.error_detail == "max_execution_ns exceeded"
+
+        let sigs = flatline.workflow.claim_signals(.Some("wf-max"), "pump", 5_000_000_000, 10)?
+        assert sigs.len() == 1
+        assert sigs[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+    }
+}
+
+priv layer DirectGuardSleepExecutor: ActivityExecutor needs { std.tasks.Tasks } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        let wait_ns: u64 = match ctx.activity_name {
+            "sleep_2500ms" => 2_500_000_000
+            "sleep_4500ms" => 4_500_000_000
+            _ => 100_000_000
+        }
+        let _ = ctx.cancel_token().wait_timeout(wait_ns)
+        ActivityOutcome.Succeeded { output_json: "{\"guarded\":true}" }
+    }
+}
+
+@tag("vm_only")
+test "execute_claimed_ticket clamps zero lease_ttl_ns and heartbeat_interval_ns >= lease_ttl_ns before expiry" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        DirectGuardSleepExecutor,
+    } {
+        let keys = seed_workflow_with_intents(
+            "wf-direct-guard",
+            "ocr",
+            ["sleep_2500ms", "sleep_4500ms", "sleep_4500ms"],
+        )?
+
+        // Case A: direct call with lease_ttl_ns == 0 and heartbeat_interval_ns == 0.
+        // Effective TTL normalizes to 1s and heartbeat interval to 333ms, keeping a 2.5s activity alive.
+        let t0 = flatline.workflow.begin_activity(keys[0], "w-direct", 1_000_000_000)?
+        let r0 = ExecutionOutcomeReport {
+            final_status: flatline.workflow.ActivityStatus.Pending
+            heartbeats: 0
+            lease_lost: false
+            retried: false
+        }
+        let reaped0: u64 = 0
+        scope {
+            let reaper = fork {
+                let total: u64 = 0
+                let _ = try std.tasks.sleep(std.time.millis(1_500))
+                let a = flatline.workflow.recover_expired_intents(.Some("wf-direct-guard"), 16)?
+                total += a.len()
+                let _ = try std.tasks.sleep(std.time.millis(700))
+                let b = flatline.workflow.recover_expired_intents(.Some("wf-direct-guard"), 16)?
+                total += b.len()
+                total
+            }
+            let exec_res = try execute_claimed_ticket(
+                move t0,
+                QueueConfig {
+                    queue: "ocr"
+                    lease_ttl_ns: 0
+                    heartbeat_interval_ns: 0
+                    retry_policy: policy.clone()
+                },
+                .None,
+                1,
+            )
+            reaped0 = std.tasks.Task.join(move reaper)?
+            r0 = exec_res?
+        }
+        assert reaped0 == 0
+        assert r0.final_status == flatline.workflow.ActivityStatus.Succeeded
+        assert !r0.lease_lost
+        assert r0.heartbeats >= 5
+        assert flatline.workflow.Store.load_intent(keys[0])?.status == flatline.workflow.ActivityStatus.Succeeded
+
+        // Case B: direct call with heartbeat_interval_ns > lease_ttl_ns (5s > 3s).
+        // Heartbeat interval clamps to 1s (< 3s) so the 4.5s activity renews before lease expiry.
+        let t1 = flatline.workflow.begin_activity(keys[1], "w-direct", 3_000_000_000)?
+        let r1 = ExecutionOutcomeReport {
+            final_status: flatline.workflow.ActivityStatus.Pending
+            heartbeats: 0
+            lease_lost: false
+            retried: false
+        }
+        let reaped1: u64 = 0
+        scope {
+            let reaper = fork {
+                let _ = try std.tasks.sleep(std.time.millis(3_500))
+                let recovered = flatline.workflow.recover_expired_intents(.Some("wf-direct-guard"), 16)?
+                recovered.len()
+            }
+            let exec_res = try execute_claimed_ticket(
+                move t1,
+                QueueConfig {
+                    queue: "ocr"
+                    lease_ttl_ns: 3_000_000_000
+                    heartbeat_interval_ns: 5_000_000_000
+                    retry_policy: policy.clone()
+                },
+                .None,
+                2,
+            )
+            reaped1 = std.tasks.Task.join(move reaper)?
+            r1 = exec_res?
+        }
+        assert reaped1 == 0
+        assert r1.final_status == flatline.workflow.ActivityStatus.Succeeded
+        assert !r1.lease_lost
+        assert r1.heartbeats >= 3
+        assert flatline.workflow.Store.load_intent(keys[1])?.status == flatline.workflow.ActivityStatus.Succeeded
+
+        // Case C: direct call with heartbeat_interval_ns == lease_ttl_ns (3s == 3s).
+        // Heartbeat interval clamps to 1s (< 3s) so the 4.5s activity renews before lease expiry.
+        let t2 = flatline.workflow.begin_activity(keys[2], "w-direct", 3_000_000_000)?
+        let r2 = ExecutionOutcomeReport {
+            final_status: flatline.workflow.ActivityStatus.Pending
+            heartbeats: 0
+            lease_lost: false
+            retried: false
+        }
+        let reaped2: u64 = 0
+        scope {
+            let reaper = fork {
+                let _ = try std.tasks.sleep(std.time.millis(3_500))
+                let recovered = flatline.workflow.recover_expired_intents(.Some("wf-direct-guard"), 16)?
+                recovered.len()
+            }
+            let exec_res = try execute_claimed_ticket(
+                move t2,
+                QueueConfig {
+                    queue: "ocr"
+                    lease_ttl_ns: 3_000_000_000
+                    heartbeat_interval_ns: 3_000_000_000
+                    retry_policy: policy
+                },
+                .None,
+                3,
+            )
+            reaped2 = std.tasks.Task.join(move reaper)?
+            r2 = exec_res?
+        }
+        assert reaped2 == 0
+        assert r2.final_status == flatline.workflow.ActivityStatus.Succeeded
+        assert !r2.lease_lost
+        assert r2.heartbeats >= 3
+        assert flatline.workflow.Store.load_intent(keys[2])?.status == flatline.workflow.ActivityStatus.Succeeded
+    }
+}

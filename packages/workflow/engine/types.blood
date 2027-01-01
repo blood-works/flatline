@@ -1,0 +1,174 @@
+namespace flatline.workflow
+
+/// Errors returned by durable workflow engine operations.
+@derive(Eq, Show)
+pub enum WorkflowError {
+    Store(StoreError)
+    Envelope(EnvelopeError)
+    Key(KeyError)
+    Coordination(CoordinationError)
+    IntentNotReady { idempotency_key: str, next_attempt_at_ns: u64 }
+    IntentNotClaimable { idempotency_key: str, status: ActivityStatus }
+    QueuePaused { queue: str }
+}
+
+/// Optional metadata and deduplication configuration for workflow creation.
+@derive(Eq, Show)
+pub struct InitWorkflowOptions {
+    pub definition_version: u32 = 1
+    pub workflow_type: str = ""
+    pub parent_workflow_id: str = ""
+    pub barrier_id: str = ""
+    pub dedupe_key: Option<str> = .None
+    pub status_tag: str = ""
+}
+
+/// Durable activity dispatch specification produced by encoding a state machine command.
+@derive(Eq, Show)
+pub struct CommandSpec {
+    pub queue: str = "default"
+    pub priority: i32 = 0
+    pub activity_name: str
+    pub payload_json: str
+    pub retry_profile: Option<RetryProfile> = .None
+}
+
+/// Optional coordination updates committed atomically alongside an applied workflow event.
+@derive(Eq, Show)
+pub struct ApplyEventOptions {
+    pub closure: Closure = .Open
+    pub definition_version: u32 = 1
+    pub status_tag: str = ""
+    pub ack_signal: Option<SignalRecord> = .None
+    pub timers: Vec<TimerRecord> = []
+    pub cancel_timer_ids: Vec<str> = []
+    pub barrier: Option<BatchBarrier> = .None
+}
+
+/// Request payload for idempotently enqueuing a durable workflow signal via `send_signal`.
+@derive(Eq, Show)
+pub struct SignalRequest {
+    pub workflow_id: str
+    pub signal_id: str
+    pub signal_name: str
+    pub payload_json: str = ""
+}
+
+/// Result of applying an event to a durable workflow.
+@derive(Eq, Show)
+pub struct AppliedTransition<S, Cmd> {
+    pub revision: u64
+    pub transition: flatline.state.Transition<S, Cmd>
+    pub scheduled_keys: Vec<str>
+}
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+priv fn map_store_error(err: StoreError) -> WorkflowError {
+    match err {
+        .NotReady { idempotency_key, next_attempt_at_ns } => WorkflowError.IntentNotReady {
+            idempotency_key: idempotency_key.clone()
+            next_attempt_at_ns
+        }
+        .NotClaimable { idempotency_key, status } => WorkflowError.IntentNotClaimable {
+            idempotency_key: idempotency_key.clone()
+            status
+        }
+        .QueuePaused { queue } => WorkflowError.QueuePaused {
+            queue: queue.clone()
+        }
+        .NotFound { .. }
+        | .AlreadyExists { .. }
+        | .AlreadyProcessed { .. }
+        | .Conflict { .. }
+        | .StaleAttempt { .. }
+        | .WrongLeaseOwner { .. }
+        | .InvalidState { .. }
+        | .FaultInjected { .. }
+        | .Backend { .. } => WorkflowError.Store(err.clone())
+    }
+}
+
+priv fn commit_noop_event<S, Cmd>(
+    workflow_id: str,
+    revision: u64,
+    now_ns: u64,
+    kind: AuditKind,
+    event_name: str,
+    reason: str,
+    ack_signal: Option<SignalRecord>,
+    move transition: flatline.state.Transition<S, Cmd>,
+) -> AppliedTransition<S, Cmd> needs { Store } fails { WorkflowError } {
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision
+        at_ns: now_ns
+        kind
+        event_name: event_name.clone()
+        detail: reason.clone()
+    }
+    Store.commit_noop_transition(workflow_id, revision, ack_signal, audit, now_ns) catch {
+        err => fail map_store_error(err)
+    }
+    AppliedTransition {
+        revision
+        transition
+        scheduled_keys: []
+    }
+}
+
+priv fn decode_workflow_state<S: std.Json>(
+    env: SnapshotEnvelope,
+    target_version: u32,
+    upcast: (u32, str) -> str fails E,
+) -> S fails { WorkflowError, E } {
+    decode_snapshot_with_upcast<S>(env, target_version, upcast) catch {
+        EnvelopeError.UnsupportedVersion { found, expected } => {
+            fail WorkflowError.Envelope(EnvelopeError.UnsupportedVersion { found, expected })
+        }
+        EnvelopeError.DecodeFailed { detail } => {
+            fail WorkflowError.Envelope(EnvelopeError.DecodeFailed { detail })
+        }
+        EnvelopeError.UpcastFailed { from, to, detail } => {
+            fail WorkflowError.Envelope(EnvelopeError.UpcastFailed { from, to, detail })
+        }
+        _ => ?
+    }
+}
+
+@derive(std.Json)
+priv struct RefusedDelivery {
+    signal_id: str
+    generation: u64
+    reason: str
+}
+
+/// A refused signal is retained for an explicitly reviewed compatible
+/// definition. A stale claimant cannot park someone else's delivery.
+priv fn refuse_step(
+    env: SnapshotEnvelope, options: ApplyEventOptions, err: StoreError, now_ns: u64,
+) -> WorkflowError needs { Store } {
+    if options.ack_signal is .Some(claim) {
+        let receipt = AuditEntry {
+            seq: 0
+            workflow_id: env.workflow_id.clone()
+            revision: env.revision
+            at_ns: now_ns
+            kind: .SignalParked
+            event_name: claim.signal_name.clone()
+            detail: std.json.encode(RefusedDelivery {
+                signal_id: claim.signal_id.clone()
+                generation: claim.claim_generation
+                reason: std.text.show(err)
+            })
+        }
+        Store.commit_noop_transition(
+            env.workflow_id, env.revision, options.ack_signal, receipt, now_ns,
+        ) catch { write_error => return map_store_error(write_error) }
+    }
+    map_store_error(err)
+}

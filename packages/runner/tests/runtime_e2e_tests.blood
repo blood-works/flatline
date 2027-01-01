@@ -1,0 +1,480 @@
+namespace flatline.runner
+
+@tag("vm_only")
+test "run_until_cancelled drives multi-queue pipeline, wakes immediately on shutdown, and drains gracefully" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    let cancel_at = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move cancel_at)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        DocPipelineExecutor,
+        DocPipelineDriver,
+    } {
+        let doc_ids: Vec<str> = ["doc-0", "doc-1", "doc-2", "doc-3"]
+        for i in 0u64..doc_ids.len() {
+            let wf_id = doc_ids[i].clone()
+            let keys = start_doc_pipeline_workflow(wf_id, wf_id, "enrich")?
+            assert keys.len() == 1
+        }
+
+        let runner_config = Config {
+            worker_id: "runner-vm"
+            queues: [
+                QueueConfig {
+                    queue: "ocr"
+                    max_concurrency: 2
+                    lease_ttl_ns: 5_000_000_000
+                    heartbeat_interval_ns: 1_000_000_000
+                    retry_policy: policy.clone()
+                    poll_interval_ns: 20_000_000
+                }
+                QueueConfig {
+                    queue: "enrich"
+                    max_concurrency: 2
+                    lease_ttl_ns: 5_000_000_000
+                    heartbeat_interval_ns: 1_000_000_000
+                    retry_policy: policy
+                    poll_interval_ns: 20_000_000
+                }
+            ]
+            reaper_interval_ns: 60_000_000_000
+            timer_interval_ns: 60_000_000_000
+            signal_interval_ns: 10_000_000
+            signal_lease_ttl_ns: 5_000_000_000
+        }
+
+        let stats = Stats {}
+        let all_completed = false
+
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                run_until_cancelled(runner_config, r_stop)?
+            }
+
+            let observer_task = fork {
+                let o_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move o_stop)
+                defer o_stop.cancel()
+                let o_cancel_at = cancel_at.share()
+                defer std.sync.Shared.release_mutex(move o_cancel_at)
+
+                let done = false
+                for _step in 0u64..200 {
+                    let completed_count: u64 = 0
+                    for i in 0u64..doc_ids.len() {
+                        let (_, st) = flatline.workflow.load_state<DocState>(
+                            doc_ids[i],
+                            1,
+                            { _v, raw => raw.clone() },
+                        )?
+                        if st.stage == DocStage.Completed {
+                            completed_count += 1
+                        }
+                    }
+                    if completed_count == doc_ids.len() {
+                        done = true
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(25))
+                }
+                let now_ns = test_wall_now_ns()
+                std.sync.Shared.with_mutex(o_cancel_at) { mut ts =>
+                    ts = now_ns
+                }
+                done
+            }
+
+            let obs_res = std.tasks.Task.join(move observer_task)
+            let run_res = std.tasks.Task.join(move runner_task)
+            all_completed = obs_res?
+            stats = run_res?
+        }
+
+        let done_at_ns = test_wall_now_ns()
+        let cancelled_at_ns = std.sync.Shared.with_mutex(cancel_at) { mut ts => ts }
+
+        assert all_completed
+        // Shutdown must wake 60s reaper/timer loops immediately rather than sleeping their intervals.
+        assert std.u64.saturating_sub(done_at_ns, cancelled_at_ns) < 1_000_000_000
+        assert stats.succeeded == 8
+        assert stats.claimed == 8
+        assert stats.signals_delivered >= 8
+        assert stats.signal_errors == 0
+        assert stats.failed == 0
+        assert stats.dead_lettered == 0
+        assert stats.unknown_outcomes == 0
+
+        for i in 0u64..doc_ids.len() {
+            let (rev, st) = flatline.workflow.load_state<DocState>(
+                doc_ids[i],
+                1,
+                { _v, raw => raw.clone() },
+            )?
+            assert rev == 3
+            assert st.stage == DocStage.Completed
+            assert !st.ocr_output.is_empty()
+            assert !st.final_output.is_empty()
+        }
+    }
+}
+
+@tag("vm_only")
+test "run_until_cancelled reaps crashed activity to UnknownOutcome and resumes workflow after external reconcile_intent" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    let executor_calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move executor_calls)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        CountingPipelineExecutor(executor_calls.share()),
+        DocPipelineDriver,
+    } {
+        let keys = start_doc_pipeline_workflow("wf-crash", "doc-crash", "")?
+        assert keys.len() == 1
+        let key = keys[0].clone()
+
+        // Pre-claim the intent to simulate a crashed worker whose 1s lease will expire.
+        let _ = flatline.workflow.Store.claim_intent(
+            key,
+            "crashed-worker",
+            test_wall_now_ns(),
+            1_000_000_000,
+        )?
+
+        let runner_config = Config {
+            worker_id: "runner-reap"
+            queues: [
+                QueueConfig {
+                    queue: "ocr"
+                    max_concurrency: 1
+                    lease_ttl_ns: 5_000_000_000
+                    heartbeat_interval_ns: 1_000_000_000
+                    retry_policy: policy
+                    poll_interval_ns: 200_000_000
+                }
+            ]
+            reaper_interval_ns: 300_000_000
+            timer_interval_ns: 60_000_000_000
+            signal_interval_ns: 100_000_000
+            signal_lease_ttl_ns: 5_000_000_000
+        }
+
+        let stats = Stats {}
+        let resumed = false
+
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                run_until_cancelled(runner_config, r_stop)?
+            }
+
+            let reconciler_task = fork {
+                let rec_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move rec_stop)
+                defer rec_stop.cancel()
+
+                // Wait for reaper -> UnknownOutcome and signal pump -> WaitingReconciliation.
+                let reviewed_attempt: u64 = 0
+                for _step in 0u64..100 {
+                    let intent = flatline.workflow.Store.load_intent(key) catch {
+                        err => fail flatline.workflow.WorkflowError.Store(err)
+                    }
+                    let (_, st) = flatline.workflow.load_state<DocState>(
+                        "wf-crash",
+                        1,
+                        { _v, raw => raw.clone() },
+                    )?
+                    if intent.status == flatline.workflow.ActivityStatus.UnknownOutcome
+                        && st.stage == DocStage.WaitingReconciliation
+                    {
+                        reviewed_attempt = intent.attempt
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(200))
+                }
+                assert reviewed_attempt > 0
+
+                // Externally reconcile UnknownOutcome -> ConfirmedSucceeded.
+                let reconciled = flatline.workflow.reconcile_intent(
+                    key,
+                    reviewed_attempt,
+                    flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
+                        output_json: "{\"ok\":true}"
+                    },
+                    flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
+                )?
+                assert reconciled.status == flatline.workflow.ActivityStatus.Succeeded
+
+                // Wait for runner signal pump to deliver reconciled outbox signal and complete workflow.
+                let completed = false
+                for _step in 0u64..100 {
+                    let (_, st) = flatline.workflow.load_state<DocState>(
+                        "wf-crash",
+                        1,
+                        { _v, raw => raw.clone() },
+                    )?
+                    if st.stage == DocStage.Completed {
+                        completed = true
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(100))
+                }
+                completed
+            }
+
+            let rec_res = std.tasks.Task.join(move reconciler_task)
+            let run_res = std.tasks.Task.join(move runner_task)
+            resumed = rec_res?
+            stats = run_res?
+        }
+
+        let called = std.sync.Shared.with_mutex(executor_calls) { mut n => n }
+        assert resumed
+        assert called == 0
+        assert stats.reaped == 1
+        assert stats.claimed == 0
+        assert stats.signals_delivered >= 2
+        assert stats.signal_errors == 0
+
+        let (_, final_st) = flatline.workflow.load_state<DocState>(
+            "wf-crash",
+            1,
+            { _v, raw => raw.clone() },
+        )?
+        assert final_st.stage == DocStage.Completed
+        assert final_st.final_output == "{\"ok\":true}"
+
+        let final_intent = flatline.workflow.Store.load_intent(key)?
+        assert final_intent.status == flatline.workflow.ActivityStatus.Succeeded
+        assert final_intent.output_json == "{\"ok\":true}"
+    }
+}
+
+@tag("vm_only")
+test "run_until_cancelled validates config fail-fast and propagates fatal store error without hanging" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        DocPipelineExecutor,
+        DocPipelineDriver,
+    } {
+        let began = std.sys.Clock.now()
+        let bad_res = try run_until_cancelled(
+            Config {
+                worker_id: "runner-bad"
+                queues: []
+            },
+            shutdown,
+        )
+        assert bad_res is .Err(RunnerError.InvalidConfig { .. })
+
+        assert std.sys.Clock.now() == began && !shutdown.token().is_cancelled()
+        store.fail_next("claim_next_due")
+        let err_res = try run_until_cancelled(
+            Config {
+                worker_id: "runner-err"
+                queues: [
+                    QueueConfig {
+                        queue: "ocr"
+                        max_concurrency: 2
+                        lease_ttl_ns: 5_000_000_000
+                        heartbeat_interval_ns: 1_000_000_000
+                        retry_policy: policy
+                        poll_interval_ns: 100_000_000
+                    }
+                ]
+                reaper_interval_ns: 60_000_000_000
+                timer_interval_ns: 60_000_000_000
+                signal_interval_ns: 60_000_000_000
+                signal_lease_ttl_ns: 5_000_000_000
+            },
+            shutdown,
+        )
+        assert err_res == .Err(RunnerError.Workflow(
+            flatline.workflow.WorkflowError.Store(
+                flatline.workflow.StoreError.FaultInjected { op: "claim_next_due" }
+            )
+        ))
+        // Long maintenance sleeps must be interrupted by the failed poll.
+        assert std.sys.Clock.now() - began < 1_000_000_000
+        assert flatline.workflow.Store.list_workflows(flatline.workflow.Filter {})?.is_empty()
+        assert shutdown.token().is_cancelled()
+    }
+}
+
+test "end-to-end SQLite Store + Runner executes multi-queue rate-limited workflow on disk with graceful shutdown" {
+    let policy = test_retry_policy()?
+    let doc_ids: Vec<str> = ["sqlite-doc-0", "sqlite-doc-1", "sqlite-doc-2"]
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("flatline-runner-sqlite-e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("runner-e2e.db")?
+
+        {
+            let store = flatline.store.sqlite.Store.open(db_path)?
+            defer flatline.store.sqlite.Store.close(move store)
+
+            let shutdown = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move shutdown)
+
+            let all_done = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move all_done)
+
+            let completed_count = std.sync.Shared.new_mutex(0u64)
+            defer std.sync.Shared.release_mutex(move completed_count)
+
+            provide {
+                flatline.store.sqlite.Store.Sqlite(store.handle()),
+                DocPipelineExecutor,
+                NotifyingDocPipelineDriver(
+                    completed_count.share(),
+                    all_done.share(),
+                    doc_ids.len(),
+                ),
+            } {
+                for i in 0u64..doc_ids.len() {
+                    let wf_id = doc_ids[i].clone()
+                    let keys = start_doc_pipeline_workflow(wf_id, wf_id, "graph")?
+                    assert keys.len() == 1
+                }
+
+                let runner_config = Config {
+                    worker_id: "sqlite-e2e"
+                    queues: [
+                        QueueConfig {
+                            queue: "ocr"
+                            max_concurrency: 2
+                            lease_ttl_ns: 5_000_000_000
+                            heartbeat_interval_ns: 1_000_000_000
+                            retry_policy: policy.clone()
+                            rate_limit: .Some(ratelimit.Config.per_second(100, 2))
+                            poll_interval_ns: 10_000_000
+                        }
+                        QueueConfig {
+                            queue: "graph"
+                            max_concurrency: 2
+                            lease_ttl_ns: 5_000_000_000
+                            heartbeat_interval_ns: 1_000_000_000
+                            retry_policy: policy
+                            poll_interval_ns: 10_000_000
+                        }
+                    ]
+                    reaper_interval_ns: 50_000_000
+                    timer_interval_ns: 50_000_000
+                    signal_interval_ns: 10_000_000
+                    signal_lease_ttl_ns: 5_000_000_000
+                }
+
+                let stats = Stats {}
+                let all_completed = false
+
+                scope {
+                    let runner_task = fork {
+                        let r_stop = shutdown.share()
+                        defer std.tasks.CancelSource.close(move r_stop)
+                        run_until_cancelled(runner_config, r_stop)?
+                    }
+
+                    let waiter_task = fork {
+                        let w_stop = shutdown.share()
+                        defer std.tasks.CancelSource.close(move w_stop)
+                        defer w_stop.cancel()
+                        let w_done = all_done.share()
+                        defer std.tasks.CancelSource.close(move w_done)
+                        w_done.token().wait_timeout(10_000_000_000)
+                    }
+
+                    all_completed = std.tasks.Task.join_ok(move waiter_task)
+                    stats = std.tasks.Task.join(move runner_task)?
+                }
+
+                assert all_completed
+                assert stats.succeeded == 6
+                assert stats.claimed == 6
+                assert stats.signals_delivered >= 6
+                assert stats.signal_errors == 0
+                assert stats.failed == 0
+                assert stats.dead_lettered == 0
+            }
+        }
+
+        // Reopen SQLite database from disk and verify full durability and audit trails.
+        let reopened = flatline.store.sqlite.Store.open(db_path)?
+        defer flatline.store.sqlite.Store.close(move reopened)
+
+        provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+            for i in 0u64..doc_ids.len() {
+                let wf_id = doc_ids[i].clone()
+                let env = flatline.workflow.Store.load_workflow(wf_id)?
+                assert env.workflow_type == "doc.pipeline"
+                assert env.revision == 3
+
+                let (_, st) = flatline.workflow.load_state<DocState>(
+                    wf_id,
+                    1,
+                    { _v, raw => raw.clone() },
+                )?
+                assert st.stage == DocStage.Completed
+                assert st.ocr_output == "{\"stage\":\"ocr\",\"workflow\":\"$wf_id\"}"
+                assert st.final_output == "{\"stage\":\"graph\",\"workflow\":\"$wf_id\"}"
+
+                let intents = flatline.workflow.Store.list_intents(wf_id)?
+                assert intents.len() == 2
+                assert intents[0].queue == "ocr"
+                assert intents[0].status == flatline.workflow.ActivityStatus.Succeeded
+                assert intents[1].queue == "graph"
+                assert intents[1].status == flatline.workflow.ActivityStatus.Succeeded
+
+                let audit = flatline.workflow.Store.audit_log(wf_id)?
+                assert audit.len() == 6
+                for j in 0u64..audit.len() {
+                    assert audit[j].seq == j + 1
+                }
+                assert audit[0].kind == flatline.workflow.AuditKind.Initialized
+                assert audit[1].kind == flatline.workflow.AuditKind.TransitionAccepted
+                assert audit[2].kind == flatline.workflow.AuditKind.ActivityCompleted
+                assert audit[3].kind == flatline.workflow.AuditKind.TransitionAccepted
+                assert audit[4].kind == flatline.workflow.AuditKind.ActivityCompleted
+                assert audit[5].kind == flatline.workflow.AuditKind.TransitionAccepted
+            }
+        }
+    }
+}

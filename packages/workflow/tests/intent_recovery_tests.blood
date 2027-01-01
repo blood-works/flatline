@@ -1,0 +1,420 @@
+namespace flatline.workflow
+
+@tag("vm_only")
+test "mid-flight crash recovers to UnknownOutcome, emits signal, and blocks silent retry" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Store.Memory(store.handle()) } {
+        let _ = init_workflow(DocWfMachine {}, "wf-1", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-1",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions { status_tag: "Reading" },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+
+        let maybe_ticket = claim_next_activity("ocr", "worker-crash", 5_000_000_000)?
+        let .Some(ticket) = move maybe_ticket else {
+            assert false
+            return
+        }
+        drop_ticket_for_crash_sim(move ticket)
+
+        scope {
+            let s = fork {
+                std.tasks.sleep(std.time.seconds(6))?
+            }
+            std.tasks.Task.join(move s)?
+        }
+
+        let recovered = recover_expired_intents(.Some("wf-1"), 16)?
+        assert recovered.len() == 1
+        assert recovered[0].idempotency_key == key
+        assert recovered[0].status == ActivityStatus.UnknownOutcome
+
+        let retry_attempt = try begin_activity(key, "worker-2", 5_000_000_000)
+        match move retry_attempt {
+            .Ok(t) => {
+                drop_ticket_for_crash_sim(move t)
+                assert false
+            }
+            .Err(err) => {
+                assert err == WorkflowError.IntentNotClaimable {
+                    idempotency_key: key.clone()
+                    status: ActivityStatus.UnknownOutcome
+                }
+            }
+        }
+
+        let unk_sigs = claim_signals(.Some("wf-1"), "pump", 5_000_000_000, 10)?
+        assert unk_sigs.len() == 1
+        assert unk_sigs[0].signal_id == new_intent_signal_id(key, 1, "unknown_outcome")?
+
+        let reconciled = reconcile_intent(
+            key,
+            recovered[0].attempt,
+            ReconciliationOutcome.ConfirmedSucceeded { output_json: "{\"pages\":4}" },
+            OperatorEvidence { actor: "fixture", reference: "test-review" },
+        )?
+        assert reconciled.status == ActivityStatus.Succeeded
+        assert reconciled.output_json == "{\"pages\":4}"
+
+        let rec_sigs = claim_signals(.Some("wf-1"), "pump", 5_000_000_000, 10)?
+        assert rec_sigs.len() == 1
+        assert rec_sigs[0].signal_id == new_intent_signal_id(key, 1, "succeeded")?
+
+        let _ = init_workflow(DocWfMachine {}, "wf-explicit-unk", 1)?
+        let applied2 = apply_event(
+            DocWfMachine {},
+            "wf-explicit-unk",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key2 = applied2.scheduled_keys[0].clone()
+        let ticket2 = begin_activity(key2, "worker-u", 5_000_000_000)?
+        let marked = mark_unknown_outcome(move ticket2, "socket reset after POST")?
+        assert marked.status == ActivityStatus.UnknownOutcome
+        assert marked.error_detail == "socket reset after POST"
+        let rec_failed = reconcile_intent(
+            key2,
+            marked.attempt,
+            ReconciliationOutcome.ConfirmedFailed { detail: "provider rejected" },
+            OperatorEvidence { actor: "fixture", reference: "test-review" },
+        )?
+        assert rec_failed.status == ActivityStatus.Failed
+    }
+}
+
+test "reconcile ConfirmedNotExecuted preserves retry_attempt and fences stale worker" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-cne", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-cne",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+
+        let ticket_a = begin_activity(key, "worker-a", 5_000_000_000)?
+        assert ticket_a.attempt() == 1
+        assert ticket_a.retry_attempt() == 0
+        drop_ticket_for_crash_sim(move ticket_a)
+
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        let recovered = recover_expired_intents(.Some("wf-cne"), 16)?
+        assert recovered.len() == 1
+        assert recovered[0].status == ActivityStatus.UnknownOutcome
+
+        let reconciled = reconcile_intent(key, recovered[0].attempt, ReconciliationOutcome.ConfirmedNotExecuted, OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true })?
+        assert reconciled.status == ActivityStatus.Pending
+        assert reconciled.attempt == 1
+        assert reconciled.retry_attempt == 0
+
+        let ticket_b = begin_activity(key, "worker-b", 5_000_000_000)?
+        assert ticket_b.attempt() == 2
+        assert ticket_b.retry_attempt() == 0
+
+        let loaded_res = try Store.load_intent(key)
+        match move loaded_res {
+            .Ok(stale_payload) => {
+                stale_payload.status = ActivityStatus.Succeeded
+                stale_payload.attempt = 1
+                let stale_res = try Store.update_intent(
+                    1,
+                    "worker-a",
+                    stale_payload,
+                    make_test_audit("wf-cne", 1, wall_now_ns(), AuditKind.ActivityCompleted, "stale"),
+                )
+                assert stale_res == .Err(StoreError.StaleAttempt {
+                    expected_attempt: 1
+                    actual_attempt: 2
+                })
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move ticket_b)
+                fail err
+            }
+        }
+
+        let completed = complete_activity(move ticket_b, "{\"ok\":true}")?
+        assert completed.status == ActivityStatus.Succeeded
+        assert completed.attempt == 2
+        assert completed.retry_attempt == 0
+    }
+}
+
+test "DLQ replay grants fresh retry schedule while keeping stale attempt fenced" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-dlq-e2e", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-dlq-e2e",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+        let policy = RetryPolicy.exponential_capped(
+            schedule.ms(500),
+            schedule.secs(2),
+            1,
+            .Range { min_bps: 10000, max_bps: 10000 },
+        )?
+
+        let t1 = begin_activity(key, "worker-1", 5_000_000_000)?
+        assert t1.attempt() == 1
+        assert t1.retry_attempt() == 0
+        let f1 = fail_activity(
+            move t1,
+            policy,
+            true,
+            FailureAction.SendToDeadLetter,
+            "rate limited",
+            7,
+            .None,
+        )?
+        assert f1.status == ActivityStatus.Pending
+        assert f1.retry_attempt == 1
+        assert f1.next_attempt_at_ns == wall_now_ns() + schedule.ms(500)
+
+        std.sys.Clock.Test.advance(std.time.millis(500))
+        let t2 = begin_activity(key, "worker-old", 5_000_000_000)?
+        assert t2.attempt() == 2
+        assert t2.retry_attempt() == 1
+        let f2 = fail_activity(
+            move t2,
+            policy,
+            true,
+            FailureAction.SendToDeadLetter,
+            "still down",
+            7,
+            .None,
+        )?
+        assert f2.status == ActivityStatus.DeadLetter
+        assert f2.attempt == 2
+
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let replayed = replay_dead_letter(key, f2.attempt, "upstream restored", OperatorEvidence { actor: "fixture", reference: "test-review" })?
+        assert replayed.status == ActivityStatus.Pending
+        assert replayed.attempt == 2
+        assert replayed.retry_attempt == 0
+
+        let maybe_t3 = claim_next_activity("ocr", "worker-new", 5_000_000_000)?
+        let .Some(t3) = move maybe_t3 else {
+            assert false
+            return
+        }
+        assert t3.attempt() == 3
+        assert t3.retry_attempt() == 0
+
+        let loaded_res = try Store.load_intent(key)
+        match move loaded_res {
+            .Ok(stale_payload) => {
+                stale_payload.status = ActivityStatus.Succeeded
+                stale_payload.attempt = 2
+                let stale = try Store.update_intent(
+                    2,
+                    "worker-old",
+                    stale_payload,
+                    make_test_audit("wf-dlq-e2e", 1, wall_now_ns(), AuditKind.ActivityCompleted, "stale"),
+                )
+                assert stale == .Err(StoreError.StaleAttempt {
+                    expected_attempt: 2
+                    actual_attempt: 3
+                })
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t3)
+                fail err
+            }
+        }
+
+        let f3 = fail_activity(
+            move t3,
+            policy,
+            true,
+            FailureAction.SendToDeadLetter,
+            "transient after replay",
+            9,
+            .None,
+        )?
+        assert f3.status == ActivityStatus.Pending
+        assert f3.attempt == 3
+        assert f3.retry_attempt == 1
+        assert f3.next_attempt_at_ns == wall_now_ns() + schedule.ms(500)
+
+        std.sys.Clock.Test.advance(std.time.millis(500))
+        let t4 = begin_activity(key, "worker-new", 5_000_000_000)?
+        let manual_dlq = dead_letter_activity(move t4, "manual poison triage")?
+        assert manual_dlq.status == ActivityStatus.DeadLetter
+        assert manual_dlq.error_detail == "manual poison triage"
+
+        let replayed2 = replay_dead_letter(key, manual_dlq.attempt, "fixed payload", OperatorEvidence { actor: "fixture", reference: "test-review" })?
+        assert replayed2.attempt == 4
+        assert replayed2.retry_attempt == 0
+        let t5 = begin_activity(key, "worker-final", 5_000_000_000)?
+        assert t5.attempt() == 5
+        let done = complete_activity(move t5, "{\"ok\":true}")?
+        assert done.status == ActivityStatus.Succeeded
+    }
+}
+
+test "receipt write fault injection surfaces error and recovers safely" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-fault-e2e", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-fault-e2e",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+
+        let ticket = begin_activity(key, "worker-1", 5_000_000_000)?
+        store.fail_next("update_intent")
+        let res = try complete_activity(move ticket, "{\"pages\":3}")
+        assert res == .Err(WorkflowError.Store(StoreError.FaultInjected { op: "update_intent" }))
+
+        let still_inflight = Store.load_intent(key)?
+        assert still_inflight.status == ActivityStatus.InFlight
+        assert still_inflight.attempt == 1
+
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        let recovered = recover_expired_intents(.Some("wf-fault-e2e"), 16)?
+        assert recovered.len() == 1
+        assert recovered[0].status == ActivityStatus.UnknownOutcome
+    }
+}
+
+test "retry backoff and RetryBudget enforce readiness and exhaustion" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-retry-e2e", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-retry-e2e",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+        let policy = RetryPolicy.exponential_capped(
+            schedule.secs(2),
+            schedule.secs(10),
+            4,
+            .Range { min_bps: 10000, max_bps: 10000 },
+        )?
+        let budget = schedule.RetryBudget.with_initial(2, 1, 1)
+        defer schedule.RetryBudget.close(move budget)
+
+        let t1 = begin_activity(key, "w1", 5_000_000_000)?
+        let now1 = wall_now_ns()
+        let f1 = fail_activity_with_budget(
+            move t1,
+            policy,
+            budget,
+            1,
+            true,
+            FailureAction.MarkFailed,
+            "temporary 503",
+            11,
+            .None,
+        )?
+        assert f1.status == ActivityStatus.Pending
+        assert f1.retry_attempt == 1
+        assert f1.next_attempt_at_ns == now1 + schedule.secs(2)
+        assert budget.available() == 0
+
+        let premature = try begin_activity(key, "w1", 5_000_000_000)
+        match move premature {
+            .Ok(t) => {
+                drop_ticket_for_crash_sim(move t)
+                assert false
+            }
+            .Err(err) => {
+                assert err == WorkflowError.IntentNotReady {
+                    idempotency_key: key.clone()
+                    next_attempt_at_ns: now1 + schedule.secs(2)
+                }
+            }
+        }
+
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let t2 = begin_activity(key, "w1", 5_000_000_000)?
+        let f2 = fail_activity_with_budget(
+            move t2,
+            policy,
+            budget,
+            1,
+            true,
+            FailureAction.MarkFailed,
+            "still 503",
+            11,
+            .None,
+        )?
+        assert f2.status == ActivityStatus.Failed
+        assert f2.error_detail == "still 503"
+
+        let sigs = claim_signals(.Some("wf-retry-e2e"), "pump", 5_000_000_000, 10)?
+        assert sigs.len() == 1
+        assert sigs[0].signal_id == new_intent_signal_id(key, 2, "failed")?
+
+        let _ = init_workflow(DocWfMachine {}, "wf-nonretry", 1)?
+        let applied2 = apply_event(
+            DocWfMachine {},
+            "wf-nonretry",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key2 = applied2.scheduled_keys[0].clone()
+        let _ = budget.record_success()
+        assert budget.available() == 1
+        let t3 = begin_activity(key2, "w1", 5_000_000_000)?
+        let f3 = fail_activity_with_budget(
+            move t3,
+            policy,
+            budget,
+            1,
+            false,
+            FailureAction.MarkFailed,
+            "400 bad request",
+            11,
+            .None,
+        )?
+        assert f3.status == ActivityStatus.Failed
+        assert budget.available() == 1
+    }
+}

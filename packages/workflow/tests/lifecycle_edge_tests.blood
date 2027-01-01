@@ -1,0 +1,529 @@
+namespace flatline.workflow
+
+test "commit_noop_transition enforces OCC, workflow scoping, AlreadyProcessed, and atomic rollback" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-noop-a", 1)?
+        let _ = init_workflow(DocWfMachine {}, "wf-noop-b", 1)?
+
+        assert send_signal(SignalRequest {
+            workflow_id: "wf-noop-a"
+            signal_id: "sig-a-1"
+            signal_name: "Extracted"
+            payload_json: "{}"
+        })?
+        assert send_signal(SignalRequest {
+            workflow_id: "wf-noop-a"
+            signal_id: "sig-a-2"
+            signal_name: "Extracted"
+            payload_json: "{}"
+        })?
+        assert send_signal(SignalRequest {
+            workflow_id: "wf-noop-b"
+            signal_id: "sig-b-1"
+            signal_name: "Extracted"
+            payload_json: "{}"
+        })?
+
+        let claimed_a = claim_signals(.Some("wf-noop-a"), "pump", 2_000_000_000, 10)?
+        assert claimed_a.len() == 2
+
+        // Direct store Conflict rolls back cleanly without acking sig-a-1 or appending audit
+        let conflict = try Store.commit_noop_transition(
+            "wf-noop-a",
+            5,
+            .Some(claimed_a[0].clone()),
+            make_test_audit("wf-noop-a", 0, 1_000_000_000, AuditKind.TransitionRejected, "stale"),
+            1_000_000_000,
+        )
+        assert conflict == .Err(StoreError.Conflict { expected_revision: 5, actual_revision: 0 })
+        assert Store.audit_log("wf-noop-a")?.len() == 1
+
+        // Cross-workflow ack_signal via apply_event (Rejected) fails InvalidState & rolls back
+        let xwf_rej = try apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal: .Some(SignalRecord { signal_id: "sig-b-1", workflow_id: "wf-noop-b", signal_name: "other" }) },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )
+        assert xwf_rej is .Err(WorkflowError.Store(StoreError.InvalidState { .. }))
+        assert Store.audit_log("wf-noop-a")?.len() == 1
+
+        // Fault injection on commit_noop_transition rolls back both audit and signal ack
+        store.fail_next("commit_noop_transition")
+        let faulted = try apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal: .Some(claimed_a[0].clone()) },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )
+        assert faulted == .Err(WorkflowError.Store(StoreError.FaultInjected {
+            op: "commit_noop_transition"
+        }))
+        assert Store.audit_log("wf-noop-a")?.len() == 1
+
+        // Retry after fault succeeds atomically
+        let rej_ok = apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal: .Some(claimed_a[0].clone()) },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert rej_ok.revision == 0
+        assert rej_ok.transition.is_rejected()
+        assert Store.audit_log("wf-noop-a")?.len() == 2
+
+        // Re-acking already-Processed sig-a-1 via apply_event fails AlreadyProcessed without adding audit
+        let replay_rej = try apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal: .Some(claimed_a[0].clone()) },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )
+        assert replay_rej == .Err(WorkflowError.Store(StoreError.AlreadyProcessed {
+            key: "sig-a-1"
+        }))
+        assert Store.audit_log("wf-noop-a")?.len() == 2
+
+        // Move wf-noop-a to Cancelled so Extracted is Ignored, then verify AlreadyProcessed on Ignored path too
+        let _ = apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Cancel,
+            ApplyEventOptions { status_tag: "Cancelled" },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let ign_ok = apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal: .Some(claimed_a[1].clone()) },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert ign_ok.revision == 1
+        assert ign_ok.transition.is_ignored()
+        let audit_count_after_ign = Store.audit_log("wf-noop-a")?.len()
+        assert audit_count_after_ign == 4
+
+        let replay_ign = try apply_event(
+            DocWfMachine {},
+            "wf-noop-a",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions { ack_signal: .Some(claimed_a[1].clone()) },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )
+        assert replay_ign == .Err(WorkflowError.Store(StoreError.AlreadyProcessed {
+            key: "sig-a-2"
+        }))
+        assert Store.audit_log("wf-noop-a")?.len() == audit_count_after_ign
+
+        // wf-noop-b's signal was never touched
+        let claimed_b = claim_signals(.Some("wf-noop-b"), "pump-b", 2_000_000_000, 10)?
+        assert claimed_b.len() == 1
+        assert claimed_b[0].signal_id == "sig-b-1"
+    }
+}
+
+test "activity transitions preserve newer out-of-band progress_json checkpoints" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let policy = RetryPolicy.exponential_capped(
+            schedule.ms(100),
+            schedule.secs(1),
+            3,
+            .Range { min_bps: 10000, max_bps: 10000 },
+        )?
+
+        // 1. fail_activity and complete_activity preserve newer out-of-band Store.heartbeat_intent checkpoint
+        let _ = init_workflow(DocWfMachine {}, "wf-prog-1", 1)?
+        let app1 = apply_event(
+            DocWfMachine {},
+            "wf-prog-1",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key1 = app1.scheduled_keys[0].clone()
+
+        let t1 = begin_activity(key1, "w1", 5_000_000_000)?
+        let hb1_res = try heartbeat_activity(mut t1, 5_000_000_000, .Some(r#"{"page":1}"#))
+        match move hb1_res {
+            .Ok(_) => assert t1.progress_json() == r#"{"page":1}"#
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t1)
+                fail err
+            }
+        }
+        // Advance progress_json out-of-band directly in Store while t1 still holds {"page":1}
+        let oob1 = try Store.heartbeat_intent(
+            key1,
+            t1.attempt(),
+            t1.lease_owner(),
+            wall_now_ns(),
+            5_000_000_000,
+            .Some(r#"{"page":7}"#),
+        )
+        match move oob1 {
+            .Ok(intent) => assert intent.progress_json == r#"{"page":7}"#
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t1)
+                fail err
+            }
+        }
+        let failed_retry = fail_activity(
+            move t1,
+            policy,
+            true,
+            FailureAction.SendToDeadLetter,
+            "transient",
+            1,
+            .None,
+        )?
+        assert failed_retry.progress_json == r#"{"page":7}"#
+        assert Store.load_intent(key1)?.progress_json == r#"{"page":7}"#
+
+        std.sys.Clock.Test.advance(std.time.millis(200))
+        let t2 = begin_activity(key1, "w2", 5_000_000_000)?
+        assert t2.progress_json() == r#"{"page":7}"#
+        let oob2 = try Store.heartbeat_intent(
+            key1,
+            t2.attempt(),
+            t2.lease_owner(),
+            wall_now_ns(),
+            5_000_000_000,
+            .Some(r#"{"page":10}"#),
+        )
+        match move oob2 {
+            .Ok(intent) => assert intent.progress_json == r#"{"page":10}"#
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t2)
+                fail err
+            }
+        }
+        let completed = complete_activity(move t2, r#"{"done":true}"#)?
+        assert completed.progress_json == r#"{"page":10}"#
+        assert Store.load_intent(key1)?.progress_json == r#"{"page":10}"#
+
+        // 2. dead_letter_activity preserves newer out-of-band checkpoint
+        let _ = init_workflow(DocWfMachine {}, "wf-prog-dlq", 1)?
+        let app2 = apply_event(
+            DocWfMachine {},
+            "wf-prog-dlq",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key2 = app2.scheduled_keys[0].clone()
+        let t_dlq = begin_activity(key2, "w-dlq", 5_000_000_000)?
+        let hb_dlq = try heartbeat_activity(mut t_dlq, 5_000_000_000, .Some(r#"{"page":2}"#))
+        match move hb_dlq {
+            .Ok(_) => {}
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t_dlq)
+                fail err
+            }
+        }
+        let oob_dlq = try Store.heartbeat_intent(
+            key2,
+            t_dlq.attempt(),
+            t_dlq.lease_owner(),
+            wall_now_ns(),
+            5_000_000_000,
+            .Some(r#"{"page":8}"#),
+        )
+        match move oob_dlq {
+            .Ok(_) => {}
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t_dlq)
+                fail err
+            }
+        }
+        let dlq_res = dead_letter_activity(move t_dlq, "poison")?
+        assert dlq_res.progress_json == r#"{"page":8}"#
+        assert Store.load_intent(key2)?.progress_json == r#"{"page":8}"#
+
+        // 3. mark_unknown_outcome preserves newer out-of-band checkpoint
+        let _ = init_workflow(DocWfMachine {}, "wf-prog-unk", 1)?
+        let app3 = apply_event(
+            DocWfMachine {},
+            "wf-prog-unk",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key3 = app3.scheduled_keys[0].clone()
+        let t_unk = begin_activity(key3, "w-unk", 5_000_000_000)?
+        let hb_unk = try heartbeat_activity(mut t_unk, 5_000_000_000, .Some(r#"{"page":3}"#))
+        match move hb_unk {
+            .Ok(_) => {}
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t_unk)
+                fail err
+            }
+        }
+        let oob_unk = try Store.heartbeat_intent(
+            key3,
+            t_unk.attempt(),
+            t_unk.lease_owner(),
+            wall_now_ns(),
+            5_000_000_000,
+            .Some(r#"{"page":9}"#),
+        )
+        match move oob_unk {
+            .Ok(_) => {}
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move t_unk)
+                fail err
+            }
+        }
+        let unk_res = mark_unknown_outcome(move t_unk, "timeout")?
+        assert unk_res.progress_json == r#"{"page":9}"#
+        assert Store.load_intent(key3)?.progress_json == r#"{"page":9}"#
+    }
+}
+
+test "memory store commit_transition preserves immutable dedupe_key and rejects diverging non-empty dedupe_key" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        let t0: u64 = 1_700_000_000_000_000_000
+        let init_env = SnapshotEnvelope {
+            workflow_id: "wf-mem-dedupe"
+            workflow_type: "doc.ingest"
+            dedupe_key: "sha256:immutable"
+            status_tag: "Init"
+            schema_version: 1
+            revision: 0
+            state_json: r#"{"step":0}"#
+            created_at_ns: t0
+            updated_at_ns: t0
+        }
+        let created = Store.create_workflow(
+            init_env,
+            .Some("sha256:immutable"),
+            AuditEntry {
+                seq: 0
+                workflow_id: "wf-mem-dedupe"
+                revision: 0
+                at_ns: t0
+                kind: AuditKind.Initialized
+            },
+        )?
+        assert created is .Created(_)
+
+        // 1. Omitting dedupe_key ("") preserves stored dedupe_key on SnapshotEnvelope and index
+        Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: SnapshotEnvelope {
+                workflow_id: "wf-mem-dedupe"
+                workflow_type: "doc.ingest"
+                dedupe_key: ""
+                status_tag: "Step1"
+                schema_version: 1
+                revision: 1
+                state_json: r#"{"step":1}"#
+                created_at_ns: t0
+                updated_at_ns: t0 + 1
+            }
+            audit: AuditEntry {
+                seq: 0
+                workflow_id: "wf-mem-dedupe"
+                revision: 1
+                at_ns: t0 + 1
+                kind: AuditKind.TransitionAccepted
+            }
+        })?
+        let after_empty = Store.load_workflow("wf-mem-dedupe")?
+        assert after_empty.revision == 1
+        assert after_empty.dedupe_key == "sha256:immutable"
+        assert Store.find_by_dedupe_key("sha256:immutable")? == .Some("wf-mem-dedupe")
+
+        // 2. Diverging non-empty dedupe_key fails atomically with InvalidState
+        let div_res = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: SnapshotEnvelope {
+                workflow_id: "wf-mem-dedupe"
+                workflow_type: "doc.ingest"
+                dedupe_key: "sha256:changed"
+                status_tag: "Step2"
+                schema_version: 1
+                revision: 2
+                state_json: r#"{"step":2}"#
+                created_at_ns: t0
+                updated_at_ns: t0 + 2
+            }
+            audit: AuditEntry {
+                seq: 0
+                workflow_id: "wf-mem-dedupe"
+                revision: 2
+                at_ns: t0 + 2
+                kind: AuditKind.TransitionAccepted
+            }
+        })
+        assert div_res is .Err(.InvalidState { .. })
+        let after_div = Store.load_workflow("wf-mem-dedupe")?
+        assert after_div.revision == 1
+        assert after_div.dedupe_key == "sha256:immutable"
+
+        // 3. Attaching non-empty dedupe_key to workflow created with .None also fails with InvalidState
+        let _ = Store.create_workflow(
+            SnapshotEnvelope {
+                workflow_id: "wf-mem-nodedupe"
+                workflow_type: "doc.ingest"
+                status_tag: "Init"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{"step":0}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            },
+            .None,
+            AuditEntry {
+                seq: 0
+                workflow_id: "wf-mem-nodedupe"
+                revision: 0
+                at_ns: t0
+                kind: AuditKind.Initialized
+            },
+        )?
+        let attach_res = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: SnapshotEnvelope {
+                workflow_id: "wf-mem-nodedupe"
+                workflow_type: "doc.ingest"
+                dedupe_key: "sha256:late"
+                status_tag: "Step1"
+                schema_version: 1
+                revision: 1
+                state_json: r#"{"step":1}"#
+                created_at_ns: t0
+                updated_at_ns: t0 + 1
+            }
+            audit: AuditEntry {
+                seq: 0
+                workflow_id: "wf-mem-nodedupe"
+                revision: 1
+                at_ns: t0 + 1
+                kind: AuditKind.TransitionAccepted
+            }
+        })
+        assert attach_res is .Err(.InvalidState { .. })
+        assert Store.load_workflow("wf-mem-nodedupe")?.revision == 0
+    }
+}
+
+priv layer InspectSignalTimestampStore(
+    move seen_created: std.sync.Shared<std.sync.Mutex<Option<u64>>>,
+): Store needs { Store } {
+    fn enqueue_signal(signal: SignalRecord) -> bool fails { StoreError } {
+        std.sync.Shared.with_mutex(seen_created) { mut slot =>
+            slot = .Some(signal.created_at_ns)
+        }
+        Store.enqueue_signal(signal)?
+    }
+    ..
+}
+
+test "send_signal delegates creation timestamp to store and prepare_intent_update normalizes zero updated_at_ns" {
+    let mem = MemoryStore.new()
+    defer MemoryStore.close(move mem)
+    let seen_created = std.sync.Shared.new_mutex(Option.None<u64>)
+    defer std.sync.Shared.release_mutex(move seen_created)
+
+    provide {
+        std.sys.Clock.Test
+        Store.Memory(mem.handle())
+        InspectSignalTimestampStore(seen_created.share())
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(42))
+        let t0 = wall_now_ns()
+        let _ = Store.create_workflow(
+            SnapshotEnvelope {
+                workflow_id: "wf-clock-norm"
+                workflow_type: "clock.test"
+                status_tag: "Init"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            },
+            .None,
+            AuditEntry {
+                seq: 0
+                workflow_id: "wf-clock-norm"
+                revision: 0
+                at_ns: t0
+                kind: AuditKind.Initialized
+            },
+        )?
+
+        assert send_signal(SignalRequest {
+            workflow_id: "wf-clock-norm"
+            signal_id: "sig-zero-ts"
+            signal_name: "wake"
+        })?
+        assert std.sync.Shared.with_mutex(seen_created) { mut slot => slot } == .Some(0u64)
+        let claimed_sigs = Store.claim_pending_signals(.Some("wf-clock-norm"), "w1", t0, 1_000_000_000, 1)?
+        assert claimed_sigs.len() == 1
+        assert claimed_sigs[0].created_at_ns == t0
+
+        // prepare_intent_update fills updated_at_ns from decision_ns when 0, preserving explicit timestamps.
+        let active = ActivityIntent {
+            idempotency_key: "13:wf-clock-norm/1/0/4:work"
+            workflow_id: "wf-clock-norm"
+            workflow_revision: 1
+            cmd_index: 0
+            queue: "q"
+            activity_name: "work"
+            payload_json: r#"{}"#
+            status: ActivityStatus.InFlight
+            attempt: 1
+            lease_owner: "w1"
+            lease_expires_at_ns: t0 + 1_000_000_000
+            created_at_ns: t0
+            updated_at_ns: t0
+        }
+        let zero_ts = active.clone()
+        zero_ts.status = ActivityStatus.Succeeded
+        zero_ts.updated_at_ns = 0
+        let normalized = prepare_intent_update(active, 1, "w1", zero_ts, t0 + 500)?
+        assert normalized.updated_at_ns == t0 + 500
+        assert normalized.lease_owner == "" && normalized.lease_expires_at_ns == 0
+
+        let explicit_ts = active.clone()
+        explicit_ts.status = ActivityStatus.Succeeded
+        explicit_ts.updated_at_ns = t0 + 123
+        let preserved = prepare_intent_update(active, 1, "w1", explicit_ts, t0 + 500)?
+        assert preserved.updated_at_ns == t0 + 123
+    }
+}

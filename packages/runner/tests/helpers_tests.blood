@@ -1,0 +1,305 @@
+namespace flatline.runner
+
+priv fn test_retry_policy() -> flatline.workflow.RetryPolicy fails { schedule.Error } {
+    flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(100),
+        schedule.ms(1_000),
+        3,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+}
+
+priv fn test_queue_config(
+    name: str,
+    policy: flatline.workflow.RetryPolicy,
+) -> QueueConfig {
+    QueueConfig {
+        queue: name.clone()
+        retry_policy: policy.clone()
+    }
+}
+
+priv fn assert_invalid_config(cfg: Config) {
+    let res = try validate_runner_config(cfg)
+    match res {
+        .Err(RunnerError.InvalidConfig { detail }) => {
+            assert !detail.is_empty()
+        }
+        .Err(_) | .Ok(()) => assert false
+    }
+}
+
+priv layer StubDriver(move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): WorkflowDriver {
+    fn deliver_signal(
+        workflow_id: str,
+        workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        if workflow_id == "missing" {
+            fail flatline.workflow.WorkflowError.Store(
+                flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+            )
+        }
+        std.sync.Shared.with_mutex(seen) { mut log =>
+            log.push("$workflow_type:$workflow_id:${signal.signal_id}")
+        }
+        .Handled
+    }
+}
+
+priv fn test_wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+priv fn seed_workflow_with_intents(
+    workflow_id: str,
+    queue: str,
+    activity_names: Vec<str>,
+) -> Vec<str> needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    let now_ns = test_wall_now_ns()
+    let init_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: workflow_id.clone()
+        workflow_type: "test.runner"
+        schema_version: 1
+        revision: 0
+        state_json: "{}"
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let init_audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision: 0
+        at_ns: now_ns
+        kind: flatline.workflow.AuditKind.Initialized
+    }
+    let _ = flatline.workflow.Store.create_workflow(init_env, .None, init_audit) catch {
+        err => fail flatline.workflow.WorkflowError.Store(err)
+    }
+
+    let intents: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(activity_names.len())
+    let keys: Vec<str> = Vec.with_capacity(activity_names.len())
+    for i in 0u64..activity_names.len() {
+        let act_name = activity_names[i].clone()
+        let key = flatline.workflow.new_idempotency_key(workflow_id, 1, i, act_name) catch {
+            err => fail flatline.workflow.WorkflowError.Key(err)
+        }
+        keys.push(key.clone())
+        intents.push(flatline.workflow.ActivityIntent {
+            idempotency_key: key
+            workflow_id: workflow_id.clone()
+            workflow_revision: 1
+            cmd_index: i
+            queue: queue.clone()
+            priority: 0
+            activity_name: act_name
+            payload_json: "{\"index\":$i}"
+            status: flatline.workflow.ActivityStatus.Pending
+            next_attempt_at_ns: now_ns
+            created_at_ns: now_ns
+            updated_at_ns: now_ns
+        })
+    }
+
+    let next_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: workflow_id.clone()
+        workflow_type: "test.runner"
+        schema_version: 1
+        revision: 1
+        state_json: "{}"
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let commit_audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision: 1
+        at_ns: now_ns
+        kind: flatline.workflow.AuditKind.TransitionAccepted
+        event_name: "Seed"
+    }
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: next_env
+        intents
+        audit: commit_audit
+    }) catch {
+        err => fail flatline.workflow.WorkflowError.Store(err)
+    }
+    keys
+}
+
+priv layer SlowCheckpointExecutor(
+    move saw_cancelled: std.sync.Shared<std.sync.Mutex<bool>>,
+): ActivityExecutor needs { std.tasks.Tasks } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        ctx.report_progress("{\"page\":10}")
+        let cancelled = ctx.cancel_token().wait_timeout(7_000_000_000)
+        std.sync.Shared.with_mutex(saw_cancelled) { mut flag =>
+            flag = cancelled || ctx.is_cancelled()
+        }
+        ctx.report_progress("{\"page\":20}")
+        ActivityOutcome.Succeeded { output_json: "{\"pages\":20}" }
+    }
+}
+
+priv layer LeaseLossFalseSuccessExecutor(
+    move saw_cancelled: std.sync.Shared<std.sync.Mutex<bool>>,
+): ActivityExecutor needs { std.tasks.Tasks } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        let cancelled = ctx.cancel_token().wait_timeout(15_000_000_000)
+        std.sync.Shared.with_mutex(saw_cancelled) { mut flag =>
+            flag = cancelled && ctx.is_cancelled()
+        }
+        ActivityOutcome.Succeeded { output_json: "{\"stale\":true}" }
+    }
+}
+
+@derive(Copy)
+priv struct WedgedObservation {
+    wait_returned_cancelled: bool = false
+    ctx_cancelled: bool = false
+    cancelled_at_ns: u64 = 0
+}
+
+priv layer WedgedExecutor(
+    move obs: std.sync.Shared<std.sync.Mutex<WedgedObservation>>,
+): ActivityExecutor needs { std.tasks.Tasks, std.sys.Clock } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        let wait_cancelled = ctx.cancel_token().wait_timeout(20_000_000_000)
+        let now_ns = test_wall_now_ns()
+        let is_c = ctx.is_cancelled()
+        std.sync.Shared.with_mutex(obs) { mut st =>
+            st.wait_returned_cancelled = wait_cancelled
+            st.ctx_cancelled = is_c
+            st.cancelled_at_ns = now_ns
+        }
+        ActivityOutcome.Succeeded { output_json: "{\"too_late\":true}" }
+    }
+}
+
+priv layer OutcomeRouterExecutor: ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        match ctx.activity_name {
+            "ok" => ActivityOutcome.Succeeded { output_json: "{\"ok\":true}" }
+            "retry_hint" => ActivityOutcome.RetryableFailure {
+                detail: "backoff"
+                delay_hint_ns: .Some(500)
+            }
+            "retry_plain" => ActivityOutcome.RetryableFailure {
+                detail: "transient"
+            }
+            "terminal" => ActivityOutcome.TerminalFailure { detail: "bad input" }
+            "dlq" => ActivityOutcome.DeadLetter { detail: "poison" }
+            "unknown" => ActivityOutcome.UnknownOutcome { reason: "ambiguous rpc" }
+            _ => ActivityOutcome.Succeeded { output_json: "{}" }
+        }
+    }
+}
+
+priv layer NoopWorkflowDriver: WorkflowDriver {
+    fn deliver_signal(
+        _workflow_id: str,
+        _workflow_type: str,
+        _signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        .Handled
+    }
+}
+
+priv fn seed_prioritized_intents(
+    workflow_id: str,
+    queue: str,
+    names: Vec<str>,
+    priorities: Vec<i32>,
+) -> Vec<str> needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    assert names.len() == priorities.len()
+    let now_ns = test_wall_now_ns()
+    let init_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: workflow_id.clone()
+        workflow_type: "test.runner"
+        schema_version: 1
+        revision: 0
+        state_json: "{}"
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let init_audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision: 0
+        at_ns: now_ns
+        kind: flatline.workflow.AuditKind.Initialized
+    }
+    let _ = flatline.workflow.Store.create_workflow(init_env, .None, init_audit) catch {
+        err => fail flatline.workflow.WorkflowError.Store(err)
+    }
+
+    let intents: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(names.len())
+    let keys: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        let act_name = names[i].clone()
+        let key = flatline.workflow.new_idempotency_key(workflow_id, 1, i, act_name) catch {
+            err => fail flatline.workflow.WorkflowError.Key(err)
+        }
+        keys.push(key.clone())
+        intents.push(flatline.workflow.ActivityIntent {
+            idempotency_key: key
+            workflow_id: workflow_id.clone()
+            workflow_revision: 1
+            cmd_index: i
+            queue: queue.clone()
+            priority: priorities[i]
+            activity_name: act_name
+            payload_json: "{\"index\":$i}"
+            status: flatline.workflow.ActivityStatus.Pending
+            next_attempt_at_ns: now_ns
+            created_at_ns: now_ns
+            updated_at_ns: now_ns
+        })
+    }
+
+    let next_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: workflow_id.clone()
+        workflow_type: "test.runner"
+        schema_version: 1
+        revision: 1
+        state_json: "{}"
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let commit_audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision: 1
+        at_ns: now_ns
+        kind: flatline.workflow.AuditKind.TransitionAccepted
+        event_name: "Seed"
+    }
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: next_env
+        intents
+        audit: commit_audit
+    }) catch {
+        err => fail flatline.workflow.WorkflowError.Store(err)
+    }
+    keys
+}

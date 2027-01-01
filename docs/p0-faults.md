@@ -8,7 +8,7 @@ Use the locked Blood packages, Bun 1.5+, a checkout containing commit `4c5a2927b
 
 ```sh
 export BLOOD_NO_VERDICT_CACHE=1
-blood --frozen test --skip-tag pg packages/runner/fault_provider_tests.blood packages/runner/fault_retry_tests.blood packages/stores/conformance/tests/fault_agreement_tests.blood packages/stores/sqlite/tests/faults/fault_agreement_tests.blood
+blood --frozen test --skip-tag pg packages/runner/tests/fault_provider_tests.blood packages/runner/tests/fault_retry_tests.blood packages/stores/conformance/tests/fault_agreement_tests.blood packages/stores/sqlite/tests/faults/fault_agreement_tests.blood
 blood --frozen test --tag pg packages/stores/pg/tests/faults/fault_agreement_tests.blood
 bun test verify/verdicts/fault-verdict.test.ts
 bun verify/faults/fault_transactions.ts --historical --restore --boundaries --pg-port 5432 --release
@@ -86,14 +86,14 @@ Applications must persist the business ID in their immutable input and keep the 
 | --- | --- |
 | Restate #6266 | 255 and 256 bytes commit. A permanent 257-byte refusal leaves the original claim, key and provider receipt. Recovery parks exactly one uncertain activity with no second send. |
 | Restate #5374 | A late writer loses to expiry. A committed writer held past timeout is read back as successful. When PostgreSQL skips a locked claim, it must have no signal and one subsequent uncontended sweep must park it. A further sweep changes nothing. |
-| Restate #4462 | [The runner test](../packages/runner/fault_retry_tests.blood) interleaves two commands with three retries each. Six tokens allow three retries each, three tokens allow two and one. Every dispatch reopens file SQLite and checks both counters. The shared budget stays live in the test process. Each early stop records `BudgetEmpty`. |
+| Restate #4462 | [The runner test](../packages/runner/tests/fault_retry_tests.blood) interleaves two commands with three retries each. Six tokens allow three retries each, three tokens allow two and one. Every dispatch reopens file SQLite and checks both counters. The shared budget stays live in the test process. Each early stop records `BudgetEmpty`. |
 | Temporal #3296 | Receipt first and completion first both wait for the second input. Repeated reports before and after acknowledgement leave one child count and one final command. |
 | Temporal #3258 | A child remains uncertain through parent restart. A late provider effect cannot settle an expired claim. A receipt permits explicit success reconciliation before the parent continues. |
 | Temporal #10639 and XState #5892 | The parent is offline during completion. The child writer dies after commit. After two reopens the pending notification advances the parent exactly once without relaunching the charge. |
 | Azure #1947 | Race two identical child submissions. Require one creation and one deduplication. Reject changed input, parent, batch, an unregistered reporter on a registered batch, and a registered child reporting elsewhere. Verify unchanged rows and subsequent convergence. |
 | Effect #10124 and #10787 | [Named inspection](../packages/stores/conformance/suites/protocol/membership.blood) persists success, rejection or cancellation before parent delivery. Duplicate and foreign reports race the real one. The same worker and a replacement observe one completion. An expired claim cannot authorize the parent. Two reopens after the final decision preserve the correct closure. |
 | Effect #10861, #10862 and #10838 | A named wait refuses self-dependencies, nested cycles, a second parent and missing members. Starting a child after a premature wait fails allows a fresh valid registration. An unrelated registered child cannot substitute for inspection. |
-| Late provider | [The runner fixture](../packages/runner/fault_provider_tests.blood) pauses after the last successful keepalive. It exercises a late receipt, lost reply and explicit attempt fence. Only a fence permits the tested negative reconciliation and retry under the original key. |
+| Late provider | [The runner fixture](../packages/runner/tests/fault_provider_tests.blood) pauses after the last successful keepalive. It exercises a late receipt, lost reply and explicit attempt fence. Only a fence permits the tested negative reconciliation and retry under the original key. |
 
 ## Snapshot ledger
 

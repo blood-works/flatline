@@ -1,0 +1,336 @@
+namespace flatline.workflow
+
+priv fn create_workflow_in_state(
+    mut st: MemoryState,
+    env: SnapshotEnvelope,
+    dedupe_key: Option<str>,
+    audit: AuditEntry,
+    identity: str,
+) -> CreateWorkflowResult fails { StoreError } {
+    consume_fault(mut st, "create_workflow")?
+    require_open(env.closure)?
+    require_definition(env.definition_version, env.definition_version)?
+    if env.workflow_id.is_empty() {
+        fail StoreError.InvalidState { detail: "workflow_id must not be empty" }
+    }
+    match dedupe_key {
+        .Some(dk) => {
+            if dk.is_empty() {
+                fail StoreError.InvalidState { detail: "dedupe_key must not be empty" }
+            }
+            if !env.dedupe_key.is_empty() && env.dedupe_key != dk {
+                fail StoreError.InvalidState {
+                    detail: "envelope dedupe_key does not match dedupe_key argument"
+                }
+            }
+            if st.dedupe_index.get_view(dk) is .Some(existing_id) {
+                let existing_wf_id = existing_id.to_owned()
+                let .Some(existing_env) = st.workflows.get_view(existing_wf_id) else {
+                    fail StoreError.InvalidState { detail: "dedupe index references missing workflow" }
+                }
+                let .Some(stored) = st.start_inputs.get_view(existing_wf_id) else {
+                    fail StoreError.AlreadyExists { key: dk.clone() }
+                }
+                if stored.to_owned() != identity {
+                    fail StoreError.AlreadyExists { key: dk.clone() }
+                }
+                return CreateWorkflowResult.Deduplicated {
+                    existing_workflow_id: existing_wf_id
+                    envelope: existing_env.to_owned()
+                }
+            }
+        }
+        .None => {
+            if !env.dedupe_key.is_empty() {
+                fail StoreError.InvalidState {
+                    detail: "envelope dedupe_key must be empty when dedupe_key argument is None"
+                }
+            }
+        }
+    }
+    if st.workflows.contains(env.workflow_id) {
+        fail StoreError.AlreadyExists { key: env.workflow_id.clone() }
+    }
+    let normalized = env.clone()
+    if dedupe_key is .Some(dk) {
+        normalized.dedupe_key = dk.clone()
+    }
+    let wf_id = normalized.workflow_id.clone()
+    st.workflows.insert(wf_id.clone(), normalized.clone())
+    if dedupe_key is .Some(dk) {
+        st.dedupe_index.insert(dk.clone(), wf_id.clone())
+        st.start_inputs.insert(wf_id.clone(), identity.clone())
+    }
+    push_audit(mut st, wf_id, audit.clone())
+    CreateWorkflowResult.Created(normalized)
+}
+
+priv fn start_workflow_in_state(
+    mut st: MemoryState,
+    req: StartWorkflowRequest,
+) -> CreateWorkflowResult needs { std.sys.Clock } fails { StoreError } {
+    let key = req.initial.dedupe_key.clone()
+    let id = req.initial.workflow_id.clone()
+    let created = create_workflow_in_state(mut st, req.initial, .Some(key.clone()), req.initialized, req.identity)?
+    if created is .Deduplicated { .. } { return created }
+    // This lock hides the provisional row. Transition validation precedes all writes.
+    commit_start_effects(mut st, req) catch {
+        err => {
+            let _ = st.workflows.remove(id)
+            let _ = st.dedupe_index.remove(key)
+            let _ = st.audits.remove(id)
+            let _ = st.start_inputs.remove(id)
+            fail err
+        }
+    }
+    CreateWorkflowResult.Created(req.first.next.clone())
+}
+
+priv fn commit_start_effects(mut st: MemoryState, req: StartWorkflowRequest) needs { std.sys.Clock } fails { StoreError } {
+    for sig in req.signals {
+        if st.signals.contains(sig.signal_id) {
+            fail StoreError.AlreadyExists { key: sig.signal_id.clone() }
+        }
+    }
+    commit_transition_in_state(mut st, req.first)?
+    for sig in req.signals {
+        st.signals.insert(sig.signal_id.clone(), sig.clone())
+    }
+}
+
+priv fn list_workflows_in_state(
+    mut st: MemoryState,
+    filter: Filter,
+) -> Vec<SnapshotEnvelope> fails { StoreError } {
+    consume_fault(mut st, "list_workflows")?
+    let out: Vec<SnapshotEnvelope> = []
+    if filter.limit == 0 {
+        return out
+    }
+    st.workflows.for_each { _id, env =>
+        if out.len() >= filter.limit {
+            return
+        }
+        if filter.workflow_type is .Some(wt) && env.workflow_type != wt {
+            return
+        }
+        if filter.definition_version is .Some(v) && env.definition_version != v {
+            return
+        }
+        if filter.status_tag is .Some(tag) && env.status_tag != tag {
+            return
+        }
+        if filter.parent_workflow_id is .Some(pid) && env.parent_workflow_id != pid {
+            return
+        }
+        out.push(env.clone())
+    }
+    out
+}
+
+priv fn acknowledge_in_state(
+    mut st: MemoryState, workflow_id: str, claim: SignalRecord, direct: bool, confirm_only: bool, park: bool = false,
+) needs { std.sys.Clock } fails { StoreError } {
+    let .Some(current) = st.signals.get_view(claim.signal_id) else {
+        fail StoreError.NotFound { key: claim.signal_id.clone() }
+    }
+    let decision = lease_clock_ns()?
+    if !should_ack_signal(current, claim, workflow_id, decision, direct)? {
+        return
+    }
+    if confirm_only {
+        fail StoreError.InvalidState { detail: "driver did not acknowledge this delivery" }
+    }
+    let sig = current.to_owned()
+    if park {
+        sig.status = .Parked
+    } else {
+        sig.status = .Processed
+        sig.processed_by = claim.lease_owner.clone()
+        sig.processed_at_ns = decision
+    }
+    sig.lease_owner = ""
+    sig.lease_expires_at_ns = 0
+    st.signals.insert(sig.signal_id.clone(), move sig)
+}
+
+priv fn commit_transition_in_state(
+    mut st: MemoryState,
+    req: CommitTransitionRequest,
+) needs { std.sys.Clock } fails { StoreError } {
+    consume_fault(mut st, "commit_transition")?
+    let wf_id = req.next.workflow_id.clone()
+    let .Some(cur) = st.workflows.get_view(wf_id) else {
+        fail StoreError.NotFound { key: wf_id }
+    }
+    if cur.revision != req.expected_revision {
+        fail StoreError.Conflict {
+            expected_revision: req.expected_revision
+            actual_revision: cur.revision
+        }
+    }
+    require_open(cur.closure)?
+    validate_definition_transition(cur.definition_version, cur.workflow_type, req)?
+    if req.next.parent_workflow_id != cur.parent_workflow_id || req.next.barrier_id != cur.barrier_id {
+        fail StoreError.InvalidState { detail: "workflow membership is immutable" }
+    }
+    if req.next.revision <= req.expected_revision {
+        fail StoreError.InvalidState {
+            detail: "next revision must be strictly greater than expected_revision"
+        }
+    }
+    if !req.next.dedupe_key.is_empty() && req.next.dedupe_key != cur.dedupe_key {
+        fail StoreError.InvalidState {
+            detail: "workflows.dedupe_key is immutable after create_workflow"
+        }
+    }
+    let cur_dedupe_key = cur.dedupe_key.clone()
+
+    let seen_intents: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for intent in req.intents {
+        validate_initial_intent(intent)?
+        if intent.workflow_id != wf_id {
+            fail StoreError.InvalidState {
+                detail: "intent workflow_id does not match transition workflow_id"
+            }
+        }
+        if st.intents.contains(intent.idempotency_key) || seen_intents.contains(intent.idempotency_key) {
+            fail StoreError.AlreadyExists { key: intent.idempotency_key.clone() }
+        }
+        seen_intents.insert(intent.idempotency_key.clone(), true)
+    }
+
+    let seen_timers: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for timer in req.timers {
+        validate_timer(timer)?
+        if timer.workflow_id != wf_id {
+            fail StoreError.InvalidState {
+                detail: "timer workflow_id does not match transition workflow_id"
+            }
+        }
+        if st.timers.contains(timer.timer_id) || seen_timers.contains(timer.timer_id) {
+            fail StoreError.AlreadyExists { key: timer.timer_id.clone() }
+        }
+        seen_timers.insert(timer.timer_id.clone(), true)
+    }
+
+    for cancel_id in req.cancel_timer_ids {
+        if st.timers.get_view(cancel_id) is .Some(t) {
+            if t.workflow_id != wf_id {
+                fail StoreError.InvalidState {
+                    detail: "cancel_timer_id belongs to a different workflow"
+                }
+            }
+        }
+    }
+
+    if req.barrier is .Some(b) {
+        validate_barrier(b)?
+        check_children(st, b)?
+        if b.parent_workflow_id != wf_id {
+            fail StoreError.InvalidState {
+                detail: "barrier parent_workflow_id does not match transition workflow_id"
+            }
+        }
+        if st.barriers.contains(b.barrier_id) {
+            fail StoreError.AlreadyExists { key: b.barrier_id.clone() }
+        }
+    }
+
+    let retire = req.cancel_timer_ids.clone()
+    if req.next.closure != .Open {
+        let outstanding = false
+        st.signals.for_each { id, signal =>
+            if signal.workflow_id == wf_id && signal.status != .Processed {
+                if req.ack_signal is .Some(claim) && claim.signal_id == id { return }
+                outstanding = true
+            }
+        }
+        st.intents.for_each { _key, intent =>
+            if intent.workflow_id == wf_id && intent.status != .Succeeded && intent.status != .Failed {
+                outstanding = true
+            }
+        }
+        st.barriers.for_each { _key, barrier =>
+            if barrier.parent_workflow_id == wf_id && (!barrier.completed || barrier.dead_lettered > 0) {
+                outstanding = true
+            }
+        }
+        validate_closure(req, outstanding)?
+        st.timers.for_each { id, timer =>
+            if timer.workflow_id == wf_id && timer.status == .Scheduled { retire.push(id.clone()) }
+        }
+    }
+
+    // Last fallible operation before applying the in-memory writes.
+    if req.ack_signal is .Some(claim) {
+        acknowledge_in_state(mut st, wf_id, claim, false, false)?
+    }
+
+    let commit_ts = if req.audit.at_ns > 0 { req.audit.at_ns } else { req.next.updated_at_ns }
+
+    let next_env = req.next.clone()
+    if next_env.dedupe_key.is_empty() {
+        next_env.dedupe_key = cur_dedupe_key
+    }
+    st.workflows.insert(wf_id.clone(), move next_env)
+
+    for cancel_id in retire {
+        let should_cancel = match st.timers.get_view(cancel_id) {
+            .Some(t) => t.workflow_id == wf_id && t.status == TimerStatus.Scheduled
+            .None => false
+        }
+        if should_cancel {
+            if st.timers.remove(cancel_id) is .Some(t) {
+                t.status = TimerStatus.Cancelled
+                t.updated_at_ns = commit_ts
+                st.timers.insert(t.timer_id.clone(), move t)
+            }
+        }
+    }
+
+    for intent in req.intents {
+        st.intents.insert(intent.idempotency_key.clone(), intent.clone())
+    }
+
+    for timer in req.timers {
+        st.timers.insert(timer.timer_id.clone(), timer.clone())
+    }
+
+    if req.barrier is .Some(b) {
+        st.barriers.insert(b.barrier_id.clone(), b.clone())
+    }
+
+    push_audit(mut st, wf_id, req.audit.clone())
+}
+
+priv fn commit_noop_transition_in_state(
+    mut st: MemoryState,
+    workflow_id: str,
+    expected_revision: u64,
+    ack_signal: Option<SignalRecord>,
+    audit: AuditEntry,
+    now_ns: u64,
+) needs { std.sys.Clock } fails { StoreError } {
+    consume_fault(mut st, "commit_noop_transition")?
+    let .Some(cur) = st.workflows.get_view(workflow_id) else {
+        fail StoreError.NotFound { key: workflow_id.clone() }
+    }
+    if cur.revision != expected_revision {
+        fail StoreError.Conflict {
+            expected_revision
+            actual_revision: cur.revision
+        }
+    }
+    require_open(cur.closure)?
+    require_definition(cur.definition_version, cur.definition_version)?
+    let cur_rev = cur.revision
+
+    if ack_signal is .Some(claim) {
+        acknowledge_in_state(mut st, workflow_id, claim, false, false, audit.kind == .SignalParked)?
+    }
+
+    let audit_entry = audit.clone()
+    audit_entry.revision = cur_rev
+    push_audit(mut st, workflow_id, move audit_entry)
+}

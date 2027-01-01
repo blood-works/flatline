@@ -1,0 +1,420 @@
+namespace flatline.runner
+
+test "poll_queue_once checks ratelimit.AtomicLimiter before claiming leases" {
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Test,
+        flatline.workflow.Store.Memory(store.handle()),
+        OutcomeRouterExecutor,
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+        let keys = seed_workflow_with_intents("wf-rl", "ocr", ["ok", "ok"])?
+        let key1 = keys[0].clone()
+        let key2 = keys[1].clone()
+
+        let limiter = ratelimit.AtomicLimiter.new(ratelimit.Config.per_second(1, 1))
+        let queue_config = QueueConfig {
+            queue: "ocr"
+            lease_ttl_ns: 3_000_000_000
+            heartbeat_interval_ns: 1_000_000_000
+            retry_policy: policy
+        }
+
+        let s1 = poll_queue_once(queue_config, "worker-rl", .Some(limiter), .None, 1)?
+        assert s1.claimed == 1
+        assert s1.succeeded == 1
+        assert s1.rate_limited == 0
+        assert flatline.workflow.Store.load_intent(key1)?.status == flatline.workflow.ActivityStatus.Succeeded
+
+        // Immediate second poll is rate-limited BEFORE claiming, leaving key2 Pending with attempt == 0.
+        let s2 = poll_queue_once(queue_config, "worker-rl", .Some(limiter), .None, 2)?
+        assert s2.rate_limited == 1
+        assert s2.claimed == 0
+        assert s2.succeeded == 0
+
+        let untouched = flatline.workflow.Store.load_intent(key2)?
+        assert untouched.status == flatline.workflow.ActivityStatus.Pending
+        assert untouched.attempt == 0
+        assert untouched.lease_owner == ""
+
+        // After 1 second, token replenishes and key2 is claimed and completed.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let s3 = poll_queue_once(queue_config, "worker-rl", .Some(limiter), .None, 3)?
+        assert s3.claimed == 1
+        assert s3.succeeded == 1
+        assert s3.rate_limited == 0
+        assert flatline.workflow.Store.load_intent(key2)?.status == flatline.workflow.ActivityStatus.Succeeded
+
+        // Empty queue returns zeroed stats.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let s4 = poll_queue_once(queue_config, "worker-rl", .Some(limiter), .None, 4)?
+        assert s4 == Stats {}
+
+        // Invalid poll inputs fail fast before claiming or consuming rate limit.
+        let bad_worker = try poll_queue_once(queue_config, "", .Some(limiter), .None, 5)
+        assert bad_worker is .Err(RunnerError.InvalidConfig { .. })
+        let bad_hb = try poll_queue_once(
+            QueueConfig {
+                queue: "ocr"
+                lease_ttl_ns: 1_000
+                heartbeat_interval_ns: 1_000
+                retry_policy: queue_config.retry_policy.clone()
+            },
+            "worker-rl",
+            .Some(limiter),
+            .None,
+            6,
+        )
+        assert bad_hb is .Err(RunnerError.InvalidConfig { .. })
+    }
+}
+
+@tag("vm_only")
+test "poll_queue_once runs AtomicLimiter and RetryBudget cleanly under VM fibers" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        100,
+        1_000,
+        3,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let budget = schedule.RetryBudget.with_initial(2, 1, 1)
+    defer schedule.RetryBudget.close(move budget)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        OutcomeRouterExecutor,
+    } {
+        let keys = seed_workflow_with_intents("wf-vm-rl", "ocr", ["retry_plain", "ok"])?
+        let limiter = ratelimit.AtomicLimiter.new(ratelimit.Config.per_second(1, 1))
+        let queue_config = QueueConfig {
+            queue: "ocr"
+            lease_ttl_ns: 3_000_000_000
+            heartbeat_interval_ns: 1_000_000_000
+            retry_policy: policy
+            failure_action: .SendToDeadLetter
+            retry_budget: .Some(RetryBudgetConfig {
+                capacity: 2
+                initial: 1
+                reward: 1
+                cost: 1
+            })
+        }
+
+        // First poll claims keys[0] ("retry_plain"), spends budget token, schedules retry.
+        let s1 = poll_queue_once(queue_config, "worker-vm", .Some(limiter), .Some(budget), 1)?
+        assert s1.claimed == 1
+        assert s1.retried == 1
+        assert s1.rate_limited == 0
+        assert budget.available() == 0
+
+        // Immediate second poll is rate-limited before claiming keys[1].
+        let s2 = poll_queue_once(queue_config, "worker-vm", .Some(limiter), .Some(budget), 2)?
+        assert s2.rate_limited == 1
+        assert s2.claimed == 0
+        let k1_pending = flatline.workflow.Store.load_intent(keys[1])?
+        assert k1_pending.status == flatline.workflow.ActivityStatus.Pending
+        assert k1_pending.attempt == 0
+
+        // Advance SimClock by 1s via virtual fiber sleep so rate limit replenishes.
+        scope {
+            let waiter = fork {
+                std.tasks.sleep(std.time.seconds(1))?
+            }
+            std.tasks.Task.join(move waiter)?
+        }
+
+        // keys[1] is earlier/same priority; claim & execute until keys[1] ("ok") succeeds and refills budget.
+        let s3 = poll_queue_once(queue_config, "worker-vm", .Some(limiter), .Some(budget), 3)?
+        assert s3.claimed == 1
+        assert s3.rate_limited == 0
+        // keys[1] has next_attempt_at_ns == 0 while keys[0] had retry next_attempt_at_ns == 100, so keys[1] ("ok") is chosen first!
+        assert s3.succeeded == 1
+        assert budget.available() == 1
+        assert flatline.workflow.Store.load_intent(keys[1])?.status == flatline.workflow.ActivityStatus.Succeeded
+    }
+}
+
+test "execute_claimed_ticket routes RetryableFailure, TerminalFailure, DeadLetter, and UnknownOutcome properly" {
+    let policy_retries = flatline.workflow.RetryPolicy.exponential_capped(
+        100,
+        1_000,
+        2,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let policy_no_retries = flatline.workflow.RetryPolicy.exponential_capped(
+        100,
+        1_000,
+        0,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Test,
+        flatline.workflow.Store.Memory(store.handle()),
+        OutcomeRouterExecutor,
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let now_ns = test_wall_now_ns()
+
+        let keys = seed_workflow_with_intents(
+            "wf-outcomes",
+            "ocr",
+            ["retry_hint", "retry_plain", "retry_plain", "terminal", "terminal", "dlq", "unknown"],
+        )?
+
+        // 1. RetryableFailure with delay_hint_ns schedules retry at now + 500ns.
+        let t0 = flatline.workflow.begin_activity(keys[0], "w1", 3_000_000_000)?
+        let r0 = execute_claimed_ticket(
+            move t0,
+            QueueConfig {
+                queue: "ocr"
+                lease_ttl_ns: 3_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy_retries.clone()
+                failure_action: .SendToDeadLetter
+            },
+            .None,
+            11,
+        )?
+        assert r0.final_status == flatline.workflow.ActivityStatus.Pending
+        assert r0.retried
+        assert !r0.lease_lost
+        let i0 = flatline.workflow.Store.load_intent(keys[0])?
+        assert i0.status == flatline.workflow.ActivityStatus.Pending
+        assert i0.retry_attempt == 1
+        assert i0.next_attempt_at_ns == now_ns + 500
+        assert i0.error_detail == "backoff"
+
+        // 2a. Exhausted RetryableFailure routes to SendToDeadLetter when configured.
+        let t1 = flatline.workflow.begin_activity(keys[1], "w1", 3_000_000_000)?
+        let r1 = execute_claimed_ticket(
+            move t1,
+            QueueConfig {
+                queue: "ocr"
+                lease_ttl_ns: 3_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy_no_retries.clone()
+                failure_action: .SendToDeadLetter
+            },
+            .None,
+            12,
+        )?
+        assert r1.final_status == flatline.workflow.ActivityStatus.DeadLetter
+        assert !r1.retried
+        assert flatline.workflow.Store.load_intent(keys[1])?.status == flatline.workflow.ActivityStatus.DeadLetter
+
+        // 2b. Exhausted RetryableFailure routes to MarkFailed when configured.
+        let t1b = flatline.workflow.begin_activity(keys[2], "w1", 3_000_000_000)?
+        let r1b = execute_claimed_ticket(
+            move t1b,
+            QueueConfig {
+                queue: "ocr"
+                lease_ttl_ns: 3_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy_no_retries
+                failure_action: .MarkFailed
+            },
+            .None,
+            120,
+        )?
+        assert r1b.final_status == flatline.workflow.ActivityStatus.Failed
+        assert !r1b.retried
+        assert flatline.workflow.Store.load_intent(keys[2])?.status == flatline.workflow.ActivityStatus.Failed
+
+        // 3. TerminalFailure with MarkFailed transitions to Failed.
+        let t2 = flatline.workflow.begin_activity(keys[3], "w1", 3_000_000_000)?
+        let r2 = execute_claimed_ticket(
+            move t2,
+            QueueConfig {
+                queue: "ocr"
+                lease_ttl_ns: 3_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy_retries.clone()
+                failure_action: .MarkFailed
+            },
+            .None,
+            13,
+        )?
+        assert r2.final_status == flatline.workflow.ActivityStatus.Failed
+        assert !r2.retried
+        let i2 = flatline.workflow.Store.load_intent(keys[3])?
+        assert i2.status == flatline.workflow.ActivityStatus.Failed
+        assert i2.error_detail == "bad input"
+
+        // 4. TerminalFailure ALWAYS transitions to Failed even when config.failure_action == SendToDeadLetter.
+        let t3 = flatline.workflow.begin_activity(keys[4], "w1", 3_000_000_000)?
+        let r3 = execute_claimed_ticket(
+            move t3,
+            QueueConfig {
+                queue: "ocr"
+                lease_ttl_ns: 3_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy_retries.clone()
+                failure_action: .SendToDeadLetter
+            },
+            .None,
+            14,
+        )?
+        assert r3.final_status == flatline.workflow.ActivityStatus.Failed
+        assert !r3.retried
+        let i3 = flatline.workflow.Store.load_intent(keys[4])?
+        assert i3.status == flatline.workflow.ActivityStatus.Failed
+        assert i3.error_detail == "bad input"
+
+        // 5. Explicit DeadLetter outcome transitions directly to DeadLetter even when failure_action == MarkFailed.
+        let t4 = flatline.workflow.begin_activity(keys[5], "w1", 3_000_000_000)?
+        let r4 = execute_claimed_ticket(
+            move t4,
+            QueueConfig {
+                queue: "ocr"
+                lease_ttl_ns: 3_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy_retries.clone()
+                failure_action: .MarkFailed
+            },
+            .None,
+            15,
+        )?
+        assert r4.final_status == flatline.workflow.ActivityStatus.DeadLetter
+        assert !r4.retried
+        let i4 = flatline.workflow.Store.load_intent(keys[5])?
+        assert i4.status == flatline.workflow.ActivityStatus.DeadLetter
+        assert i4.error_detail == "poison"
+
+        // 6. Explicit UnknownOutcome transitions to UnknownOutcome and enqueues outbox signal.
+        let t5 = flatline.workflow.begin_activity(keys[6], "w1", 3_000_000_000)?
+        let r5 = execute_claimed_ticket(
+            move t5,
+            QueueConfig {
+                queue: "ocr"
+                lease_ttl_ns: 3_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy_retries
+                failure_action: .SendToDeadLetter
+            },
+            .None,
+            16,
+        )?
+        assert r5.final_status == flatline.workflow.ActivityStatus.UnknownOutcome
+        assert !r5.retried
+        assert !r5.lease_lost
+        let i5 = flatline.workflow.Store.load_intent(keys[6])?
+        assert i5.status == flatline.workflow.ActivityStatus.UnknownOutcome
+        assert i5.error_detail == "ambiguous rpc"
+
+        let sigs = flatline.workflow.claim_signals(.Some("wf-outcomes"), "pump", 5_000_000_000, 16)?
+        let found_unknown_sig = false
+        let expected_sig_id = flatline.workflow.new_intent_signal_id(keys[6], 1, "unknown_outcome")?
+        for sig in sigs {
+            if sig.signal_id == expected_sig_id {
+                found_unknown_sig = true
+                assert sig.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+            }
+        }
+        assert found_unknown_sig
+    }
+}
+
+test "execute_claimed_ticket enforces RetryBudget and records success refill" {
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        100,
+        1_000,
+        5,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let budget = schedule.RetryBudget.with_initial(2, 1, 1)
+    defer schedule.RetryBudget.close(move budget)
+
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Test,
+        flatline.workflow.Store.Memory(store.handle()),
+        OutcomeRouterExecutor,
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let keys = seed_workflow_with_intents(
+            "wf-budget",
+            "ocr",
+            ["retry_plain", "retry_plain", "ok", "retry_plain", "retry_plain"],
+        )?
+
+        let dlq_config = QueueConfig {
+            queue: "ocr"
+            lease_ttl_ns: 3_000_000_000
+            heartbeat_interval_ns: 1_000_000_000
+            retry_policy: policy.clone()
+            failure_action: .SendToDeadLetter
+            retry_budget: .Some(RetryBudgetConfig {
+                capacity: 2
+                initial: 1
+                reward: 1
+                cost: 1
+            })
+        }
+        let fail_config = QueueConfig {
+            queue: "ocr"
+            lease_ttl_ns: 3_000_000_000
+            heartbeat_interval_ns: 1_000_000_000
+            retry_policy: policy
+            failure_action: .MarkFailed
+            retry_budget: .Some(RetryBudgetConfig {
+                capacity: 2
+                initial: 1
+                reward: 1
+                cost: 1
+            })
+        }
+
+        // 1. First retry spends the 1 initial token -> Pending retry scheduled, available becomes 0.
+        assert budget.available() == 1
+        let t0 = flatline.workflow.begin_activity(keys[0], "w1", 3_000_000_000)?
+        let r0 = execute_claimed_ticket(move t0, dlq_config, .Some(budget), 1)?
+        assert r0.final_status == flatline.workflow.ActivityStatus.Pending
+        assert r0.retried
+        assert budget.available() == 0
+
+        // 2. Depleted budget routes next RetryableFailure to FailureAction.SendToDeadLetter.
+        let t1 = flatline.workflow.begin_activity(keys[1], "w1", 3_000_000_000)?
+        let r1 = execute_claimed_ticket(move t1, dlq_config, .Some(budget), 2)?
+        assert r1.final_status == flatline.workflow.ActivityStatus.DeadLetter
+        assert !r1.retried
+        assert budget.available() == 0
+
+        // 3. Succeeded activity calls budget.record_success() and refills 1 token.
+        let t2 = flatline.workflow.begin_activity(keys[2], "w1", 3_000_000_000)?
+        let r2 = execute_claimed_ticket(move t2, dlq_config, .Some(budget), 3)?
+        assert r2.final_status == flatline.workflow.ActivityStatus.Succeeded
+        assert !r2.retried
+        assert budget.available() == 1
+
+        // 4. Refilled token allows another retry.
+        let t3 = flatline.workflow.begin_activity(keys[3], "w1", 3_000_000_000)?
+        let r3 = execute_claimed_ticket(move t3, dlq_config, .Some(budget), 4)?
+        assert r3.final_status == flatline.workflow.ActivityStatus.Pending
+        assert r3.retried
+        assert budget.available() == 0
+
+        // 5. Depleted budget with FailureAction.MarkFailed routes to Failed.
+        let t4 = flatline.workflow.begin_activity(keys[4], "w1", 3_000_000_000)?
+        let r4 = execute_claimed_ticket(move t4, fail_config, .Some(budget), 5)?
+        assert r4.final_status == flatline.workflow.ActivityStatus.Failed
+        assert !r4.retried
+        assert budget.available() == 0
+    }
+}

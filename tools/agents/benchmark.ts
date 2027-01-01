@@ -32,7 +32,7 @@ type CaseSpec = readonly [
 const CASES: Record<string, CaseSpec> = {
   retry: [
     "packages/workflow/retry.blood",
-    "packages/workflow/workflow_tests.blood",
+    "packages/workflow/tests/retry_ticket_tests.blood",
     "retry policy",
     "if is_final { delay_hint_ns }",
     "if !is_final { delay_hint_ns }",
@@ -48,7 +48,7 @@ const CASES: Record<string, CaseSpec> = {
   ],
   crash: [
     "packages/workflow/store.blood",
-    "packages/workflow/workflow_tests.blood",
+    "packages/workflow/tests/intent_recovery_tests.blood",
     "mid-flight crash",
     "next.status = ActivityStatus.UnknownOutcome",
     "next.status = ActivityStatus.Pending",
@@ -56,7 +56,7 @@ const CASES: Record<string, CaseSpec> = {
   ],
   lease: [
     "packages/workflow/store_rules.blood",
-    "packages/workflow/recovery_tests.blood",
+    "packages/workflow/tests/recovery_tests.blood",
     "expired ticket",
     "if now_ns >= cur.lease_expires_at_ns {",
     "if now_ns == cur.lease_expires_at_ns {",
@@ -64,7 +64,7 @@ const CASES: Record<string, CaseSpec> = {
   ],
   reconciliation: [
     "packages/workflow/store_rules.blood",
-    "packages/workflow/recovery_tests.blood",
+    "packages/workflow/tests/recovery_tests.blood",
     "stale reconciliation",
     '"only UnknownOutcome intents can be reconciled" }\n    }\n    if next.attempt != expected_attempt {',
     '"only UnknownOutcome intents can be reconciled" }\n    }\n    if next.attempt < expected_attempt {',

@@ -18,7 +18,7 @@ export const apiReference: DocPage = {
       paragraphs: [
         "The Blood library runs inside your application. Read the exact signatures, required services and failure types from the locked workspace. The [durable workflow examples](/docs/durable-workflows) show calls in context.",
       ],
-      table: { caption: "Common operations in packages/workflow/engine.blood", columns: ["Task", "Function", "Check"],
+      table: { caption: "Common operations in packages/workflow/engine/", columns: ["Task", "Function", "Check"],
         rows: [
           ["Create", "init_workflow_deduped", "Created or Deduplicated with the existing ID"],
           ["Read", "load_state", "Revision and decoded state for the requested schema"],

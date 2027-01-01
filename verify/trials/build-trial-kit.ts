@@ -137,9 +137,12 @@ export function prepare(folder: string): Record<string, any> {
   writeFileSync(join(kit, "workspace.blood"), workspace, "utf8");
 
   // Restore test-only dependencies for the handbook. Init strips them in consumers.
-  for (const name of ["package.blood", "handbook_tests.blood"] as const) {
-    copyFileSync(join(ROOT, "packages/workflow", name), join(kit, "packages/workflow", name));
-  }
+  copyFileSync(join(ROOT, "packages/workflow/package.blood"), join(kit, "packages/workflow/package.blood"));
+  mkdirSync(join(kit, "packages/workflow/tests"), { recursive: true });
+  copyFileSync(
+    join(ROOT, "packages/workflow/tests/handbook_tests.blood"),
+    join(kit, "packages/workflow/tests/handbook_tests.blood"),
+  );
   checkVersion(kit);
   installRun(kit, "blood", "pkg", "lock", "--offline");
 
