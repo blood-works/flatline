@@ -1,0 +1,165 @@
+namespace flatline.store.conformance
+
+@derive(Copy, Eq, Show)
+priv enum SutStepOutcome {
+    Applied
+    Refused
+    StoreFailed
+}
+
+priv struct MemorySut {
+    state: flatline.workflow.MemoryState
+    now_ns: u64
+    outbox_count: u64
+    seen_signals: std.BTreeMap<str, bool>
+    unexpected_error: bool
+}
+
+impl verify.Sut<ProtoState, ProtoAction> for MemorySut {
+    fn reset(mut sut: MemorySut) {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.nanos(PROTO_START_NS))
+            memory_reset(mut sut)
+        }
+    }
+
+    fn apply(mut sut: MemorySut, a: ProtoAction) fails { verify.Refused } {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.nanos(sut.now_ns))
+            memory_apply(mut sut, a)?
+        }
+    }
+
+    fn observe(sut: MemorySut) -> ProtoState {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.nanos(sut.now_ns))
+            memory_observe(sut)
+        }
+    }
+}
+
+priv fn memory_reset(mut sut: MemorySut) needs { std.sys.Clock } {
+    sut.now_ns = PROTO_START_NS
+    sut.outbox_count = 0
+    sut.seen_signals = std.BTreeMap.new()
+    sut.unexpected_error = false
+    let store = flatline.workflow.MemoryStore.new()
+    let seed_res: Result<(), flatline.workflow.StoreError> =
+        provide { flatline.workflow.Store.Memory(store.handle()) } {
+            try seed_protocol_fixture(sut.now_ns)
+        }
+    sut.state = flatline.workflow.MemoryStore.into_state(move store)
+    if seed_res.is_err() {
+        sut.unexpected_error = true
+    }
+}
+
+priv fn memory_apply(mut sut: MemorySut, a: ProtoAction) needs { std.sys.Clock } fails { verify.Refused } {
+    if a == ProtoAction.ExpireLease {
+        let st = std.mem.replace(mut sut.state, flatline.workflow.MemoryState.new())
+        let store = flatline.workflow.MemoryStore.from_state(move st)
+        let obs_res: Result<ProtoState, flatline.workflow.StoreError> =
+            provide { flatline.workflow.Store.Memory(store.handle()) } {
+                try observe_store_state(sut.now_ns, sut.outbox_count)
+            }
+        sut.state = flatline.workflow.MemoryStore.into_state(move store)
+        match obs_res {
+            .Ok(obs) => {
+                if obs.status != ProtoStatus.InFlight || obs.lease_expired {
+                    fail verify.Refused {}
+                }
+                sut.now_ns = std.u64.saturating_add(sut.now_ns, PROTO_LEASE_EXPIRE_ADVANCE_NS)
+                return
+            }
+            .Err(_err) => {
+                sut.unexpected_error = true
+                return
+            }
+        }
+    }
+
+    let st = std.mem.replace(mut sut.state, flatline.workflow.MemoryState.new())
+    let store = flatline.workflow.MemoryStore.from_state(move st)
+    let outcome: SutStepOutcome =
+        provide { flatline.workflow.Store.Memory(store.handle()) } {
+            try {
+                apply_store_action(a, sut.now_ns)?
+                let added = drain_new_outbox_signals(sut.now_ns, mut sut.seen_signals)?
+                sut.outbox_count = std.u64.saturating_add(sut.outbox_count, added)
+                SutStepOutcome.Applied
+            } catch {
+                verify.Refused {} => SutStepOutcome.Refused
+                flatline.workflow.StoreError.NotFound { .. }
+                | flatline.workflow.StoreError.AlreadyExists { .. }
+                | flatline.workflow.StoreError.AlreadyProcessed { .. }
+                | flatline.workflow.StoreError.Conflict { .. }
+                | flatline.workflow.StoreError.StaleAttempt { .. }
+                | flatline.workflow.StoreError.WrongLeaseOwner { .. }
+                | flatline.workflow.StoreError.NotReady { .. }
+                | flatline.workflow.StoreError.NotClaimable { .. }
+                | flatline.workflow.StoreError.QueuePaused { .. }
+                | flatline.workflow.StoreError.InvalidState { .. }
+                | flatline.workflow.StoreError.FaultInjected { .. }
+                | flatline.workflow.StoreError.Backend { .. } => SutStepOutcome.StoreFailed
+            }
+        }
+    sut.state = flatline.workflow.MemoryStore.into_state(move store)
+    match outcome {
+        .Applied => {}
+        .Refused => fail verify.Refused {}
+        .StoreFailed => {
+            // Unexpected StoreError: do not mask as Refused; poison observe() so both
+            // legal transitions (ConformDrift) and illegal actions (ConformAccepted) fail loudly.
+            sut.unexpected_error = true
+        }
+    }
+}
+
+priv fn memory_observe(sut: MemorySut) -> ProtoState needs { std.sys.Clock } {
+    if sut.unexpected_error {
+        return ProtoState {
+            status: ProtoStatus.Failed
+            attempt: 0
+            retry_attempt: 0
+            paused: false
+            lease_expired: false
+            outbox_count: std.u64.MAX
+        }
+    }
+    let store = flatline.workflow.MemoryStore.from_state(sut.state.clone())
+    defer flatline.workflow.MemoryStore.close(move store)
+    let obs_res: Result<ProtoState, flatline.workflow.StoreError> =
+        provide { flatline.workflow.Store.Memory(store.handle()) } {
+            try observe_store_state(sut.now_ns, sut.outbox_count)
+        }
+    match obs_res {
+        .Ok(s) => s
+        .Err(_err) => ProtoState {
+            status: ProtoStatus.Failed
+            attempt: 0
+            retry_attempt: 0
+            paused: false
+            lease_expired: false
+            outbox_count: std.u64.MAX
+        }
+    }
+}
+
+/// Prove via pure `verify.Spec.conform` that `Store.Memory` matches every reachable state, transition, and refusal of `IntentProtocolModel`.
+pub fn verify_memory_store_conforms() needs { std.test.Asserts } {
+    let sp = protocol_spec(3)
+    let found = sp.try_explore(.{ name: "memory_store_protocol", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    assert found.space.states_len() > 1
+    assert found.space.generated_edges() > 0
+
+    let sut = MemorySut {
+        state: flatline.workflow.MemoryState.new()
+        now_ns: PROTO_START_NS
+        outbox_count: 0
+        seen_signals: std.BTreeMap.new()
+        unexpected_error: false
+    }
+    sp.conform(found.space, mut sut, .{ name: "store_memory_conform" })
+}

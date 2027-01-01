@@ -1,0 +1,537 @@
+namespace flatline.store.pg
+
+/// Durable multi-worker PostgreSQL `flatline.workflow.Store` layer backed by
+/// `pkg/pg` and `pkg/sql.pg.Pool`.
+pub layer Store.Postgres(
+    store: Store,
+): flatline.workflow.Store needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} {
+    fn start_workflow(req: flatline.workflow.StartWorkflowRequest) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
+        validate_create_workflow_args(req.initial, .Some(req.initial.dedupe_key.clone()))?
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                start_workflow_tx(mut tx, req, store.injected_clock) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn create_workflow(
+        env: flatline.workflow.SnapshotEnvelope,
+        dedupe_key: Option<str>,
+        audit: flatline.workflow.AuditEntry,
+    ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
+        validate_create_workflow_args(env, dedupe_key)?
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                create_workflow_tx(mut tx, env, dedupe_key, audit, flatline.workflow.creation_identity(env)) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn load_workflow(workflow_id: str) -> flatline.workflow.SnapshotEnvelope fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                load_workflow_conn(mut tx, workflow_id) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn find_by_dedupe_key(dedupe_key: str) -> Option<str> fails { flatline.workflow.StoreError } {
+        if dedupe_key.is_empty() { return .None }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                find_by_dedupe_key_conn(mut tx, dedupe_key) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn list_workflows(filter: flatline.workflow.Filter) -> Vec<flatline.workflow.SnapshotEnvelope> fails { flatline.workflow.StoreError } {
+        if filter.limit == 0 { return [] }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                list_workflows_conn(mut tx, filter) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn pending_delivery(now_ns: u64) -> Option<str> fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                pending_delivery_conn(mut tx, now_ns) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn migrate_definition(req: flatline.workflow.DefinitionMigration) fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                migrate_definition_tx(mut tx, req, store.injected_clock) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn commit_transition(req: flatline.workflow.CommitTransitionRequest) fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                commit_transition_tx(mut tx, req, store.injected_clock) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn commit_noop_transition(
+        workflow_id: str,
+        expected_revision: u64,
+        ack_signal: Option<flatline.workflow.SignalRecord>,
+        audit: flatline.workflow.AuditEntry,
+        now_ns: u64,
+    ) fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                commit_noop_transition_tx(
+                    mut tx, workflow_id, expected_revision, ack_signal, audit, now_ns, store.injected_clock,
+                ) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn append_audit(
+        workflow_id: str,
+        audit: flatline.workflow.AuditEntry,
+        once_for_definition: Option<u32>,
+    ) fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                append_audit_tx(mut tx, workflow_id, audit, once_for_definition) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn audit_log(workflow_id: str) -> Vec<flatline.workflow.AuditEntry> fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                audit_log_conn(mut tx, workflow_id) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn load_intent(idempotency_key: str) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                load_intent_conn(mut tx, idempotency_key) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn list_intents(workflow_id: str) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                list_intents_conn(mut tx, workflow_id) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn list_dead_letters(queue: Option<str>, limit: u64) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        if limit == 0 { return [] }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                select_outcomes(mut tx, .DeadLetter, .None, queue, .None, limit) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn list_unknown_outcomes(queue: Option<str>, limit: u64) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        if limit == 0 { return [] }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                select_outcomes(mut tx, .UnknownOutcome, .None, queue, .None, limit) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn review_page(
+        status: flatline.workflow.ActivityStatus,
+        workflow_id: Option<str>,
+        queue: Option<str>,
+        after: Option<flatline.workflow.ReviewCursor>,
+        limit: u64,
+    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                select_outcomes(mut tx, status, workflow_id, queue, after, limit) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn claim_intent(
+        idempotency_key: str,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        definition_version: u32,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                claim_intent_tx(mut tx, idempotency_key, owner, store.injected_clock, lease_ttl_ns, definition_version) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn claim_next_due(
+        queue: str,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        definition_version: u32,
+    ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                claim_next_due_tx(mut tx, queue, owner, store.injected_clock, lease_ttl_ns, definition_version) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn heartbeat_intent(
+        idempotency_key: str,
+        expected_attempt: u64,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        progress_json: Option<str>,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                heartbeat_intent_tx(
+                    mut tx, idempotency_key, expected_attempt, owner, store.injected_clock, lease_ttl_ns, progress_json,
+                ) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn update_intent(
+        expected_attempt: u64,
+        expected_owner: str,
+        intent: flatline.workflow.ActivityIntent,
+        audit: flatline.workflow.AuditEntry,
+    ) fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                update_intent_tx(mut tx, expected_attempt, expected_owner, intent, audit, store.injected_clock) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn reconcile_intent_record(
+        idempotency_key: str,
+        expected_attempt: u64,
+        outcome: flatline.workflow.ReconciliationOutcome,
+        now_ns: u64,
+        evidence: flatline.workflow.OperatorEvidence,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                reconcile_intent_tx(mut tx, idempotency_key, expected_attempt, outcome, now_ns, evidence) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn replay_dead_letter(
+        idempotency_key: str,
+        expected_attempt: u64,
+        now_ns: u64,
+        reason: str,
+        evidence: flatline.workflow.OperatorEvidence,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                replay_dead_letter_tx(mut tx, idempotency_key, expected_attempt, now_ns, reason, evidence) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn recover_expired(workflow_id: Option<str>, now_ns: u64, limit: u64) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        if limit == 0 { return [] }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                recover_expired_tx(mut tx, workflow_id, store.injected_clock, limit) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn set_queue_paused(queue: str, paused: bool, now_ns: u64) fails { flatline.workflow.StoreError } {
+        if queue.is_empty() {
+            fail flatline.workflow.StoreError.InvalidState { detail: "queue name must not be empty" }
+        }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                set_queue_paused_tx(mut tx, queue, paused, now_ns) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn is_queue_paused(queue: str) -> bool fails { flatline.workflow.StoreError } {
+        if queue.is_empty() { return false }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                is_queue_paused_conn(mut tx, queue) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn schedule_timer(timer: flatline.workflow.TimerRecord) fails { flatline.workflow.StoreError } {
+        flatline.workflow.validate_timer(timer)?
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                schedule_timer_tx(mut tx, timer) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn cancel_timer(timer_id: str, now_ns: u64) -> bool fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                cancel_timer_tx(mut tx, timer_id, now_ns) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn claim_due_timers(now_ns: u64, limit: u64, definition_version: u32) -> Vec<flatline.workflow.TimerRecord> fails { flatline.workflow.StoreError } {
+        if limit == 0 { return [] }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                claim_due_timers_tx(mut tx, now_ns, limit, definition_version) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn enqueue_signal(signal: flatline.workflow.SignalRecord) -> bool fails { flatline.workflow.StoreError } {
+        flatline.workflow.validate_initial_signal(signal)?
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                enqueue_signal_tx(mut tx, signal, store.injected_clock) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn claim_pending_signals(
+        workflow_id: Option<str>,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        limit: u64,
+        definition_version: u32,
+    ) -> Vec<flatline.workflow.SignalRecord> fails { flatline.workflow.StoreError } {
+        flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
+        if limit == 0 { return [] }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                claim_pending_signals_conn(
+                    mut tx, workflow_id, owner, store.injected_clock, lease_ttl_ns, limit, definition_version,
+                ) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn ack_signal(claim: flatline.workflow.SignalRecord, now_ns: u64, confirm_only: bool) fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                acknowledge_tx(mut tx, claim.workflow_id, claim, true, confirm_only, store.injected_clock) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn create_barrier(barrier: flatline.workflow.BatchBarrier) fails { flatline.workflow.StoreError } {
+        flatline.workflow.validate_barrier(barrier)?
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                create_barrier_tx(mut tx, barrier) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn record_child_outcome(
+        barrier_id: str,
+        child_workflow_id: str,
+        outcome: flatline.workflow.ChildOutcome,
+        now_ns: u64,
+    ) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
+        if child_workflow_id.is_empty() {
+            fail flatline.workflow.StoreError.InvalidState { detail: "child_workflow_id must not be empty" }
+        }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                record_child_outcome_tx(mut tx, barrier_id, child_workflow_id, outcome, now_ns) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
+    fn load_barrier(barrier_id: str) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                load_barrier_conn(mut tx, barrier_id) catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+}

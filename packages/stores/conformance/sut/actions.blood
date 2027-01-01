@@ -1,0 +1,474 @@
+namespace flatline.store.conformance
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+priv fn proto_status_from_activity(status: flatline.workflow.ActivityStatus) -> ProtoStatus {
+    match status {
+        .Pending => ProtoStatus.Pending
+        .InFlight => ProtoStatus.InFlight
+        .Succeeded => ProtoStatus.Succeeded
+        .Failed => ProtoStatus.Failed
+        .DeadLetter => ProtoStatus.DeadLetter
+        .UnknownOutcome => ProtoStatus.UnknownOutcome
+    }
+}
+
+priv fn observe_store_state(
+    now_ns: u64,
+    outbox_count: u64,
+) -> ProtoState needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let intent = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+    let paused = flatline.workflow.Store.is_queue_paused(PROTO_QUEUE)?
+    let status = proto_status_from_activity(intent.status)
+    let lease_expired = status == ProtoStatus.InFlight && intent.lease_expires_at_ns <= now_ns
+    ProtoState {
+        status
+        attempt: intent.attempt
+        retry_attempt: intent.retry_attempt
+        paused
+        lease_expired
+        outbox_count
+    }
+}
+
+priv fn drain_new_outbox_signals(
+    now_ns: u64,
+    mut seen_signals: std.BTreeMap<str, bool>,
+) -> u64 needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let claimed = flatline.workflow.Store.claim_pending_signals(
+        .Some(PROTO_WF_ID),
+        "conformance-observer",
+        now_ns,
+        PROTO_LEASE_TTL_NS,
+        100,
+    )?
+    if claimed.is_empty() {
+        return 0
+    }
+    let cur_intent = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+    let added: u64 = 0
+    for sig in claimed {
+        if sig.workflow_id != PROTO_WF_ID {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "outbox signal belonged to unexpected workflow"
+            }
+        }
+        if seen_signals.contains(sig.signal_id) {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "outbox signal_id was delivered more than once"
+            }
+        }
+        let decoded = std.json.decode<flatline.workflow.ActivityIntent>(sig.payload_json) catch {
+            err => fail flatline.workflow.StoreError.InvalidState {
+                detail: "outbox signal payload failed ActivityIntent decode: ${err.format()}"
+            }
+        }
+        if decoded.idempotency_key != PROTO_INTENT_KEY || decoded.workflow_id != PROTO_WF_ID {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "outbox signal payload referenced unexpected intent"
+            }
+        }
+        if decoded.status != cur_intent.status
+            || decoded.attempt != cur_intent.attempt
+            || decoded.retry_attempt != cur_intent.retry_attempt
+        {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "outbox signal payload did not round-trip current intent status/attempt"
+            }
+        }
+        let outcome_tag = match decoded.status {
+            .Succeeded => "succeeded"
+            .Failed => "failed"
+            .DeadLetter => "dead_letter"
+            .UnknownOutcome => "unknown_outcome"
+            .Pending | .InFlight => fail flatline.workflow.StoreError.InvalidState {
+                detail: "non-terminal intent status must not emit outbox signal"
+            }
+        }
+        let expected_signal_name = match decoded.status {
+            .Succeeded => flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED
+            .Failed => flatline.workflow.SIGNAL_ACTIVITY_FAILED
+            .DeadLetter => flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
+            .UnknownOutcome => flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+            .Pending | .InFlight => fail flatline.workflow.StoreError.InvalidState {
+                detail: "non-terminal intent status must not emit outbox signal"
+            }
+        }
+        let expected_sig_id = flatline.workflow.new_intent_signal_id(
+            decoded.idempotency_key,
+            decoded.attempt,
+            outcome_tag,
+        ) catch {
+            err => fail flatline.workflow.StoreError.InvalidState { detail: std.text.show(err) }
+        }
+        if sig.signal_id != expected_sig_id {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "outbox signal_id did not match canonical new_intent_signal_id"
+            }
+        }
+        if sig.signal_name != expected_signal_name {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "outbox signal_name did not match canonical SIGNAL_ACTIVITY_* constant"
+            }
+        }
+        seen_signals.insert(sig.signal_id.clone(), true)
+        flatline.workflow.Store.ack_signal(sig, now_ns)?
+        added = std.u64.saturating_add(added, 1)
+    }
+    added
+}
+
+priv fn apply_store_action(
+    a: ProtoAction,
+    now_ns: u64,
+) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError, verify.Refused } {
+    match a {
+        .ClaimA => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let paused = flatline.workflow.Store.is_queue_paused(PROTO_QUEUE)?
+            let res = try flatline.workflow.Store.claim_intent(
+                PROTO_INTENT_KEY,
+                "worker-a",
+                now_ns,
+                PROTO_LEASE_TTL_NS,
+            )
+            match res {
+                .Ok(_) => {}
+                .Err(err) => match err {
+                    .QueuePaused { queue }
+                        if cur.status == flatline.workflow.ActivityStatus.Pending
+                            && paused
+                            && queue == PROTO_QUEUE => {
+                        fail verify.Refused {}
+                    }
+                    .NotClaimable { idempotency_key, status }
+                        if cur.status != flatline.workflow.ActivityStatus.Pending
+                            && idempotency_key == PROTO_INTENT_KEY
+                            && status == cur.status => {
+                        fail verify.Refused {}
+                    }
+                    _ => fail err
+                }
+            }
+        }
+        .ClaimB => {
+            let maybe = flatline.workflow.Store.claim_next_due(
+                PROTO_QUEUE,
+                "worker-b",
+                now_ns,
+                PROTO_LEASE_TTL_NS,
+            )?
+            if maybe.is_none() {
+                fail verify.Refused {}
+            }
+        }
+        .Pause => {
+            let paused = flatline.workflow.Store.is_queue_paused(PROTO_QUEUE)?
+            if paused {
+                fail verify.Refused {}
+            }
+            flatline.workflow.Store.set_queue_paused(PROTO_QUEUE, true, now_ns)?
+        }
+        .Resume => {
+            let paused = flatline.workflow.Store.is_queue_paused(PROTO_QUEUE)?
+            if !paused {
+                fail verify.Refused {}
+            }
+            flatline.workflow.Store.set_queue_paused(PROTO_QUEUE, false, now_ns)?
+        }
+        .HeartbeatOk => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let owner = if cur.lease_owner.is_empty() { "worker-a" } else { cur.lease_owner.clone() }
+            let res = try flatline.workflow.Store.heartbeat_intent(
+                PROTO_INTENT_KEY,
+                cur.attempt,
+                owner,
+                now_ns,
+                PROTO_LEASE_TTL_NS,
+                .Some(r#"{"pct":50}"#),
+            )
+            match res {
+                .Ok(_) => {}
+                .Err(err) => match err {
+                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight
+                        || now_ns >= cur.lease_expires_at_ns => {
+                        fail verify.Refused {}
+                    }
+                    _ => fail err
+                }
+            }
+        }
+        .HeartbeatStale => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let stale_attempt = std.u64.saturating_sub(cur.attempt, 1)
+            let active_owner = if cur.lease_owner.is_empty() { "worker-a" } else { cur.lease_owner.clone() }
+            let wrong_owner = if active_owner == "worker-a" { "worker-b" } else { "worker-a" }
+            let r_stale = try flatline.workflow.Store.heartbeat_intent(
+                PROTO_INTENT_KEY,
+                stale_attempt,
+                active_owner,
+                now_ns,
+                PROTO_LEASE_TTL_NS,
+                .Some(r#"{"stale":true}"#),
+            )
+            match r_stale {
+                .Ok(_) => return
+                .Err(err) => match err {
+                    .StaleAttempt { expected_attempt, actual_attempt }
+                        if cur.attempt > 0
+                            && expected_attempt == stale_attempt
+                            && actual_attempt == cur.attempt => {}
+                    .InvalidState { .. }
+                        if cur.attempt == 0
+                            && cur.status != flatline.workflow.ActivityStatus.InFlight => {}
+                    _ => fail err
+                }
+            }
+            let r_wrong_owner = try flatline.workflow.Store.heartbeat_intent(
+                PROTO_INTENT_KEY,
+                cur.attempt,
+                wrong_owner,
+                now_ns,
+                PROTO_LEASE_TTL_NS,
+                .Some(r#"{"wrong_owner":true}"#),
+            )
+            match r_wrong_owner {
+                .Ok(_) => return
+                .Err(err) => match err {
+                    .WrongLeaseOwner { expected_owner, actual_owner }
+                        if cur.status == flatline.workflow.ActivityStatus.InFlight
+                            && expected_owner == wrong_owner
+                            && actual_owner == cur.lease_owner => {}
+                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight => {}
+                    _ => fail err
+                }
+            }
+            fail verify.Refused {}
+        }
+        .ExpireLease => {
+            fail verify.Refused {}
+        }
+        .Recover => {
+            let recovered = flatline.workflow.Store.recover_expired(.Some(PROTO_WF_ID), now_ns, 10)?
+            if recovered.is_empty() {
+                fail verify.Refused {}
+            }
+        }
+        .CompleteOk => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let owner = if cur.lease_owner.is_empty() { "worker-a" } else { cur.lease_owner.clone() }
+            let next = cur.clone()
+            next.status = flatline.workflow.ActivityStatus.Succeeded
+            next.output_json = r#"{"ok":true}"#
+            next.error_detail = ""
+            next.updated_at_ns = now_ns
+            let audit = flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: PROTO_WF_ID
+                revision: cur.workflow_revision
+                at_ns: now_ns
+                kind: flatline.workflow.AuditKind.ActivityCompleted
+                idempotency_key: PROTO_INTENT_KEY
+            }
+            let res = try flatline.workflow.Store.update_intent(cur.attempt, owner, next, audit)
+            match res {
+                .Ok(()) => {}
+                .Err(err) => match err {
+                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight
+                        || now_ns >= cur.lease_expires_at_ns => {
+                        fail verify.Refused {}
+                    }
+                    _ => fail err
+                }
+            }
+        }
+        .CompleteStale => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let stale_attempt = std.u64.saturating_sub(cur.attempt, 1)
+            let active_owner = if cur.lease_owner.is_empty() { "worker-a" } else { cur.lease_owner.clone() }
+            let wrong_owner = if active_owner == "worker-a" { "worker-b" } else { "worker-a" }
+            let next_stale = cur.clone()
+            next_stale.attempt = stale_attempt
+            next_stale.status = flatline.workflow.ActivityStatus.Succeeded
+            next_stale.output_json = r#"{"stale":true}"#
+            next_stale.updated_at_ns = now_ns
+            let audit = flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: PROTO_WF_ID
+                revision: cur.workflow_revision
+                at_ns: now_ns
+                kind: flatline.workflow.AuditKind.ActivityCompleted
+                idempotency_key: PROTO_INTENT_KEY
+            }
+            let r_stale = try flatline.workflow.Store.update_intent(
+                stale_attempt,
+                active_owner,
+                next_stale,
+                audit,
+            )
+            match r_stale {
+                .Ok(()) => return
+                .Err(err) => match err {
+                    .StaleAttempt { expected_attempt, actual_attempt }
+                        if cur.attempt > 0
+                            && expected_attempt == stale_attempt
+                            && actual_attempt == cur.attempt => {}
+                    .InvalidState { .. }
+                        if cur.attempt == 0
+                            && cur.status != flatline.workflow.ActivityStatus.InFlight => {}
+                    _ => fail err
+                }
+            }
+            let next_wrong_owner = cur.clone()
+            next_wrong_owner.status = flatline.workflow.ActivityStatus.Succeeded
+            next_wrong_owner.output_json = r#"{"wrong_owner":true}"#
+            next_wrong_owner.updated_at_ns = now_ns
+            let r_wrong_owner = try flatline.workflow.Store.update_intent(
+                cur.attempt,
+                wrong_owner,
+                next_wrong_owner,
+                audit,
+            )
+            match r_wrong_owner {
+                .Ok(()) => return
+                .Err(err) => match err {
+                    .WrongLeaseOwner { expected_owner, actual_owner }
+                        if cur.status == flatline.workflow.ActivityStatus.InFlight
+                            && expected_owner == wrong_owner
+                            && actual_owner == cur.lease_owner => {}
+                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight => {}
+                    _ => fail err
+                }
+            }
+            fail verify.Refused {}
+        }
+        .ExhaustToDlq => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let owner = if cur.lease_owner.is_empty() { "worker-a" } else { cur.lease_owner.clone() }
+            let next = cur.clone()
+            next.status = flatline.workflow.ActivityStatus.DeadLetter
+            next.retry_attempt = std.u64.saturating_add(cur.retry_attempt, 1)
+            next.error_detail = "retries exhausted"
+            next.updated_at_ns = now_ns
+            let audit = flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: PROTO_WF_ID
+                revision: cur.workflow_revision
+                at_ns: now_ns
+                kind: flatline.workflow.AuditKind.ActivityDeadLettered
+                detail: "retries exhausted"
+                idempotency_key: PROTO_INTENT_KEY
+            }
+            let res = try flatline.workflow.Store.update_intent(cur.attempt, owner, next, audit)
+            match res {
+                .Ok(()) => {}
+                .Err(err) => match err {
+                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight
+                        || now_ns >= cur.lease_expires_at_ns => {
+                        fail verify.Refused {}
+                    }
+                    _ => fail err
+                }
+            }
+        }
+        .ReplayDlq => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let res = try flatline.workflow.Store.replay_dead_letter(
+                PROTO_INTENT_KEY,
+                cur.attempt,
+                now_ns,
+                "operator replay",
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
+            )
+            match res {
+                .Ok(_) => {}
+                .Err(err) => match err {
+                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.DeadLetter => {
+                        fail verify.Refused {}
+                    }
+                    _ => fail err
+                }
+            }
+        }
+        .ReconcileStale => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let stale = std.u64.saturating_sub(cur.attempt, 1)
+            let res = try flatline.workflow.Store.reconcile_intent_record(
+                PROTO_INTENT_KEY, stale, .ConfirmedNotExecuted, now_ns,
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true },
+            )
+            match res {
+                .Ok(_) => {}
+                .Err(err) => match err {
+                    .StaleAttempt { expected_attempt, actual_attempt }
+                        if expected_attempt == stale && actual_attempt == cur.attempt => fail verify.Refused {}
+                    _ => fail err
+                }
+            }
+        }
+        .ReconcileOk => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let res = try flatline.workflow.Store.reconcile_intent_record(
+                PROTO_INTENT_KEY,
+                cur.attempt,
+                flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
+                    output_json: r#"{"reconciled":true}"#
+                },
+                now_ns,
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
+            )
+            match res {
+                .Ok(_) => {}
+                .Err(err) => match err {
+                    .InvalidState { .. } | .AlreadyProcessed { .. } if cur.status != flatline.workflow.ActivityStatus.UnknownOutcome => {
+                        fail verify.Refused {}
+                    }
+                    _ => fail err
+                }
+            }
+        }
+        .ReconcileNotExec => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let res = try flatline.workflow.Store.reconcile_intent_record(
+                PROTO_INTENT_KEY,
+                cur.attempt,
+                flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,
+                now_ns,
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true },
+            )
+            match res {
+                .Ok(_) => {}
+                .Err(err) => match err {
+                    .InvalidState { .. } | .AlreadyProcessed { .. } if cur.status != flatline.workflow.ActivityStatus.UnknownOutcome => {
+                        fail verify.Refused {}
+                    }
+                    _ => fail err
+                }
+            }
+        }
+        .ReconcileFail => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let res = try flatline.workflow.Store.reconcile_intent_record(
+                PROTO_INTENT_KEY,
+                cur.attempt,
+                flatline.workflow.ReconciliationOutcome.ConfirmedFailed {
+                    detail: "confirmed failed externally"
+                },
+                now_ns,
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
+            )
+            match res {
+                .Ok(_) => {}
+                .Err(err) => match err {
+                    .InvalidState { .. } | .AlreadyProcessed { .. } if cur.status != flatline.workflow.ActivityStatus.UnknownOutcome => {
+                        fail verify.Refused {}
+                    }
+                    _ => fail err
+                }
+            }
+        }
+    }
+}

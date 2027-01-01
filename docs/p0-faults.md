@@ -8,8 +8,8 @@ Use the locked Blood packages, Bun 1.5+, a checkout containing commit `4c5a2927b
 
 ```sh
 export BLOOD_NO_VERDICT_CACHE=1
-blood --frozen test --skip-tag pg packages/runner/fault_provider_tests.blood packages/runner/fault_retry_tests.blood packages/stores/conformance/fault_agreement_tests.blood packages/stores/sqlite/fault_agreement_tests.blood
-blood --frozen test --tag pg packages/stores/pg/fault_agreement_tests.blood
+blood --frozen test --skip-tag pg packages/runner/fault_provider_tests.blood packages/runner/fault_retry_tests.blood packages/stores/conformance/tests/fault_agreement_tests.blood packages/stores/sqlite/tests/faults/fault_agreement_tests.blood
+blood --frozen test --tag pg packages/stores/pg/tests/faults/fault_agreement_tests.blood
 bun test verify/verdicts/fault-verdict.test.ts
 bun verify/faults/fault_transactions.ts --historical --restore --boundaries --pg-port 5432 --release
 ```
@@ -39,17 +39,17 @@ Counts are per adapter and exclude historical preparation. The new case includes
 
 ## Verifier agreement
 
-[The shipping trace](../packages/stores/conformance/fault_agreement.blood) starts in `AwaitingApproval`. An ignored duplicate is an audited self-loop. A rejected request produces no model edge. Both consume their own claimed signal and preserve state and revision, even if a faulty machine supplies `Approved` as the returned state. A following dispatch is rejected. A real approval advances to revision 1 without commands. Dispatch from `Approved` advances to `Shipped` at revision 2 and emits `Ship` then `Notify`. The commands come from one decision on the approved input state. Their keys use the committed revision and positions 0 and 1. Emission order gives no guarantee about parallel worker completion order.
+[The shipping trace](../packages/stores/conformance/suites/faults/fault_agreement.blood) starts in `AwaitingApproval`. An ignored duplicate is an audited self-loop. A rejected request produces no model edge. Both consume their own claimed signal and preserve state and revision, even if a faulty machine supplies `Approved` as the returned state. A following dispatch is rejected. A real approval advances to revision 1 without commands. Dispatch from `Approved` advances to `Shipped` at revision 2 and emits `Ship` then `Notify`. The commands come from one decision on the approved input state. Their keys use the committed revision and positions 0 and 1. Emission order gives no guarantee about parallel worker completion order.
 
 With approval disabled, the model must explore only the initial state. Enabling approval makes three states reachable. The pure run, returned transitions and three stores are checked step by step. The SQL stores are also reopened at the end to compare the journal and all audit revisions. Swapping the commands in an isolated copy left the graph check green while the pure run, Memory and file SQLite tests failed. The state graph alone cannot prove the command contract.
 
 ## Independent order catalogue
 
-[The input table](../packages/stores/conformance/fault_catalogue.blood) reaches the four order states by breadth-first traversal from `Unpaid`. It does not call [the machine](../packages/stores/conformance/fault_order.blood) to find successors. The shortest paths to Paid, Cancelled and Shipped are Pay(10), Cancel and Pay(10) then Ship. The model enables accepted inputs only. The direct checks include ignored and rejected inputs.
+[The input table](../packages/stores/conformance/suites/faults/fault_catalogue.blood) reaches the four order states by breadth-first traversal from `Unpaid`. It does not call [the machine](../packages/stores/conformance/suites/faults/fault_order.blood) to find successors. The shortest paths to Paid, Cancelled and Shipped are Pay(10), Cancel and Pay(10) then Ship. The model enables accepted inputs only. The direct checks include ignored and rejected inputs.
 
 The finite part covers Ship, Cancel and Refresh in every state. Pay uses nine representatives of the unsigned 64-bit amount. Zero is invalid. Values 1 and 9 are below the minimum. Values 10, 11 and 19 exercise ordinary booking. Values 20, 21 and the maximum exercise the higher-priority review guard where both thresholds match. Other amounts and syntactically malformed input bytes are outside this check. An exhaustive match covers each input variant. The assertions require four reachable states, twelve unique inputs per state, forty-eight comparisons and exhausted exploration. An interrupted comparison after 47 rows must fail.
 
-[Negative controls](../packages/stores/conformance/fault_catalogue_tests.blood) all have an empty shortest failing prefix from Unpaid. Their model searches exhaust even with the defects present.
+[Negative controls](../packages/stores/conformance/tests/fault_catalogue_tests.blood) all have an empty shortest failing prefix from Unpaid. Their model searches exhaust even with the defects present.
 
 | Mutation | Input | Expected | Actual | First difference |
 | --- | --- | --- | --- | --- |
@@ -91,7 +91,7 @@ Applications must persist the business ID in their immutable input and keep the 
 | Temporal #3258 | A child remains uncertain through parent restart. A late provider effect cannot settle an expired claim. A receipt permits explicit success reconciliation before the parent continues. |
 | Temporal #10639 and XState #5892 | The parent is offline during completion. The child writer dies after commit. After two reopens the pending notification advances the parent exactly once without relaunching the charge. |
 | Azure #1947 | Race two identical child submissions. Require one creation and one deduplication. Reject changed input, parent, batch, an unregistered reporter on a registered batch, and a registered child reporting elsewhere. Verify unchanged rows and subsequent convergence. |
-| Effect #10124 and #10787 | [Named inspection](../packages/stores/conformance/membership.blood) persists success, rejection or cancellation before parent delivery. Duplicate and foreign reports race the real one. The same worker and a replacement observe one completion. An expired claim cannot authorize the parent. Two reopens after the final decision preserve the correct closure. |
+| Effect #10124 and #10787 | [Named inspection](../packages/stores/conformance/suites/protocol/membership.blood) persists success, rejection or cancellation before parent delivery. Duplicate and foreign reports race the real one. The same worker and a replacement observe one completion. An expired claim cannot authorize the parent. Two reopens after the final decision preserve the correct closure. |
 | Effect #10861, #10862 and #10838 | A named wait refuses self-dependencies, nested cycles, a second parent and missing members. Starting a child after a premature wait fails allows a fresh valid registration. An unrelated registered child cannot substitute for inspection. |
 | Late provider | [The runner fixture](../packages/runner/fault_provider_tests.blood) pauses after the last successful keepalive. It exercises a late receipt, lost reply and explicit attempt fence. Only a fence permits the tested negative reconciliation and retry under the original key. |
 

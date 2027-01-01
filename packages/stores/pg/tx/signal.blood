@@ -1,0 +1,149 @@
+namespace flatline.store.pg
+
+priv fn try_insert_signal_tx(
+    mut tx: pg.Conn,
+    signal: flatline.workflow.SignalRecord,
+    default_created_at_ns: u64 = 0,
+) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    pg_exec(
+        mut tx,
+        "INSERT INTO signals (signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (signal_id) DO NOTHING",
+        [
+            param_text(signal.signal_id),
+            param_text(signal.workflow_id),
+            param_text(signal.signal_name),
+            param_text(signal.payload_json),
+            param_text(signal_status_to_str(signal.status)),
+            param_text(signal.lease_owner),
+            param_u64(signal.lease_expires_at_ns),
+            param_u64(if signal.created_at_ns == 0 { default_created_at_ns } else { signal.created_at_ns }),
+            param_u64(signal.processed_at_ns),
+        ],
+        STMT_TRY_INSERT_SIGNAL,
+        pg.PrepareMode.Auto,
+    )?
+}
+
+priv fn insert_outbox_tx(
+    mut tx: pg.Conn,
+    signal: flatline.workflow.SignalRecord,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    if try_insert_signal_tx(mut tx, signal)? != 1 {
+        fail flatline.workflow.StoreError.AlreadyExists { key: signal.signal_id.clone() }
+    }
+}
+
+priv fn acknowledge_tx(
+    mut tx: pg.Conn,
+    workflow_id: str,
+    claim: flatline.workflow.SignalRecord,
+    direct: bool,
+    confirm_only: bool,
+    injected: bool,
+    park: bool = false,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut tx, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1 FOR UPDATE",
+        [param_text(claim.signal_id)], STMT_LOCK_SIGNAL_FOR_ACK, pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: claim.signal_id.clone() }
+    }
+    let current = decode_signal_row(rs, 0)?
+    let decision = lease_now_tx(mut tx, injected)?
+    if !flatline.workflow.should_ack_signal(current, claim, workflow_id, decision, direct)? {
+        return
+    }
+    if confirm_only {
+        fail flatline.workflow.StoreError.InvalidState { detail: "driver did not acknowledge this delivery" }
+    }
+    if park {
+        let _ = pg_exec(mut tx,
+            "UPDATE signals SET status = 'Parked', lease_owner = '', lease_expires_at_ns = $1 WHERE signal_id = $2",
+            [param_u64(0), param_text(claim.signal_id)], 0, pg.PrepareMode.None,
+        )?
+        return
+    }
+    let _ = pg_exec(
+        mut tx,
+        "UPDATE signals SET status = 'Processed', processed_by = lease_owner, lease_owner = '', lease_expires_at_ns = $1, processed_at_ns = $2 WHERE signal_id = $3",
+        [param_u64(0), param_u64(decision), param_text(claim.signal_id)],
+        STMT_MARK_SIGNAL_PROCESSED, pg.PrepareMode.Auto,
+    )?
+}
+
+priv fn enqueue_signal_tx(
+    mut tx: pg.Conn,
+    signal: flatline.workflow.SignalRecord,
+    injected: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
+    let existing = pg_query(
+        mut tx, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1",
+        [param_text(signal.signal_id)], STMT_SIGNAL_DUPLICATE, pg.PrepareMode.Auto,
+    )?
+    if !existing.rows.is_empty() {
+        flatline.workflow.validate_signal_duplicate(decode_signal_row(existing, 0)?, signal)?
+        false
+    } else {
+        let closure = receiver_tx(mut tx, signal.workflow_id)?
+        let stamp = if closure == .Open && signal.created_at_ns == 0 {
+            lease_now_tx(mut tx, injected)?
+        } else { 0u64 }
+        if closure == .Open && try_insert_signal_tx(mut tx, signal, stamp)? == 1 {
+            true
+        } else {
+            // The conflicting insert has finished. Read immutable columns
+            // in a fresh statement so a concurrent winner is visible.
+            let rs = pg_query(
+                mut tx, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1",
+                [param_text(signal.signal_id)], STMT_SIGNAL_DUPLICATE, pg.PrepareMode.Auto,
+            )?
+            if rs.rows.is_empty() {
+                flatline.workflow.require_open(closure)?
+                fail flatline.workflow.StoreError.AlreadyExists { key: signal.signal_id.clone() }
+            }
+            flatline.workflow.validate_signal_duplicate(decode_signal_row(rs, 0)?, signal)?
+            false
+        }
+    }
+}
+
+priv fn claim_pending_signals_conn(
+    mut conn: pg.Conn,
+    workflow_id: Option<str>,
+    owner: str,
+    injected: bool,
+    lease_ttl_ns: u64,
+    limit: u64,
+    definition_version: u32,
+) -> Vec<flatline.workflow.SignalRecord> needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let now_ns = lease_now_tx(mut conn, injected)?
+    let lim = param_i64(clamp_limit_i64(limit))
+    let rs = match workflow_id {
+        .Some(wf) => pg_query(
+            mut conn,
+            "WITH picked AS MATERIALIZED (SELECT signal_id, status, lease_expires_at_ns FROM signals WHERE workflow_id = $1 AND claim_generation < 9223372036854775807 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= $2)) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $7 FOR KEY SHARE SKIP LOCKED) ORDER BY created_at_ns ASC, signal_id ASC LIMIT $3 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $6 THEN $2 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE signals SET status = 'InFlight', lease_owner = $4, claim_generation = signals.claim_generation + 1, claimed_at_ns = decision.stamp, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $5::text::numeric)::bigint FROM decision WHERE signals.signal_id = decision.signal_id AND (decision.status = 'Pending' OR decision.lease_expires_at_ns <= decision.stamp) RETURNING signals.signal_id, signals.workflow_id, signals.signal_name, signals.payload_json, signals.status, signals.lease_owner, signals.lease_expires_at_ns, signals.created_at_ns, signals.processed_at_ns, signals.claim_generation, signals.claimed_at_ns, signals.processed_by",
+            [param_text(wf), param_u64(now_ns), move lim, param_text(owner), param_text("$lease_ttl_ns"), param_bool(injected), param_i64(definition_version.to_i64())],
+            STMT_CLAIM_SIGNALS_WF,
+            pg.PrepareMode.Auto,
+        )?
+        .None => pg_query(
+            mut conn,
+            "WITH picked AS MATERIALIZED (SELECT signal_id, status, lease_expires_at_ns FROM signals WHERE claim_generation < 9223372036854775807 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= $1)) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $6 FOR KEY SHARE SKIP LOCKED) ORDER BY CASE WHEN status = 'InFlight' THEN lease_expires_at_ns ELSE created_at_ns END ASC, created_at_ns ASC, signal_id ASC LIMIT $2 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $5 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE signals SET status = 'InFlight', lease_owner = $3, claim_generation = signals.claim_generation + 1, claimed_at_ns = decision.stamp, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $4::text::numeric)::bigint FROM decision WHERE signals.signal_id = decision.signal_id AND (decision.status = 'Pending' OR decision.lease_expires_at_ns <= decision.stamp) RETURNING signals.signal_id, signals.workflow_id, signals.signal_name, signals.payload_json, signals.status, signals.lease_owner, signals.lease_expires_at_ns, signals.created_at_ns, signals.processed_at_ns, signals.claim_generation, signals.claimed_at_ns, signals.processed_by",
+            [param_u64(now_ns), move lim, param_text(owner), param_text("$lease_ttl_ns"), param_bool(injected), param_i64(definition_version.to_i64())],
+            STMT_CLAIM_SIGNALS_ALL,
+            pg.PrepareMode.Auto,
+        )?
+    }
+
+    let out: Vec<flatline.workflow.SignalRecord> = Vec.with_capacity(rs.rows.len())
+    for row in 0..rs.rows.len() {
+        out.push(decode_signal_row(rs, row)?)
+    }
+    if out.len() > 1 {
+        out.sort_by { a, b =>
+            cmp_u64(a.created_at_ns, b.created_at_ns).then(std.text.cmp(a.signal_id, b.signal_id))
+        }
+    }
+    out
+}

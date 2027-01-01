@@ -1,0 +1,418 @@
+namespace flatline.store.sqlite.tests
+
+test "sqlite file-backed store survives close and reopen across workflows, progress, UnknownOutcome, cron, signals, and barriers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("flatline-sqlite-restart")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("restart.db")?
+
+        let t0: u64 = 1_000_000_000
+        let t_hb: u64 = 2_000_000_000
+        let t_restart: u64 = 1_000_000_000_000
+        let sig_lease_ttl: u64 = 1_500_000_000_000
+        let t_sig_lease_exp: u64 = t_hb + sig_lease_ttl
+        let key_progress = flatline.workflow.new_idempotency_key("wf-restart", 1, 0, "fetch")?
+        let key_expire = flatline.workflow.new_idempotency_key("wf-restart", 1, 1, "charge")?
+
+        // Phase 1: open file-backed DB, populate all durable entities, then close completely.
+        {
+            let store = flatline.store.sqlite.Store.open(db_path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                let wf_init = flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-restart"
+                    workflow_type: "order.process"
+                    status_tag: "Pending"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"stage":"init"}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }
+                let created = flatline.workflow.Store.create_workflow(
+                    wf_init,
+                    .Some("dk-restart"),
+                    flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-restart"
+                        revision: 0
+                        at_ns: t0
+                        kind: flatline.workflow.AuditKind.Initialized
+                    },
+                )?
+                assert created is .Created(_)
+
+                let intent_progress = flatline.workflow.ActivityIntent {
+                    idempotency_key: key_progress.clone()
+                    workflow_id: "wf-restart"
+                    workflow_revision: 1
+                    cmd_index: 0
+                    queue: "default"
+                    priority: 5
+                    activity_name: "fetch"
+                    payload_json: r#"{"url":"https://example.test"}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }
+                let intent_expire = flatline.workflow.ActivityIntent {
+                    idempotency_key: key_expire.clone()
+                    workflow_id: "wf-restart"
+                    workflow_revision: 1
+                    cmd_index: 1
+                    queue: "payments"
+                    priority: 10
+                    activity_name: "charge"
+                    payload_json: r#"{"cents":2500}"#
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: t0
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }
+                let wf_active = flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-restart"
+                    workflow_type: "order.process"
+                    dedupe_key: "dk-restart"
+                    status_tag: "Running"
+                    schema_version: 1
+                    revision: 1
+                    state_json: r#"{"stage":"active"}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                }
+                flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf_active
+                    intents: [intent_progress, intent_expire]
+                    audit: flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-restart"
+                        revision: 1
+                        at_ns: t0
+                        kind: flatline.workflow.AuditKind.TransitionAccepted
+                        event_name: "Start"
+                    }
+                })?
+
+                // Claim intent 1 with long lease and checkpoint progress_json = "{\"page\":42}".
+                std.sys.Clock.Test.advance(std.time.nanos(t0))
+                let c_prog = flatline.workflow.Store.claim_intent(
+                    key_progress,
+                    "worker-1",
+                    t0,
+                    2_000_000_000_000,
+                )?
+                assert c_prog.attempt == 1
+                std.sys.Clock.Test.advance(std.time.nanos(t_hb - t0))
+                let hb = flatline.workflow.Store.heartbeat_intent(
+                    key_progress,
+                    1,
+                    "worker-1",
+                    t_hb,
+                    2_000_000_000_000,
+                    .Some(r#"{"page":42}"#),
+                )?
+                assert hb.progress_json == r#"{"page":42}"#
+
+                // Claim intent 2 with short 5s lease and leave it InFlight past lease expiry.
+                let c_exp = flatline.workflow.Store.claim_intent(
+                    key_expire,
+                    "worker-2",
+                    t0,
+                    5_000_000_000,
+                )?
+                assert c_exp.attempt == 1
+
+                // Schedule a Cron timer (due at 300s) and a u64.MAX OneShot sentinel timer.
+                flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+                    timer_id: "tmr-cron-restart"
+                    workflow_id: "wf-restart"
+                    event_name: "CronTick"
+                    payload_json: r#"{"cron":true}"#
+                    kind: flatline.workflow.TimerKind.Cron {
+                        expr: "*/5 * * * *"
+                        missed: flatline.workflow.CronMissedPolicy.SkipToNext
+                    }
+                    fire_at_ns: 300_000_000_000
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                })?
+                flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+                    timer_id: "tmr-max-restart"
+                    workflow_id: "wf-restart"
+                    event_name: "NeverDue"
+                    kind: flatline.workflow.TimerKind.OneShot
+                    fire_at_ns: std.u64.MAX
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                })?
+
+                // Enqueue and claim an InFlight signal whose lease expires after t_restart.
+                let enqueued_leased = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                    signal_id: "sig-inflight-restart"
+                    workflow_id: "wf-restart"
+                    signal_name: "LeasedPing"
+                    payload_json: r#"{"leased":true}"#
+                    created_at_ns: t0
+                })?
+                assert enqueued_leased
+                let leased_pre = flatline.workflow.Store.claim_pending_signals(
+                    .Some("wf-restart"),
+                    "pre-restart-owner",
+                    t0,
+                    sig_lease_ttl,
+                    10,
+                )?
+                assert leased_pre.len() == 1
+                assert leased_pre[0].signal_id == "sig-inflight-restart"
+                assert leased_pre[0].status == flatline.workflow.SignalStatus.InFlight
+                assert leased_pre[0].lease_owner == "pre-restart-owner"
+                assert leased_pre[0].lease_expires_at_ns == t_sig_lease_exp
+
+                // Enqueue an external Pending signal.
+                let enqueued = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                    signal_id: "sig-ext-restart"
+                    workflow_id: "wf-restart"
+                    signal_name: "ExternalPing"
+                    payload_json: r#"{"seq":7}"#
+                    created_at_ns: t0
+                })?
+                assert enqueued
+
+                // Create a 2-child BatchBarrier and record child-1 as DeadLettered before restart.
+                flatline.workflow.Store.create_barrier(flatline.workflow.BatchBarrier {
+                    barrier_id: "bar-restart"
+                    parent_workflow_id: "wf-restart"
+                    completion_event: "BatchDone"
+                    total: 2
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                })?
+                let b_pre = flatline.workflow.Store.record_child_outcome(
+                    "bar-restart",
+                    "child-1",
+                    flatline.workflow.ChildOutcome.DeadLettered,
+                    t0,
+                )?
+                assert b_pre.dead_lettered == 1
+                assert !b_pre.completed
+                assert b_pre.revision == 0
+            }
+        }
+
+        // Phase 2: reopen the same file DB path fresh and verify full durable recovery.
+        let store2 = flatline.store.sqlite.Store.open(db_path)?
+        defer flatline.store.sqlite.Store.close(move store2)
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store2.handle()) } {
+            std.sys.Clock.Test.advance(std.time.nanos(t_restart))
+            // 1. Workflow snapshot & dedupe_key survived restart.
+            let wf = flatline.workflow.Store.load_workflow("wf-restart")?
+            assert wf.revision == 1
+            assert wf.dedupe_key == "dk-restart"
+            assert wf.status_tag == "Running"
+            assert wf.state_json == r#"{"stage":"active"}"#
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-restart")? == .Some("wf-restart")
+
+            // 2. Heartbeated progress_json survived restart and remains InFlight.
+            let prog = flatline.workflow.Store.load_intent(key_progress)?
+            assert prog.status == flatline.workflow.ActivityStatus.InFlight
+            assert prog.attempt == 1
+            assert prog.lease_owner == "worker-1"
+            assert prog.progress_json == r#"{"page":42}"#
+
+            // 3. Expired InFlight intent recovers to UnknownOutcome + canonical outbox signal.
+            let recovered = flatline.workflow.Store.recover_expired(
+                .Some("wf-restart"),
+                t_restart,
+                10,
+            )?
+            assert recovered.len() == 1
+            assert recovered[0].idempotency_key == key_expire
+            assert recovered[0].status == flatline.workflow.ActivityStatus.UnknownOutcome
+            assert recovered[0].attempt == 1
+            assert flatline.workflow.Store.load_intent(key_progress)?.status
+                == flatline.workflow.ActivityStatus.InFlight
+
+            // 4. Due Cron timer fires and advances per SkipToNext (300s -> 1200s at 1000s);
+            //    positively verify u64.MAX timer survived close/reopen Scheduled and cancels cleanly.
+            let fired = flatline.workflow.Store.claim_due_timers(t_restart, 10)?
+            assert fired.len() == 1
+            assert fired[0].timer_id == "tmr-cron-restart"
+            assert fired[0].status == flatline.workflow.TimerStatus.Scheduled
+            assert fired[0].fire_at_ns == 1_200_000_000_000
+            assert flatline.workflow.Store.claim_due_timers(t_restart, 10)? == []
+
+            let h_check = store2.handle()
+            defer std.sync.Shared.release_mutex_with(move h_check) { move db =>
+                bsqlite.Database.close(move db)
+            }
+            std.sync.Shared.with_mutex(h_check) { mut db =>
+                let max_rs = db.query_params(
+                    "SELECT status, fire_at_ns FROM timers WHERE timer_id = ?",
+                    [bsqlite.OwnedVal.text("tmr-max-restart")],
+                )?
+                assert max_rs.len() == 1
+                assert max_rs.cell(0, 0) is .Some(st_v) && st_v.as_str() == .Some("Scheduled")
+                assert max_rs.cell(0, 1) is .Some(f_v)
+                    && f_v.as_i64() is .Some(raw_fire)
+                    && flatline.store.sqlite.sql_i64_to_u64(raw_fire) == std.u64.MAX
+
+                let sig_rs = db.query_params(
+                    "SELECT status, lease_owner, lease_expires_at_ns FROM signals WHERE signal_id = ?",
+                    [bsqlite.OwnedVal.text("sig-inflight-restart")],
+                )?
+                assert sig_rs.len() == 1
+                assert sig_rs.cell(0, 0) is .Some(ss_v) && ss_v.as_str() == .Some("InFlight")
+                assert sig_rs.cell(0, 1) is .Some(lo_v) && lo_v.as_str() == .Some("pre-restart-owner")
+                assert sig_rs.cell(0, 2) is .Some(le_v)
+                    && le_v.as_i64() is .Some(raw_exp)
+                    && flatline.store.sqlite.sql_i64_to_u64(raw_exp) == t_sig_lease_exp
+            }
+            assert flatline.workflow.Store.cancel_timer("tmr-max-restart", t_restart)?
+            assert !flatline.workflow.Store.cancel_timer("tmr-max-restart", t_restart)?
+
+            // 5. Pending signals include the pre-restart external signal, UnknownOutcome outbox signal,
+            //    and cron outbox signal; persisted InFlight signal is NOT re-claimed before lease expiry.
+            let expected_unk_sig = flatline.workflow.new_intent_signal_id(
+                key_expire,
+                1,
+                "unknown_outcome",
+            )?
+            let expected_cron_sig = flatline.workflow.new_timer_signal_id(
+                "tmr-cron-restart",
+                300_000_000_000,
+            )?
+            let claimed_sigs = flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-restart"),
+                "restart-worker",
+                t_restart,
+                10_000_000_000,
+                10,
+            )?
+            assert claimed_sigs.len() == 3
+            let sig_ids: Vec<str> = []
+            for s in claimed_sigs {
+                sig_ids.push(s.signal_id.clone())
+                if s.signal_id == "sig-ext-restart" {
+                    assert s.signal_name == "ExternalPing"
+                    assert s.payload_json == r#"{"seq":7}"#
+                } else if s.signal_id == expected_unk_sig {
+                    assert s.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+                } else if s.signal_id == expected_cron_sig {
+                    assert s.signal_name == "CronTick"
+                    assert s.payload_json == r#"{"cron":true}"#
+                } else {
+                    assert false
+                }
+                flatline.workflow.Store.ack_signal(s, t_restart)?
+            }
+            assert sig_ids.contains("sig-ext-restart")
+            assert sig_ids.contains(expected_unk_sig)
+            assert sig_ids.contains(expected_cron_sig)
+
+            // 6. BatchBarrier persisted DeadLettered child-1, completes on child-2, and converges DeadLettered -> Succeeded.
+            let b_loaded = flatline.workflow.Store.load_barrier("bar-restart")?
+            assert b_loaded.dead_lettered == 1
+            assert b_loaded.succeeded == 0
+            assert !b_loaded.completed
+            assert b_loaded.revision == 0
+
+            let b_done = flatline.workflow.Store.record_child_outcome(
+                "bar-restart",
+                "child-2",
+                flatline.workflow.ChildOutcome.Succeeded,
+                t_restart,
+            )?
+            assert b_done.succeeded == 1
+            assert b_done.dead_lettered == 1
+            assert b_done.completed
+            assert b_done.revision == 1
+
+            let b_conv = flatline.workflow.Store.record_child_outcome(
+                "bar-restart",
+                "child-1",
+                flatline.workflow.ChildOutcome.Succeeded,
+                t_restart + 1,
+            )?
+            assert b_conv.succeeded == 2
+            assert b_conv.failed == 0
+            assert b_conv.dead_lettered == 0
+            assert b_conv.completed
+            assert b_conv.revision == 2
+
+            // Terminal converged outcome is immutable.
+            assert (try flatline.workflow.Store.record_child_outcome(
+                "bar-restart",
+                "child-1",
+                flatline.workflow.ChildOutcome.Failed,
+                t_restart + 2,
+            )) is .Err(.InvalidState { .. })
+
+            // Both rev-1 and rev-2 barrier signals were atomically enqueued and decode cleanly.
+            let expected_bar1 = flatline.workflow.new_barrier_signal_id("bar-restart", 1)?
+            let expected_bar2 = flatline.workflow.new_barrier_signal_id("bar-restart", 2)?
+            let bar_sigs = flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-restart"),
+                "restart-worker",
+                t_restart + 2,
+                10_000_000_000,
+                10,
+            )?
+            assert bar_sigs.len() == 2
+            assert bar_sigs[0].signal_id == expected_bar1
+            assert bar_sigs[1].signal_id == expected_bar2
+            let decoded_bar2 = std.json.decode<flatline.workflow.BatchBarrier>(bar_sigs[1].payload_json)?
+            assert decoded_bar2 == b_conv
+            flatline.workflow.Store.ack_signal(bar_sigs[0], t_restart + 2)?
+            flatline.workflow.Store.ack_signal(bar_sigs[1], t_restart + 2)?
+
+            // 7. Persisted InFlight signal stays leased until t_sig_lease_exp, then re-claims with new owner and acks cleanly.
+            assert flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-restart"),
+                "too-early-owner",
+                t_sig_lease_exp - 1,
+                10_000_000_000,
+                10,
+            )? == []
+            std.sys.Clock.Test.advance(std.time.nanos(t_sig_lease_exp - t_restart))
+            let reclaimed_sigs = flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-restart"),
+                "post-restart-owner",
+                t_sig_lease_exp,
+                10_000_000_000,
+                10,
+            )?
+            assert reclaimed_sigs.len() == 1
+            assert reclaimed_sigs[0].signal_id == "sig-inflight-restart"
+            assert reclaimed_sigs[0].signal_name == "LeasedPing"
+            assert reclaimed_sigs[0].payload_json == r#"{"leased":true}"#
+            assert reclaimed_sigs[0].status == flatline.workflow.SignalStatus.InFlight
+            assert reclaimed_sigs[0].lease_owner == "post-restart-owner"
+            assert reclaimed_sigs[0].lease_expires_at_ns == t_sig_lease_exp + 10_000_000_000
+            flatline.workflow.Store.ack_signal(reclaimed_sigs[0], t_sig_lease_exp)?
+            assert flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-restart"),
+                "post-restart-owner-2",
+                t_sig_lease_exp + 20_000_000_000,
+                10_000_000_000,
+                10,
+            )? == []
+
+            // Audit log maintains contiguous 1-based seq across close and reopen.
+            let audit = flatline.workflow.Store.audit_log("wf-restart")?
+            assert audit.len() == 8
+            for i in 0..audit.len() {
+                assert audit[i].seq == i + 1
+            }
+            assert audit[0].kind == flatline.workflow.AuditKind.Initialized
+            assert audit[1].kind == flatline.workflow.AuditKind.TransitionAccepted
+            assert audit[2].kind == flatline.workflow.AuditKind.ActivityHeartbeated
+            assert audit[3].kind == flatline.workflow.AuditKind.LeaseRecovered
+            assert audit[4].kind == flatline.workflow.AuditKind.TimerFired
+            assert audit[5].kind == flatline.workflow.AuditKind.TimerCancelled
+            assert audit[6].kind == flatline.workflow.AuditKind.BarrierCompleted
+            assert audit[7].kind == flatline.workflow.AuditKind.BarrierUpdated
+        }
+    }
+}

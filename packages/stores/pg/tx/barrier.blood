@@ -1,0 +1,188 @@
+namespace flatline.store.pg
+
+priv fn insert_barrier_tx(
+    mut tx: pg.Conn,
+    barrier: flatline.workflow.BatchBarrier,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    for id in barrier.required_children {
+        let member = pg_query(mut tx, "SELECT 1 FROM workflows p JOIN workflows c ON c.parent_workflow_id = p.workflow_id WHERE p.workflow_id = $1 AND p.parent_workflow_id = '' AND c.workflow_id = $2 AND c.barrier_id = $3", [param_text(barrier.parent_workflow_id), param_text(id), param_text(barrier.barrier_id)], 0, pg.PrepareMode.None)?
+        flatline.workflow.validate_membership(flatline.workflow.ChildMembership { required: true, matches: !member.rows.is_empty() })?
+    }
+    let rows = pg_exec(
+        mut tx,
+        "INSERT INTO barriers (barrier_id, parent_workflow_id, completion_event, total, succeeded, failed, dead_lettered, revision, completed, created_at_ns, updated_at_ns, required_children_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (barrier_id) DO NOTHING",
+        [
+            param_text(barrier.barrier_id),
+            param_text(barrier.parent_workflow_id),
+            param_text(barrier.completion_event),
+            param_u64(barrier.total),
+            param_u64(barrier.succeeded),
+            param_u64(barrier.failed),
+            param_u64(barrier.dead_lettered),
+            param_u64(barrier.revision),
+            param_bool(barrier.completed),
+            param_u64(barrier.created_at_ns),
+            param_u64(barrier.updated_at_ns),
+            param_text(std.json.encode(barrier.required_children)),
+        ],
+        STMT_INSERT_BARRIER,
+        pg.PrepareMode.Auto,
+    )?
+    if rows == 0 {
+        fail flatline.workflow.StoreError.AlreadyExists { key: barrier.barrier_id.clone() }
+    }
+}
+
+priv fn create_barrier_tx(
+    mut tx: pg.Conn,
+    barrier: flatline.workflow.BatchBarrier,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    flatline.workflow.require_open(receiver_tx(mut tx, barrier.parent_workflow_id)?)?
+    insert_barrier_tx(mut tx, barrier)?
+}
+
+priv fn load_barrier_conn(
+    mut conn: pg.Conn,
+    barrier_id: str,
+) -> flatline.workflow.BatchBarrier needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut conn,
+        "SELECT $BARRIER_COLS FROM barriers WHERE barrier_id = $1",
+        [param_text(barrier_id)],
+        STMT_LOAD_BARRIER,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: barrier_id.clone() }
+    }
+    decode_barrier_row(rs, 0)?
+}
+
+priv fn lock_barrier_tx(
+    mut tx: pg.Conn,
+    barrier_id: str,
+) -> flatline.workflow.BatchBarrier needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut tx,
+        "SELECT $BARRIER_COLS FROM barriers WHERE barrier_id = $1 FOR UPDATE",
+        [param_text(barrier_id)],
+        STMT_LOCK_BARRIER,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: barrier_id.clone() }
+    }
+    decode_barrier_row(rs, 0)?
+}
+
+priv fn record_child_outcome_tx(
+    mut tx: pg.Conn,
+    barrier_id: str,
+    child_workflow_id: str,
+    outcome: flatline.workflow.ChildOutcome,
+    now_ns: u64,
+) -> flatline.workflow.BatchBarrier needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let next = lock_barrier_tx(mut tx, barrier_id)?
+    let child_rs = pg_query(
+        mut tx,
+        "SELECT outcome FROM barrier_children WHERE barrier_id = $1 AND child_workflow_id = $2",
+        [param_text(barrier_id), param_text(child_workflow_id)],
+        STMT_LOAD_BARRIER_CHILD,
+        pg.PrepareMode.Auto,
+    )?
+    let member = pg_query(
+        mut tx,
+        "SELECT parent_workflow_id, barrier_id, closure FROM workflows WHERE workflow_id = $1 FOR KEY SHARE",
+        [param_text(child_workflow_id)],
+        0,
+        pg.PrepareMode.None,
+    )?
+    let (registered, matches, closure) = if !member.rows.is_empty() {
+        let same_barrier = cell_str(member, 0, 0, "parent_workflow_id")? == next.parent_workflow_id
+            && cell_str(member, 0, 1, "barrier_id")? == barrier_id
+        let cl = if same_barrier {
+            flatline.workflow.parse_closure(cell_str(member, 0, 2, "closure")?)?
+        } else {
+            flatline.workflow.Closure.Open
+        }
+        (true, same_barrier, cl)
+    } else if !next.required_children.is_empty() {
+        (true, false, flatline.workflow.Closure.Open)
+    } else {
+        let peer = pg_query(
+            mut tx,
+            "SELECT 1 FROM workflows WHERE barrier_id = $1 AND parent_workflow_id = $2 LIMIT 1",
+            [param_text(barrier_id), param_text(next.parent_workflow_id)],
+            0,
+            pg.PrepareMode.None,
+        )?
+        (!peer.rows.is_empty(), false, flatline.workflow.Closure.Open)
+    }
+    flatline.workflow.validate_membership(flatline.workflow.ChildMembership {
+        required: registered || !next.required_children.is_empty()
+        matches
+    })?
+    flatline.workflow.validate_reporter(next, child_workflow_id, outcome, closure)?
+    let previous: Option<flatline.workflow.ChildOutcome> = if child_rs.rows.is_empty() {
+        .None
+    } else {
+        .Some(child_outcome_from_str(cell_str(child_rs, 0, 0, "outcome")?)?)
+    }
+    let .Some((planned, became_completed, maybe_signal)) = flatline.workflow.plan_child_report(
+        next, previous, outcome, now_ns,
+    )? else { return next }
+    next = move planned
+
+    let _ = pg_exec(
+        mut tx,
+        "INSERT INTO barrier_children (barrier_id, child_workflow_id, outcome, updated_at_ns) VALUES ($1, $2, $3, $4) ON CONFLICT (barrier_id, child_workflow_id) DO UPDATE SET outcome = EXCLUDED.outcome, updated_at_ns = EXCLUDED.updated_at_ns",
+        [
+            param_text(next.barrier_id),
+            param_text(child_workflow_id),
+            param_text(child_outcome_to_str(outcome)),
+            param_u64(now_ns),
+        ],
+        STMT_UPSERT_BARRIER_CHILD,
+        pg.PrepareMode.Auto,
+    )?
+    let _ = pg_exec(
+        mut tx,
+        "UPDATE barriers SET succeeded = $1, failed = $2, dead_lettered = $3, revision = $4, completed = $5, updated_at_ns = $6 WHERE barrier_id = $7",
+        [
+            param_u64(next.succeeded),
+            param_u64(next.failed),
+            param_u64(next.dead_lettered),
+            param_u64(next.revision),
+            param_bool(next.completed),
+            param_u64(next.updated_at_ns),
+            param_text(next.barrier_id),
+        ],
+        STMT_UPDATE_BARRIER,
+        pg.PrepareMode.Auto,
+    )?
+
+    if maybe_signal is .Some(sig) {
+        insert_outbox_tx(mut tx, sig)?
+        let audit_kind = if became_completed {
+            flatline.workflow.AuditKind.BarrierCompleted
+        } else {
+            flatline.workflow.AuditKind.BarrierUpdated
+        }
+        let wf_rev = workflow_revision_or_zero_tx(mut tx, next.parent_workflow_id)?
+        push_audit_tx(
+            mut tx,
+            next.parent_workflow_id,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: next.parent_workflow_id.clone()
+                revision: wf_rev
+                at_ns: now_ns
+                kind: audit_kind
+                event_name: next.completion_event.clone()
+                detail: "${next.barrier_id}@rev:${next.revision}"
+            },
+        )?
+    }
+
+    next
+}

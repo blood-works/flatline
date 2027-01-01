@@ -14,7 +14,7 @@ export const workflowIssues: DocPage = {
       paragraphs: [
         "These reports and proposals inform the [core reliability plan](" + repo + "/blob/main/docs/core-reliability.md). The selection covers recovery, upgrades, message delivery and state machine semantics. Trackers change, several reports overlap and some have mitigations. An open entry does not establish that a current release is affected.",
         "Treat each check as a proposed regression unless the plan records evidence for that exact case. P0 protects correctness, P1 covers operations, P2 qualifies reliability and P3 covers clusters. A matching workstream does not mean Flatline already passes the test.",
-        "For example, Restate’s timer report led us to check notification identity. In a separate Flatline regression, a payment succeeded but its workflow received no completion signal. We reproduced this on Memory, file SQLite and PostgreSQL. See [the failing case](" + repo + "/blob/main/packages/stores/conformance/signal_identity.blood) and P0.3 for the evidence and repair status.",
+        "For example, Restate’s timer report led us to check notification identity. In a separate Flatline regression, a payment succeeded but its workflow received no completion signal. We reproduced this on Memory, file SQLite and PostgreSQL. See [the failing case](" + repo + "/blob/main/packages/stores/conformance/suites/protocol/signal_identity.blood) and P0.3 for the evidence and repair status.",
       ],
     },
     {

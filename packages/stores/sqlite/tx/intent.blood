@@ -1,0 +1,346 @@
+namespace flatline.store.sqlite
+
+priv fn insert_intent_tx(
+    mut tx: bsqlite.Database,
+    intent: flatline.workflow.ActivityIntent,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    sql_exec_params(
+        mut tx,
+        "INSERT INTO intents (idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns, retry_profile_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(intent.idempotency_key),
+            bsqlite.OwnedVal.text(intent.workflow_id),
+            encode_u64(intent.workflow_revision),
+            encode_u64(intent.cmd_index),
+            bsqlite.OwnedVal.text(intent.queue),
+            bsqlite.OwnedVal.Int(intent.priority.to_i64()),
+            bsqlite.OwnedVal.text(intent.activity_name),
+            bsqlite.OwnedVal.text(intent.payload_json),
+            bsqlite.OwnedVal.text(activity_status_to_str(intent.status)),
+            encode_u64(intent.attempt),
+            encode_u64(intent.retry_attempt),
+            bsqlite.OwnedVal.text(intent.lease_owner),
+            encode_u64(intent.lease_expires_at_ns),
+            encode_u64(intent.next_attempt_at_ns),
+            bsqlite.OwnedVal.text(intent.progress_json),
+            bsqlite.OwnedVal.text(intent.output_json),
+            bsqlite.OwnedVal.text(intent.error_detail),
+            encode_u64(intent.created_at_ns),
+            encode_u64(intent.updated_at_ns),
+            bsqlite.OwnedVal.text(flatline.workflow.encode_retry_profile(intent.retry_profile)),
+        ],
+    )?
+}
+
+priv fn is_queue_paused_db(
+    mut db: bsqlite.Database,
+    queue: str,
+) -> bool needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut db,
+        "SELECT paused FROM queues WHERE queue = ?",
+        [bsqlite.OwnedVal.text(queue)],
+    )?
+    if rs.is_empty() {
+        return false
+    }
+    cell_i64(rs, 0, 0, "paused")? != 0
+}
+
+priv fn set_queue_paused_tx(
+    mut tx: bsqlite.Database,
+    queue: str,
+    paused: bool,
+    now_ns: u64,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    sql_exec_params(
+        mut tx,
+        "INSERT OR REPLACE INTO queues (queue, paused, updated_at_ns) VALUES (?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(queue),
+            bsqlite.OwnedVal.Int(if paused { 1 } else { 0 }),
+            encode_u64(now_ns),
+        ],
+    )?
+}
+
+priv fn load_intent_db(
+    mut db: bsqlite.Database,
+    idempotency_key: str,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut db,
+        "SELECT $INTENT_COLS FROM intents WHERE idempotency_key = ?",
+        [bsqlite.OwnedVal.text(idempotency_key)],
+    )?
+    if rs.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: idempotency_key.clone() }
+    }
+    decode_intent_row(rs, 0)?
+}
+
+priv fn list_intents_db(
+    mut db: bsqlite.Database,
+    workflow_id: str,
+) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut db,
+        "SELECT $INTENT_COLS FROM intents WHERE workflow_id = ? ORDER BY workflow_revision ASC, cmd_index ASC, idempotency_key ASC",
+        [bsqlite.OwnedVal.text(workflow_id)],
+    )?
+    let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.len())
+    for row in 0..rs.len() {
+        out.push(decode_intent_row(rs, row)?)
+    }
+    out
+}
+
+priv fn claim_intent_tx(
+    mut tx: bsqlite.Database,
+    idempotency_key: str,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    definition_version: u32,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
+    let initial = load_intent_db(mut tx, idempotency_key)?
+    if initial.status != flatline.workflow.ActivityStatus.Pending {
+        fail flatline.workflow.StoreError.NotClaimable {
+            idempotency_key: idempotency_key.clone()
+            status: initial.status
+        }
+    }
+    let binding = sql_query_params(
+        mut tx,
+        "SELECT definition_version, closure FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(initial.workflow_id)],
+    )?
+    if binding.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: initial.workflow_id.clone() }
+    }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(binding, 0, 1, "closure")?)?)?
+    flatline.workflow.require_definition(cell_u32(binding, 0, 0, "definition_version")?, definition_version)?
+    if is_queue_paused_db(mut tx, initial.queue)? {
+        fail flatline.workflow.StoreError.QueuePaused { queue: initial.queue.clone() }
+    }
+    let claimed = flatline.workflow.next_claim(initial, owner, now_ns, lease_ttl_ns)?
+
+    sql_exec_params(
+        mut tx,
+        "UPDATE intents SET status = ?, attempt = ?, lease_owner = ?, lease_expires_at_ns = ?, updated_at_ns = ? WHERE idempotency_key = ?",
+        [
+            bsqlite.OwnedVal.text(activity_status_to_str(claimed.status)),
+            encode_u64(claimed.attempt),
+            bsqlite.OwnedVal.text(claimed.lease_owner),
+            encode_u64(claimed.lease_expires_at_ns),
+            encode_u64(claimed.updated_at_ns),
+            bsqlite.OwnedVal.text(claimed.idempotency_key),
+        ],
+    )?
+    claimed
+}
+
+priv fn claim_next_due_tx(
+    mut tx: bsqlite.Database,
+    queue: str,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    definition_version: u32,
+) -> Option<flatline.workflow.ActivityIntent> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
+    if is_queue_paused_db(mut tx, queue)? {
+        return .None
+    }
+    let rs = sql_query_params(
+        mut tx,
+        "SELECT $INTENT_COLS FROM intents WHERE (queue = ? AND status = 'Pending' AND attempt < 9223372036854775807 AND next_attempt_at_ns <= ?) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = intents.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = ?) ORDER BY priority DESC, next_attempt_at_ns ASC, created_at_ns ASC, idempotency_key ASC LIMIT 1",
+        [bsqlite.OwnedVal.text(queue), encode_u64(now_ns), bsqlite.OwnedVal.Int(definition_version.to_i64())],
+    )?
+    if rs.is_empty() {
+        return .None
+    }
+    let chosen = flatline.workflow.next_claim(decode_intent_row(rs, 0)?, owner, now_ns, lease_ttl_ns)?
+
+    sql_exec_params(
+        mut tx,
+        "UPDATE intents SET status = ?, attempt = ?, lease_owner = ?, lease_expires_at_ns = ?, updated_at_ns = ? WHERE idempotency_key = ?",
+        [
+            bsqlite.OwnedVal.text(activity_status_to_str(chosen.status)),
+            encode_u64(chosen.attempt),
+            bsqlite.OwnedVal.text(chosen.lease_owner),
+            encode_u64(chosen.lease_expires_at_ns),
+            encode_u64(chosen.updated_at_ns),
+            bsqlite.OwnedVal.text(chosen.idempotency_key),
+        ],
+    )?
+    .Some(chosen)
+}
+
+priv fn select_outcomes(
+    mut db: bsqlite.Database,
+    status: flatline.workflow.ActivityStatus,
+    workflow_id: Option<str>,
+    queue: Option<str>,
+    after: Option<flatline.workflow.ReviewCursor>,
+    limit: u64,
+) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    if queue == .Some("") || workflow_id == .Some("") {
+        return []
+    }
+    let status_name = activity_status_to_str(status)
+    let lim = bsqlite.OwnedVal.Int(clamp_limit_i64(limit))
+    let stamp = if after is .Some(c) { c.updated_at_ns } else { 0 }
+    let key = if after is .Some(c) { c.idempotency_key.clone() } else { "" }
+    let rs = sql_query_params(
+        mut db,
+        "SELECT $INTENT_COLS FROM intents WHERE status = ? AND (? = '' OR workflow_id = ?) AND (? = '' OR queue = ?) AND (updated_at_ns > ? OR (updated_at_ns = ? AND idempotency_key > ?)) ORDER BY updated_at_ns ASC, idempotency_key ASC LIMIT ?",
+        [
+            bsqlite.OwnedVal.text(status_name),
+            bsqlite.OwnedVal.text(workflow_id ?? ""), bsqlite.OwnedVal.text(workflow_id ?? ""),
+            bsqlite.OwnedVal.text(queue ?? ""), bsqlite.OwnedVal.text(queue ?? ""),
+            encode_u64(stamp), encode_u64(stamp), bsqlite.OwnedVal.text(key), move lim,
+        ],
+    )?
+    let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.len())
+    for row in 0..rs.len() {
+        out.push(decode_intent_row(rs, row)?)
+    }
+    out
+}
+
+priv fn heartbeat_intent_tx(
+    mut tx: bsqlite.Database,
+    idempotency_key: str,
+    expected_attempt: u64,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    progress_json: Option<str>,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
+    let cur = load_intent_db(mut tx, idempotency_key)?
+    flatline.workflow.validate_active_lease(cur, expected_attempt, owner, now_ns)?
+    cur.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
+    let updated_progress = progress_json is .Some(_)
+    if progress_json is .Some(p) {
+        cur.progress_json = p.clone()
+    }
+    cur.updated_at_ns = now_ns
+
+    sql_exec_params(
+        mut tx,
+        "UPDATE intents SET lease_expires_at_ns = ?, progress_json = ?, updated_at_ns = ? WHERE idempotency_key = ?",
+        [
+            encode_u64(cur.lease_expires_at_ns),
+            bsqlite.OwnedVal.text(cur.progress_json),
+            encode_u64(cur.updated_at_ns),
+            bsqlite.OwnedVal.text(cur.idempotency_key),
+        ],
+    )?
+    if updated_progress {
+        push_audit_tx(
+            mut tx,
+            cur.workflow_id,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: cur.workflow_id.clone()
+                revision: cur.workflow_revision
+                at_ns: now_ns
+                kind: flatline.workflow.AuditKind.ActivityHeartbeated
+                idempotency_key: cur.idempotency_key.clone()
+            },
+        )?
+    }
+    cur
+}
+
+priv fn update_intent_tx(
+    mut tx: bsqlite.Database,
+    expected_attempt: u64,
+    expected_owner: str,
+    intent: flatline.workflow.ActivityIntent,
+    audit: flatline.workflow.AuditEntry,
+) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let cur = load_intent_db(mut tx, intent.idempotency_key)?
+    let next = flatline.workflow.prepare_intent_update(cur, expected_attempt, expected_owner, intent, flatline.workflow.lease_clock_ns()?)?
+    let sig_ts = if next.updated_at_ns > 0 { next.updated_at_ns } else { audit.at_ns }
+    let maybe_signal = flatline.workflow.intent_outbox_signal(next, sig_ts)?
+
+    sql_exec_params(
+        mut tx,
+        "UPDATE intents SET status = ?, retry_attempt = ?, lease_owner = ?, lease_expires_at_ns = ?, next_attempt_at_ns = ?, progress_json = ?, output_json = ?, error_detail = ?, updated_at_ns = ? WHERE idempotency_key = ?",
+        [
+            bsqlite.OwnedVal.text(activity_status_to_str(next.status)),
+            encode_u64(next.retry_attempt),
+            bsqlite.OwnedVal.text(next.lease_owner),
+            encode_u64(next.lease_expires_at_ns),
+            encode_u64(next.next_attempt_at_ns),
+            bsqlite.OwnedVal.text(next.progress_json),
+            bsqlite.OwnedVal.text(next.output_json),
+            bsqlite.OwnedVal.text(next.error_detail),
+            encode_u64(next.updated_at_ns),
+            bsqlite.OwnedVal.text(next.idempotency_key),
+        ],
+    )?
+    if maybe_signal is .Some(sig) {
+        insert_signal_tx(mut tx, sig)?
+    }
+    push_audit_tx(mut tx, next.workflow_id, audit)?
+}
+
+priv fn recover_expired_tx(
+    mut tx: bsqlite.Database,
+    workflow_id: Option<str>,
+    now_ns: u64,
+    limit: u64,
+) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    if limit == 0 {
+        return []
+    }
+    let lim = bsqlite.OwnedVal.Int(clamp_limit_i64(limit))
+    let rs = match workflow_id {
+        .Some(wf) => sql_query_params(
+            mut tx,
+            "SELECT $INTENT_COLS FROM intents WHERE status = 'InFlight' AND lease_expires_at_ns <= ? AND workflow_id = ? ORDER BY lease_expires_at_ns ASC, idempotency_key ASC LIMIT ?",
+            [encode_u64(now_ns), bsqlite.OwnedVal.text(wf), move lim],
+        )?
+        .None => sql_query_params(
+            mut tx,
+            "SELECT $INTENT_COLS FROM intents WHERE status = 'InFlight' AND lease_expires_at_ns <= ? ORDER BY lease_expires_at_ns ASC, idempotency_key ASC LIMIT ?",
+            [encode_u64(now_ns), move lim],
+        )?
+    }
+
+    let plans: Vec<(flatline.workflow.ActivityIntent, flatline.workflow.SignalRecord)> = Vec.with_capacity(rs.len())
+    for row in 0..rs.len() {
+        let current = decode_intent_row(rs, row)?
+        let .Some((intent, signal)) = flatline.workflow.plan_recovery(current, now_ns)? else { continue }
+        plans.push((intent, signal))
+    }
+
+    let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(plans.len())
+    for (intent, signal) in move plans {
+        sql_exec_params(
+            mut tx,
+            "UPDATE intents SET status = ?, lease_owner = ?, lease_expires_at_ns = ?, error_detail = ?, updated_at_ns = ? WHERE idempotency_key = ?",
+            [
+                bsqlite.OwnedVal.text(activity_status_to_str(intent.status)),
+                bsqlite.OwnedVal.text(intent.lease_owner),
+                encode_u64(intent.lease_expires_at_ns),
+                bsqlite.OwnedVal.text(intent.error_detail),
+                encode_u64(intent.updated_at_ns),
+                bsqlite.OwnedVal.text(intent.idempotency_key),
+            ],
+        )?
+        insert_signal_tx(mut tx, signal)?
+        push_audit_tx(
+            mut tx,
+            intent.workflow_id,
+            flatline.workflow.recovery_audit(intent),
+        )?
+        out.push(move intent)
+    }
+    out
+}

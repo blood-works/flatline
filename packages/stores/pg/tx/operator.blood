@@ -1,0 +1,91 @@
+namespace flatline.store.pg
+
+priv fn reconcile_intent_tx(
+    mut tx: pg.Conn,
+    idempotency_key: str,
+    expected_attempt: u64,
+    outcome: flatline.workflow.ReconciliationOutcome,
+    now_ns: u64,
+    evidence: flatline.workflow.OperatorEvidence,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let next = lock_intent_tx(mut tx, idempotency_key)?
+    let detail = flatline.workflow.apply_reconciliation(mut next, expected_attempt, outcome, now_ns, evidence)?
+    let maybe_signal = flatline.workflow.intent_outbox_signal(next, now_ns)?
+
+    let _ = pg_exec(
+        mut tx,
+        "UPDATE intents SET status = $1, lease_owner = $2, lease_expires_at_ns = $3, next_attempt_at_ns = $4, output_json = $5, error_detail = $6, updated_at_ns = $7 WHERE idempotency_key = $8",
+        [
+            param_text(activity_status_to_str(next.status)),
+            param_text(next.lease_owner),
+            param_u64(next.lease_expires_at_ns),
+            param_u64(next.next_attempt_at_ns),
+            param_text(next.output_json),
+            param_text(next.error_detail),
+            param_u64(next.updated_at_ns),
+            param_text(next.idempotency_key),
+        ],
+        STMT_RECONCILE_INTENT,
+        pg.PrepareMode.Auto,
+    )?
+    if maybe_signal is .Some(sig) {
+        insert_outbox_tx(mut tx, sig)?
+    }
+    push_audit_tx(
+        mut tx,
+        next.workflow_id,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: next.workflow_id.clone()
+            revision: next.workflow_revision
+            at_ns: now_ns
+            kind: flatline.workflow.AuditKind.ActivityReconciled
+            detail
+            idempotency_key: next.idempotency_key.clone()
+        },
+    )?
+    next
+}
+
+priv fn replay_dead_letter_tx(
+    mut tx: pg.Conn,
+    idempotency_key: str,
+    expected_attempt: u64,
+    now_ns: u64,
+    reason: str,
+    evidence: flatline.workflow.OperatorEvidence,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let next = lock_intent_tx(mut tx, idempotency_key)?
+    let detail = flatline.workflow.apply_dead_letter_replay(mut next, expected_attempt, now_ns, reason, evidence)?
+
+    let _ = pg_exec(
+        mut tx,
+        "UPDATE intents SET status = $1, retry_attempt = $2, lease_owner = $3, lease_expires_at_ns = $4, next_attempt_at_ns = $5, error_detail = $6, updated_at_ns = $7 WHERE idempotency_key = $8",
+        [
+            param_text(activity_status_to_str(next.status)),
+            param_u64(next.retry_attempt),
+            param_text(next.lease_owner),
+            param_u64(next.lease_expires_at_ns),
+            param_u64(next.next_attempt_at_ns),
+            param_text(next.error_detail),
+            param_u64(next.updated_at_ns),
+            param_text(next.idempotency_key),
+        ],
+        STMT_REPLAY_DEAD_LETTER,
+        pg.PrepareMode.Auto,
+    )?
+    push_audit_tx(
+        mut tx,
+        next.workflow_id,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: next.workflow_id.clone()
+            revision: next.workflow_revision
+            at_ns: now_ns
+            kind: flatline.workflow.AuditKind.DeadLetterReplayed
+            detail
+            idempotency_key: next.idempotency_key.clone()
+        },
+    )?
+    next
+}

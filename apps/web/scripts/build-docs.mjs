@@ -25,7 +25,7 @@ const api = packages.map((folder) => {
   const caps = manifest.match(/^    caps: (\[[^\]]*\])/m)?.[1];
   assert.ok(caps, "Missing capabilities for " + name);
   assert.equal(manifest.match(/^    version: "([^"]+)"/m)?.[1], compatibility.flatline, folder);
-  const entries = map.sigs.filter((s) => s.module === folder && s.visibility === "pub" &&
+  const entries = map.sigs.filter((s) => (s.module === folder || s.module.startsWith(folder + "/")) && s.visibility === "pub" &&
       s.kind !== "impl" && s.name.startsWith(name + "."))
     .map(({ name, kind, sig, file, doc }) => {
       assert.ok(file.startsWith(folder + "/") && !file.includes(".."), file);

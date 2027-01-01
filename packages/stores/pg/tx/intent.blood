@@ -1,0 +1,405 @@
+namespace flatline.store.pg
+
+priv fn insert_intent_tx(
+    mut tx: pg.Conn,
+    intent: flatline.workflow.ActivityIntent,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rows = pg_exec(
+        mut tx,
+        "INSERT INTO intents (idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns, retry_profile_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) ON CONFLICT (idempotency_key) DO NOTHING",
+        [
+            param_text(intent.idempotency_key),
+            param_text(intent.workflow_id),
+            param_u64(intent.workflow_revision),
+            param_u64(intent.cmd_index),
+            param_text(intent.queue),
+            param_i32(intent.priority),
+            param_text(intent.activity_name),
+            param_text(intent.payload_json),
+            param_text(activity_status_to_str(intent.status)),
+            param_u64(intent.attempt),
+            param_u64(intent.retry_attempt),
+            param_text(intent.lease_owner),
+            param_u64(intent.lease_expires_at_ns),
+            param_u64(intent.next_attempt_at_ns),
+            param_text(intent.progress_json),
+            param_text(intent.output_json),
+            param_text(intent.error_detail),
+            param_u64(intent.created_at_ns),
+            param_u64(intent.updated_at_ns),
+            param_text(flatline.workflow.encode_retry_profile(intent.retry_profile)),
+        ],
+        STMT_INSERT_INTENT,
+        pg.PrepareMode.Auto,
+    )?
+    if rows == 0 {
+        fail flatline.workflow.StoreError.AlreadyExists { key: intent.idempotency_key.clone() }
+    }
+}
+
+priv fn is_queue_paused_conn(
+    mut conn: pg.Conn,
+    queue: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut conn,
+        "SELECT paused FROM queues WHERE queue = $1",
+        [param_text(queue)],
+        STMT_IS_QUEUE_PAUSED,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        return false
+    }
+    cell_bool(rs, 0, 0, "paused")?
+}
+
+priv fn is_queue_paused_locked_tx(
+    mut tx: pg.Conn,
+    queue: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut tx,
+        "SELECT paused FROM queues WHERE queue = $1 FOR SHARE",
+        [param_text(queue)],
+        STMT_IS_QUEUE_PAUSED_LOCKED,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        return false
+    }
+    cell_bool(rs, 0, 0, "paused")?
+}
+
+priv fn set_queue_paused_tx(
+    mut tx: pg.Conn,
+    queue: str,
+    paused: bool,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let _ = pg_exec(
+        mut tx,
+        "INSERT INTO queues (queue, paused, updated_at_ns) VALUES ($1, $2, $3) ON CONFLICT (queue) DO UPDATE SET paused = EXCLUDED.paused, updated_at_ns = EXCLUDED.updated_at_ns",
+        [param_text(queue), param_bool(paused), param_u64(now_ns)],
+        STMT_SET_QUEUE_PAUSED,
+        pg.PrepareMode.Auto,
+    )?
+}
+
+priv fn load_intent_conn(
+    mut conn: pg.Conn,
+    idempotency_key: str,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut conn,
+        "SELECT $INTENT_COLS FROM intents WHERE idempotency_key = $1",
+        [param_text(idempotency_key)],
+        STMT_LOAD_INTENT,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: idempotency_key.clone() }
+    }
+    decode_intent_row(rs, 0)?
+}
+
+priv fn lock_intent_tx(
+    mut tx: pg.Conn,
+    idempotency_key: str,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut tx,
+        "SELECT $INTENT_COLS FROM intents WHERE idempotency_key = $1 FOR UPDATE",
+        [param_text(idempotency_key)],
+        STMT_LOCK_INTENT,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: idempotency_key.clone() }
+    }
+    decode_intent_row(rs, 0)?
+}
+
+priv fn list_intents_conn(
+    mut conn: pg.Conn,
+    workflow_id: str,
+) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut conn,
+        "SELECT $INTENT_COLS FROM intents WHERE workflow_id = $1 ORDER BY workflow_revision ASC, cmd_index ASC, idempotency_key ASC",
+        [param_text(workflow_id)],
+        STMT_LIST_INTENTS,
+        pg.PrepareMode.Auto,
+    )?
+    let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.rows.len())
+    for row in 0..rs.rows.len() {
+        out.push(decode_intent_row(rs, row)?)
+    }
+    out
+}
+
+priv fn claim_intent_tx(
+    mut tx: pg.Conn,
+    idempotency_key: str,
+    owner: str,
+    injected: bool,
+    lease_ttl_ns: u64,
+    definition_version: u32,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
+    let cur = lock_intent_tx(mut tx, idempotency_key)?
+    if cur.status != flatline.workflow.ActivityStatus.Pending {
+        fail flatline.workflow.StoreError.NotClaimable {
+            idempotency_key: idempotency_key.clone()
+            status: cur.status
+        }
+    }
+    let binding = pg_query(
+        mut tx,
+        "SELECT definition_version, closure FROM workflows WHERE workflow_id = $1 FOR KEY SHARE",
+        [param_text(cur.workflow_id)], 0, pg.PrepareMode.None,
+    )?
+    if binding.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: cur.workflow_id.clone() }
+    }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(binding, 0, 1, "closure")?)?)?
+    flatline.workflow.require_definition(cell_u32(binding, 0, 0, "definition_version")?, definition_version)?
+    if is_queue_paused_locked_tx(mut tx, cur.queue)? {
+        fail flatline.workflow.StoreError.QueuePaused { queue: cur.queue.clone() }
+    }
+    let now_ns = lease_now_tx(mut tx, injected)?
+    let claimed = flatline.workflow.next_claim(cur, owner, now_ns, lease_ttl_ns)?
+
+    let _ = pg_exec(
+        mut tx,
+        "UPDATE intents SET status = $1, attempt = $2, lease_owner = $3, lease_expires_at_ns = $4, updated_at_ns = $5 WHERE idempotency_key = $6",
+        [
+            param_text(activity_status_to_str(claimed.status)),
+            param_u64(claimed.attempt),
+            param_text(claimed.lease_owner),
+            param_u64(claimed.lease_expires_at_ns),
+            param_u64(claimed.updated_at_ns),
+            param_text(claimed.idempotency_key),
+        ],
+        STMT_CLAIM_UPDATE_INTENT,
+        pg.PrepareMode.Auto,
+    )?
+    claimed
+}
+
+priv fn claim_next_due_tx(
+    mut tx: pg.Conn,
+    queue: str,
+    owner: str,
+    injected: bool,
+    lease_ttl_ns: u64,
+    definition_version: u32,
+) -> Option<flatline.workflow.ActivityIntent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
+    if is_queue_paused_locked_tx(mut tx, queue)? {
+        return .None
+    }
+    // Materialize the locked pick before taking the lease sample. Arithmetic
+    // on the biased BIGINT runs in numeric to saturate the deadline safely.
+    let now_ns = lease_now_tx(mut tx, injected)?
+    let rs = pg_query(
+        mut tx,
+        "WITH picked AS MATERIALIZED (SELECT idempotency_key, next_attempt_at_ns FROM intents WHERE (queue = $1 AND status = 'Pending' AND attempt < 9223372036854775807 AND next_attempt_at_ns <= $2) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = intents.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $6 FOR KEY SHARE SKIP LOCKED) ORDER BY priority DESC, next_attempt_at_ns ASC, created_at_ns ASC, idempotency_key ASC LIMIT 1 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $5 THEN $2 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE intents SET status = 'InFlight', attempt = attempt + 1, lease_owner = $3, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $4::text::numeric)::bigint, updated_at_ns = decision.stamp FROM decision WHERE intents.idempotency_key = decision.idempotency_key AND decision.next_attempt_at_ns <= decision.stamp RETURNING intents.idempotency_key, intents.workflow_id, intents.workflow_revision, intents.cmd_index, intents.queue, intents.priority, intents.activity_name, intents.payload_json, intents.status, intents.attempt, intents.retry_attempt, intents.lease_owner, intents.lease_expires_at_ns, intents.next_attempt_at_ns, intents.progress_json, intents.output_json, intents.error_detail, intents.created_at_ns, intents.updated_at_ns, intents.retry_profile_json",
+        [param_text(queue), param_u64(now_ns), param_text(owner), param_text("$lease_ttl_ns"), param_bool(injected), param_i64(definition_version.to_i64())],
+        STMT_CLAIM_NEXT_DUE,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    .Some(decode_intent_row(rs, 0)?)
+}
+
+priv fn select_outcomes(
+    mut conn: pg.Conn,
+    status: flatline.workflow.ActivityStatus,
+    workflow_id: Option<str>,
+    queue: Option<str>,
+    after: Option<flatline.workflow.ReviewCursor>,
+    limit: u64,
+) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    if queue == .Some("") || workflow_id == .Some("") {
+        return []
+    }
+    let status_name = activity_status_to_str(status)
+    let lim = param_i64(clamp_limit_i64(limit))
+    let stamp = if after is .Some(c) { c.updated_at_ns } else { 0 }
+    let key = if after is .Some(c) { c.idempotency_key.clone() } else { "" }
+    let rs = pg_query(
+        mut conn,
+        "SELECT $INTENT_COLS FROM intents WHERE status = $1 AND ($2::text = '' OR workflow_id = $2) AND ($3::text = '' OR queue = $3) AND (updated_at_ns > $4 OR (updated_at_ns = $4 AND idempotency_key > $5)) ORDER BY updated_at_ns ASC, idempotency_key ASC LIMIT $6",
+        [param_text(status_name), param_text(workflow_id ?? ""), param_text(queue ?? ""), param_u64(stamp), param_text(key), move lim],
+        STMT_LIST_OUTCOMES_ALL,
+        pg.PrepareMode.Auto,
+    )?
+    let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.rows.len())
+    for row in 0..rs.rows.len() {
+        out.push(decode_intent_row(rs, row)?)
+    }
+    out
+}
+
+priv fn heartbeat_intent_tx(
+    mut tx: pg.Conn,
+    idempotency_key: str,
+    expected_attempt: u64,
+    owner: str,
+    injected: bool,
+    lease_ttl_ns: u64,
+    progress_json: Option<str>,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
+    let cur = lock_intent_tx(mut tx, idempotency_key)?
+    let now_ns = lease_now_tx(mut tx, injected)?
+    flatline.workflow.validate_active_lease(cur, expected_attempt, owner, now_ns)?
+    cur.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
+    let updated_progress = progress_json is .Some(_)
+    if progress_json is .Some(p) {
+        cur.progress_json = p.clone()
+    }
+    cur.updated_at_ns = now_ns
+
+    let _ = pg_exec(
+        mut tx,
+        "UPDATE intents SET lease_expires_at_ns = $1, progress_json = $2, updated_at_ns = $3 WHERE idempotency_key = $4",
+        [
+            param_u64(cur.lease_expires_at_ns),
+            param_text(cur.progress_json),
+            param_u64(cur.updated_at_ns),
+            param_text(cur.idempotency_key),
+        ],
+        STMT_HEARTBEAT_INTENT,
+        pg.PrepareMode.Auto,
+    )?
+    if updated_progress {
+        push_audit_tx(
+            mut tx,
+            cur.workflow_id,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: cur.workflow_id.clone()
+                revision: cur.workflow_revision
+                at_ns: now_ns
+                kind: flatline.workflow.AuditKind.ActivityHeartbeated
+                idempotency_key: cur.idempotency_key.clone()
+            },
+        )?
+    }
+    cur
+}
+
+priv fn update_intent_tx(
+    mut tx: pg.Conn,
+    expected_attempt: u64,
+    expected_owner: str,
+    intent: flatline.workflow.ActivityIntent,
+    audit: flatline.workflow.AuditEntry,
+    injected: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
+    let cur = lock_intent_tx(mut tx, intent.idempotency_key)?
+    let next = flatline.workflow.prepare_intent_update(cur, expected_attempt, expected_owner, intent, lease_now_tx(mut tx, injected)?)?
+    let sig_ts = if next.updated_at_ns > 0 { next.updated_at_ns } else { audit.at_ns }
+    let maybe_signal = flatline.workflow.intent_outbox_signal(next, sig_ts)?
+
+    let _ = pg_exec(
+        mut tx,
+        "UPDATE intents SET status = $1, retry_attempt = $2, lease_owner = $3, lease_expires_at_ns = $4, next_attempt_at_ns = $5, progress_json = $6, output_json = $7, error_detail = $8, updated_at_ns = $9 WHERE idempotency_key = $10",
+        [
+            param_text(activity_status_to_str(next.status)),
+            param_u64(next.retry_attempt),
+            param_text(next.lease_owner),
+            param_u64(next.lease_expires_at_ns),
+            param_u64(next.next_attempt_at_ns),
+            param_text(next.progress_json),
+            param_text(next.output_json),
+            param_text(next.error_detail),
+            param_u64(next.updated_at_ns),
+            param_text(next.idempotency_key),
+        ],
+        STMT_UPDATE_INTENT,
+        pg.PrepareMode.Auto,
+    )?
+    if maybe_signal is .Some(sig) {
+        insert_outbox_tx(mut tx, sig)?
+    }
+    push_audit_tx(mut tx, next.workflow_id, audit)?
+}
+
+priv fn recover_expired_tx(
+    mut tx: pg.Conn,
+    workflow_id: Option<str>,
+    injected: bool,
+    limit: u64,
+) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
+    let cutoff = lease_now_tx(mut tx, injected)?
+    let lim = param_i64(clamp_limit_i64(limit))
+    let rs = match workflow_id {
+        .Some(wf) => pg_query(
+            mut tx,
+            "SELECT $INTENT_COLS FROM intents WHERE status = 'InFlight' AND lease_expires_at_ns <= $1 AND workflow_id = $2 ORDER BY lease_expires_at_ns ASC, idempotency_key ASC LIMIT $3 FOR UPDATE SKIP LOCKED",
+            [param_u64(cutoff), param_text(wf), move lim],
+            STMT_RECOVER_EXPIRED_WF,
+            pg.PrepareMode.Auto,
+        )?
+        .None => pg_query(
+            mut tx,
+            "SELECT $INTENT_COLS FROM intents WHERE status = 'InFlight' AND lease_expires_at_ns <= $1 ORDER BY lease_expires_at_ns ASC, idempotency_key ASC LIMIT $2 FOR UPDATE SKIP LOCKED",
+            [param_u64(cutoff), move lim],
+            STMT_RECOVER_EXPIRED_ALL,
+            pg.PrepareMode.Auto,
+        )?
+    }
+    if rs.rows.is_empty() {
+        return []
+    }
+
+    let now_ns = lease_now_tx(mut tx, injected)?
+    let plans: Vec<(flatline.workflow.ActivityIntent, flatline.workflow.SignalRecord)> = Vec.with_capacity(rs.rows.len())
+    let lock_wf_set: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for row in 0..rs.rows.len() {
+        let current = decode_intent_row(rs, row)?
+        let .Some((intent, signal)) = flatline.workflow.plan_recovery(current, now_ns)? else { continue }
+        lock_wf_set.insert(intent.workflow_id.clone(), true)
+        plans.push((intent, signal))
+    }
+
+    let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(plans.len())
+    for (intent, signal) in move plans {
+        let _ = pg_exec(
+            mut tx,
+            "UPDATE intents SET status = $1, lease_owner = $2, lease_expires_at_ns = $3, error_detail = $4, updated_at_ns = $5 WHERE idempotency_key = $6",
+            [
+                param_text(activity_status_to_str(intent.status)),
+                param_text(intent.lease_owner),
+                param_u64(intent.lease_expires_at_ns),
+                param_text(intent.error_detail),
+                param_u64(intent.updated_at_ns),
+                param_text(intent.idempotency_key),
+            ],
+            STMT_RECOVER_UPDATE_INTENT,
+            pg.PrepareMode.Auto,
+        )?
+        insert_outbox_tx(mut tx, signal)?
+        out.push(move intent)
+    }
+
+    // Acquire per-workflow audit locks strictly as leaf locks (after all table DML) in sorted order.
+    let sorted_wfs: Vec<str> = []
+    lock_wf_set.for_each { wf_id, _ =>
+        sorted_wfs.push(wf_id.clone())
+    }
+    for wf_id in sorted_wfs {
+        lock_workflow_audit_tx(mut tx, wf_id)?
+    }
+
+    for intent in out {
+        push_audit_locked_tx(
+            mut tx,
+            intent.workflow_id,
+            flatline.workflow.recovery_audit(intent),
+        )?
+    }
+    out
+}

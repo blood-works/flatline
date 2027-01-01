@@ -1,0 +1,140 @@
+namespace flatline.store.conformance
+
+priv struct EffectfulHarness {
+    outbox_count: u64
+    seen_signals: std.BTreeMap<str, bool>
+}
+
+priv fn reset_store_and_clock(
+    reset_store: () -> (),
+) needs { std.sys.Clock.TestControl } {
+    reset_store()
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+}
+
+priv fn step_effectful_action(
+    a: ProtoAction,
+    mut h: EffectfulHarness,
+) -> SutStepOutcome needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl } {
+    let now_ns = wall_now_ns()
+    if a == ProtoAction.ExpireLease {
+        let obs_res = try observe_store_state(now_ns, h.outbox_count)
+        match obs_res {
+            .Ok(obs) => {
+                if obs.status != ProtoStatus.InFlight || obs.lease_expired {
+                    return SutStepOutcome.Refused
+                }
+                std.sys.Clock.Test.advance(std.time.seconds(11))
+                return SutStepOutcome.Applied
+            }
+            .Err(_err) => return SutStepOutcome.StoreFailed
+        }
+    }
+    try {
+        apply_store_action(a, now_ns)?
+        let added = drain_new_outbox_signals(now_ns, mut h.seen_signals)?
+        h.outbox_count = std.u64.saturating_add(h.outbox_count, added)
+        SutStepOutcome.Applied
+    } catch {
+        verify.Refused {} => SutStepOutcome.Refused
+        flatline.workflow.StoreError.NotFound { .. }
+        | flatline.workflow.StoreError.AlreadyExists { .. }
+        | flatline.workflow.StoreError.AlreadyProcessed { .. }
+        | flatline.workflow.StoreError.Conflict { .. }
+        | flatline.workflow.StoreError.StaleAttempt { .. }
+        | flatline.workflow.StoreError.WrongLeaseOwner { .. }
+        | flatline.workflow.StoreError.NotReady { .. }
+        | flatline.workflow.StoreError.NotClaimable { .. }
+        | flatline.workflow.StoreError.QueuePaused { .. }
+        | flatline.workflow.StoreError.InvalidState { .. }
+        | flatline.workflow.StoreError.FaultInjected { .. }
+        | flatline.workflow.StoreError.Backend { .. } => SutStepOutcome.StoreFailed
+    }
+}
+
+priv fn replay_protocol_prefix(
+    reset_store: () -> (),
+    prefix: Vec<ProtoAction>,
+) -> EffectfulHarness needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    reset_store_and_clock(reset_store)
+    let seeded = try seed_protocol_fixture(wall_now_ns())
+    assert seeded.is_ok()
+    let h = EffectfulHarness {
+        outbox_count: 0
+        seen_signals: std.BTreeMap.new()
+    }
+    for act in prefix {
+        let stepped = step_effectful_action(act, mut h)
+        assert stepped is .Applied
+    }
+    h
+}
+
+priv fn verify_protocol_trace_replay(
+    reset_store: () -> (),
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    let sp = protocol_spec(3)
+    let found = sp.try_explore(.{ name: "store_trace_replay", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    let state_count = found.space.states_len()
+    assert state_count > 1
+    assert found.space.generated_edges() > 0
+
+    let model = sp.model
+    for idx in 0u64..state_count {
+        let .Some(expected_state) = found.space.get_cloned(idx) else {
+            assert false
+            return
+        }
+        let prefix = found.space.trace(verify.StateId.of(idx))
+        let actions: Vec<ProtoAction> = []
+        model.actions(expected_state, mut actions)
+
+        if actions.is_empty() {
+            let h = replay_protocol_prefix(reset_store, prefix)
+            let obs_res = try observe_store_state(wall_now_ns(), h.outbox_count)
+            assert obs_res == .Ok(expected_state)
+        }
+
+        for act in actions {
+            let h = replay_protocol_prefix(reset_store, prefix)
+            let before_res = try observe_store_state(wall_now_ns(), h.outbox_count)
+            assert before_res == .Ok(expected_state)
+
+            let expected_next = model.step(expected_state, act)
+            let outcome = step_effectful_action(act, mut h)
+            match expected_next {
+                .Some(target) => {
+                    assert outcome is .Applied
+                    let after_res = try observe_store_state(wall_now_ns(), h.outbox_count)
+                    assert after_res == .Ok(target)
+                    let broken: Vec<verify.FailureId> = []
+                    check_protocol_transition(expected_state, act, target, mut broken)
+                    assert broken.is_empty()
+                }
+                .None => {
+                    assert outcome is .Refused
+                    let leaked_res = try drain_new_outbox_signals(
+                        wall_now_ns(),
+                        mut h.seen_signals,
+                    )
+                    assert leaked_res == .Ok(0)
+                    let after_res = try observe_store_state(wall_now_ns(), h.outbox_count)
+                    assert after_res == .Ok(expected_state)
+                }
+            }
+        }
+    }
+}

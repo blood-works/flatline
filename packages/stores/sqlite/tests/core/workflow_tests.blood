@@ -1,0 +1,453 @@
+namespace flatline.store.sqlite.tests
+
+test "sqlite store create_workflow dedupes and list_workflows filters with limit" {
+    provide { std.sys.MemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let t0: u64 = 1_000_000_000
+            let wf1_in = flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-1"
+                workflow_type: "doc.ingest"
+                parent_workflow_id: "parent-a"
+                status_tag: "Queued"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{"step":"queued"}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let wf1_norm = flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-1"
+                workflow_type: "doc.ingest"
+                parent_workflow_id: "parent-a"
+                dedupe_key: "dk-1"
+                status_tag: "Queued"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{"step":"queued"}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let audit1 = flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-1"
+                revision: 0
+                at_ns: t0
+                kind: flatline.workflow.AuditKind.Initialized
+            }
+
+            // Empty env.dedupe_key with Some(dk) normalizes persisted SnapshotEnvelope.dedupe_key == dk.
+            let c1 = flatline.workflow.Store.create_workflow(wf1_in, .Some("dk-1"), audit1)?
+            assert c1 == flatline.workflow.CreateWorkflowResult.Created(wf1_norm.clone())
+            assert flatline.workflow.Store.load_workflow("wf-1")? == wf1_norm
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-1")? == .Some("wf-1")
+            assert flatline.workflow.Store.find_by_dedupe_key("missing")? == .None
+            assert flatline.workflow.Store.find_by_dedupe_key("")? == .None
+
+            // Duplicate dedupe_key deduplicates to existing workflow without creating a second row.
+            let wf1_dup = flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-1-dup"
+                workflow_type: "doc.ingest"
+                dedupe_key: "dk-1"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{"step":"dup"}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            assert (try flatline.workflow.Store.create_workflow(wf1_dup, .Some("dk-1"), audit1))
+                is .Err(.AlreadyExists { .. })
+            wf1_dup.parent_workflow_id = wf1_norm.parent_workflow_id.clone()
+            wf1_dup.status_tag = wf1_norm.status_tag.clone()
+            wf1_dup.state_json = wf1_norm.state_json.clone()
+            let c_dup = flatline.workflow.Store.create_workflow(wf1_dup, .Some("dk-1"), audit1)?
+            assert c_dup == flatline.workflow.CreateWorkflowResult.Deduplicated {
+                existing_workflow_id: "wf-1"
+                envelope: wf1_norm.clone()
+            }
+            assert (try flatline.workflow.Store.load_workflow("wf-1-dup"))
+                == .Err(flatline.workflow.StoreError.NotFound { key: "wf-1-dup" })
+
+            // Invalid dedupe combinations are rejected with InvalidState.
+            assert (try flatline.workflow.Store.create_workflow(wf1_in, .Some(""), audit1))
+                is .Err(.InvalidState { .. })
+            assert (try flatline.workflow.Store.create_workflow(wf1_norm, .None, audit1))
+                is .Err(.InvalidState { .. })
+            let bad_mismatch = flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-mismatch"
+                workflow_type: "doc.ingest"
+                dedupe_key: "dk-other"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            assert (try flatline.workflow.Store.create_workflow(bad_mismatch, .Some("dk-1"), audit1))
+                is .Err(.InvalidState { .. })
+
+            // Multiple workflows with dedupe_key = None (SQLite NULL) coexist without UNIQUE collision.
+            let extra_wfs: Vec<flatline.workflow.SnapshotEnvelope> = [
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-2"
+                    workflow_type: "doc.ingest"
+                    parent_workflow_id: "parent-a"
+                    status_tag: "Queued"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"id":2}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-3"
+                    workflow_type: "doc.ingest"
+                    parent_workflow_id: "parent-a"
+                    status_tag: "Done"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"id":3}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-4"
+                    workflow_type: "billing.sync"
+                    parent_workflow_id: "parent-a"
+                    status_tag: "Queued"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"id":4}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-5"
+                    workflow_type: "doc.ingest"
+                    parent_workflow_id: "parent-b"
+                    status_tag: "Queued"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"id":5}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+            ]
+            for wf in extra_wfs {
+                let _ = flatline.workflow.Store.create_workflow(
+                    wf.clone(),
+                    .None,
+                    flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: wf.workflow_id.clone()
+                        revision: 0
+                        at_ns: t0
+                        kind: flatline.workflow.AuditKind.Initialized
+                    },
+                )?
+            }
+
+            // Duplicate workflow_id with dedupe_key = None fails AlreadyExists.
+            assert (try flatline.workflow.Store.create_workflow(extra_wfs[0], .None, audit1))
+                == .Err(flatline.workflow.StoreError.AlreadyExists { key: "wf-2" })
+
+            // list_workflows filters by workflow_type, status_tag, parent_workflow_id, orders by workflow_id, and honors limit.
+            let matched = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+                workflow_type: .Some("doc.ingest")
+                status_tag: .Some("Queued")
+                parent_workflow_id: .Some("parent-a")
+                limit: 10
+            })?
+            assert matched.len() == 2
+            assert matched[0].workflow_id == "wf-1"
+            assert matched[1].workflow_id == "wf-2"
+
+            let capped = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+                workflow_type: .Some("doc.ingest")
+                status_tag: .Some("Queued")
+                parent_workflow_id: .Some("parent-a")
+                limit: 1
+            })?
+            assert capped.len() == 1
+            assert capped[0].workflow_id == "wf-1"
+
+            assert flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+                limit: 0
+            })? == []
+
+            // append_audit rejects missing workflow and assigns contiguous 1-based seq.
+            assert (try flatline.workflow.Store.append_audit(
+                "wf-missing",
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-missing"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.TransitionIgnored
+                },
+            )) == .Err(flatline.workflow.StoreError.NotFound { key: "wf-missing" })
+
+            flatline.workflow.Store.append_audit(
+                "wf-1",
+                flatline.workflow.AuditEntry {
+                    seq: 99
+                    workflow_id: "ignored-overwrite"
+                    revision: 0
+                    at_ns: t0 + 1
+                    kind: flatline.workflow.AuditKind.TransitionIgnored
+                    detail: "noop"
+                },
+            )?
+            let log = flatline.workflow.Store.audit_log("wf-1")?
+            assert log.len() == 2
+            assert log[0].seq == 1
+            assert log[0].kind == flatline.workflow.AuditKind.Initialized
+            assert log[1].seq == 2
+            assert log[1].workflow_id == "wf-1"
+            assert log[1].kind == flatline.workflow.AuditKind.TransitionIgnored
+        }
+
+        // Verify file-backed Store.open preserves workflow + dedupe_key across close and reopen.
+        let path = "/flatline-task2-reopen.db"
+        let reopened_env = flatline.workflow.SnapshotEnvelope {
+            workflow_id: "wf-disk"
+            workflow_type: "doc.ingest"
+            dedupe_key: "dk-disk"
+            status_tag: "Queued"
+            schema_version: 1
+            revision: 0
+            state_json: r#"{"persisted":true}"#
+            created_at_ns: 1_000_000_000
+            updated_at_ns: 1_000_000_000
+        }
+        {
+            let s1 = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move s1)
+            provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(s1.handle()) } {
+                let created = flatline.workflow.Store.create_workflow(
+                    reopened_env,
+                    .Some("dk-disk"),
+                    flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-disk"
+                        revision: 0
+                        at_ns: 1_000_000_000
+                        kind: flatline.workflow.AuditKind.Initialized
+                    },
+                )?
+                assert created == flatline.workflow.CreateWorkflowResult.Created(reopened_env.clone())
+            }
+        }
+
+        let s2 = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move s2)
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(s2.handle()) } {
+            assert flatline.workflow.Store.load_workflow("wf-disk")? == reopened_env
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-disk")? == .Some("wf-disk")
+            assert flatline.workflow.Store.audit_log("wf-disk")?.len() == 1
+        }
+    }
+}
+
+test "sqlite commit_transition preserves immutable dedupe_key and rejects diverging non-empty dedupe_key" {
+    provide { std.sys.MemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let t0: u64 = 1_000_000_000
+            let created = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-imm"
+                    workflow_type: "order.process"
+                    status_tag: "Init"
+                    schema_version: 1
+                    revision: 0
+                    state_json: r#"{"step":0}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .Some("dk-imm"),
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-imm"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            assert created is .Created(_)
+
+            // (a) Omitting dedupe_key ("") on commit_transition preserves workflows.dedupe_key.
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0
+                next: flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-imm"
+                    workflow_type: "order.process"
+                    dedupe_key: ""
+                    status_tag: "Step1"
+                    schema_version: 1
+                    revision: 1
+                    state_json: r#"{"step":1}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0 + 1
+                }
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-imm"
+                    revision: 1
+                    at_ns: t0 + 1
+                    kind: flatline.workflow.AuditKind.TransitionAccepted
+                    event_name: "Advance1"
+                }
+            })?
+            let wf1 = flatline.workflow.Store.load_workflow("wf-imm")?
+            assert wf1.revision == 1
+            assert wf1.dedupe_key == "dk-imm"
+            assert wf1.status_tag == "Step1"
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-imm")? == .Some("wf-imm")
+
+            // (b) Passing matching dedupe_key == cur succeeds and preserves dedupe_key.
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 1
+                next: flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-imm"
+                    workflow_type: "order.process"
+                    dedupe_key: "dk-imm"
+                    status_tag: "Step2"
+                    schema_version: 1
+                    revision: 2
+                    state_json: r#"{"step":2}"#
+                    created_at_ns: t0
+                    updated_at_ns: t0 + 2
+                }
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-imm"
+                    revision: 2
+                    at_ns: t0 + 2
+                    kind: flatline.workflow.AuditKind.TransitionAccepted
+                    event_name: "Advance2"
+                }
+            })?
+            let wf2 = flatline.workflow.Store.load_workflow("wf-imm")?
+            assert wf2.revision == 2
+            assert wf2.dedupe_key == "dk-imm"
+            assert wf2.status_tag == "Step2"
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-imm")? == .Some("wf-imm")
+
+            // (c) Passing a diverging non-empty dedupe_key fails atomically with StoreError.InvalidState.
+            let bad_key = flatline.workflow.new_idempotency_key("wf-imm", 3, 0, "never")?
+            let diverge_res = try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 2
+                    next: flatline.workflow.SnapshotEnvelope {
+                        workflow_id: "wf-imm"
+                        workflow_type: "order.process"
+                        dedupe_key: "dk-hijack"
+                        status_tag: "Hijacked"
+                        schema_version: 1
+                        revision: 3
+                        state_json: r#"{"step":3}"#
+                        created_at_ns: t0
+                        updated_at_ns: t0 + 3
+                    }
+                    intents: [flatline.workflow.ActivityIntent {
+                        idempotency_key: bad_key.clone()
+                        workflow_id: "wf-imm"
+                        workflow_revision: 3
+                        cmd_index: 0
+                        queue: "default"
+                        activity_name: "never"
+                        payload_json: "{}"
+                        status: flatline.workflow.ActivityStatus.Pending
+                        next_attempt_at_ns: t0
+                        created_at_ns: t0 + 3
+                        updated_at_ns: t0 + 3
+                    }]
+                    timers: [flatline.workflow.TimerRecord {
+                        timer_id: "tmr-never"
+                        workflow_id: "wf-imm"
+                        event_name: "Never"
+                        kind: flatline.workflow.TimerKind.OneShot
+                        fire_at_ns: t0
+                        created_at_ns: t0 + 3
+                        updated_at_ns: t0 + 3
+                    }]
+                    audit: flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-imm"
+                        revision: 3
+                        at_ns: t0 + 3
+                        kind: flatline.workflow.AuditKind.TransitionAccepted
+                        event_name: "Hijack"
+                    }
+                }
+            )
+            assert diverge_res is .Err(.InvalidState { .. })
+
+            // Workflow, dedupe index, intents, timers, and audit log remain completely untouched.
+            let wf_after = flatline.workflow.Store.load_workflow("wf-imm")?
+            assert wf_after == wf2
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-imm")? == .Some("wf-imm")
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-hijack")? == .None
+            assert flatline.workflow.Store.list_intents("wf-imm")? == []
+            assert flatline.workflow.Store.claim_due_timers(t0 + 100, 10)? == []
+            assert flatline.workflow.Store.audit_log("wf-imm")?.len() == 3
+
+            // (d) Workflow created without dedupe_key rejects attaching a non-empty dedupe_key later.
+            let created_no_dk = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-no-dk"
+                    workflow_type: "order.process"
+                    status_tag: "Init"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "{}"
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-no-dk"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            assert created_no_dk is .Created(_)
+            let attach_res = try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: flatline.workflow.SnapshotEnvelope {
+                        workflow_id: "wf-no-dk"
+                        workflow_type: "order.process"
+                        dedupe_key: "dk-late"
+                        status_tag: "Step1"
+                        schema_version: 1
+                        revision: 1
+                        state_json: "{}"
+                        created_at_ns: t0
+                        updated_at_ns: t0 + 1
+                    }
+                    audit: flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-no-dk"
+                        revision: 1
+                        at_ns: t0 + 1
+                        kind: flatline.workflow.AuditKind.TransitionAccepted
+                        event_name: "Attach"
+                    }
+                }
+            )
+            assert attach_res is .Err(.InvalidState { .. })
+            let no_dk_after = flatline.workflow.Store.load_workflow("wf-no-dk")?
+            assert no_dk_after.revision == 0
+            assert no_dk_after.dedupe_key == ""
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-late")? == .None
+        }
+    }
+}

@@ -1,0 +1,366 @@
+namespace flatline.store.pg
+
+@derive(Eq, Show, std.Json)
+priv struct PgE2eState {
+    step1_output: str = ""
+    step2_output: str = ""
+}
+
+priv layer PgE2eExecutor: flatline.runner.ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: flatline.runner.ActivityContext) -> flatline.runner.ActivityOutcome {
+        if ctx.is_cancelled() {
+            return flatline.runner.ActivityOutcome.UnknownOutcome { reason: "cancelled" }
+        }
+        match ctx.activity_name {
+            "extract" => flatline.runner.ActivityOutcome.Succeeded {
+                output_json: "{\"step\":1,\"workflow\":\"${ctx.workflow_id}\"}"
+            }
+            "finalize" => flatline.runner.ActivityOutcome.Succeeded {
+                output_json: "{\"step\":2,\"workflow\":\"${ctx.workflow_id}\"}"
+            }
+            _ => flatline.runner.ActivityOutcome.TerminalFailure {
+                detail: "unexpected activity ${ctx.activity_name}"
+            }
+        }
+    }
+}
+
+priv layer PgE2eDriver(
+    move done: std.tasks.CancelSource,
+): flatline.runner.WorkflowDriver needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} {
+    defer std.tasks.CancelSource.close(move done)
+
+    fn deliver_signal(
+        workflow_id: str,
+        workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> flatline.runner.SignalDisposition fails { flatline.workflow.WorkflowError } {
+        if workflow_type != "pg.e2e" {
+            return .Unsupported
+        }
+        if signal.signal_name != flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
+            return .Unsupported
+        }
+        let intent = std.json.decode<flatline.workflow.ActivityIntent>(signal.payload_json) catch {
+            err => fail flatline.workflow.WorkflowError.Envelope(
+                flatline.workflow.EnvelopeError.DecodeFailed { detail: err.format() }
+            )
+        }
+        let env = flatline.workflow.Store.load_workflow(workflow_id) catch {
+            err => fail flatline.workflow.WorkflowError.Store(err)
+        }
+        let st = std.json.decode<PgE2eState>(env.state_json) catch {
+            err => fail flatline.workflow.WorkflowError.Envelope(
+                flatline.workflow.EnvelopeError.DecodeFailed { detail: err.format() }
+            )
+        }
+        let now_ns = pg_test_wall_now_ns()
+
+        if intent.activity_name == "extract" && env.status_tag == "Step1" {
+            let next_rev = env.revision + 1
+            let next_state = PgE2eState {
+                step1_output: intent.output_json.clone()
+                step2_output: ""
+            }
+            let key2 = flatline.workflow.new_idempotency_key(
+                workflow_id,
+                next_rev,
+                0,
+                "finalize",
+            ) catch {
+                err => fail flatline.workflow.WorkflowError.Key(err)
+            }
+            let intent2 = flatline.workflow.ActivityIntent {
+                idempotency_key: key2
+                workflow_id: workflow_id.clone()
+                workflow_revision: next_rev
+                cmd_index: 0
+                queue: "step2"
+                priority: 0
+                activity_name: "finalize"
+                payload_json: "{\"step1\":${intent.output_json}}"
+                status: flatline.workflow.ActivityStatus.Pending
+                next_attempt_at_ns: now_ns
+                created_at_ns: now_ns
+                updated_at_ns: now_ns
+            }
+            let next_env = flatline.workflow.SnapshotEnvelope {
+                workflow_id: env.workflow_id.clone()
+                workflow_type: env.workflow_type.clone()
+                parent_workflow_id: env.parent_workflow_id.clone()
+                barrier_id: env.barrier_id.clone()
+                dedupe_key: env.dedupe_key.clone()
+                status_tag: "Step2"
+                schema_version: env.schema_version
+                revision: next_rev
+                state_json: std.json.encode(next_state)
+                created_at_ns: env.created_at_ns
+                updated_at_ns: now_ns
+            }
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: env.revision
+                next: next_env
+                intents: [intent2]
+                ack_signal: .Some(signal.clone())
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: workflow_id.clone()
+                    revision: next_rev
+                    at_ns: now_ns
+                    kind: flatline.workflow.AuditKind.TransitionAccepted
+                    event_name: "Step1Succeeded"
+                }
+            }) catch {
+                err => fail flatline.workflow.WorkflowError.Store(err)
+            }
+        } else if intent.activity_name == "finalize" && env.status_tag == "Step2" {
+            let next_rev = env.revision + 1
+            let next_state = PgE2eState {
+                step1_output: st.step1_output.clone()
+                step2_output: intent.output_json.clone()
+            }
+            let next_env = flatline.workflow.SnapshotEnvelope {
+                workflow_id: env.workflow_id.clone()
+                workflow_type: env.workflow_type.clone()
+                parent_workflow_id: env.parent_workflow_id.clone()
+                barrier_id: env.barrier_id.clone()
+                dedupe_key: env.dedupe_key.clone()
+                status_tag: "Completed"
+                schema_version: env.schema_version
+                revision: next_rev
+                state_json: std.json.encode(next_state)
+                created_at_ns: env.created_at_ns
+                updated_at_ns: now_ns
+            }
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: env.revision
+                next: next_env
+                ack_signal: .Some(signal.clone())
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: workflow_id.clone()
+                    revision: next_rev
+                    at_ns: now_ns
+                    kind: flatline.workflow.AuditKind.TransitionAccepted
+                    event_name: "Step2Succeeded"
+                }
+            }) catch {
+                err => fail flatline.workflow.WorkflowError.Store(err)
+            }
+            done.cancel()
+        }
+        .Committed
+    }
+}
+
+@tag("pg")
+test "pg runner executes multi-worker workflow end-to-end on Store.Postgres" {
+    let policy = pg_test_retry_policy()?
+
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_runner_e2e")?
+
+        {
+            let store = open_pg_pool(url, 8)?
+            defer Store.close(move store)
+            store.clear()?
+
+            let shutdown = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move shutdown)
+
+            let workflow_done = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move workflow_done)
+
+            provide {
+                Store.Postgres(store)
+                PgE2eExecutor
+                PgE2eDriver(workflow_done.share())
+            } {
+                let now_ns = pg_test_wall_now_ns()
+                let wf_id = "wf-pg-e2e"
+                let created = flatline.workflow.Store.create_workflow(
+                    flatline.workflow.SnapshotEnvelope {
+                        workflow_id: wf_id.clone()
+                        workflow_type: "pg.e2e"
+                        status_tag: "Init"
+                        schema_version: 1
+                        revision: 0
+                        state_json: std.json.encode(PgE2eState {})
+                        created_at_ns: now_ns
+                        updated_at_ns: now_ns
+                    },
+                    .Some("dk-pg-e2e"),
+                    flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: wf_id.clone()
+                        revision: 0
+                        at_ns: now_ns
+                        kind: flatline.workflow.AuditKind.Initialized
+                    },
+                )?
+                assert created is .Created(_)
+
+                let key1 = flatline.workflow.new_idempotency_key(wf_id, 1, 0, "extract")?
+                let intent1 = flatline.workflow.ActivityIntent {
+                    idempotency_key: key1
+                    workflow_id: wf_id.clone()
+                    workflow_revision: 1
+                    cmd_index: 0
+                    queue: "step1"
+                    priority: 0
+                    activity_name: "extract"
+                    payload_json: "{\"doc\":\"pg-doc-1\"}"
+                    status: flatline.workflow.ActivityStatus.Pending
+                    next_attempt_at_ns: now_ns
+                    created_at_ns: now_ns
+                    updated_at_ns: now_ns
+                }
+                flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: flatline.workflow.SnapshotEnvelope {
+                        workflow_id: wf_id.clone()
+                        workflow_type: "pg.e2e"
+                        dedupe_key: "dk-pg-e2e"
+                        status_tag: "Step1"
+                        schema_version: 1
+                        revision: 1
+                        state_json: std.json.encode(PgE2eState {})
+                        created_at_ns: now_ns
+                        updated_at_ns: now_ns
+                    }
+                    intents: [intent1]
+                    audit: flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: wf_id
+                        revision: 1
+                        at_ns: now_ns
+                        kind: flatline.workflow.AuditKind.TransitionAccepted
+                        event_name: "Start"
+                    }
+                })?
+
+                let runner_config = flatline.runner.Config {
+                    worker_id: "pg-e2e-worker"
+                    queues: [
+                        flatline.runner.QueueConfig {
+                            queue: "step1"
+                            max_concurrency: 2
+                            lease_ttl_ns: 5_000_000_000
+                            heartbeat_interval_ns: 1_000_000_000
+                            retry_policy: policy.clone()
+                            poll_interval_ns: 10_000_000
+                        }
+                        flatline.runner.QueueConfig {
+                            queue: "step2"
+                            max_concurrency: 2
+                            lease_ttl_ns: 5_000_000_000
+                            heartbeat_interval_ns: 1_000_000_000
+                            retry_policy: policy
+                            poll_interval_ns: 10_000_000
+                        }
+                    ]
+                    reaper_interval_ns: 100_000_000
+                    timer_interval_ns: 100_000_000
+                    signal_interval_ns: 10_000_000
+                    signal_lease_ttl_ns: 5_000_000_000
+                }
+
+                let reached_completed = false
+                let run_res: Result<flatline.runner.Stats, flatline.runner.RunnerError> =
+                    .Ok(flatline.runner.Stats {})
+
+                scope {
+                    let runner_task = fork {
+                        let r_stop = shutdown.share()
+                        defer std.tasks.CancelSource.close(move r_stop)
+                        let r_done = workflow_done.share()
+                        defer std.tasks.CancelSource.close(move r_done)
+                        defer r_done.cancel()
+                        flatline.runner.run_until_cancelled(runner_config, r_stop)?
+                    }
+
+                    let waiter_task = fork {
+                        let w_stop = shutdown.share()
+                        defer std.tasks.CancelSource.close(move w_stop)
+                        defer w_stop.cancel()
+                        let w_done = workflow_done.share()
+                        defer std.tasks.CancelSource.close(move w_done)
+                        w_done.token().wait_timeout(10_000_000_000)
+                    }
+
+                    reached_completed = std.tasks.Task.join_ok(move waiter_task)
+                    run_res = std.tasks.Task.join(move runner_task)
+                }
+
+                let stats = run_res?
+                assert reached_completed
+                assert stats.claimed == 2
+                assert stats.succeeded == 2
+                assert stats.signals_delivered >= 2
+                assert stats.signal_errors == 0
+                assert stats.failed == 0
+                assert stats.dead_lettered == 0
+                assert stats.unknown_outcomes == 0
+            }
+            assert store.stats().in_use == 0
+        }
+
+        // Reopen a fresh Store to verify durable final state, intents, and full audit trail in Postgres.
+        let reopened = Store.open_url(url)?
+        defer Store.close(move reopened)
+        provide { Store.Postgres(reopened) } {
+            let env = flatline.workflow.Store.load_workflow("wf-pg-e2e")?
+            assert env.workflow_type == "pg.e2e"
+            assert env.dedupe_key == "dk-pg-e2e"
+            assert env.status_tag == "Completed"
+            assert env.revision == 3
+
+            let final_st = std.json.decode<PgE2eState>(env.state_json)?
+            assert final_st == PgE2eState {
+                step1_output: "{\"step\":1,\"workflow\":\"wf-pg-e2e\"}"
+                step2_output: "{\"step\":2,\"workflow\":\"wf-pg-e2e\"}"
+            }
+
+            let intents = flatline.workflow.Store.list_intents("wf-pg-e2e")?
+            assert intents.len() == 2
+            assert intents[0].queue == "step1"
+            assert intents[0].activity_name == "extract"
+            assert intents[0].status == flatline.workflow.ActivityStatus.Succeeded
+            assert intents[0].attempt == 1
+            assert intents[1].queue == "step2"
+            assert intents[1].activity_name == "finalize"
+            assert intents[1].status == flatline.workflow.ActivityStatus.Succeeded
+            assert intents[1].attempt == 1
+
+            let audit = flatline.workflow.Store.audit_log("wf-pg-e2e")?
+            assert audit.len() == 6
+            for i in 0u64..audit.len() {
+                assert audit[i].seq == i + 1
+            }
+            assert audit[0].kind == flatline.workflow.AuditKind.Initialized
+            assert audit[1].kind == flatline.workflow.AuditKind.TransitionAccepted
+            assert audit[2].kind == flatline.workflow.AuditKind.ActivityCompleted
+            assert audit[3].kind == flatline.workflow.AuditKind.TransitionAccepted
+            assert audit[4].kind == flatline.workflow.AuditKind.ActivityCompleted
+            assert audit[5].kind == flatline.workflow.AuditKind.TransitionAccepted
+        }
+    }
+}

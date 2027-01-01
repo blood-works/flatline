@@ -50,7 +50,7 @@ These are short calibration runs. The proposed 72 hours, 10 million historical w
 
 ## FL-30 · Concurrent histories
 
-The [bounded pair model](../packages/stores/conformance/history_tests.blood) uses two commands on one queue, three clients and a single linearisation key. The first command permits review and one further claim. The second permits one claim. Exhaustion covers 42 reachable combinations including queue pause. There is no fairness assumption or eventual completion claim. A separate history check uses the recorded synthetic invocation and return ticks in the test. A retry spanning review is legal. Returning at tick 19 before review starts at 20 fails even with an identical final state. A successful claim entirely during pause and an old completion accepted after reclaim are independently refused. These are finite generated calls. They do not establish linearizability for arbitrary storage operations.
+The [bounded pair model](../packages/stores/conformance/tests/history_tests.blood) uses two commands on one queue, three clients and a single linearisation key. The first command permits review and one further claim. The second permits one claim. Exhaustion covers 42 reachable combinations including queue pause. There is no fairness assumption or eventual completion claim. A separate history check uses the recorded synthetic invocation and return ticks in the test. A retry spanning review is legal. Returning at tick 19 before review starts at 20 fails even with an identical final state. A successful claim entirely during pause and an old completion accepted after reclaim are independently refused. These are finite generated calls. They do not establish linearizability for arbitrary storage operations.
 
 ## FL-31 · Stalled queue
 

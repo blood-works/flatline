@@ -3503,56 +3503,56 @@ export const handbook = {
           "name": "flatline.store.conformance.Inspection",
           "kind": "enum",
           "sig": "pub enum flatline.store.conformance.Inspection {\n    Pass\n    Reject\n    Cancel\n}",
-          "file": "packages/stores/conformance/membership.blood",
+          "file": "packages/stores/conformance/suites/protocol/membership.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.IntentProtocolModel",
           "kind": "struct",
           "sig": "pub struct flatline.store.conformance.IntentProtocolModel {\n    pub max_attempts: u64 = 3\n}",
-          "file": "packages/stores/conformance/conformance.blood",
+          "file": "packages/stores/conformance/model/types.blood",
           "doc": "Finite-state `pkg/verify` specification of Flatline's `Store` intent fencing, pause, recovery, DLQ, and outbox protocol."
         },
         {
           "name": "flatline.store.conformance.ProtoAction",
           "kind": "enum",
           "sig": "pub enum flatline.store.conformance.ProtoAction {\n    ClaimA\n    ClaimB\n    Pause\n    Resume\n    HeartbeatOk\n    HeartbeatStale\n    ExpireLease\n    Recover\n    CompleteOk\n    CompleteStale\n    ExhaustToDlq\n    ReplayDlq\n    ReconcileOk\n    ReconcileNotExec\n    ReconcileFail\n    ReconcileStale\n}",
-          "file": "packages/stores/conformance/conformance.blood",
+          "file": "packages/stores/conformance/model/types.blood",
           "doc": "Protocol actions exercised against both `IntentProtocolModel` and concrete `Store` implementations."
         },
         {
           "name": "flatline.store.conformance.ProtoState",
           "kind": "struct",
           "sig": "pub struct flatline.store.conformance.ProtoState {\n    pub status: ProtoStatus\n    pub attempt: u64\n    pub retry_attempt: u64\n    pub paused: bool\n    pub lease_expired: bool\n    pub outbox_count: u64\n}",
-          "file": "packages/stores/conformance/conformance.blood",
+          "file": "packages/stores/conformance/model/types.blood",
           "doc": "Observable protocol state of a single intent, its work queue pause state, lease expiry, and outbox signal count."
         },
         {
           "name": "flatline.store.conformance.ProtoStatus",
           "kind": "enum",
           "sig": "pub enum flatline.store.conformance.ProtoStatus {\n    Pending\n    InFlight\n    Succeeded\n    Failed\n    DeadLetter\n    UnknownOutcome\n}",
-          "file": "packages/stores/conformance/conformance.blood",
+          "file": "packages/stores/conformance/model/types.blood",
           "doc": "Abstract durable lifecycle status of an `ActivityIntent` in the formal `Store` protocol model."
         },
         {
           "name": "flatline.store.conformance.cancel_submissions",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.cancel_submissions() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError, flatline.workflow.KeyError }",
-          "file": "packages/stores/conformance/retention.blood",
+          "file": "packages/stores/conformance/suites/protocol/retention.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.check_inspection_start",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.check_inspection_start( manifest: flatline.workflow.BatchBarrier, first: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>, second: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>, wait: Result<(), flatline.workflow.StoreError>, ) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/membership.blood",
+          "file": "packages/stores/conformance/suites/protocol/membership.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.check_order_catalogue",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.check_order_catalogue(reopened: bool) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/fault_catalogue.blood",
+          "file": "packages/stores/conformance/suites/faults/fault_catalogue.blood",
           "doc": "Every case runs in its own journal row from the independently reached source."
         },
         {
@@ -3566,133 +3566,133 @@ export const handbook = {
           "name": "flatline.store.conformance.close_receiver",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.close_receiver( id: str, closure: flatline.workflow.Closure, signal: Option<flatline.workflow.SignalRecord>, ) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/closure.blood",
+          "file": "packages/stores/conformance/suites/protocol/closure.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.compete_with_arrival",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.compete_with_arrival(id: str) -> bool needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/signal_race.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_race.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.competing_replay",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.competing_replay(row: flatline.workflow.ReviewedAttempt, actor: str) -> flatline.workflow.ActivityIntent needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/operator_race.blood",
+          "file": "packages/stores/conformance/suites/faults/operator_race.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.defer_first_attempt",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.defer_first_attempt() -> flatline.workflow.ActivityIntent needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/fault_progress.blood",
+          "file": "packages/stores/conformance/suites/faults/fault_progress.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.exhaust_reviewed_command",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.exhaust_reviewed_command() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/operator_race.blood",
+          "file": "packages/stores/conformance/suites/faults/operator_race.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.finish_inspection",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.finish_inspection( review: Inspection, stage: u64, stale: Option<flatline.workflow.SignalRecord>, ) -> Option<flatline.workflow.SignalRecord> needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/membership.blood",
+          "file": "packages/stores/conformance/suites/protocol/membership.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.inspect_arrival_winners",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.inspect_arrival_winners(winners: Vec<(str, bool)>) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/signal_race.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_race.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.inspect_closure",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.inspect_closure(now: u64) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/closure.blood",
+          "file": "packages/stores/conformance/suites/protocol/closure.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.inspect_payment_signal",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.inspect_payment_signal(occupied: bool) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.KeyError }",
-          "file": "packages/stores/conformance/signal_identity.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_identity.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.inspect_shipment",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.inspect_shipment() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/invariants.blood",
+          "file": "packages/stores/conformance/sut/invariants.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.inspection_result",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.inspection_result(review: Inspection) -> flatline.workflow.ChildOutcome",
-          "file": "packages/stores/conformance/membership.blood",
+          "file": "packages/stores/conformance/suites/protocol/membership.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.join_order_reopen",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.join_order_reopen(order: u64, stage: u64) needs { flatline.workflow.Store, std.test.Asserts, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/join_order.blood",
+          "file": "packages/stores/conformance/suites/protocol/join_order.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.join_order_setup",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.join_order_setup(order: u64) needs { flatline.workflow.Store, std.test.Asserts, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError }",
-          "file": "packages/stores/conformance/join_order.blood",
+          "file": "packages/stores/conformance/suites/protocol/join_order.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.move_definition_signal",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.move_definition_signal(id: str) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/definition_signal.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_signal.blood",
           "doc": "At exact expiry only a compatible definition or quarantine may take over."
         },
         {
           "name": "flatline.store.conformance.occupy_payment_signal",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.occupy_payment_signal() -> bool needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError }",
-          "file": "packages/stores/conformance/signal_identity.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_identity.blood",
           "doc": "Try to suppress A's payment completion by sending its generated ID to B."
         },
         {
           "name": "flatline.store.conformance.open_receiver",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.open_receiver(id: str) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/closure.blood",
+          "file": "packages/stores/conformance/suites/protocol/closure.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.prepare_closure",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.prepare_closure() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/closure.blood",
+          "file": "packages/stores/conformance/suites/protocol/closure.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.prepare_inspection",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.prepare_inspection(review: Inspection) -> flatline.workflow.BatchBarrier needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/membership.blood",
+          "file": "packages/stores/conformance/suites/protocol/membership.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.progress_schedule",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.progress_schedule(inspect: bool) -> ( flatline.workflow.ActivityIntent, Vec<flatline.workflow.AuditEntry>, Vec<flatline.workflow.SignalRecord>, ) needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/fault_progress.blood",
+          "file": "packages/stores/conformance/suites/faults/fault_progress.blood",
           "doc": ""
         },
         {
@@ -3706,105 +3706,105 @@ export const handbook = {
           "name": "flatline.store.conformance.purchase_cut_points",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.purchase_cut_points() -> Vec<(str, str, str)>",
-          "file": "packages/stores/conformance/start.blood",
+          "file": "packages/stores/conformance/suites/protocol/start.blood",
           "doc": "Abort the SQL transaction after each durable write, including both audit rows."
         },
         {
           "name": "flatline.store.conformance.race_deferred_attempt",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.race_deferred_attempt(pending: flatline.workflow.ActivityIntent) needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/fault_progress.blood",
+          "file": "packages/stores/conformance/suites/faults/fault_progress.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.race_message",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.race_message(id: str, rival: bool) -> flatline.workflow.SignalRecord",
-          "file": "packages/stores/conformance/signal_race.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_race.blood",
           "doc": "Two independently scheduled calls share the public signal ID."
         },
         {
           "name": "flatline.store.conformance.record_arrival_winner",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.record_arrival_winner( id: str, arrival: Result<bool, flatline.workflow.StoreError>, other: Result<bool, flatline.workflow.StoreError>, ) -> bool needs { std.test.Asserts }",
-          "file": "packages/stores/conformance/signal_race.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_race.blood",
           "doc": "Keep the actual winning call outside the journal to check it independently after restart."
         },
         {
           "name": "flatline.store.conformance.record_expired_delivery",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.record_expired_delivery() needs { flatline.workflow.Store, std.test.Asserts, std.sys.Clock, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError }",
-          "file": "packages/stores/conformance/definition_boundaries.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_boundaries.blood",
           "doc": "The second input commits after the expiry."
         },
         {
           "name": "flatline.store.conformance.record_expiring_decision",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.record_expiring_decision() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/definition_boundaries.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_boundaries.blood",
           "doc": "Persist a command-free decision just before expiry."
         },
         {
           "name": "flatline.store.conformance.reject_unsafe_shipment",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.reject_unsafe_shipment() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/invariants.blood",
+          "file": "packages/stores/conformance/sut/invariants.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.repeated_owner",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.repeated_owner() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/fault_progress.blood",
+          "file": "packages/stores/conformance/suites/faults/fault_progress.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.request_inspection",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.request_inspection(input: str, batch: str) -> flatline.workflow.CreateWorkflowResult needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/membership.blood",
+          "file": "packages/stores/conformance/suites/protocol/membership.blood",
           "doc": "Start the same inspection from two producers."
         },
         {
           "name": "flatline.store.conformance.restore_operator_copy",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.restore_operator_copy() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/operator_repair.blood",
+          "file": "packages/stores/conformance/suites/faults/operator_repair.blood",
           "doc": "The source remains fenced."
         },
         {
           "name": "flatline.store.conformance.resume_reviewed_command",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.resume_reviewed_command() -> flatline.workflow.ReviewedAttempt needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/operator_race.blood",
+          "file": "packages/stores/conformance/suites/faults/operator_race.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.resume_shipment",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.resume_shipment() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/invariants.blood",
+          "file": "packages/stores/conformance/sut/invariants.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.seed_definition_schedules",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.seed_definition_schedules() needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/definition_schedule.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_schedule.blood",
           "doc": "A cold worker must use the persisted missed-tick rule for each timer."
         },
         {
           "name": "flatline.store.conformance.seed_definition_signal",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.seed_definition_signal(id: str) -> flatline.workflow.SignalRecord needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/definition_signal.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_signal.blood",
           "doc": "A v1 consumer cannot decode this event."
         },
         {
           "name": "flatline.store.conformance.seed_operator_repair",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.seed_operator_repair() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/operator_repair.blood",
+          "file": "packages/stores/conformance/suites/faults/operator_repair.blood",
           "doc": ""
         },
         {
@@ -3818,245 +3818,245 @@ export const handbook = {
           "name": "flatline.store.conformance.seed_signal_progress",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.seed_signal_progress() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/signal_progress.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_progress.blood",
           "doc": "A consumer cannot decode the first message and lets its lease expire."
         },
         {
           "name": "flatline.store.conformance.start_inspection",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.start_inspection(review: Inspection, manifest: flatline.workflow.BatchBarrier) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/membership.blood",
+          "file": "packages/stores/conformance/suites/protocol/membership.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.submit_purchase",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.submit_purchase(key: str, id: str, amount: u64, signal_id: str) -> flatline.workflow.CreateWorkflowResult needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/start.blood",
+          "file": "packages/stores/conformance/suites/protocol/start.blood",
           "doc": "The candidate ID, timers and signal IDs are derived locally, outside request identity."
         },
         {
           "name": "flatline.store.conformance.verify_aborted_purchase",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_aborted_purchase() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/start.blood",
+          "file": "packages/stores/conformance/suites/protocol/start.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_approval_handlers",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_approval_handlers() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/definition_approval.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_approval.blood",
           "doc": "The same approval must publish exactly once on v1 and await a second vote on v2."
         },
         {
           "name": "flatline.store.conformance.verify_approval_journal",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_approval_journal() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.KeyError }",
-          "file": "packages/stores/conformance/definition_approval.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_approval.blood",
           "doc": "Verify the commands and journal after the second reopen."
         },
         {
           "name": "flatline.store.conformance.verify_approval_setup",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_approval_setup() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/definition_approval.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_approval.blood",
           "doc": "Create two runs with identical type, state schema, revision and state, but different approval rules."
         },
         {
           "name": "flatline.store.conformance.verify_blocked_protocol",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_blocked_protocol() needs { flatline.workflow.Store, std.test.Asserts }",
-          "file": "packages/stores/conformance/protocol.blood",
+          "file": "packages/stores/conformance/suites/faults/protocol.blood",
           "doc": "An already open worker must stop at every read or write boundary."
         },
         {
           "name": "flatline.store.conformance.verify_claim_intent_refuses_quarantined",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_claim_intent_refuses_quarantined() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/closure.blood",
+          "file": "packages/stores/conformance/suites/protocol/closure.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_count_only_barrier_membership",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_count_only_barrier_membership() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/membership.blood",
+          "file": "packages/stores/conformance/suites/protocol/membership.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_definition_claims",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_definition_claims() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/definition.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition.blood",
           "doc": "Reopen first."
         },
         {
           "name": "flatline.store.conformance.verify_definition_migration",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_definition_migration() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/definition.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition.blood",
           "doc": "Simulate a version change after a command is scheduled, before it is leased."
         },
         {
           "name": "flatline.store.conformance.verify_definition_signal",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_definition_signal(old: flatline.workflow.SignalRecord) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/definition_signal.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_signal.blood",
           "doc": "Roll the clock back into the old lease after reopening."
         },
         {
           "name": "flatline.store.conformance.verify_exhausted_attempt",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_exhausted_attempt() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/lease_clock.blood",
+          "file": "packages/stores/conformance/suites/protocol/lease_clock.blood",
           "doc": "The caller seeds a pending activity at the largest representable attempt."
         },
         {
           "name": "flatline.store.conformance.verify_expired_delivery",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_expired_delivery() needs { flatline.workflow.Store, std.test.Asserts, std.sys.Clock, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, std.json.Bad }",
-          "file": "packages/stores/conformance/definition_boundaries.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_boundaries.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_lease_clock",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_lease_clock() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/lease_clock.blood",
+          "file": "packages/stores/conformance/suites/protocol/lease_clock.blood",
           "doc": "Exercise a paused client with stale and future readings against a store bound to Clock.Test."
         },
         {
           "name": "flatline.store.conformance.verify_legacy_signal_rollback",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_legacy_signal_rollback() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/signal_identity.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_identity.blood",
           "doc": "Occupied engine IDs from an earlier writer are ambiguous even if already processed."
         },
         {
           "name": "flatline.store.conformance.verify_memory_store_conforms",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_memory_store_conforms() needs { std.test.Asserts }",
-          "file": "packages/stores/conformance/conformance.blood",
+          "file": "packages/stores/conformance/sut/memory.blood",
           "doc": "Prove via pure `verify.Spec.conform` that `Store.Memory` matches every reachable state, transition, and refusal of `IntentProtocolModel`."
         },
         {
           "name": "flatline.store.conformance.verify_missed_schedules",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_missed_schedules() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/definition_schedule.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_schedule.blood",
           "doc": "Resume after UTC 00:15 and drain three outstanding five-minute ticks."
         },
         {
           "name": "flatline.store.conformance.verify_operator_attempts",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_operator_attempts() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/operator.blood",
+          "file": "packages/stores/conformance/suites/faults/operator.blood",
           "doc": "Exercise an operator reviewing one dead letter twice, followed by two ambiguous attempts."
         },
         {
           "name": "flatline.store.conformance.verify_operator_cursor",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_operator_cursor() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError }",
-          "file": "packages/stores/conformance/operator.blood",
+          "file": "packages/stores/conformance/suites/faults/operator.blood",
           "doc": "Park four more intents on the same tick and remove the last seen row before continuing."
         },
         {
           "name": "flatline.store.conformance.verify_operator_history",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_operator_history() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, std.json.Bad }",
-          "file": "packages/stores/conformance/operator.blood",
+          "file": "packages/stores/conformance/suites/faults/operator.blood",
           "doc": "Read the evidence after restart, including the winning decision, with a separate check of every notification left by the trace."
         },
         {
           "name": "flatline.store.conformance.verify_operator_repair",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_operator_repair(after_second_open: bool) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError, std.json.Bad }",
-          "file": "packages/stores/conformance/operator_repair.blood",
+          "file": "packages/stores/conformance/suites/faults/operator_repair.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_public_signal_identity",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_public_signal_identity() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.KeyError }",
-          "file": "packages/stores/conformance/signal_identity.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_identity.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_purchase_keys",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_purchase_keys() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/start.blood",
+          "file": "packages/stores/conformance/suites/protocol/start.blood",
           "doc": "Empty keys never create a durable record."
         },
         {
           "name": "flatline.store.conformance.verify_purchase_race",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_purchase_race( key: str, left: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.WorkflowError>, right: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.WorkflowError>, ) needs { std.test.Asserts }",
-          "file": "packages/stores/conformance/start.blood",
+          "file": "packages/stores/conformance/suites/protocol/start.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_purchase_repeat",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_purchase_repeat(key: str, closed: bool) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/start.blood",
+          "file": "packages/stores/conformance/suites/protocol/start.blood",
           "doc": "Run after reopening."
         },
         {
           "name": "flatline.store.conformance.verify_purchase_rollback",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_purchase_rollback() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/start.blood",
+          "file": "packages/stores/conformance/suites/protocol/start.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_resumed_schedules",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_resumed_schedules() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/definition_schedule.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_schedule.blood",
           "doc": "Reopen once more just before UTC 00:20."
         },
         {
           "name": "flatline.store.conformance.verify_retained_submissions",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_retained_submissions() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/retention.blood",
+          "file": "packages/stores/conformance/suites/protocol/retention.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_retry_restart",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_retry_restart(expected: u64) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/definition_retry.blood",
+          "file": "packages/stores/conformance/suites/protocol/definition_retry.blood",
           "doc": "A replacement worker has a zero retry ceiling and a different exhaustion action."
         },
         {
           "name": "flatline.store.conformance.verify_rollback_release",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_rollback_release() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/operator_repair.blood",
+          "file": "packages/stores/conformance/suites/faults/operator_repair.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_signal_delivery_claim",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_signal_delivery_claim() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/signal_identity.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_identity.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_signal_progress",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_signal_progress() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/signal_progress.blood",
+          "file": "packages/stores/conformance/suites/protocol/signal_progress.blood",
           "doc": ""
         },
         {
           "name": "flatline.store.conformance.verify_single_replay",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_single_replay(actor: str) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, std.json.Bad }",
-          "file": "packages/stores/conformance/operator_race.blood",
+          "file": "packages/stores/conformance/suites/faults/operator_race.blood",
           "doc": ""
         },
         {
@@ -4070,21 +4070,21 @@ export const handbook = {
           "name": "flatline.store.conformance.verify_timed_dispatch",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_timed_dispatch() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/operator_race.blood",
+          "file": "packages/stores/conformance/suites/faults/operator_race.blood",
           "doc": "A late sweep stamps the notification at poll time."
         },
         {
           "name": "flatline.store.conformance.verify_transition_agreement",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_transition_agreement() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
-          "file": "packages/stores/conformance/fault_agreement.blood",
+          "file": "packages/stores/conformance/suites/faults/fault_agreement.blood",
           "doc": "Check malformed and valid no-ops, real approval and ordered command emission."
         },
         {
           "name": "flatline.store.conformance.verify_transition_reopen",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_transition_reopen() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
-          "file": "packages/stores/conformance/fault_agreement.blood",
+          "file": "packages/stores/conformance/suites/faults/fault_agreement.blood",
           "doc": "Recheck the actual rows after destroying the original adapter and reopening."
         }
       ]
@@ -4112,7 +4112,7 @@ export const handbook = {
           "name": "flatline.store.pg.Store.Postgres",
           "kind": "layer",
           "sig": "pub layer flatline.store.pg.Store.Postgres( store: Store, ): flatline.workflow.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, }",
-          "file": "packages/stores/pg/store.blood",
+          "file": "packages/stores/pg/layer.blood",
           "doc": "Durable multi-worker PostgreSQL `flatline.workflow.Store` layer backed by `pkg/pg` and `pkg/sql.pg.Pool`."
         },
         {
@@ -4203,7 +4203,7 @@ export const handbook = {
           "name": "flatline.store.sqlite.Store.Sqlite",
           "kind": "layer",
           "sig": "pub layer flatline.store.sqlite.Store.Sqlite( move handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, ): flatline.workflow.Store needs { std.sys.Fs, std.sys.Clock }",
-          "file": "packages/stores/sqlite/store.blood",
+          "file": "packages/stores/sqlite/layer.blood",
           "doc": "Durable SQLite `flatline.workflow.Store` layer backed by `pkg/bsqlite`."
         },
         {

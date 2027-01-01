@@ -1,0 +1,257 @@
+namespace flatline.store.conformance
+
+priv fn verify_timers_and_cron_conformance(
+    reset_store: () -> (),
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    reset_store_and_clock(reset_store)
+    let t0 = wall_now_ns()
+
+    let wf_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: "wf-timer"
+        workflow_type: "timer.test"
+        schema_version: 1
+        revision: 0
+        state_json: r#"{"waiting":true}"#
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let wf_audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: "wf-timer"
+        revision: 0
+        at_ns: t0
+        kind: flatline.workflow.AuditKind.Initialized
+    }
+    assert (try flatline.workflow.Store.create_workflow(wf_env, .None, wf_audit)).is_ok()
+
+    let one_shot_fire = std.u64.saturating_add(t0, 5_000_000_000)
+    let tmr_once = flatline.workflow.TimerRecord {
+        timer_id: "tmr-once"
+        workflow_id: "wf-timer"
+        event_name: "SlaExpired"
+        payload_json: r#"{"kind":"once"}"#
+        kind: flatline.workflow.TimerKind.OneShot
+        fire_at_ns: one_shot_fire
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let tmr_cancel = flatline.workflow.TimerRecord {
+        timer_id: "tmr-cancel"
+        workflow_id: "wf-timer"
+        event_name: "CancelledEvent"
+        kind: flatline.workflow.TimerKind.OneShot
+        fire_at_ns: one_shot_fire
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let tmr_commit_cancel = flatline.workflow.TimerRecord {
+        timer_id: "tmr-commit-cancel"
+        workflow_id: "wf-timer"
+        event_name: "AtomicCancelEvent"
+        kind: flatline.workflow.TimerKind.OneShot
+        fire_at_ns: one_shot_fire
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let tmr_skip = flatline.workflow.TimerRecord {
+        timer_id: "tmr-cron-skip"
+        workflow_id: "wf-timer"
+        event_name: "SkipTick"
+        kind: flatline.workflow.TimerKind.Cron {
+            expr: "*/5 * * * *"
+            missed: flatline.workflow.CronMissedPolicy.SkipToNext
+        }
+        fire_at_ns: 300_000_000_000
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let tmr_catch = flatline.workflow.TimerRecord {
+        timer_id: "tmr-cron-catch"
+        workflow_id: "wf-timer"
+        event_name: "CatchTick"
+        kind: flatline.workflow.TimerKind.Cron {
+            expr: "*/5 * * * *"
+            missed: flatline.workflow.CronMissedPolicy.CatchUp
+        }
+        fire_at_ns: 300_000_000_000
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+
+    assert (try flatline.workflow.Store.schedule_timer(tmr_once)).is_ok()
+    assert (try flatline.workflow.Store.schedule_timer(tmr_once))
+        == .Err(flatline.workflow.StoreError.AlreadyExists { key: "tmr-once" })
+    assert (try flatline.workflow.Store.schedule_timer(tmr_cancel)).is_ok()
+    assert (try flatline.workflow.Store.schedule_timer(tmr_commit_cancel)).is_ok()
+    assert (try flatline.workflow.Store.schedule_timer(tmr_skip)).is_ok()
+    assert (try flatline.workflow.Store.schedule_timer(tmr_catch)).is_ok()
+
+    // Negative timer validation: non-Scheduled initial status, invalid cron expr, and cron fire_at_ns > i64.MAX
+    let bad_fired_timer = flatline.workflow.TimerRecord {
+        timer_id: "tmr-bad-fired"
+        workflow_id: "wf-timer"
+        event_name: "BadFired"
+        kind: flatline.workflow.TimerKind.OneShot
+        fire_at_ns: one_shot_fire
+        status: flatline.workflow.TimerStatus.Fired
+    }
+    assert (try flatline.workflow.Store.schedule_timer(bad_fired_timer)) is .Err(.InvalidState { .. })
+    let bad_cancelled_timer = flatline.workflow.TimerRecord {
+        timer_id: "tmr-bad-cancelled"
+        workflow_id: "wf-timer"
+        event_name: "BadCancelled"
+        kind: flatline.workflow.TimerKind.OneShot
+        fire_at_ns: one_shot_fire
+        status: flatline.workflow.TimerStatus.Cancelled
+    }
+    assert (try flatline.workflow.Store.schedule_timer(bad_cancelled_timer)) is .Err(.InvalidState { .. })
+    let bad_cron_expr = flatline.workflow.TimerRecord {
+        timer_id: "tmr-bad-cron-expr"
+        workflow_id: "wf-timer"
+        event_name: "BadCron"
+        kind: flatline.workflow.TimerKind.Cron { expr: "not a cron" }
+        fire_at_ns: 300_000_000_000
+    }
+    assert (try flatline.workflow.Store.schedule_timer(bad_cron_expr)) is .Err(.InvalidState { .. })
+    let bad_cron_overflow = flatline.workflow.TimerRecord {
+        timer_id: "tmr-bad-cron-max"
+        workflow_id: "wf-timer"
+        event_name: "BadCronMax"
+        kind: flatline.workflow.TimerKind.Cron { expr: "*/5 * * * *" }
+        fire_at_ns: std.u64.saturating_add(std.i64.MAX.to_u64(), 1)
+    }
+    assert (try flatline.workflow.Store.schedule_timer(bad_cron_overflow)) is .Err(.InvalidState { .. })
+    let bad_timer_commit = try flatline.workflow.Store.commit_transition(
+        flatline.workflow.CommitTransitionRequest {
+            expected_revision: 0
+            next: flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-timer"
+                workflow_type: "timer.test"
+                schema_version: 1
+                revision: 1
+                state_json: r#"{"bad":true}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            timers: [bad_fired_timer]
+            audit: flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-timer"
+                revision: 1
+                at_ns: t0
+                kind: flatline.workflow.AuditKind.TransitionAccepted
+            }
+        }
+    )
+    assert bad_timer_commit is .Err(.InvalidState { .. })
+    match (try flatline.workflow.Store.load_workflow("wf-timer")) {
+        .Ok(env) => assert env.revision == 0
+        .Err(_err) => assert false
+    }
+
+    assert (try flatline.workflow.Store.cancel_timer("tmr-cancel", t0)) == .Ok(true)
+    assert (try flatline.workflow.Store.cancel_timer("tmr-cancel", t0)) == .Ok(false)
+
+    let next_wf_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: "wf-timer"
+        workflow_type: "timer.test"
+        schema_version: 1
+        revision: 1
+        state_json: r#"{"waiting":false}"#
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let cancel_commit = try flatline.workflow.Store.commit_transition(
+        flatline.workflow.CommitTransitionRequest {
+            expected_revision: 0
+            next: next_wf_env
+            cancel_timer_ids: ["tmr-commit-cancel"]
+            audit: flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-timer"
+                revision: 1
+                at_ns: t0
+                kind: flatline.workflow.AuditKind.TransitionAccepted
+                event_name: "CancelTimer"
+            }
+        }
+    )
+    assert cancel_commit.is_ok()
+
+    assert (try flatline.workflow.Store.claim_due_timers(t0, 10)) == .Ok([])
+
+    // Advance to 1000s (00:16:40Z): fires one-shot (6s), SkipToNext (300s -> 1200s), CatchUp (300s -> 600s)
+    std.sys.Clock.Test.advance(std.time.seconds(999))
+    let t_down = wall_now_ns()
+    assert t_down == 1_000_000_000_000
+
+    let fired1 = try flatline.workflow.Store.claim_due_timers(t_down, 10)
+    match fired1 {
+        .Ok(rows) => {
+            assert rows.len() == 3
+            assert rows[0].timer_id == "tmr-once"
+            assert rows[0].status == flatline.workflow.TimerStatus.Fired
+            assert rows[1].timer_id == "tmr-cron-catch"
+            assert rows[1].status == flatline.workflow.TimerStatus.Scheduled
+            assert rows[1].fire_at_ns == 600_000_000_000
+            assert rows[2].timer_id == "tmr-cron-skip"
+            assert rows[2].status == flatline.workflow.TimerStatus.Scheduled
+            assert rows[2].fire_at_ns == 1_200_000_000_000
+        }
+        .Err(_err) => assert false
+    }
+
+    let sigs1 = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-timer"),
+        "w1",
+        t_down,
+        PROTO_LEASE_TTL_NS,
+        10,
+    )
+    let expected_once_sig = try flatline.workflow.new_timer_signal_id("tmr-once", one_shot_fire)
+    let expected_skip_sig = try flatline.workflow.new_timer_signal_id("tmr-cron-skip", 300_000_000_000)
+    let expected_catch_sig = try flatline.workflow.new_timer_signal_id("tmr-cron-catch", 300_000_000_000)
+    match (sigs1, expected_once_sig, expected_skip_sig, expected_catch_sig) {
+        (.Ok(sigs), .Ok(s_once), .Ok(s_skip), .Ok(s_catch)) => {
+            assert sigs.len() == 3
+            let ids: Vec<str> = []
+            for s in sigs {
+                ids.push(s.signal_id.clone())
+                assert (try flatline.workflow.Store.ack_signal(s, t_down)).is_ok()
+            }
+            assert ids.contains(s_once)
+            assert ids.contains(s_skip)
+            assert ids.contains(s_catch)
+        }
+        _ => assert false
+    }
+
+    // Second sweep at same timestamp: ONLY CatchUp fires (600s -> 900s); SkipToNext already coalesced to 1200s!
+    let fired2 = try flatline.workflow.Store.claim_due_timers(t_down, 10)
+    match fired2 {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].timer_id == "tmr-cron-catch"
+            assert rows[0].fire_at_ns == 900_000_000_000
+        }
+        .Err(_err) => assert false
+    }
+
+    let fired3 = try flatline.workflow.Store.claim_due_timers(t_down, 10)
+    match fired3 {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].timer_id == "tmr-cron-catch"
+            assert rows[0].fire_at_ns == 1_200_000_000_000
+        }
+        .Err(_err) => assert false
+    }
+
+    let fired4 = try flatline.workflow.Store.claim_due_timers(t_down, 10)
+    assert fired4 == .Ok([])
+}

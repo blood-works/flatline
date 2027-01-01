@@ -1,0 +1,139 @@
+namespace flatline.store.pg
+
+priv fn text_cell(s: str) -> Option<Vec<u8>> {
+    .Some(std.bytes.of_str(s))
+}
+
+priv fn u64_cell(v: u64) -> Option<Vec<u8>> {
+    text_cell("${u64_to_sql_i64(v)}")
+}
+
+priv fn make_query_result(move rows: Vec<Vec<Option<Vec<u8>>>>) -> pg.QueryResult {
+    pg.QueryResult {
+        fields: []
+        rows
+        rows_affected: 0
+        command_tag: ""
+    }
+}
+
+priv fn assert_backend_err<T>(res: Result<T, flatline.workflow.StoreError>) {
+    assert res is .Err(flatline.workflow.StoreError.Backend { .. })
+}
+
+priv fn assert_invalid_state_err<T>(res: Result<T, flatline.workflow.StoreError>) {
+    assert res is .Err(flatline.workflow.StoreError.InvalidState { .. })
+}
+
+priv fn require_pg_url() -> str needs { std.sys.Env, std.test.Asserts } {
+    let .Some(url) = std.sys.Env.var("FLATLINE_PG_URL") else {
+        assert false
+        return ""
+    }
+    assert !url.is_empty()
+    url
+}
+
+/// Drop and recreate an isolated per-test PostgreSQL schema and return a URL
+/// whose `options` parameter pins `search_path` to that schema so parallel
+/// `@tag("pg")` tests never collide on shared tables.
+priv fn prepare_isolated_pg_url(
+    base_url: str,
+    schema_name: str,
+) -> str needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { flatline.workflow.StoreError } {
+    let cfg = pg.Config.from_url(base_url) catch { err => fail map_pg_err(err) }
+    let pool = sql.pg.Pool.open(sql.pg.PoolConfig { pg: cfg, max_size: 1 }) catch {
+        err => fail flatline.workflow.StoreError.Backend { detail: format_sql_err(err) }
+    }
+    let res = try with_conn(pool) { mut conn =>
+        let _ = conn.simple_query(
+            "DROP SCHEMA IF EXISTS \"$schema_name\" CASCADE; CREATE SCHEMA \"$schema_name\";",
+        ) catch {
+            err => fail map_pg_err(err)
+        }
+    }
+    sql.pg.Pool.close(move pool)
+    match res {
+        .Ok(()) => {
+            if base_url.contains("?") {
+                "${base_url}&options=-c%20search_path%3D${schema_name}"
+            } else {
+                "${base_url}?options=-c%20search_path%3D${schema_name}"
+            }
+        }
+        .Err(err) => fail err
+    }
+}
+
+priv fn open_pg_pool(
+    url: str,
+    max_size: u64,
+) -> Store needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { flatline.workflow.StoreError } {
+    let cfg = pg.Config.from_url(url) catch { err => fail map_pg_err(err) }
+    Store.open(sql.pg.PoolConfig { pg: cfg, max_size })?
+}
+
+priv fn wait_start_barrier(
+    ready: std.sync.Shared<std.sync.Mutex<u64>>,
+    go: std.tasks.CancelSource,
+    parties: u64,
+) needs { std.tasks.Tasks } {
+    let all_ready = std.sync.Shared.with_mutex(ready) { mut n =>
+        n = std.u64.saturating_add(n, 1)
+        n >= parties
+    }
+    if all_ready {
+        go.cancel()
+    } else {
+        let _ = go.token().wait_timeout(2_000_000_000)
+    }
+}
+
+priv fn assert_unique_ids(
+    batches: Vec<Vec<str>>,
+    expected_total: u64,
+) needs { std.test.Asserts } {
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let total: u64 = 0
+    for batch in batches {
+        for id in batch {
+            assert !seen.contains(id)
+            seen.insert(id.clone(), true)
+            total += 1
+        }
+    }
+    assert total == expected_total
+    assert seen.len() == expected_total
+}
+
+priv fn pg_test_wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+priv fn pg_test_retry_policy() -> flatline.workflow.RetryPolicy fails { schedule.Error } {
+    flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(50),
+        schedule.ms(500),
+        3,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+}
