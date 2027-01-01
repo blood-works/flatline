@@ -2,7 +2,7 @@
 
 Codex, OpenCode and Gemini CLI share the skills under `.agents/skills/`. The loading rules live in [AGENTS.md](../AGENTS.md).
 
-For compiler upgrades, release planning and stability claims, follow the [shared release policy](../AGENTS.md#release-compatibility). Always identify the tested Flatline and Blood versions together.
+For compiler upgrades, release planning and stability claims, follow the [shared release policy](../packages/AGENTS.md#release-compatibility). Always identify the tested Flatline and Blood versions together.
 
 | Codex display name | Repository skill | When to use it |
 | --- | --- | --- |

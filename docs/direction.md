@@ -87,7 +87,7 @@ Every gap below is tracked explicitly rather than papered over. None of these it
 
 ## Path to Flatline `1.0.0` (Alongside Blood `1.0.0`)
 
-Flatline follows the [Release compatibility policy](../AGENTS.md#release-compatibility): **`0.x` is development, and Flatline `1.0.0` targets Blood `1.0.0`**. A compiler release alone cannot certify Flatline; both tracks must converge:
+Flatline follows the [Release compatibility policy](../packages/AGENTS.md#release-compatibility): **`0.x` is development, and Flatline `1.0.0` targets Blood `1.0.0`**. A compiler release alone cannot certify Flatline; both tracks must converge:
 
 | Milestone | Exit Gate |
 | --- | --- |
