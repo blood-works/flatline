@@ -3,7 +3,7 @@
 **Date:** 2027-01-01  
 **Target Stack:** Flatline `v0.1.1` · Blood `0.0.28` · Bun `1.5.0` (zero Python, zero Node.js)  
 **Selected Approach:** Approach A — In-Place Domain Subfolders + Progressive `AGENTS.md` Disclosure + CI Budgets  
-**Status:** Draft design specification (awaiting builder check & user approval before implementation planning)
+**Status:** Approved (builder-checked & user-approved 2027-01-01; Wave 0 implemented)
 
 ---
 

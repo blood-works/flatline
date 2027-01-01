@@ -44,4 +44,8 @@ One owner per wider run on an isolated snapshot; log snapshot, toolchain, select
 
 ## Release compatibility
 
-See [docs/direction.md](../docs/direction.md) and [docs/core-reliability.md](../docs/core-reliability.md). Report `0.1.1`/`0.0.28` together (`0.x` may change); target `1.0.0` together once Blood is stable and checks pass (native/VM, guards, SQLite/PG16, sim, WASM, portal, API docs, journal upgrades with `UnknownOutcome` parked). On Blood releases, verify checksum and bump all pins/skill/CI/Docker/CLI/catalogue/portal together; checks do not authorise tag/publish/deploy.
+See [docs/direction.md](../docs/direction.md) and [docs/core-reliability.md](../docs/core-reliability.md). Report `0.1.1`/`0.0.28` together (`0.x` may change); target `1.0.0` together once Blood is stable and checks pass (native/VM, guards, SQLite/PG16, sim, WASM, portal, API docs, journal upgrades with `UnknownOutcome` parked).
+
+- On Blood releases, verify the official tag and archive checksum, test the candidate separately, bump all pins/locks/skill/CI/Docker/CLI/catalogue/portal together, and keep the last tested pair in use until it passes; checks do not authorise tag/publish/deploy.
+- Retain actual versions on historical measurements.
+- Plan compatibility releases around SemVer prerelease ordering: `0.0.28-flatline.1`/`.2` sort below `0.0.28` and `0.1.1`; preserve the existing version until a numbering change is agreed.

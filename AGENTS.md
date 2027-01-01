@@ -5,17 +5,17 @@ Blood state machine & durable workflow library (`v0.1.1`), **Blood `0.0.28`** (`
 - **Lint/configs:** `blood-lint.json` (`lexicon: true`, allow `lex_stutter_error`, `banned_knob_name`); `.opencode/opencode*.json*`, `.gemini/settings.json`, `GEMINI.md`, `.geminiignore`.
 - **Ecosystem:** `std` (`json`, `sync`, `sys.Clock`, `tasks`, `sim`, `time`, `Log`, `cli`, `linear`, `service`/`layer`); `pkg/*` (`verify`, `schedule`, `bsqlite`, `pg`, `sql`, `crypto`, `tls`, `ratelimit`, `metrics`, `otel`, `http`, `tui`, `terminal`).
 
-## Safety and repo invariants
+## Safety & invariants
 
-- **No silent `UnknownOutcome` retry:** Crashed/lease-expired `InFlight` activities park in `UnknownOutcome`; require `reconcile_intent`.
+- **No silent `UnknownOutcome` retry:** Crashed/expired `InFlight` activities park in `UnknownOutcome`; call `reconcile_intent`.
 - **Linear ticket:** Consume `DispatchTicket` (`linear`, sealed to `flatline.workflow`) via `complete_activity`, `fail_activity*`, `dead_letter_activity`, or `mark_unknown_outcome`.
 - **Fencing/OCC:** Match `expected_revision` (commits) and `expected_attempt` (intents).
-- **Pre-alpha:** Blood `0.0.28` is unaudited (`crypto.awslc`, `tls.awslc`, `std.crypto`, `pkg/tls`). **11/16** pkgs (`state`, `patterns`, `workflow`, `conformance`, `sqlite`, `runner`, `telemetry`, `bench`, `sim-core`, `sim-wasm`, `dev-cli`) link zero Blood crypto/TLS/HTTP/TUI (`dev-cli` calls external tools incl. `curl`). `store.pg` threads `needs { crypto.Crypto, tls.Tls }` FFI-free; `admin` uses `pkg/http` only; `cli`/`demo`/`sim` wire AWS-LC `{Sys, Live}` once at `main()` (plaintext tests: `tls.Disabled`). Put prod APIs/TLS behind proxies.
-- Keep `.swarm/` and `.swarm-worktrees/` untracked; do not commit unless asked.
+- **Pre-alpha:** Blood `0.0.28` (`crypto.awslc`, `tls.awslc`, `std.crypto`, `pkg/tls`) is unaudited. **11/16** pkgs (`state`, `patterns`, `workflow`, `conformance`, `sqlite`, `runner`, `telemetry`, `bench`, `sim-core`, `sim-wasm`, `dev-cli`) link zero Blood crypto/TLS/HTTP/TUI (`dev-cli` calls external tools incl. `curl`). `store.pg` threads `needs { crypto.Crypto, tls.Tls }` FFI-free; `admin` uses `pkg/http` only; `cli`/`demo`/`sim` wire AWS-LC `{Sys, Live}` once at `main()` (plaintext tests: `tls.Disabled`). Put prod APIs/TLS behind proxies.
+- Keep `.swarm/`, `.swarm-worktrees/` untracked; don't commit unless asked.
 
 ## Compiler-first development
 
-Start from invariant + failing example; keep input-only predicates simple; model state branching with `flatline.state` before storage. Query Blood first (`flatline --json recommend "task"`; disposable app for install tests):
+Start with invariant + failing example; keep input-only predicates simple; model branching via `flatline.state` before storage. Query Blood first (`flatline --json recommend "task"`; disposable app for install tests):
 
 ```sh
 blood --frozen --json show --sig flatline.workflow.reconcile_intent
@@ -23,30 +23,30 @@ blood --frozen --json show --callers flatline.workflow.reconcile_intent
 blood --frozen --json test --list --skip-tag pg flatline.workflow.reconcile_intent
 ```
 
-Use JSON diagnostics, `test --failed`, VM traces, replay tokens; report refusals, exclusions, cached runs, gaps. See [docs/agents.md](docs/agents.md).
+Use JSON diagnostics, `test --failed`, VM traces, replay tokens; report refusals/exclusions/cached runs/gaps. See [docs/agents.md](docs/agents.md).
 
-## Progressive area guides
+## Area guides
 
-| Area | Guide / note |
+| Area | Guide |
 | --- | --- |
-| `packages/` | [packages/AGENTS.md](packages/AGENTS.md) |
-| `packages/stores/` | [packages/stores/AGENTS.md](packages/stores/AGENTS.md) |
-| `packages/sim-core/`, `sim-wasm/` | [packages/sim-core/AGENTS.md](packages/sim-core/AGENTS.md) |
-| `apps/sim/` | [apps/sim/AGENTS.md](apps/sim/AGENTS.md) |
-| `apps/demo/` | [apps/demo/AGENTS.md](apps/demo/AGENTS.md) |
-| `apps/web/` | [apps/web/AGENTS.md](apps/web/AGENTS.md) |
-| `verify/` | [verify/AGENTS.md](verify/AGENTS.md) |
-| `apps/cli/` | `flatline.cli` (`caps`: `[.Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio,.Tty]`; `test_caps`: minus `.Tty`): `@derive(cli.Command)`, `pkg/tui`, root AWS-LC; `apps/cli/cli_tests.blood` `@tag("pg")` (`crypto.awslc.{Sys, Live}` + `tls.Disabled`) |
+| `packages/` | [AGENTS.md](packages/AGENTS.md) |
+| `packages/stores/` | [AGENTS.md](packages/stores/AGENTS.md) |
+| `packages/sim-core/`, `sim-wasm/` | [AGENTS.md](packages/sim-core/AGENTS.md) |
+| `apps/sim/` | [AGENTS.md](apps/sim/AGENTS.md) |
+| `apps/demo/` | [AGENTS.md](apps/demo/AGENTS.md) |
+| `apps/web/` | [AGENTS.md](apps/web/AGENTS.md) |
+| `verify/` | [AGENTS.md](verify/AGENTS.md) |
+| `apps/cli/` | `flatline.cli` (`caps`: `[.Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio,.Tty]`; `test_caps`: minus `.Process, .Tty`): `@derive(cli.Command)`, `pkg/tui`, root AWS-LC; `apps/cli/cli_tests.blood` `@tag("pg")` (`crypto.awslc.{Sys, Live}` + `tls.Disabled`) |
 | `apps/dev-cli/` | `flatline.dev`: separate prefix; disposable-app install tests |
 | `apps/bench/` | `flatline.bench`: 8 `bench_*` + `profile_main` (`0B` live heap); no crypto/TLS/HTTP |
 | Docs/scripts | [docs/README.md](docs/README.md), `scripts/`, `tools/agents/` |
 
 ## Skills
 
-Resolve under `.agents/skills/`; verify `blood/.version` == `workspace.blood`:
+Under `.agents/skills/` (`blood/.version` == `workspace.blood`):
 
-- [`blood`](.agents/skills/blood/SKILL.md), [`blood-engineering`](.agents/skills/blood-engineering/SKILL.md), [`flatline-architecture`](.agents/skills/flatline-architecture/SKILL.md), [`flatline-patterns`](.agents/skills/flatline-patterns/SKILL.md), [`blood-state-machines`](.agents/skills/blood-state-machines/SKILL.md), [`flatline`](.agents/skills/flatline/SKILL.md), [`flatline-review`](.agents/skills/flatline-review/SKILL.md)
-- Web/UI: [`vesseljs`](.agents/skills/vesseljs/SKILL.md), [`flatline-frontend-design`](.agents/skills/flatline-frontend-design/SKILL.md), [`design-taste-frontend`](.agents/skills/design-taste-frontend/SKILL.md), [`flatline-layout-qa`](.agents/skills/flatline-layout-qa/SKILL.md), [`.agents/README.md`](.agents/README.md)
+- [blood](.agents/skills/blood/SKILL.md), [blood-engineering](.agents/skills/blood-engineering/SKILL.md), [flatline-architecture](.agents/skills/flatline-architecture/SKILL.md), [flatline-patterns](.agents/skills/flatline-patterns/SKILL.md), [blood-state-machines](.agents/skills/blood-state-machines/SKILL.md), [flatline](.agents/skills/flatline/SKILL.md), [flatline-review](.agents/skills/flatline-review/SKILL.md)
+- Web/UI: [vesseljs](.agents/skills/vesseljs/SKILL.md), [flatline-frontend-design](.agents/skills/flatline-frontend-design/SKILL.md), [design-taste-frontend](.agents/skills/design-taste-frontend/SKILL.md), [flatline-layout-qa](.agents/skills/flatline-layout-qa/SKILL.md), [.agents/README.md](.agents/README.md)
 
 ## Workspace commands
 
