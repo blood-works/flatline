@@ -21,7 +21,7 @@ This is the working plan for the state machine, workflow engine, runner and dura
 
 ## Execution checklist
 
-The [P2 and P3 work log](core-tickets/progress.md#p2-and-p3-work-log) tracks FL-32 through FL-40 in separate worktrees. A checked item here requires the full acceptance evidence and a decision in the [sign-off history](core-tickets/progress.md#sign-off-history).
+The [P2 and P3 work log](core-tickets/progress.md#p2-and-p3-work-log) links the consolidated evidence and remaining requirements for FL-32 through FL-40. A checked item here requires the full acceptance evidence and a decision in the [sign-off history](core-tickets/progress.md#sign-off-history).
 
 Use the [implementation tickets](core-tickets/README.md) for source files, minimal reproductions and expected outcomes. The [P0 coverage index](p0-coverage.md) maps all 74 P0 cases and 12 upgrade scenarios to tests and gaps. Four P0 cases come from earlier closed reports outside the 70-case matrix. The [independent P0.5 comparison](core-tickets/reproduction.md) includes the earlier failure and later refusal. Keep milestone decisions and integrated evidence on this page.
 
@@ -65,7 +65,9 @@ The [regression cases from other workflow engines](#regression-cases-from-other-
 
 ### P2 · Reliability qualification
 
-**1 January 2027 · FL-32–34 blocked on independent evidence.** All three threads completed local checks in separate worktrees. The [ticket log](core-tickets/progress.md#p2-and-p3-work-log) records the comparison, kit and reviewer results. The remaining boxes require independent application histories, an authorised tagged kit and independent reconciliation.
+**1 January 2027 · Combined local checks.** The [verification record](core-tickets/progress.md#combined-verification-on-1-january-2027) covers all nine worktrees at `11bc60a`, including the original failures and reruns. The nine archived threads left open requirements for independent evidence and hosted trials.
+
+**1 January 2027 · FL-32–34 blocked on independent evidence.** The three local trial records are preserved in `11bc60a`. The [ticket log](core-tickets/progress.md#p2-and-p3-work-log) records the comparison, kit and reviewer results. The remaining boxes require independent application histories, an authorised tagged kit and independent reconciliation.
 
 - [x] Calibrate and run capacity, soak, crash and replay trials. Document workload, hardware, limits, results and exclusions before adopting thresholds.
 - [x] Extend model coverage to interacting intents and concurrent histories. Check the README against the precise properties verified.

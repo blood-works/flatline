@@ -16,28 +16,40 @@
 
 ## P2 and P3 work log
 
-1 January 2027 · 08:58 GMT · Flatline 0.1.1 and Blood 0.0.28 · Nine separate worktrees from `95d973b`.
+1 January 2027 · Flatline 0.1.1 and Blood 0.0.28
 
-All nine tickets are open. Each thread keeps its own evidence in `docs/core-tickets/work/FL-NN.md` in its worktree. This table records reported findings and local checks. The summary above changes only after integrated review.
+All nine tickets remain open. Each evidence link below leads to the original observations and instructions for resuming work. The table records the individual trials. Only a full review can change the sign-off totals.
 
-- [x] Confirmed all nine persistent goals from their thread updates. Each thread ran three turns.
-- [x] Checked all nine worktree records and final blocker reports. The work remains separate from the main checkout and has not undergone combined verification.
-
-**All nine goals are blocked.** Each completed its available offline work. The tickets remain open for the independent evidence or approvals below.
+- [x] Confirmed all nine persistent goals and checked the final turn and blocker report for each thread.
+- [x] Consolidated nine worktrees based on `95d973b` in local commit `11bc60a`. All 51 ticket files matched the originals by SHA-256. The commit also preserves both coordinator documents.
+- [x] Archived the nine idle threads and verified their entries in the archive. The nine detached worktrees are no longer present. All 51 ticket files on `main` still match the pre-archive hashes.
 
 | Ticket | Latest finding | Next check |
 | --- | --- | --- |
-| [FL-32](p2.md#fl-32) · History | **Blocked after offline checks.** 8 comparisons detected all 128 injected differences. All 24 retained captures matched their originals and replayed offline. | Obtain independently authored fulfilment and publication histories. All existing captures came from maintainers. |
-| [FL-33](p2.md#fl-33) · Integrations | **Blocked after offline checks.** Verified all 100 archived files. Two clean installations passed 28/28 uncached native executions. The inventory rejected 14 unusable evidence cases. | Requires an authorised tagged kit and two independent engineers’ applications, setup logs and recovery records. |
-| [FL-34](p2.md#fl-34) · Reconciliation | **Blocked after offline checks.** 19 Python and 2 native Blood tests passed, including 42 new negative cases. | Requires the authorised tagged kit, both authors’ records and an independent reviewer. |
-| [FL-35](p3.md#fl-35) · Baseline | **Blocked after offline checks.** 29 invalid cases were rejected. A 960 ms drain and two reopens preserved 48 completions, 16 parked attempts and 64 timers. | Requires independent baseline review, P2 completion and infrastructure approval. |
-| [FL-36](p3.md#fl-36) · Scaling | **Blocked after offline checks.** The revised scale-in verifier passed 16/16. Five hashes matched and the stalled trace failed at tick 35. | Resume after P2, independent baseline review and explicit infrastructure approval. |
-| [FL-37](p3.md#fl-37) · Failover | **Blocked after offline checks.** Ten fresh scenarios passed and 76 corruptions were rejected. Raw evidence replayed after extraction. | Requires P2, an approved trial and real isolation, promotion and rollback observations. |
-| [FL-38](p3.md#fl-38) · Mixed releases | **Blocked after offline checks.** Fixed the missing-backup check. 7 Blood tests, 5 SQLite scenarios and 4 mutation controls passed. | Requires P2, trial approval and observation of actual mixed releases. |
-| [FL-39](p3.md#fl-39) · Activation | **Blocked after offline checks.** Fixed 3 version and timeline checks. 8 offline tests and all 4 file hashes passed. A 0.1.0 writer can still change a shared v2 journal. | Require P2 completion and approval before promotion testing. Preserve offline isolation. |
-| [FL-40](p3.md#fl-40) · Cluster review | **Blocked after offline checks.** 20/20 tests passed. All 16 deliberate faults were detected and source hashes matched. | Requires approved P3 trials, raw reports and independent reproduction for each claim. |
+| [FL-32](p2.md#fl-32) · [Evidence](work/FL-32.md) · History | **Blocked after offline checks.** 8 comparisons detected all 128 injected differences. All 24 retained captures matched their originals and replayed offline. | Obtain independently authored fulfilment and publication histories. All existing captures came from maintainers. |
+| [FL-33](p2.md#fl-33) · [Evidence](work/FL-33.md) · Integrations | **Blocked after offline checks.** Verified all 100 archived files. Two clean installations passed 28/28 uncached native executions. The inventory rejected 14 unusable evidence cases. | Requires an authorised tagged kit and two independent engineers’ applications, setup logs and recovery records. |
+| [FL-34](p2.md#fl-34) · [Evidence](work/FL-34.md) · Reconciliation | **Blocked after offline checks.** 19 Python and 2 native Blood tests passed, including 42 new negative cases. | Requires the authorised tagged kit, both authors’ records and an independent reviewer. |
+| [FL-35](p3.md#fl-35) · [Evidence](work/FL-35.md) · Baseline | **Blocked after offline checks.** 29 invalid cases were rejected. A 960 ms drain and two reopens preserved 48 completions, 16 parked attempts and 64 timers. | Requires independent baseline review, P2 completion and infrastructure approval. |
+| [FL-36](p3.md#fl-36) · [Evidence](work/FL-36.md) · Scaling | **Blocked after offline checks.** The revised scale-in verifier passed 16/16. Five hashes matched and the stalled trace failed at tick 35. | Resume after P2, independent baseline review and explicit infrastructure approval. |
+| [FL-37](p3.md#fl-37) · [Evidence](work/FL-37.md) · Failover | **Blocked after offline checks.** Ten fresh scenarios passed and 76 corruptions were rejected. Raw evidence replayed after extraction. | Requires P2, an approved trial and real isolation, promotion and rollback observations. |
+| [FL-38](p3.md#fl-38) · [Evidence](work/FL-38.md) · Mixed releases | **Blocked after offline checks.** Fixed the missing-backup check. 7 Blood tests, 5 SQLite scenarios and 4 mutation controls passed. | Requires P2, trial approval and observation of actual mixed releases. |
+| [FL-39](p3.md#fl-39) · [Evidence](work/FL-39.md) · Activation | **Blocked after offline checks.** Fixed 3 version and timeline checks. 8 offline tests and all 4 file hashes passed. A 0.1.0 writer can still change a shared v2 journal. | Require P2 completion and approval before promotion testing. Preserve offline isolation. |
+| [FL-40](p3.md#fl-40) · [Evidence](work/FL-40.md) · Cluster review | **Blocked after offline checks.** 20/20 tests passed. All 16 deliberate faults were detected and source hashes matched. | Requires approved P3 trials, raw reports and independent reproduction for each claim. |
 
 P2 still requires genuinely independent application captures, a tagged kit where required and independent review. P3 work is limited to offline preparation until the earlier gates pass and infrastructure is authorised. A successful synthetic exercise cannot close a hosted trial.
+
+### Combined verification on 1 January 2027
+
+The [integrated results](integration-11bc60a.json) cover isolated copies of `11bc60a` with Flatline 0.1.1 and Blood 0.0.28. The frozen source was `b05ad3c6ffc72a`. Selections overlap. All Blood test verdicts below were uncached.
+
+- [x] Passed 186 offline core, 38 PostgreSQL core and 6 telemetry tests. The workspace passed 1,881 tests in each development mode, 1,859 offline underflow checks and 40 PostgreSQL 16.16 tests in each of development and release mode.
+- [x] Ran all 22 seeded VM tests across 100 seeds each. The selector excluded 1,899 non-seeded tests. The explicit VM state selection passed 15/15. The combined simulation drained 323 workflows over five seeds with zero duplicate executions or violations.
+- [x] Rechecked all nine local ticket exercises. Eight history comparisons detected 128 injected differences. Two clean installations agreed on 28 executions in total. Failover replay covered ten scenarios and rejected 76 corruptions. The activation control reproduced the obsolete writer hazard.
+- [x] Verified 122 named upgrade results from 0.1.0, both writers and all eight historical comparisons. Passed 84 release fault scenarios across file SQLite and disposable PostgreSQL 16.16. Keep old workers isolated and require explicit review of `UnknownOutcome`.
+- [x] Passed eight restart schedules at each of 128 and 256 workflows, in sequence. Both stores ran 1, 8 and 32 workers plus an interrupted 8-worker restart. Earlier failures under competing load remain open.
+- [x] Verified the workspace, checklist, traceability, workflow syntax, frozen check, both lints, binaries, WASM ABI, portal, handbook, database catalogue and disposable CLI installations.
+
+**Failures retained.** One native run timed out in SQLite memory conformance after 30 seconds. The focused test and full rerun passed with unchanged deadlines. The automatic CLI update test saw macOS `EINVAL` reading `current/sequence`. Three clean reruns passed. Neither cause is established. The inventory also records the sandboxed build failure and a history log rejected after linker warnings entered the data stream. Both checks passed on repeat.
 
 ## Restart follow-up on 1 January 2027
 
