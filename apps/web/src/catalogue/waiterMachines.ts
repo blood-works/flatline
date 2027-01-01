@@ -1,6 +1,6 @@
 import { chart, example } from "./protocols.ts";
 import type { Edge, WaitRule, Workflow } from "./types.ts";
-import { waiters } from "./waiters.ts";
+import { waiters } from "./generated/waiters.ts";
 
 type Acceptor = WaitRule["acceptors"][number];
 type Trace = [name: string, path: string, end: string, expect: string];

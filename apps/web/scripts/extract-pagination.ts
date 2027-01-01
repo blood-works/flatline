@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SOURCES, category, cmpStr, jsonCompactAscii, models, slug } from "./extract-contracts.ts";
 
-const output = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src/catalogue/pagination.ts");
+const output = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src/catalogue/generated/pagination.ts");
 
 // A page adapter normalises a finite list, never a stream, map or offset query.
 // Exclude sensitive data paths, diagnostic tools and credential administration.

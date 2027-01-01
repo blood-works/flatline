@@ -1,7 +1,7 @@
 import * as source from "./excerpts.ts";
 import { handbook } from "./generated.ts";
 import { repo, shell, test, type DocPage, type DocSection } from "./model.ts";
-import { excerpts } from "../catalogue/excerpts.ts";
+import { excerpts } from "../catalogue/generated/excerpts.ts";
 import { machines } from "../catalogue/pilot.ts";
 
 export const packages: DocPage[] = handbook.api.map(({ name, entries, folder, caps }) => ({

@@ -1,17 +1,17 @@
 import { compilerReference } from "./compiler.ts";
-import { ofbizReference } from "./ofbizReference.ts";
-import { coordination } from "./coordination.ts";
+import { ofbizReference } from "./domains/ofbizReference.ts";
+import { coordination } from "./domains/coordination.ts";
 import { machines } from "./pilot.ts";
 import { references } from "./references.ts";
-import { digital } from "./digital.ts";
-import { services } from "./services.ts";
-import { business } from "./business.ts";
-import { industrial } from "./industrial.ts";
+import { digital } from "./domains/digital.ts";
+import { services } from "./domains/services.ts";
+import { business } from "./domains/business.ts";
+import { industrial } from "./domains/industrial.ts";
 import { contracts } from "./contracts.ts";
 import { pageMachines } from "./pageMachines.ts";
 import { waiterMachines } from "./waiterMachines.ts";
 import { specified, compositions } from "./specified.ts";
-import { excerpts } from "./excerpts.ts";
+import { excerpts } from "./generated/excerpts.ts";
 import type { Workflow } from "./types.ts";
 
 export const version = { schema: 1, flatline: "0.1.1", blood: "0.0.28" };

@@ -5,7 +5,7 @@ import { compactCount, rollDirection } from "../src/utils/counts.ts";
 import { drill, flowAlert, summarise } from "../src/features/reliability/metrics.ts";
 import { storyCaption } from "../src/features/reliability/story.ts";
 import { readFrame } from "../src/features/reliability/types.ts";
-import { orderTrend, testPauses } from "../src/features/reliability/soakReadings.ts";
+import { orderTrend, testPauses } from "../src/features/reliability/services/soakReadings.ts";
 
 test("the shared simulation clock keeps complete days and stops at the last reading", () => {
   assert.equal(summarise([]).elapsed, undefined);

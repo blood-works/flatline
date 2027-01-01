@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REVISION = "88ab1a994561feb7bb5b19a15c159646b392e552";
-const OUTPUT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src/catalogue/waiters.ts");
+const OUTPUT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src/catalogue/generated/waiters.ts");
 const EXCLUDED = new Set([
   "abuse-signal",
   "account-access",

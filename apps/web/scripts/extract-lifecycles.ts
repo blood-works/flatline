@@ -45,7 +45,7 @@ const RELEASES: Record<string, [string, string, string, string]> = {
     "83f99e003cfb3386b80349be1ca1e35ae75ff1d2097af7479feaf9f409e8ab69",
   ],
 };
-const TARGET = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src/catalogue/lifecycleTables.ts");
+const TARGET = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src/catalogue/generated/lifecycleTables.ts");
 
 type Edge = [string, string, string, string];
 type PublishedLifecycle = {

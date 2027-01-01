@@ -147,7 +147,15 @@ for (const { flags, names } of testsByFlags.values()) {
   const timeoutArgs = names.has(SQLITE_CONFORMANCE)
     ? [`--timeout=${SQLITE_CONFORMANCE}=600`]
     : [];
-  const execArgs = ["--frozen", "--json", "test", ...flags, ...timeoutArgs, ...sortedNames];
+  const execArgs = [
+    "--frozen",
+    "--json",
+    "test",
+    ...(sortedNames.length > 500 ? ["--all-reaching"] : []),
+    ...flags,
+    ...timeoutArgs,
+    ...sortedNames,
+  ];
   const reply = JSON.parse(runSync(...execArgs));
   assert.ok(
     reply.ok &&

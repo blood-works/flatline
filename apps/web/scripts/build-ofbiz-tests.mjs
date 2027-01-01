@@ -4,9 +4,9 @@
 // projected pairs. Use bun scripts/extract-ofbiz.ts --check to verify the source projection.
 import { readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { ofbizMachines, ofbizStack } from "../src/catalogue/ofbizStack.ts";
+import { ofbizMachines, ofbizStack } from "../src/catalogue/stacks/ofbizStack.ts";
 import { compileJoin } from "./compile-join.mjs";
-import { tables } from "../src/catalogue/ofbizTables.ts";
+import { tables } from "../src/catalogue/generated/ofbizTables.ts";
 
 const all = new Map([...ofbizMachines,...ofbizStack].map(r=>[r.id,r]));
 const file = new URL("../../../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood",import.meta.url);

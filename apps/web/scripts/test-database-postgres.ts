@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { postgres } from "../src/catalogue/dbPostgres.ts";
+import { postgres } from "../src/catalogue/databases/dbPostgres.ts";
 
 type QueryFn = (sql: string, state?: string, discard?: boolean) => Promise<string | null>;
 type CheckFn = (slug: string, event: string, observed: boolean) => void;

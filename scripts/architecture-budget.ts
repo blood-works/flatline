@@ -45,7 +45,6 @@ const DEFAULT_CODE_EXTENSIONS = [
 
 const DEFAULT_GENERATED_GLOBS = [
   "apps/web/src/catalogue/generated/**",
-  "apps/web/src/catalogue/{excerpts,operations,pagination,ofbizTables,ofbizEntities,ofbizServices,lifecycleTables,waiters}.ts",
   "apps/web/src/content/generated.ts",
   "apps/demo/tests/{db,lifecycles}/**",
   "packages/patterns/*_cases_tests.blood",

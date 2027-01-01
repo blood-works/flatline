@@ -1,4 +1,4 @@
-import { pagination } from "./pagination.ts";
+import { pagination } from "./generated/pagination.ts";
 import { chart, example } from "./protocols.ts";
 import type { Edge, Workflow } from "./types.ts";
 

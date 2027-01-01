@@ -2,7 +2,7 @@ import { useState } from "react";
 import { FittedCount } from "../../../components/AnimatedNumber";
 import { location } from "../metrics";
 import { sites, type Depot } from "../types";
-import type { Feed } from "../useFeed";
+import type { Feed } from "../state/useFeed";
 
 const parts: Record<string, string> = {
   "FLT-100": "Filter",

@@ -4,10 +4,10 @@ import { readFileSync } from "node:fs";
 import { entry, index, markdown, totalScenarios } from "../src/catalogue/library.ts";
 import { industries, patterns, evidence, search } from "../src/catalogue/search.ts";
 import { cataloguePage, catalogueResponse } from "../src/server/catalogue.server.ts";
-import { ofbizMachines } from "../src/catalogue/ofbizStack.ts";
-import { tables, ofbizRelease } from "../src/catalogue/ofbizTables.ts";
+import { ofbizMachines } from "../src/catalogue/stacks/ofbizStack.ts";
+import { tables, ofbizRelease } from "../src/catalogue/generated/ofbizTables.ts";
 import { ofbizPage } from "../src/server/ofbizPage.server.ts";
-import { releases } from "../src/catalogue/lifecycleTables.ts";
+import { releases } from "../src/catalogue/generated/lifecycleTables.ts";
 
 // Check the documented graph and its examples independently of the compiled
 // pack. A valid path does not demonstrate that an adapter enforces its guards.

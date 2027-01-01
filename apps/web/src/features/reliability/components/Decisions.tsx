@@ -2,7 +2,7 @@ import { memo, useState } from "react";
 import { Icon } from "../../../components/Icon";
 import type { OrderTrace } from "../types";
 import { Figure } from "./Figure";
-import type { Feed } from "../useFeed";
+import type { Feed } from "../state/useFeed";
 
 const Trace = memo(
   function Trace({ trace }: { trace?: OrderTrace }) {

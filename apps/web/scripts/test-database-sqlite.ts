@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { dlopen, FFIType, ptr, suffix, type Pointer } from "bun:ffi";
-import { relational } from "../src/catalogue/dbRelational.ts";
+import { relational } from "../src/catalogue/databases/dbRelational.ts";
 
 const SQLITE_OK = 0;
 const SQLITE_ERROR = 1;

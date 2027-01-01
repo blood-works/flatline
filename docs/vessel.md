@@ -98,7 +98,7 @@ Open [European order flow](http://127.0.0.1:3000/reliability). The homepage char
 
 The [order flow](/reliability#orders), [service topology](/reliability#deployment) and [test method](/reliability#method) show the same continuous soak test. The hero uses the simulator’s first and latest timestamps. Elapsed time includes interruptions. The graph shows open orders over the last minute and leaves gaps when samples are missing. A stale stream freezes the clock and labels the last reading.
 
-Add a view in [Run.tsx](../apps/web/src/features/reliability/Run.tsx) with a stable fragment ID, a full label and a short phone label. [SimulationViews](../apps/web/src/features/reliability/Soak.tsx) supports keyboard selection, history navigation and a render function for panels that load on demand. Keep the subscription outside the tabs so a view change preserves the current run. A different industry simulation needs its own source, clock, units, failure schedule and accounting checks. Only show a live status once that source has supplied fresh evidence.
+Add a view in [Run.tsx](../apps/web/src/features/reliability/Run.tsx) with a stable fragment ID, a full label and a short phone label. [SimulationViews](../apps/web/src/features/reliability/components/Soak.tsx) supports keyboard selection, history navigation and a render function for panels that load on demand. Keep the subscription outside the tabs so a view change preserves the current run. A different industry simulation needs its own source, clock, units, failure schedule and accounting checks. Only show a live status once that source has supplied fresh evidence.
 
 ### Reading the numbers
 

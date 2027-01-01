@@ -583,7 +583,7 @@ async function main(): Promise<void> {
   console.log(countBy(selection, (r) => r.src));
   console.log(countBy(selection, (r) => r.industry));
   const data = render(selection);
-  const output = join(ROOT, "src/catalogue/operations.ts");
+  const output = join(ROOT, "src/catalogue/generated/operations.ts");
   if (check) {
     if (readFileSync(output, "utf8") !== data) {
       throw new Error("Published operations differ from the source projections");

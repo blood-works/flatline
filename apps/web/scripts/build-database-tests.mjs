@@ -2,7 +2,7 @@
 // The runtime is pure Blood. The test for each parent calls its real children.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, readdirSync } from "node:fs";
-import { databaseMachines, databaseStack, programs } from "../src/catalogue/dbCatalogue.ts";
+import { databaseMachines, databaseStack, programs } from "../src/catalogue/databases/dbCatalogue.ts";
 
 const rows = new Map([...databaseMachines,...databaseStack].map(r=>[r.id,r]));
 const files = new Map();

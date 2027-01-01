@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { documentSystems } from "../src/catalogue/dbDocument.ts";
+import { documentSystems } from "../src/catalogue/databases/dbDocument.ts";
 
 const IMAGE = "redis:7-alpine";
 const SOCKET = "/tmp/redis.sock";
