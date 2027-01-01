@@ -1,0 +1,293 @@
+namespace flatline.telemetry
+
+priv fn instr_start_workflow(
+    recorder: Recorder,
+    req: flatline.workflow.StartWorkflowRequest,
+) -> flatline.workflow.CreateWorkflowResult needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.start_workflow")
+    span.set_str("workflow_id", req.initial.workflow_id)
+    span.set_str("workflow_type", req.initial.workflow_type)
+    span.set_int("intents_count", u64_to_otel_i64(req.first.intents.len()))
+    span.set_int("signals_count", u64_to_otel_i64(req.signals.len()))
+    let res = try flatline.workflow.Store.start_workflow(req)
+    match res {
+        .Ok(created) => {
+            match created {
+                .Created(ref_env) => {
+                    inc_counter(recorder.transitions_total, METRIC_TRANSITIONS_TOTAL, ["accepted"])
+                    span.set_str("result", "created")
+                    span.set_str("outcome", "accepted")
+                    finish_span_ok(recorder, move span)
+                    std.Log.info(
+                        "workflow started",
+                        [
+                            std.log.Field.Str("workflow_id", ref_env.workflow_id),
+                            std.log.Field.Str("workflow_type", ref_env.workflow_type),
+                            std.log.Field.Uint("revision", ref_env.revision),
+                            std.log.Field.Str("result", "created"),
+                        ],
+                    )
+                }
+                .Deduplicated { existing_workflow_id, .. } => {
+                    span.set_str("result", "deduplicated")
+                    span.set_str("existing_workflow_id", existing_workflow_id)
+                    finish_span_ok(recorder, move span)
+                    std.Log.info(
+                        "workflow start deduplicated",
+                        [
+                            std.log.Field.Str("workflow_id", req.initial.workflow_id),
+                            std.log.Field.Str("existing_workflow_id", existing_workflow_id),
+                            std.log.Field.Str("result", "deduplicated"),
+                        ],
+                    )
+                }
+            }
+            created
+        }
+        .Err(err) => {
+            let outcome = if err is .Conflict { .. } { "conflict" } else { "error" }
+            inc_counter(recorder.transitions_total, METRIC_TRANSITIONS_TOTAL, [outcome.clone()])
+            span.set_str("outcome", outcome)
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "start_workflow failed",
+                [
+                    std.log.Field.Str("workflow_id", req.initial.workflow_id),
+                    std.log.Field.Str("outcome", outcome),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_migrate_definition(
+    recorder: Recorder,
+    req: flatline.workflow.DefinitionMigration,
+) needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.migrate_definition")
+    span.set_str("workflow_id", req.workflow_id)
+    span.set_str("workflow_type", req.workflow_type)
+    span.set_int("expected_revision", u64_to_otel_i64(req.expected_revision))
+    span.set_int("expected_definition", req.expected_definition.to_i64())
+    span.set_int("target_definition", req.target_definition.to_i64())
+    span.set_bool("quarantine", req.quarantine)
+    let res = try flatline.workflow.Store.migrate_definition(req)
+    match res {
+        .Ok(()) => {
+            finish_span_ok(recorder, move span)
+            if req.quarantine {
+                std.Log.warn(
+                    "workflow definition quarantined",
+                    [
+                        std.log.Field.Str("workflow_id", req.workflow_id),
+                        std.log.Field.Str("workflow_type", req.workflow_type),
+                        std.log.Field.Uint("expected_definition", req.expected_definition.to_u64()),
+                        std.log.Field.Str("operator", req.operator),
+                        std.log.Field.Str("evidence_ref", req.evidence_ref),
+                    ],
+                )
+            } else {
+                std.Log.info(
+                    "workflow definition migrated",
+                    [
+                        std.log.Field.Str("workflow_id", req.workflow_id),
+                        std.log.Field.Str("workflow_type", req.workflow_type),
+                        std.log.Field.Uint("expected_definition", req.expected_definition.to_u64()),
+                        std.log.Field.Uint("target_definition", req.target_definition.to_u64()),
+                        std.log.Field.Str("operator", req.operator),
+                        std.log.Field.Str("evidence_ref", req.evidence_ref),
+                    ],
+                )
+            }
+        }
+        .Err(err) => {
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "migrate_definition failed",
+                [
+                    std.log.Field.Str("workflow_id", req.workflow_id),
+                    std.log.Field.Str("workflow_type", req.workflow_type),
+                    std.log.Field.Uint("expected_definition", req.expected_definition.to_u64()),
+                    std.log.Field.Uint("target_definition", req.target_definition.to_u64()),
+                    std.log.Field.Bool("quarantine", req.quarantine),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_create_workflow(
+    recorder: Recorder,
+    env: flatline.workflow.SnapshotEnvelope,
+    dedupe_key: Option<str>,
+    audit: flatline.workflow.AuditEntry,
+) -> flatline.workflow.CreateWorkflowResult needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.create_workflow")
+    span.set_str("workflow_id", env.workflow_id)
+    span.set_str("workflow_type", env.workflow_type)
+    span.set_bool("has_dedupe_key", dedupe_key.is_some())
+    let res = try flatline.workflow.Store.create_workflow(env, dedupe_key, audit)
+    match res {
+        .Ok(created) => {
+            match created {
+                .Created(ref_env) => {
+                    span.set_str("result", "created")
+                    finish_span_ok(recorder, move span)
+                    std.Log.info(
+                        "workflow created",
+                        [
+                            std.log.Field.Str("workflow_id", ref_env.workflow_id),
+                            std.log.Field.Str("workflow_type", ref_env.workflow_type),
+                            std.log.Field.Str("result", "created"),
+                        ],
+                    )
+                }
+                .Deduplicated { existing_workflow_id, .. } => {
+                    span.set_str("result", "deduplicated")
+                    span.set_str("existing_workflow_id", existing_workflow_id)
+                    finish_span_ok(recorder, move span)
+                    std.Log.info(
+                        "workflow deduplicated",
+                        [
+                            std.log.Field.Str("workflow_id", env.workflow_id),
+                            std.log.Field.Str("existing_workflow_id", existing_workflow_id),
+                            std.log.Field.Str("result", "deduplicated"),
+                        ],
+                    )
+                }
+            }
+            created
+        }
+        .Err(err) => {
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "create_workflow failed",
+                [
+                    std.log.Field.Str("workflow_id", env.workflow_id),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_commit_transition(
+    recorder: Recorder,
+    req: flatline.workflow.CommitTransitionRequest,
+) needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.commit_transition")
+    span.set_str("workflow_id", req.next.workflow_id)
+    span.set_int("expected_revision", u64_to_otel_i64(req.expected_revision))
+    span.set_int("next_revision", u64_to_otel_i64(req.next.revision))
+    span.set_int("intents_count", u64_to_otel_i64(req.intents.len()))
+    span.set_int("timers_count", u64_to_otel_i64(req.timers.len()))
+    let res = try flatline.workflow.Store.commit_transition(req)
+    match res {
+        .Ok(()) => {
+            inc_counter(recorder.transitions_total, METRIC_TRANSITIONS_TOTAL, ["accepted"])
+            span.set_str("outcome", "accepted")
+            finish_span_ok(recorder, move span)
+            std.Log.info(
+                "workflow transition committed",
+                [
+                    std.log.Field.Str("workflow_id", req.next.workflow_id),
+                    std.log.Field.Uint("revision", req.next.revision),
+                    std.log.Field.Uint("intents", req.intents.len()),
+                    std.log.Field.Str("event", req.audit.event_name),
+                ],
+            )
+        }
+        .Err(err) => {
+            let outcome = if err is .Conflict { .. } { "conflict" } else { "error" }
+            inc_counter(recorder.transitions_total, METRIC_TRANSITIONS_TOTAL, [outcome.clone()])
+            span.set_str("outcome", outcome)
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "workflow transition failed",
+                [
+                    std.log.Field.Str("workflow_id", req.next.workflow_id),
+                    std.log.Field.Uint("expected_revision", req.expected_revision),
+                    std.log.Field.Str("outcome", outcome),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_commit_noop_transition(
+    recorder: Recorder,
+    workflow_id: str,
+    expected_revision: u64,
+    ack_signal: Option<flatline.workflow.SignalRecord>,
+    audit: flatline.workflow.AuditEntry,
+    now_ns: u64,
+) needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.commit_noop_transition")
+    span.set_str("workflow_id", workflow_id)
+    span.set_int("expected_revision", u64_to_otel_i64(expected_revision))
+    let res = try flatline.workflow.Store.commit_noop_transition(
+        workflow_id,
+        expected_revision,
+        ack_signal,
+        audit,
+        now_ns,
+    )
+    match res {
+        .Ok(()) => {
+            let outcome = match audit.kind {
+                .TransitionRejected => "rejected"
+                _ => "ignored"
+            }
+            inc_counter(recorder.transitions_total, METRIC_TRANSITIONS_TOTAL, [outcome.clone()])
+            span.set_str("outcome", outcome)
+            finish_span_ok(recorder, move span)
+            std.Log.info(
+                "workflow noop transition committed",
+                [
+                    std.log.Field.Str("workflow_id", workflow_id),
+                    std.log.Field.Uint("revision", expected_revision),
+                    std.log.Field.Str("outcome", outcome),
+                    std.log.Field.Str("event", audit.event_name),
+                ],
+            )
+        }
+        .Err(err) => {
+            let outcome = if err is .Conflict { .. } { "conflict" } else { "error" }
+            inc_counter(recorder.transitions_total, METRIC_TRANSITIONS_TOTAL, [outcome.clone()])
+            span.set_str("outcome", outcome)
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "workflow noop transition failed",
+                [
+                    std.log.Field.Str("workflow_id", workflow_id),
+                    std.log.Field.Uint("expected_revision", expected_revision),
+                    std.log.Field.Str("outcome", outcome),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}

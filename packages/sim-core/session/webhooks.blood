@@ -1,0 +1,342 @@
+namespace flatline.sim.core
+
+priv fn send_clearing_webhook_tolerant(
+    workflow_id: str,
+    signal_id: str,
+    settled: bool,
+    reason: str,
+) -> Option<bool> needs { flatline.workflow.Store } fails { Error } {
+    let res = try send_clearing_webhook(workflow_id, signal_id, settled, reason)
+    match res {
+        .Ok(inserted) => .Some(inserted)
+        .Err(err) => {
+            if is_workflow_fault_injected(err) {
+                .None
+            } else {
+                fail Error.Workflow(err)
+            }
+        }
+    }
+}
+
+priv fn send_doc_webhook_tolerant(
+    workflow_id: str,
+    signal_id: str,
+    approved: bool,
+    reviewer: str,
+    text_or_reason: str,
+) -> Option<bool> needs { flatline.workflow.Store } fails { Error } {
+    let res = try send_doc_review_webhook(workflow_id, signal_id, approved, reviewer, text_or_reason)
+    match res {
+        .Ok(inserted) => .Some(inserted)
+        .Err(err) => {
+            if is_workflow_fault_injected(err) {
+                .None
+            } else {
+                fail Error.Workflow(err)
+            }
+        }
+    }
+}
+
+priv fn drive_external_webhooks(
+    mut s: Session,
+) -> u64 needs { flatline.workflow.Store } fails { Error } {
+    let enqueued: u64 = 0
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: SIM_LIST_LIMIT
+    }) catch {
+        err => {
+            if is_store_fault_injected(err) {
+                return 1
+            }
+            fail Error.Store(err)
+        }
+    }
+
+    for env in workflows {
+        let wf_id = env.workflow_id
+        if env.workflow_type == WF_PAYMENT_SAGA {
+            if env.status_tag == "Debiting"
+                && !s.early_webhook_sent.contains(wf_id)
+                && s.rng.chance_pct(s.config.fault_config.duplicate_webhook_pct)
+            {
+                let sent = send_clearing_webhook_tolerant(
+                    wf_id,
+                    "wh-clr-early:$wf_id",
+                    true,
+                    "",
+                )?
+                match sent {
+                    .Some(inserted) => {
+                        if inserted {
+                            enqueued = std.u64.saturating_add(enqueued, 1)
+                        }
+                        s.early_webhook_sent.insert(wf_id.clone(), true)
+                        s.duplicate_webhooks_ignored = std.u64.saturating_add(
+                            s.duplicate_webhooks_ignored,
+                            1,
+                        )
+                    }
+                    .None => {
+                        enqueued = std.u64.saturating_add(enqueued, 1)
+                    }
+                }
+            } else if env.status_tag == "Clearing" && !s.webhook_decided.contains(wf_id) {
+                let (_, st) = match try load_payment_saga_state(wf_id) {
+                    .Ok(loaded) => loaded
+                    .Err(err) => {
+                        if is_workflow_fault_injected(err) {
+                            enqueued = std.u64.saturating_add(enqueued, 1)
+                            continue
+                        }
+                        fail Error.Workflow(err)
+                    }
+                }
+                if !st.clearing_submitted {
+                    continue
+                }
+                let roll = s.rng.range(100)
+                if roll < 65 {
+                    let sig_id = "wh-clr:$wf_id:1"
+                    match send_clearing_webhook_tolerant(wf_id, sig_id, true, "")? {
+                        .Some(inserted) => {
+                            if inserted {
+                                enqueued = std.u64.saturating_add(enqueued, 1)
+                            }
+                            s.webhook_decided.insert(wf_id.clone(), true)
+                            if s.rng.chance_pct(s.config.fault_config.duplicate_webhook_pct) {
+                                match send_clearing_webhook_tolerant(wf_id, sig_id, true, "")? {
+                                    .Some(false) => {
+                                        s.duplicate_webhooks_ignored = std.u64.saturating_add(
+                                            s.duplicate_webhooks_ignored,
+                                            1,
+                                        )
+                                    }
+                                    .Some(true) | .None => {
+                                        enqueued = std.u64.saturating_add(enqueued, 1)
+                                    }
+                                }
+                            }
+                        }
+                        .None => {
+                            enqueued = std.u64.saturating_add(enqueued, 1)
+                        }
+                    }
+                } else if roll < 85 {
+                    let sig_id = "wh-clr:$wf_id:1"
+                    match send_clearing_webhook_tolerant(
+                        wf_id,
+                        sig_id,
+                        false,
+                        "clearing_rejected",
+                    )? {
+                        .Some(inserted) => {
+                            if inserted {
+                                enqueued = std.u64.saturating_add(enqueued, 1)
+                            }
+                            s.webhook_decided.insert(wf_id.clone(), true)
+                        }
+                        .None => {
+                            enqueued = std.u64.saturating_add(enqueued, 1)
+                        }
+                    }
+                } else {
+                    // Drop external webhook so the clearing SLA timer handles rollback.
+                    s.webhook_decided.insert(wf_id.clone(), true)
+                }
+            } else if env.status_tag == "Settled"
+                && !s.dup_post_webhook_sent.contains(wf_id)
+                && s.rng.chance_pct(s.config.fault_config.duplicate_webhook_pct)
+            {
+                let sent = send_clearing_webhook_tolerant(
+                    wf_id,
+                    "wh-clr-late:$wf_id",
+                    true,
+                    "",
+                )?
+                match sent {
+                    .Some(inserted) => {
+                        if inserted {
+                            enqueued = std.u64.saturating_add(enqueued, 1)
+                        }
+                        s.dup_post_webhook_sent.insert(wf_id.clone(), true)
+                        s.duplicate_webhooks_ignored = std.u64.saturating_add(
+                            s.duplicate_webhooks_ignored,
+                            1,
+                        )
+                    }
+                    .None => {
+                        enqueued = std.u64.saturating_add(enqueued, 1)
+                    }
+                }
+            }
+        } else if env.workflow_type == WF_DOC_PIPELINE
+            && env.status_tag == "HumanReview"
+            && !s.webhook_decided.contains(wf_id)
+        {
+            let roll = s.rng.range(100)
+            if roll < 55 {
+                let sig_id = "wh-doc:$wf_id:1"
+                match send_doc_webhook_tolerant(
+                    wf_id,
+                    sig_id,
+                    true,
+                    "sim-reviewer",
+                    "approved:$wf_id",
+                )? {
+                    .Some(inserted) => {
+                        if inserted {
+                            enqueued = std.u64.saturating_add(enqueued, 1)
+                        }
+                        s.webhook_decided.insert(wf_id.clone(), true)
+                        if s.rng.chance_pct(s.config.fault_config.duplicate_webhook_pct) {
+                            match send_doc_webhook_tolerant(
+                                wf_id,
+                                sig_id,
+                                true,
+                                "sim-reviewer",
+                                "approved:$wf_id",
+                            )? {
+                                .Some(false) => {
+                                    s.duplicate_webhooks_ignored = std.u64.saturating_add(
+                                        s.duplicate_webhooks_ignored,
+                                        1,
+                                    )
+                                }
+                                .Some(true) | .None => {
+                                    enqueued = std.u64.saturating_add(enqueued, 1)
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        enqueued = std.u64.saturating_add(enqueued, 1)
+                    }
+                }
+            } else if roll < 80 {
+                let sig_id = "wh-doc:$wf_id:1"
+                match send_doc_webhook_tolerant(
+                    wf_id,
+                    sig_id,
+                    false,
+                    "sim-reviewer",
+                    "rejected_by_human",
+                )? {
+                    .Some(inserted) => {
+                        if inserted {
+                            enqueued = std.u64.saturating_add(enqueued, 1)
+                        }
+                        s.webhook_decided.insert(wf_id.clone(), true)
+                    }
+                    .None => {
+                        enqueued = std.u64.saturating_add(enqueued, 1)
+                    }
+                }
+            } else {
+                // Drop human review webhook so the review SLA timer escalates cleanly.
+                s.webhook_decided.insert(wf_id.clone(), true)
+            }
+        }
+    }
+
+    enqueued
+}
+
+priv fn drive_interactive_webhooks(
+    mut s: InteractiveSession,
+    mut events: Vec<VisualEvent>,
+) needs { flatline.workflow.Store } fails { Error } {
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: SIM_LIST_LIMIT
+    }) catch {
+        err => fail Error.Store(err)
+    }
+    for env in workflows {
+        let wf_id = env.workflow_id
+        if env.workflow_type == WF_PAYMENT_SAGA && env.status_tag == "Clearing"
+            && !s.session.webhook_decided.contains(wf_id)
+        {
+            let (_, st) = load_payment_saga_state(wf_id) catch {
+                err => fail Error.Workflow(err)
+            }
+            if !st.clearing_submitted {
+                continue
+            }
+            let sig_id = "wh-clr:$wf_id:1"
+            let settled = s.session.rng.range(100) < 75
+            let reason = if settled { "" } else { "clearing_rejected" }
+            let inserted = send_clearing_webhook(wf_id, sig_id, settled, reason) catch {
+                err => fail Error.Workflow(err)
+            }
+            s.session.webhook_decided.insert(wf_id.clone(), true)
+            if inserted {
+                s.session.world.record_consumer_delivery()
+            }
+            let seq = next_event_seq(mut s)
+            push_visual_event(
+                s,
+                mut events,
+                VisualEvent.WebhookDelivered {
+                    seq
+                    tick: s.session.tick
+                    workflow_id: wf_id.clone()
+                    signal_name: SIGNAL_CLEARING_WEBHOOK
+                    duplicate: !inserted
+                },
+            )
+            if s.session.rng.chance_pct(s.session.config.fault_config.duplicate_webhook_pct) {
+                let _ = send_clearing_webhook(wf_id, sig_id, settled, reason) catch {
+                    err => fail Error.Workflow(err)
+                }
+                s.session.duplicate_webhooks_ignored = std.u64.saturating_add(
+                    s.session.duplicate_webhooks_ignored,
+                    1,
+                )
+                let dup_seq = next_event_seq(mut s)
+                push_visual_event(
+                    s,
+                    mut events,
+                    VisualEvent.WebhookDelivered {
+                        seq: dup_seq
+                        tick: s.session.tick
+                        workflow_id: wf_id.clone()
+                        signal_name: SIGNAL_CLEARING_WEBHOOK
+                        duplicate: true
+                    },
+                )
+            }
+        } else if env.workflow_type == WF_DOC_PIPELINE && env.status_tag == "HumanReview"
+            && !s.session.webhook_decided.contains(wf_id)
+        {
+            let sig_id = "wh-doc:$wf_id:1"
+            let approved = s.session.rng.range(100) < 70
+            let text_or_reason = if approved { "approved:$wf_id" } else { "rejected_by_human" }
+            let inserted = send_doc_review_webhook(
+                wf_id,
+                sig_id,
+                approved,
+                "c2-operator",
+                text_or_reason,
+            ) catch {
+                err => fail Error.Workflow(err)
+            }
+            s.session.webhook_decided.insert(wf_id.clone(), true)
+            if inserted {
+                s.session.world.record_consumer_delivery()
+            }
+            let seq = next_event_seq(mut s)
+            push_visual_event(
+                s,
+                mut events,
+                VisualEvent.WebhookDelivered {
+                    seq
+                    tick: s.session.tick
+                    workflow_id: wf_id.clone()
+                    signal_name: SIGNAL_DOC_REVIEW_WEBHOOK
+                    duplicate: !inserted
+                },
+            )
+        }
+    }
+}

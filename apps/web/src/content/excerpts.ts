@@ -206,13 +206,13 @@ match move retry_attempt {
     }
 }`);
 
-export const threshold = excerpt("packages/patterns/pipeline_tests.blood", "Read the default thresholds",
+export const threshold = excerpt("packages/patterns/tests/unit/pipeline_route_tests.blood", "Read the default thresholds",
 `let policy = flatline.patterns.ConfidencePolicy {}
 assert policy.accept_bps == 8_500
 assert policy.escalate_bps == 5_000
 assert policy.max_tier == 2`);
 
-export const fallback = excerpt("packages/patterns/pipeline_tests.blood", "Drop one point below the acceptance threshold",
+export const fallback = excerpt("packages/patterns/tests/unit/pipeline_route_tests.blood", "Drop one point below the acceptance threshold",
 `let fb1_hi = flatline.patterns.evaluate_confidence_route<PipelineStage>(
     policy,
     PipelineStage.Ocr,
@@ -227,7 +227,7 @@ assert fb1_hi == flatline.patterns.RouteDecision.FallbackTier {
 assert !fb1_hi.is_terminal()
 assert !fb1_hi.requires_human()`);
 
-export const review = excerpt("packages/patterns/pipeline_tests.blood", "Require a reviewer at the final tier",
+export const review = excerpt("packages/patterns/tests/unit/pipeline_route_tests.blood", "Require a reviewer at the final tier",
 `let esc_edge = flatline.patterns.evaluate_confidence_route<PipelineStage>(
     policy,
     PipelineStage.Ocr,

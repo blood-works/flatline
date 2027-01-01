@@ -1,0 +1,358 @@
+namespace flatline.sim.core
+
+test "payment saga e2e happy path, 24h sla lifo rollback, and unknown outcome reconciliation" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(101)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let faults = flatline.sim.core.FaultInjector.new(101, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+
+    let queues = test_queue_configs()?
+
+    provide {
+        std.sys.Clock.Test,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.core.Executor(world.share(), faults.share()),
+        flatline.sim.core.Driver(world.share()),
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+
+        // 1. Happy path with webhook settlement + duplicate webhook ignored
+        let sub1 = flatline.sim.core.submit_payment_saga(flatline.sim.core.PaymentSagaSubmit {
+            transfer_id: "tx-happy"
+            from_account: 0
+            to_account: 1
+            amount: 4_000
+            dedupe_key: .Some("dedupe:tx-happy")
+        })?
+        assert !sub1.deduplicated
+        let dup1 = flatline.sim.core.submit_payment_saga(flatline.sim.core.PaymentSagaSubmit {
+            transfer_id: "tx-happy"
+            from_account: 0
+            to_account: 1
+            amount: 4_000
+            dedupe_key: .Some("dedupe:tx-happy")
+        })?
+        assert dup1.deduplicated
+        assert dup1.workflow_id == sub1.workflow_id
+
+        step_all_queues_and_pumps(queues, "w1", 8)?
+        let (_, st1_mid) = flatline.sim.core.load_payment_saga_state(sub1.workflow_id)?
+        assert st1_mid.phase == flatline.sim.core.PaymentPhase.Clearing
+        assert st1_mid.clearing_submitted
+
+        let sent = flatline.sim.core.send_clearing_webhook(sub1.workflow_id, "wh-tx-happy-1", true, "")?
+        assert sent
+        step_all_queues_and_pumps(queues, "w1", 4)?
+        // Send duplicate webhook with a different signal_id to verify machine ignores it cleanly
+        let _ = flatline.sim.core.send_clearing_webhook(sub1.workflow_id, "wh-tx-happy-dup", true, "")?
+        step_all_queues_and_pumps(queues, "w1", 2)?
+
+        let (_, st1_end) = flatline.sim.core.load_payment_saga_state(sub1.workflow_id)?
+        assert st1_end.phase == flatline.sim.core.PaymentPhase.Settled
+        let snap1 = world.snapshot()
+        assert_world_conserved(snap1)
+        assert snap1.accounts[0] == 96_000
+        assert snap1.accounts[1] == 104_000
+        assert snap1.pending_clearing == 0
+        assert snap1.double_executions == 0
+
+        // 2. 24h clearing SLA timeout -> LIFO rollback (reverse_credit -> refund_debit)
+        let sub2 = flatline.sim.core.submit_payment_saga(flatline.sim.core.PaymentSagaSubmit {
+            transfer_id: "tx-sla"
+            from_account: 2
+            to_account: 3
+            amount: 3_500
+        })?
+        step_all_queues_and_pumps(queues, "w1", 8)?
+        let (_, st2_mid) = flatline.sim.core.load_payment_saga_state(sub2.workflow_id)?
+        assert st2_mid.phase == flatline.sim.core.PaymentPhase.Clearing
+        assert !st2_mid.sla_timer_id.is_empty()
+
+        std.sys.Clock.Test.advance(std.time.seconds(86_405))
+        step_all_queues_and_pumps(queues, "w1", 10)?
+
+        let (_, st2_end) = flatline.sim.core.load_payment_saga_state(sub2.workflow_id)?
+        assert st2_end.phase == flatline.sim.core.PaymentPhase.Compensated
+        assert st2_end.saga.compensated_steps.len() == 2
+        assert st2_end.saga.compensated_steps[0] == flatline.sim.core.PaymentStep.CreditDestination
+        assert st2_end.saga.compensated_steps[1] == flatline.sim.core.PaymentStep.DebitSource
+        let snap2 = world.snapshot()
+        assert_world_conserved(snap2)
+        assert snap2.accounts[2] == 100_000
+        assert snap2.accounts[3] == 100_000
+        assert snap2.pending_clearing == 0
+        assert snap2.double_executions == 0
+
+        // 3. UnknownOutcome: CrashAfterEffect on debit_source + CrashBeforeEffect on credit_destination
+        faults.push_activity_fault("debit_source", flatline.sim.core.ForcedFault.CrashAfterEffect)
+        faults.push_activity_fault("credit_destination", flatline.sim.core.ForcedFault.CrashBeforeEffect)
+        let sub3 = flatline.sim.core.submit_payment_saga(flatline.sim.core.PaymentSagaSubmit {
+            transfer_id: "tx-unknown"
+            from_account: 4
+            to_account: 5
+            amount: 2_000
+        })?
+        step_all_queues_and_pumps(queues, "w1", 4)?
+
+        let intents3 = flatline.workflow.Store.list_intents(sub3.workflow_id)?
+        assert intents3.len() == 1
+        assert intents3[0].status == flatline.workflow.ActivityStatus.UnknownOutcome
+        let debit_key = intents3[0].idempotency_key.clone()
+        let .Some(debit_exec) = world.check_execution(debit_key) else {
+            assert false
+            return
+        }
+        assert debit_exec.truth == flatline.sim.core.ExternalTruth.Succeeded
+        let _ = flatline.workflow.reconcile_intent(
+            debit_key,
+            intents3[0].attempt,
+            flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
+                output_json: debit_exec.output_json
+            },
+            flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
+        )?
+
+        step_all_queues_and_pumps(queues, "w1", 4)?
+        let intents3b = flatline.workflow.Store.list_intents(sub3.workflow_id)?
+        let credit_unknown_key = ""
+        let credit_attempt: u64 = 0
+        for it in intents3b {
+            if it.activity_name == "credit_destination" {
+                assert it.status == flatline.workflow.ActivityStatus.UnknownOutcome
+                credit_unknown_key = it.idempotency_key.clone()
+                credit_attempt = it.attempt
+            }
+        }
+        assert !credit_unknown_key.is_empty()
+        assert world.check_truth(credit_unknown_key) == flatline.sim.core.ExternalTruth.NotExecuted
+        let _ = flatline.workflow.reconcile_intent(
+            credit_unknown_key,
+            credit_attempt,
+            flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,
+            flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true },
+        )?
+
+        step_all_queues_and_pumps(queues, "w1", 8)?
+        let _ = flatline.sim.core.send_clearing_webhook(sub3.workflow_id, "wh-tx-unknown", true, "")?
+        step_all_queues_and_pumps(queues, "w1", 4)?
+
+        let (_, st3_end) = flatline.sim.core.load_payment_saga_state(sub3.workflow_id)?
+        assert st3_end.phase == flatline.sim.core.PaymentPhase.Settled
+        let snap3 = world.snapshot()
+        assert_world_conserved(snap3)
+        assert snap3.accounts[4] == 98_000
+        assert snap3.accounts[5] == 102_000
+        assert snap3.pending_clearing == 0
+        assert snap3.double_executions == 0
+    }
+}
+
+test "order fulfillment e2e happy path, ship failure lifo rollback, and out-of-stock compensation" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(202)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let faults = flatline.sim.core.FaultInjector.new(202, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+
+    let queues = test_queue_configs()?
+
+    provide {
+        std.sys.Clock.Test,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.core.Executor(world.share(), faults.share()),
+        flatline.sim.core.Driver(world.share()),
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+
+        // 1. Happy path
+        let ord1 = flatline.sim.core.submit_order_fulfillment(flatline.sim.core.OrderFulfillmentSubmit {
+            order_id: "ord-happy"
+            sku_id: 0
+            quantity: 6
+            amount_cents: 12_000
+        })?
+        step_all_queues_and_pumps(queues, "w1", 10)?
+        let (_, st1) = load_order_fulfillment_state(ord1.workflow_id)?
+        assert st1.phase == flatline.sim.core.OrderPhase.Completed
+        assert !st1.tracking_id.is_empty()
+        let snap1 = world.snapshot()
+        assert_world_conserved(snap1)
+        assert snap1.skus[0].available == 34
+        assert snap1.skus[0].reserved == 0
+        assert snap1.skus[0].shipped == 6
+
+        // 2. Ship failure -> LIFO rollback (void_auth -> release_stock)
+        faults.push_activity_fault("ship_order", flatline.sim.core.ForcedFault.PermanentFailure)
+        let ord2 = flatline.sim.core.submit_order_fulfillment(flatline.sim.core.OrderFulfillmentSubmit {
+            order_id: "ord-ship-fail"
+            sku_id: 1
+            quantity: 10
+            amount_cents: 20_000
+        })?
+        step_all_queues_and_pumps(queues, "w1", 14)?
+        let (_, st2) = load_order_fulfillment_state(ord2.workflow_id)?
+        assert st2.phase == flatline.sim.core.OrderPhase.Compensated
+        assert st2.saga.compensated_steps.len() == 2
+        assert st2.saga.compensated_steps[0] == flatline.sim.core.OrderStep.AuthorizeCard
+        assert st2.saga.compensated_steps[1] == flatline.sim.core.OrderStep.ReserveStock
+        let snap2 = world.snapshot()
+        assert_world_conserved(snap2)
+        assert snap2.skus[1].available == 40
+        assert snap2.skus[1].reserved == 0
+        assert snap2.skus[1].shipped == 0
+
+        // 3. Out-of-stock immediate compensation
+        let ord3 = flatline.sim.core.submit_order_fulfillment(flatline.sim.core.OrderFulfillmentSubmit {
+            order_id: "ord-oos"
+            sku_id: 2
+            quantity: 99
+            amount_cents: 99_000
+        })?
+        step_all_queues_and_pumps(queues, "w1", 8)?
+        let (_, st3) = load_order_fulfillment_state(ord3.workflow_id)?
+        assert st3.phase == flatline.sim.core.OrderPhase.Compensated
+        assert st3.saga.compensated_steps.is_empty()
+        let snap3 = world.snapshot()
+        assert_world_conserved(snap3)
+        assert snap3.skus[2].available == 40
+        assert snap3.double_executions == 0
+    }
+}
+
+test "doc pipeline e2e fallback ocr, human approval, sla timeout, and low-confidence rejection" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(303)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let faults = flatline.sim.core.FaultInjector.new(303, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+
+    let queues = test_queue_configs()?
+
+    provide {
+        std.sys.Clock.Test,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.core.Executor(world.share(), faults.share()),
+        flatline.sim.core.Driver(world.share()),
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+
+        // 1. Fast OCR low confidence (6000) -> Fallback OCR mid confidence (7200) -> HumanReview -> Approved -> Indexed
+        let doc1 = flatline.sim.core.submit_doc_pipeline(flatline.sim.core.DocPipelineSubmit {
+            doc_id: "doc-approve"
+            fast_confidence_bps: 6_000
+            fallback_confidence_bps: 7_200
+        })?
+        step_all_queues_and_pumps(queues, "w1", 8)?
+        let (_, d1_mid) = load_doc_pipeline_state(doc1.workflow_id)?
+        assert d1_mid.phase == flatline.sim.core.DocPhase.HumanReview
+        assert !d1_mid.sla_timer_id.is_empty()
+
+        let _ = flatline.sim.core.send_doc_review_webhook(
+            doc1.workflow_id,
+            "wh-doc-approve-1",
+            true,
+            "alice",
+            "verified text",
+        )?
+        step_all_queues_and_pumps(queues, "w1", 8)?
+        let (_, d1_end) = load_doc_pipeline_state(doc1.workflow_id)?
+        assert d1_end.phase == flatline.sim.core.DocPhase.Indexed
+        assert d1_end.sla_timer_id.is_empty()
+        assert world.snapshot().indexed_docs_count == 1
+
+        // 2. HumanReview SLA timeout -> Escalated
+        let doc2 = flatline.sim.core.submit_doc_pipeline(flatline.sim.core.DocPipelineSubmit {
+            doc_id: "doc-timeout"
+            fast_confidence_bps: 5_500
+            fallback_confidence_bps: 6_200
+        })?
+        step_all_queues_and_pumps(queues, "w1", 8)?
+        let (_, d2_mid) = load_doc_pipeline_state(doc2.workflow_id)?
+        assert d2_mid.phase == flatline.sim.core.DocPhase.HumanReview
+
+        std.sys.Clock.Test.advance(std.time.seconds(3_605))
+        step_all_queues_and_pumps(queues, "w1", 6)?
+        let (_, d2_end) = load_doc_pipeline_state(doc2.workflow_id)?
+        assert d2_end.phase == flatline.sim.core.DocPhase.Escalated
+        assert d2_end.sla_timer_id.is_empty()
+
+        // 3. Very low confidence after fallback (< 5000) -> Rejected
+        let doc3 = flatline.sim.core.submit_doc_pipeline(flatline.sim.core.DocPipelineSubmit {
+            doc_id: "doc-reject"
+            fast_confidence_bps: 4_000
+            fallback_confidence_bps: 3_500
+        })?
+        step_all_queues_and_pumps(queues, "w1", 8)?
+        let (_, d3_end) = load_doc_pipeline_state(doc3.workflow_id)?
+        assert d3_end.phase == flatline.sim.core.DocPhase.Rejected
+        assert world.snapshot().indexed_docs_count == 1
+        assert world.snapshot().double_executions == 0
+    }
+}
+
+test "batch etl e2e parent barrier spawns 4 children and converges after dlq replay" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(404)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let faults = flatline.sim.core.FaultInjector.new(404, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+
+    let queues = test_queue_configs()?
+
+    provide {
+        std.sys.Clock.Test,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.core.Executor(world.share(), faults.share()),
+        flatline.sim.core.Driver(world.share()),
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+
+        // Child 0: DeadLetter, Child 1: PermanentFailure, Child 2 & 3: Succeed
+        faults.push_activity_fault("process_batch_item", flatline.sim.core.ForcedFault.DeadLetter)
+        faults.push_activity_fault("process_batch_item", flatline.sim.core.ForcedFault.PermanentFailure)
+
+        let batch = flatline.sim.core.submit_batch_etl(flatline.sim.core.BatchEtlSubmit {
+            batch_id: "batch-404"
+            expected_children: 4
+        })?
+
+        step_all_queues_and_pumps(queues, "w1", 16)?
+        let (_, parent_mid) = load_batch_parent_state(batch.workflow_id)?
+        assert parent_mid.phase == flatline.sim.core.BatchParentPhase.CompletedPartial
+        assert !parent_mid.tracker.is_fully_converged()
+
+        let (_, child0_mid) = load_batch_child_state("batch-child:batch-404:0")?
+        assert child0_mid.phase == flatline.sim.core.BatchChildPhase.DeadLettered
+        let dlqs = flatline.workflow.Store.list_dead_letters(.Some(flatline.sim.core.QUEUE_BATCH_CHILD), 16)?
+        assert dlqs.len() == 1
+        let _ = flatline.workflow.replay_dead_letter(dlqs[0].idempotency_key, dlqs[0].attempt, "operator_replay", flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" })?
+
+        step_all_queues_and_pumps(queues, "w1", 12)?
+        let (_, child0_end) = load_batch_child_state("batch-child:batch-404:0")?
+        assert child0_end.phase == flatline.sim.core.BatchChildPhase.Succeeded
+        let (_, parent_end) = load_batch_parent_state(batch.workflow_id)?
+        assert parent_end.phase == flatline.sim.core.BatchParentPhase.Converged
+        assert parent_end.tracker.is_fully_converged()
+        match parent_end.tracker {
+            .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+                assert total == 4
+                assert succeeded == 3
+                assert failed == 1
+                assert dead_lettered == 0
+                assert revision == 2
+            }
+            _ => assert false
+        }
+        assert world.snapshot().batch_items_processed == 3
+        assert world.snapshot().double_executions == 0
+    }
+}

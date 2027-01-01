@@ -1,0 +1,342 @@
+namespace flatline.patterns.e2e_financial_tests
+
+priv fn submit_transfer(
+    transfer_id: str,
+    dedupe_key: str,
+    account_id: str,
+    amount_cents: u64,
+) -> flatline.workflow.CreateWorkflowResult needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} fails { flatline.workflow.WorkflowError } {
+    let created = flatline.workflow.init_workflow_deduped<TransferSagaMachine, TransferState, TransferEvent, TransferCommand>(
+        TransferSagaMachine {},
+        transfer_id,
+        1,
+        flatline.workflow.InitWorkflowOptions {
+            workflow_type: "finance.transfer"
+            dedupe_key: .Some(dedupe_key.clone())
+            status_tag: "PendingStart"
+        },
+    )?
+    if created is .Created(_) {
+        let _ = flatline.workflow.apply_event<TransferSagaMachine, TransferState, TransferEvent, TransferCommand>(
+            TransferSagaMachine {},
+            transfer_id,
+            1,
+            TransferEvent.Start {
+                transfer_id: transfer_id.clone()
+                account_id: account_id.clone()
+                amount_cents
+            },
+            flatline.workflow.ApplyEventOptions { status_tag: "ReservingWallet" },
+            identity_upcast,
+            encode_transfer_cmd,
+        )?
+    }
+    created
+}
+
+priv fn assert_transfer_invariants_clean(
+    state: TransferState,
+) needs { std.test.Asserts } {
+    let violations: Vec<flatline.state.InvariantViolation> = []
+    TransferSagaMachine {}.check_invariants(state, mut violations)
+    assert violations.is_empty()
+}
+
+priv fn assert_audit_seq_contiguous(
+    audit: [flatline.workflow.AuditEntry],
+) needs { std.test.Asserts } {
+    assert !audit.is_empty()
+    for i in 0u64..audit.len() {
+        assert audit[i].seq == i + 1
+    }
+}
+
+priv fn audit_has_kind(
+    audit: [flatline.workflow.AuditEntry],
+    kind: flatline.workflow.AuditKind,
+) -> bool {
+    for entry in audit {
+        if entry.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_intent_named(
+    intents: [flatline.workflow.ActivityIntent],
+    activity_name: str,
+) -> bool {
+    for intent in intents {
+        if intent.activity_name == activity_name {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+priv struct LifoOrchReport {
+    aborted_reason: str = ""
+    tx1_compensated: bool = false
+    tx2_escalated: bool = false
+}
+
+priv fn run_lifo_orchestrator(
+    stop: std.tasks.CancelSource,
+    on_compensated: std.tasks.CancelSource,
+    on_escalated: std.tasks.CancelSource,
+) -> LifoOrchReport needs { std.tasks.Tasks } {
+    let report = LifoOrchReport {}
+    let stop_tok = stop.token()
+
+    let woke_comp = on_compensated.token().wait_timeout(30_000_000_000)
+    if !woke_comp || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before tx-1 compensated"
+        } else {
+            "timed out waiting for tx-1 compensation"
+        }
+        return report
+    }
+    report.tx1_compensated = true
+
+    let woke_esc = on_escalated.token().wait_timeout(30_000_000_000)
+    if !woke_esc || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before tx-2 escalation"
+        } else {
+            "timed out waiting for tx-2 escalation"
+        }
+        return report
+    }
+    report.tx2_escalated = true
+    report
+}
+
+@derive(Eq, Show)
+priv struct ReconcileCronOrchReport {
+    aborted_reason: str = ""
+    journal_key: str = ""
+    crashed_claim_status: Option<flatline.workflow.ActivityStatus> = .None
+    crashed_claim_attempt: u64 = 0
+    unknown_reached: bool = false
+    intent_while_unknown_status: Option<flatline.workflow.ActivityStatus> = .None
+    intent_while_unknown_attempt: u64 = 0
+    journal_exec_count_while_unknown: u64 = 0
+    claim_unknown_rejected: bool = false
+    tx3_state_while_unknown: Option<TransferState> = .None
+    reconciled_status: Option<flatline.workflow.ActivityStatus> = .None
+    reconciled_attempt: u64 = 0
+    awaiting_settlement_reached: bool = false
+    tx3_awaiting_settlement: Option<TransferState> = .None
+    dup_sla_timer_already_exists: bool = false
+    settlement_signal_sent: bool = false
+    tx3_completed_reached: bool = false
+    sla_cancel_returned_false: bool = false
+    cron_two_runs_reached: bool = false
+}
+
+priv fn run_reconcile_cron_orchestrator(
+    stop: std.tasks.CancelSource,
+    signals: FinanceSignals,
+    sim: std.sync.Shared<std.sync.Mutex<FinanceSimState>>,
+) -> ReconcileCronOrchReport needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { flatline.workflow.WorkflowError } {
+    let report = ReconcileCronOrchReport {}
+    let stop_tok = stop.token()
+
+    // Step 1: Wait until tx-3 completes ReserveWallet -> DebitWallet and schedules PushAccountingJournal.
+    let woke_sched = signals.on_journal_scheduled.token().wait_timeout(600_000_000_000)
+    if !woke_sched || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before tx-3 scheduled PushAccountingJournal"
+        } else {
+            "timed out waiting for tx-3 PushAccountingJournal scheduling"
+        }
+        return report
+    }
+
+    let journal_key = std.sync.Shared.with_mutex(sim) { mut st =>
+        match st.journal_keys.get_view("tx-3") {
+            .Some(k) => k.to_owned()
+            .None => ""
+        }
+    }
+    if journal_key.is_empty() {
+        report.aborted_reason = "missing recorded journal_key for tx-3"
+        return report
+    }
+    report.journal_key = journal_key.clone()
+
+    // Step 2: Advance 1 virtual second off the 60s loop boundary so "accounting" worker is asleep,
+    // then unpause "accounting" and simulate a crashed worker claiming the intent with a 90s lease.
+    let cancelled_during_offset = stop_tok.wait_timeout(1_000_000_000)
+    if cancelled_during_offset || stop_tok.is_cancelled() {
+        report.aborted_reason = "runner exited before crashed worker claim"
+        return report
+    }
+
+    let claim_now = wall_now_ns()
+    flatline.workflow.Store.set_queue_paused("accounting", false, claim_now) catch {
+        err => fail flatline.workflow.WorkflowError.Store(err)
+    }
+    let crashed_claim = flatline.workflow.Store.claim_intent(
+        journal_key,
+        "crashed-worker",
+        claim_now,
+        90_000_000_000,
+    ) catch {
+        err => fail flatline.workflow.WorkflowError.Store(err)
+    }
+    report.crashed_claim_status = .Some(crashed_claim.status)
+    report.crashed_claim_attempt = crashed_claim.attempt
+
+    // Step 3: Wait for runner reaper to expire the crashed lease into UnknownOutcome and deliver
+    // SIGNAL_ACTIVITY_UNKNOWN_OUTCOME to TransferSagaMachine.
+    let woke_unknown = signals.on_journal_unknown.token().wait_timeout(600_000_000_000)
+    if !woke_unknown || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before tx-3 UnknownOutcome signal"
+        } else {
+            "timed out waiting for tx-3 UnknownOutcome signal"
+        }
+        return report
+    }
+    report.unknown_reached = true
+
+    // Step 4: Let "accounting" poll 3 full 60s cycles while UnknownOutcome to prove zero silent retries.
+    let cancelled_during_hold = stop_tok.wait_timeout(180_000_000_000)
+    if cancelled_during_hold || stop_tok.is_cancelled() {
+        report.aborted_reason = "runner exited during UnknownOutcome no-retry observation window"
+        return report
+    }
+
+    let unknown_intent = flatline.workflow.Store.load_intent(journal_key) catch {
+        err => fail flatline.workflow.WorkflowError.Store(err)
+    }
+    report.intent_while_unknown_status = .Some(unknown_intent.status)
+    report.intent_while_unknown_attempt = unknown_intent.attempt
+    report.journal_exec_count_while_unknown = get_counter(sim, "tx-3", true)
+
+    let claim_unknown_res = try flatline.workflow.Store.claim_intent(
+        journal_key,
+        "rogue-worker",
+        wall_now_ns(),
+        60_000_000_000,
+    )
+    report.claim_unknown_rejected = claim_unknown_res == .Err(flatline.workflow.StoreError.NotClaimable {
+        idempotency_key: journal_key.clone()
+        status: flatline.workflow.ActivityStatus.UnknownOutcome
+    })
+
+    let (_, tx3_unknown) = flatline.workflow.load_state<TransferState>("tx-3", 1, identity_upcast)?
+    report.tx3_state_while_unknown = .Some(tx3_unknown)
+
+    // Step 5: External reconciler confirms the SaaS journal succeeded without re-running the activity.
+    let reconciled = flatline.workflow.reconcile_intent(
+        journal_key,
+        unknown_intent.attempt,
+        flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
+            output_json: r#"{"journal_id":"j-99"}"#
+        },
+        flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
+    )?
+    report.reconciled_status = .Some(reconciled.status)
+    report.reconciled_attempt = reconciled.attempt
+
+    // Step 6: Wait for reconciled outbox signal to advance tx-3 -> AwaitingSettlement + 24h SLA timer.
+    let woke_settle = signals.on_awaiting_settlement.token().wait_timeout(600_000_000_000)
+    if !woke_settle || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before tx-3 AwaitingSettlement"
+        } else {
+            "timed out waiting for tx-3 AwaitingSettlement"
+        }
+        return report
+    }
+    report.awaiting_settlement_reached = true
+
+    let (_, tx3_waiting) = flatline.workflow.load_state<TransferState>("tx-3", 1, identity_upcast)?
+    report.tx3_awaiting_settlement = .Some(tx3_waiting)
+
+    let now_wait = wall_now_ns()
+    let dup_sla = try flatline.workflow.schedule_timer(flatline.workflow.TimerRecord {
+        timer_id: "settlement-sla:tx-3"
+        workflow_id: "tx-3"
+        event_name: "SettlementSlaExpired"
+        payload_json: "{}"
+        kind: flatline.workflow.TimerKind.OneShot
+        fire_at_ns: std.u64.saturating_add(now_wait, 86_400_000_000_000)
+        created_at_ns: now_wait
+        updated_at_ns: now_wait
+    })
+    report.dup_sla_timer_already_exists = dup_sla == .Err(flatline.workflow.WorkflowError.Store(
+        flatline.workflow.StoreError.AlreadyExists { key: "settlement-sla:tx-3" }
+    ))
+
+    // Step 7: External webhook delivers SettlementConfirmed -> Completed + atomically cancels 24h SLA timer.
+    report.settlement_signal_sent = flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+        workflow_id: "tx-3"
+        signal_id: "sig-settle-tx-3"
+        signal_name: "SettlementConfirmed"
+        payload_json: r#"{"settlement_ref":"ach-7741"}"#
+    })?
+
+    let woke_done = signals.on_completed.token().wait_timeout(600_000_000_000)
+    if !woke_done || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before tx-3 Completed"
+        } else {
+            "timed out waiting for tx-3 Completed"
+        }
+        return report
+    }
+    report.tx3_completed_reached = true
+    report.sla_cancel_returned_false = !flatline.workflow.cancel_timer("settlement-sla:tx-3")?
+
+    // Step 8: Wait for hourly CronSchedule ledger reconciliation to complete >= 2 runs across virtual time.
+    let woke_cron = signals.on_cron_ready.token().wait_timeout(10_800_000_000_000)
+    if !woke_cron || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before hourly ledger cron completed 2 runs"
+        } else {
+            "timed out waiting for hourly ledger cron 2 runs"
+        }
+        return report
+    }
+    report.cron_two_runs_reached = true
+    report
+}
+
+@derive(Eq, Show)
+priv struct SqliteSagaOrchReport {
+    aborted_reason: str = ""
+    compensated_reached: bool = false
+}
+
+priv fn run_sqlite_saga_orchestrator(
+    stop: std.tasks.CancelSource,
+    on_compensated: std.tasks.CancelSource,
+) -> SqliteSagaOrchReport needs { std.tasks.Tasks } {
+    let report = SqliteSagaOrchReport {}
+    let stop_tok = stop.token()
+
+    let woke = on_compensated.token().wait_timeout(15_000_000_000)
+    if !woke || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before sql-tx-1 compensated"
+        } else {
+            "timed out waiting for sql-tx-1 compensation"
+        }
+        return report
+    }
+    report.compensated_reached = true
+    report
+}

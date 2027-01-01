@@ -1,0 +1,452 @@
+namespace flatline.sim.core
+
+/// Debit `amount` from `from_acct` into clearing escrow, preserving total bank money.
+pub fn ExternalWorld.execute_debit(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    from_acct: u64,
+    amount: u64,
+) -> std.Result<str, str> {
+    world_execute_debit_attempt(w, key, transfer_id, from_acct, amount, 0)
+}
+
+priv fn world_execute_debit_attempt(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    from_acct: u64,
+    amount: u64,
+    attempt: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate_attempt(mut st, key, attempt) is .Some(res) {
+            return res
+        }
+        if from_acct >= st.accounts.len() {
+            return record_err_execution(mut st, key, "debit_source", "invalid source account")
+        }
+        if amount == 0 {
+            return record_err_execution(mut st, key, "debit_source", "transfer amount must be > 0")
+        }
+        if st.transfers.contains(transfer_id) {
+            return record_err_execution(mut st, key, "debit_source", "duplicate transfer_id")
+        }
+        let bal = st.accounts[from_acct]
+        if bal < amount {
+            return record_err_execution(mut st, key, "debit_source", "insufficient_funds")
+        }
+        st.accounts[from_acct] = bal - amount
+        st.pending_clearing = std.u64.saturating_add(st.pending_clearing, amount)
+        st.transfers.insert(
+            transfer_id.clone(),
+            PendingTransferHold {
+                transfer_id: transfer_id.clone()
+                from_account: from_acct
+                to_account: 0
+                amount
+            },
+        )
+        let out = std.json.encode(DebitSourceOutput { debit_ref: "deb-$transfer_id" })
+        record_ok_execution(mut st, key, "debit_source", out)
+    }
+}
+
+/// Stage a pending credit hold for `transfer_id` to `to_acct` while funds remain in escrow.
+pub fn ExternalWorld.execute_credit(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    to_acct: u64,
+    amount: u64,
+) -> std.Result<str, str> {
+    world_execute_credit_attempt(w, key, transfer_id, to_acct, amount, 0)
+}
+
+priv fn world_execute_credit_attempt(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    to_acct: u64,
+    amount: u64,
+    attempt: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate_attempt(mut st, key, attempt) is .Some(res) {
+            return res
+        }
+        if to_acct >= st.accounts.len() {
+            return record_err_execution(mut st, key, "credit_destination", "invalid destination account")
+        }
+        let .Some(hold_view) = st.transfers.get_view(transfer_id) else {
+            return record_err_execution(mut st, key, "credit_destination", "missing debit hold")
+        }
+        let hold = hold_view.to_owned()
+        if hold.amount != amount || hold.refunded || hold.settled || hold.credit_staged {
+            return record_err_execution(mut st, key, "credit_destination", "invalid transfer hold state")
+        }
+        hold.to_account = to_acct
+        hold.credit_staged = true
+        st.transfers.insert(transfer_id.clone(), hold)
+        let out = std.json.encode(CreditDestinationOutput { credit_ref: "crd-$transfer_id" })
+        record_ok_execution(mut st, key, "credit_destination", out)
+    }
+}
+
+/// Submit a staged transfer to external clearing, preserving funds in `pending_clearing` until webhook settlement.
+pub fn ExternalWorld.execute_clearing(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    to_acct: u64,
+    amount: u64,
+) -> std.Result<str, str> {
+    world_execute_clearing_attempt(w, key, transfer_id, to_acct, amount, 0)
+}
+
+priv fn world_execute_clearing_attempt(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    to_acct: u64,
+    amount: u64,
+    attempt: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate_attempt(mut st, key, attempt) is .Some(res) {
+            return res
+        }
+        let .Some(hold_view) = st.transfers.get_view(transfer_id) else {
+            return record_err_execution(mut st, key, "settle_external_clearing", "missing transfer hold")
+        }
+        let hold = hold_view.to_owned()
+        if !hold.credit_staged || hold.to_account != to_acct || hold.amount != amount || hold.refunded || hold.settled {
+            return record_err_execution(mut st, key, "settle_external_clearing", "transfer hold not ready for clearing")
+        }
+        hold.clearing_submitted = true
+        st.transfers.insert(transfer_id.clone(), hold)
+        let out = std.json.encode(ClearingOutput { clearing_ref: "clr-$transfer_id" })
+        record_ok_execution(mut st, key, "settle_external_clearing", out)
+    }
+}
+
+/// Idempotently finalize clearing settlement for `transfer_id`, moving funds from clearing escrow to destination account.
+pub fn ExternalWorld.finalize_clearing(w: ExternalWorld, transfer_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        let .Some(hold_view) = st.transfers.get_view(transfer_id) else {
+            return false
+        }
+        let hold = hold_view.to_owned()
+        if hold.settled || hold.refunded || !hold.credit_staged {
+            return false
+        }
+        if st.pending_clearing < hold.amount || hold.to_account >= st.accounts.len() {
+            return false
+        }
+        st.pending_clearing -= hold.amount
+        st.accounts[hold.to_account] = std.u64.saturating_add(st.accounts[hold.to_account], hold.amount)
+        hold.settled = true
+        st.transfers.insert(transfer_id.clone(), hold)
+        true
+    }
+}
+
+/// Reverse a staged destination credit hold as the first LIFO compensation step.
+pub fn ExternalWorld.execute_reverse_credit(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    to_acct: u64,
+    amount: u64,
+) -> std.Result<str, str> {
+    world_execute_reverse_credit_attempt(w, key, transfer_id, to_acct, amount, 0)
+}
+
+priv fn world_execute_reverse_credit_attempt(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    to_acct: u64,
+    amount: u64,
+    attempt: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate_attempt(mut st, key, attempt) is .Some(res) {
+            return res
+        }
+        let .Some(hold_view) = st.transfers.get_view(transfer_id) else {
+            return record_err_execution(mut st, key, "reverse_credit", "missing transfer hold")
+        }
+        let hold = hold_view.to_owned()
+        if !hold.credit_staged || hold.settled || hold.to_account != to_acct || hold.amount != amount {
+            return record_err_execution(mut st, key, "reverse_credit", "credit hold cannot be reversed")
+        }
+        hold.credit_staged = false
+        hold.clearing_submitted = false
+        st.transfers.insert(transfer_id.clone(), hold)
+        let out = std.json.encode(CompensationOutput { reversed_ref: "rev-crd-$transfer_id" })
+        record_ok_execution(mut st, key, "reverse_credit", out)
+    }
+}
+
+/// Refund a debited transfer from clearing escrow back to `from_acct`, preserving total bank money.
+pub fn ExternalWorld.execute_refund_debit(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    from_acct: u64,
+    amount: u64,
+) -> std.Result<str, str> {
+    world_execute_refund_debit_attempt(w, key, transfer_id, from_acct, amount, 0)
+}
+
+priv fn world_execute_refund_debit_attempt(
+    w: ExternalWorld,
+    key: str,
+    transfer_id: str,
+    from_acct: u64,
+    amount: u64,
+    attempt: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate_attempt(mut st, key, attempt) is .Some(res) {
+            return res
+        }
+        let .Some(hold_view) = st.transfers.get_view(transfer_id) else {
+            return record_err_execution(mut st, key, "refund_debit", "missing transfer hold")
+        }
+        let hold = hold_view.to_owned()
+        if hold.refunded || hold.settled || hold.credit_staged || hold.from_account != from_acct || hold.amount != amount {
+            return record_err_execution(mut st, key, "refund_debit", "transfer hold not refundable")
+        }
+        if st.pending_clearing < amount || from_acct >= st.accounts.len() {
+            return record_err_execution(mut st, key, "refund_debit", "insufficient escrow to refund")
+        }
+        st.pending_clearing -= amount
+        st.accounts[from_acct] = std.u64.saturating_add(st.accounts[from_acct], amount)
+        hold.refunded = true
+        st.transfers.insert(transfer_id.clone(), hold)
+        let out = std.json.encode(CompensationOutput { reversed_ref: "ref-deb-$transfer_id" })
+        record_ok_execution(mut st, key, "refund_debit", out)
+    }
+}
+
+/// Reserve `qty` units of `sku_id` for `order_id`, moving stock from `available` to `reserved`.
+pub fn ExternalWorld.execute_reserve_stock(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    sku_id: u64,
+    qty: u64,
+) -> std.Result<str, str> {
+    world_execute_reserve_stock_attempt(w, key, order_id, sku_id, qty, 0)
+}
+
+priv fn world_execute_reserve_stock_attempt(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    sku_id: u64,
+    qty: u64,
+    attempt: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate_attempt(mut st, key, attempt) is .Some(res) {
+            return res
+        }
+        if sku_id >= st.skus.len() {
+            return record_err_execution(mut st, key, "reserve_stock", "invalid sku_id")
+        }
+        if qty == 0 {
+            return record_err_execution(mut st, key, "reserve_stock", "quantity must be > 0")
+        }
+        if st.reservations.contains(order_id) {
+            return record_err_execution(mut st, key, "reserve_stock", "duplicate order reservation")
+        }
+        let sku = st.skus[sku_id]
+        if sku.available < qty {
+            return record_err_execution(mut st, key, "reserve_stock", "out_of_stock")
+        }
+        st.skus[sku_id] = SkuStock {
+            available: sku.available - qty
+            reserved: std.u64.saturating_add(sku.reserved, qty)
+            shipped: sku.shipped
+        }
+        let reservation_id = "res-$order_id"
+        st.reservations.insert(
+            order_id.clone(),
+            StockReservation {
+                order_id: order_id.clone()
+                reservation_id: reservation_id.clone()
+                sku_id
+                quantity: qty
+            },
+        )
+        let out = std.json.encode(ReserveStockOutput { reservation_id })
+        record_ok_execution(mut st, key, "reserve_stock", out)
+    }
+}
+
+/// Authorize a card payment for `order_id`.
+pub fn ExternalWorld.execute_authorize_card(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    amount_cents: u64,
+) -> std.Result<str, str> {
+    world_execute_authorize_card_attempt(w, key, order_id, amount_cents, 0)
+}
+
+priv fn world_execute_authorize_card_attempt(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    amount_cents: u64,
+    attempt: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate_attempt(mut st, key, attempt) is .Some(res) {
+            return res
+        }
+        if amount_cents == 0 {
+            return record_err_execution(mut st, key, "authorize_card", "amount_cents must be > 0")
+        }
+        if !st.reservations.contains(order_id) {
+            return record_err_execution(mut st, key, "authorize_card", "missing stock reservation")
+        }
+        let auth_id = "auth-$order_id"
+        st.card_auths.insert(
+            order_id.clone(),
+            CardAuthRecord {
+                order_id: order_id.clone()
+                auth_id: auth_id.clone()
+                amount_cents
+            },
+        )
+        let out = std.json.encode(AuthorizeCardOutput { auth_id })
+        record_ok_execution(mut st, key, "authorize_card", out)
+    }
+}
+
+/// Ship a reserved order, moving stock from `reserved` to `shipped`.
+pub fn ExternalWorld.execute_ship_order(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    reservation_id: str,
+) -> std.Result<str, str> {
+    world_execute_ship_order_attempt(w, key, order_id, reservation_id, 0)
+}
+
+priv fn world_execute_ship_order_attempt(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    reservation_id: str,
+    attempt: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate_attempt(mut st, key, attempt) is .Some(res) {
+            return res
+        }
+        let .Some(res_view) = st.reservations.get_view(order_id) else {
+            return record_err_execution(mut st, key, "ship_order", "reservation not found")
+        }
+        let res = res_view.to_owned()
+        if res.reservation_id != reservation_id || res.shipped || res.released {
+            return record_err_execution(mut st, key, "ship_order", "reservation not shippable")
+        }
+        let sku = st.skus[res.sku_id]
+        if sku.reserved < res.quantity {
+            return record_err_execution(mut st, key, "ship_order", "reserved stock underflow")
+        }
+        st.skus[res.sku_id] = SkuStock {
+            available: sku.available
+            reserved: sku.reserved - res.quantity
+            shipped: std.u64.saturating_add(sku.shipped, res.quantity)
+        }
+        res.shipped = true
+        st.reservations.insert(order_id.clone(), res)
+        let out = std.json.encode(ShipOrderOutput { tracking_id: "trk-$order_id" })
+        record_ok_execution(mut st, key, "ship_order", out)
+    }
+}
+
+/// Void a previously authorized card hold for `order_id`.
+pub fn ExternalWorld.execute_void_auth(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    auth_id: str,
+) -> std.Result<str, str> {
+    world_execute_void_auth_attempt(w, key, order_id, auth_id, 0)
+}
+
+priv fn world_execute_void_auth_attempt(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    auth_id: str,
+    attempt: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate_attempt(mut st, key, attempt) is .Some(res) {
+            return res
+        }
+        let .Some(auth_view) = st.card_auths.get_view(order_id) else {
+            return record_err_execution(mut st, key, "void_auth", "card auth not found")
+        }
+        let auth = auth_view.to_owned()
+        if auth.auth_id != auth_id || auth.voided {
+            return record_err_execution(mut st, key, "void_auth", "card auth cannot be voided")
+        }
+        auth.voided = true
+        st.card_auths.insert(order_id.clone(), auth)
+        let out = std.json.encode(CompensationOutput { reversed_ref: "void-$auth_id" })
+        record_ok_execution(mut st, key, "void_auth", out)
+    }
+}
+
+/// Release reserved SKU units back to `available` for `order_id`.
+pub fn ExternalWorld.execute_release_stock(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    reservation_id: str,
+) -> std.Result<str, str> {
+    world_execute_release_stock_attempt(w, key, order_id, reservation_id, 0)
+}
+
+priv fn world_execute_release_stock_attempt(
+    w: ExternalWorld,
+    key: str,
+    order_id: str,
+    reservation_id: str,
+    attempt: u64,
+) -> std.Result<str, str> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        if check_or_flag_duplicate_attempt(mut st, key, attempt) is .Some(res) {
+            return res
+        }
+        let .Some(res_view) = st.reservations.get_view(order_id) else {
+            return record_err_execution(mut st, key, "release_stock", "reservation not found")
+        }
+        let res = res_view.to_owned()
+        if res.reservation_id != reservation_id || res.shipped || res.released {
+            return record_err_execution(mut st, key, "release_stock", "reservation cannot be released")
+        }
+        let sku = st.skus[res.sku_id]
+        if sku.reserved < res.quantity {
+            return record_err_execution(mut st, key, "release_stock", "reserved stock underflow")
+        }
+        st.skus[res.sku_id] = SkuStock {
+            available: std.u64.saturating_add(sku.available, res.quantity)
+            reserved: sku.reserved - res.quantity
+            shipped: sku.shipped
+        }
+        res.released = true
+        st.reservations.insert(order_id.clone(), res)
+        let out = std.json.encode(CompensationOutput { reversed_ref: "rel-$reservation_id" })
+        record_ok_execution(mut st, key, "release_stock", out)
+    }
+}

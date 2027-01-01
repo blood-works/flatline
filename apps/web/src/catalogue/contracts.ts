@@ -112,7 +112,7 @@ export const contracts: Workflow[] = operations.map(row => {
       ". A missing record or timeout is inconclusive. If no authoritative lookup exists, leave UnknownOutcome open for investigation.",
     reference: example("OperationRule",
       "The Blood test exercises this exact contract and the other published operations. Validate values, permissions and receipt authenticity in the adapter. Persist state and effects through the workflow store.",
-      "packages/patterns/operation.blood","packages/patterns/operation_tests.blood","OperationRule"),
+      "packages/patterns/operation.blood","packages/patterns/tests/unit/operation_tests.blood","OperationRule"),
     ...chart("Ready", tracking ? ["Completed","Failed"] : ["Acknowledged","Failed"], edges,
       traces.map(([label,path,end,expect]) => [label,path.replace(/^Submit /,"Submit Claimed "),end,expect])),
   };

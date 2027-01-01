@@ -1,0 +1,531 @@
+namespace flatline.patterns.e2e_legal_tests
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum LegalStage {
+    Classify
+    Ocr
+    Translate
+    Enrich
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum DocKind {
+    NativeEnglishPdf
+    ScannedSpanishPdf
+    BlurryScan
+    CorruptScan
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum LegalDocPhase {
+    Queued
+    Classifying
+    OcrRunning
+    Translating
+    Enriching
+    WaitingHumanReview
+    DeadLettered
+    Succeeded
+    Failed
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LegalDocState {
+    doc_id: str = ""
+    barrier_id: str = ""
+    kind: DocKind = .NativeEnglishPdf
+    phase: LegalDocPhase = .Queued
+    language: str = ""
+    ocr_tier: u8 = 0
+    ocr_confidence_bps: u16 = 0
+    extracted_text: str = ""
+    translated_text: str = ""
+    enriched_text: str = ""
+    sla_timer_id: str = ""
+    human_approved: bool = false
+    reviewer: str = ""
+    dead_letter_intent_key: str = ""
+    route_history: Vec<flatline.patterns.RouteDecision<LegalStage>> = []
+}
+
+@derive(Eq, Show)
+priv enum LegalDocEvent {
+    Start { doc_id: str, barrier_id: str, kind: DocKind }
+    ClassifySucceeded { is_scanned: bool, language: str, extracted_text: str }
+    OcrSucceeded { tier: u8, confidence_bps: u16, text: str }
+    TranslateSucceeded { text_en: str }
+    HumanApproved { reviewer: str, approved_text: str }
+    HumanReviewSlaExpired
+    EnrichSucceeded { enriched_text: str }
+    ActivityDeadLettered { idempotency_key: str }
+}
+
+@derive(Eq, Show)
+priv enum LegalDocCommand {
+    RunClassify { doc_id: str, kind: DocKind }
+    RunOcr { doc_id: str, kind: DocKind, tier: u8 }
+    RunTranslate { doc_id: str, language: str, text: str }
+    RunEnrich { doc_id: str, text: str, human_approved: bool }
+}
+
+@derive(Copy, Eq, Show)
+priv struct LegalDocMachine {}
+
+@derive(Eq, Show, std.Json)
+priv struct ClassifyPayload {
+    doc_id: str
+    kind: DocKind
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ClassifyOutput {
+    is_scanned: bool
+    language: str
+    extracted_text: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct OcrPayload {
+    doc_id: str
+    kind: DocKind
+    tier: u8
+}
+
+@derive(Eq, Show, std.Json)
+priv struct OcrOutput {
+    tier: u8
+    confidence_bps: u16
+    text: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TranslatePayload {
+    doc_id: str
+    language: str
+    text: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TranslateOutput {
+    text_en: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct EnrichPayload {
+    doc_id: str
+    text: str
+    human_approved: bool
+}
+
+@derive(Eq, Show, std.Json)
+priv struct EnrichOutput {
+    enriched_text: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct HumanApprovalPayload {
+    reviewer: str
+    approved_text: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LegalBatchState {
+    batch_id: str = ""
+    barrier_id: str = ""
+    tracker: flatline.patterns.BatchTracker = flatline.patterns.BatchTracker.Ingesting {
+        expected_total: 1
+        submitted: 0
+    }
+    deduplicated_count: u64 = 0
+}
+
+@derive(Eq, Show)
+priv enum LegalBatchEvent {
+    Configure { batch_id: str, barrier_id: str, expected_total: u64 }
+    ChildSubmitted
+    ChildDeduplicated
+    SealAfterDedupe { unique_total: u64 }
+    BarrierReport(flatline.patterns.BatchReport)
+}
+
+@derive(Copy, Eq, Show)
+priv struct LegalBatchMachine {}
+
+priv fn identity_upcast(_ver: u32, raw: str) -> str {
+    raw.clone()
+}
+
+priv fn legal_ocr_policy() -> flatline.patterns.ConfidencePolicy {
+    flatline.patterns.ConfidencePolicy {
+        accept_bps: 8_500
+        escalate_bps: 5_000
+        max_tier: 1
+    }
+}
+
+priv fn route_after_classify(
+    is_scanned: bool,
+    language: str,
+) -> flatline.patterns.RouteDecision<LegalStage> {
+    if !is_scanned {
+        if language == "en" {
+            flatline.patterns.RouteDecision.SkipTo(LegalStage.Enrich)
+        } else {
+            flatline.patterns.RouteDecision.SkipTo(LegalStage.Translate)
+        }
+    } else {
+        flatline.patterns.RouteDecision.Advance(LegalStage.Ocr)
+    }
+}
+
+priv fn doc_phase_tag(phase: LegalDocPhase) -> str {
+    match phase {
+        .Queued => "Queued"
+        .Classifying => "Classifying"
+        .OcrRunning => "OcrRunning"
+        .Translating => "Translating"
+        .Enriching => "Enriching"
+        .WaitingHumanReview => "WaitingHumanReview"
+        .DeadLettered => "DeadLettered"
+        .Succeeded => "Succeeded"
+        .Failed => "Failed"
+    }
+}
+
+priv fn batch_tracker_tag(tracker: flatline.patterns.BatchTracker) -> str {
+    match tracker {
+        .Ingesting { .. } => "Ingesting"
+        .WaitingBarrier { .. } => "WaitingBarrier"
+        .CompletedWithReport { .. } => {
+            if tracker.is_fully_converged() {
+                "Converged"
+            } else {
+                "CompletedWithReport"
+            }
+        }
+    }
+}
+
+impl flatline.state.Machine<LegalDocState, LegalDocEvent, LegalDocCommand> for LegalDocMachine {
+    fn initial(_m: LegalDocMachine) -> LegalDocState {
+        LegalDocState {}
+    }
+
+    fn step(
+        _m: LegalDocMachine,
+        s: LegalDocState,
+        e: LegalDocEvent,
+    ) -> flatline.state.Transition<LegalDocState, LegalDocCommand> {
+        match e {
+            .Start { doc_id, barrier_id, kind } => {
+                if s.phase != LegalDocPhase.Queued {
+                    return flatline.state.ignore(s.clone(), "doc already started")
+                }
+                let next = LegalDocState {
+                    doc_id: doc_id.clone()
+                    barrier_id: barrier_id.clone()
+                    kind
+                    phase: LegalDocPhase.Classifying
+                }
+                flatline.state.accept(
+                    move next,
+                    [LegalDocCommand.RunClassify { doc_id: doc_id.clone(), kind }],
+                )
+            }
+            .ClassifySucceeded { is_scanned, language, extracted_text } => {
+                if s.phase != LegalDocPhase.Classifying {
+                    return flatline.state.ignore(s.clone(), "unexpected classify result")
+                }
+                let route = route_after_classify(is_scanned, language)
+                let next = s.clone()
+                next.language = language.clone()
+                next.extracted_text = extracted_text.clone()
+                next.route_history.push(route.clone())
+                match route {
+                    .SkipTo(LegalStage.Enrich) => {
+                        next.phase = LegalDocPhase.Enriching
+                        flatline.state.accept(
+                            move next,
+                            [LegalDocCommand.RunEnrich {
+                                doc_id: s.doc_id.clone()
+                                text: extracted_text.clone()
+                                human_approved: false
+                            }],
+                        )
+                    }
+                    .SkipTo(LegalStage.Translate) => {
+                        next.phase = LegalDocPhase.Translating
+                        flatline.state.accept(
+                            move next,
+                            [LegalDocCommand.RunTranslate {
+                                doc_id: s.doc_id.clone()
+                                language: language.clone()
+                                text: extracted_text.clone()
+                            }],
+                        )
+                    }
+                    .Advance(LegalStage.Ocr) => {
+                        next.phase = LegalDocPhase.OcrRunning
+                        next.ocr_tier = 0
+                        flatline.state.accept(
+                            move next,
+                            [LegalDocCommand.RunOcr {
+                                doc_id: s.doc_id.clone()
+                                kind: s.kind
+                                tier: 0
+                            }],
+                        )
+                    }
+                    _ => flatline.state.reject(s.clone(), "unsupported classify route")
+                }
+            }
+            .OcrSucceeded { tier, confidence_bps, text } => {
+                if s.phase != LegalDocPhase.OcrRunning && s.phase != LegalDocPhase.DeadLettered {
+                    return flatline.state.ignore(s.clone(), "unexpected ocr result")
+                }
+                let next_stage: Option<LegalStage> = if s.language == "en" {
+                    .Some(LegalStage.Enrich)
+                } else {
+                    .Some(LegalStage.Translate)
+                }
+                let route_res = try flatline.patterns.evaluate_confidence_route<LegalStage>(
+                    legal_ocr_policy(),
+                    LegalStage.Ocr,
+                    next_stage,
+                    tier,
+                    confidence_bps,
+                )
+                let route = match route_res {
+                    .Ok(d) => d
+                    .Err(err) => return flatline.state.reject(s.clone(), std.text.show(err))
+                }
+
+                let next = s.clone()
+                next.ocr_tier = tier
+                next.ocr_confidence_bps = confidence_bps
+                next.extracted_text = text.clone()
+                next.route_history.push(route.clone())
+
+                match route {
+                    .FallbackTier { tier: next_tier, .. } => {
+                        next.phase = LegalDocPhase.OcrRunning
+                        next.ocr_tier = next_tier
+                        flatline.state.accept(
+                            move next,
+                            [LegalDocCommand.RunOcr {
+                                doc_id: s.doc_id.clone()
+                                kind: s.kind
+                                tier: next_tier
+                            }],
+                        )
+                    }
+                    .Advance(LegalStage.Translate) => {
+                        next.phase = LegalDocPhase.Translating
+                        flatline.state.accept(
+                            move next,
+                            [LegalDocCommand.RunTranslate {
+                                doc_id: s.doc_id.clone()
+                                language: s.language.clone()
+                                text: text.clone()
+                            }],
+                        )
+                    }
+                    .Advance(LegalStage.Enrich) => {
+                        next.phase = LegalDocPhase.Enriching
+                        flatline.state.accept(
+                            move next,
+                            [LegalDocCommand.RunEnrich {
+                                doc_id: s.doc_id.clone()
+                                text: text.clone()
+                                human_approved: false
+                            }],
+                        )
+                    }
+                    .EscalateHuman { .. } => {
+                        next.phase = LegalDocPhase.WaitingHumanReview
+                        next.sla_timer_id = "sla:${s.doc_id}"
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .DeadLetter { .. } => {
+                        next.phase = LegalDocPhase.DeadLettered
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Complete => {
+                        next.phase = LegalDocPhase.Succeeded
+                        flatline.state.accept_quiet(move next)
+                    }
+                    _ => flatline.state.reject(s.clone(), "unsupported ocr route")
+                }
+            }
+            .TranslateSucceeded { text_en } => {
+                if s.phase != LegalDocPhase.Translating {
+                    return flatline.state.ignore(s.clone(), "unexpected translate result")
+                }
+                let next = s.clone()
+                next.phase = LegalDocPhase.Enriching
+                next.translated_text = text_en.clone()
+                flatline.state.accept(
+                    move next,
+                    [LegalDocCommand.RunEnrich {
+                        doc_id: s.doc_id.clone()
+                        text: text_en.clone()
+                        human_approved: false
+                    }],
+                )
+            }
+            .HumanApproved { reviewer, approved_text } => {
+                if s.phase != LegalDocPhase.WaitingHumanReview {
+                    return flatline.state.ignore(s.clone(), "doc not waiting for human review")
+                }
+                let next = s.clone()
+                next.phase = LegalDocPhase.Enriching
+                next.human_approved = true
+                next.reviewer = reviewer.clone()
+                next.extracted_text = approved_text.clone()
+                next.sla_timer_id = ""
+                flatline.state.accept(
+                    move next,
+                    [LegalDocCommand.RunEnrich {
+                        doc_id: s.doc_id.clone()
+                        text: approved_text.clone()
+                        human_approved: true
+                    }],
+                )
+            }
+            .HumanReviewSlaExpired => {
+                if s.phase != LegalDocPhase.WaitingHumanReview {
+                    return flatline.state.ignore(s.clone(), "sla expired after review resolved")
+                }
+                let next = s.clone()
+                next.phase = LegalDocPhase.Failed
+                next.sla_timer_id = ""
+                flatline.state.accept_quiet(move next)
+            }
+            .EnrichSucceeded { enriched_text } => {
+                if s.phase != LegalDocPhase.Enriching {
+                    return flatline.state.ignore(s.clone(), "unexpected enrich result")
+                }
+                let next = s.clone()
+                next.phase = LegalDocPhase.Succeeded
+                next.enriched_text = enriched_text.clone()
+                flatline.state.accept_quiet(move next)
+            }
+            .ActivityDeadLettered { idempotency_key } => {
+                if s.phase == LegalDocPhase.Succeeded || s.phase == LegalDocPhase.Failed {
+                    return flatline.state.ignore(s.clone(), "doc already terminal")
+                }
+                let next = s.clone()
+                next.phase = LegalDocPhase.DeadLettered
+                next.dead_letter_intent_key = idempotency_key.clone()
+                flatline.state.accept_quiet(move next)
+            }
+        }
+    }
+
+    fn events(_m: LegalDocMachine, _s: LegalDocState, mut _out: Vec<LegalDocEvent>) {}
+
+    fn event_name(_m: LegalDocMachine, e: LegalDocEvent) -> str {
+        match e {
+            .Start { .. } => "Start"
+            .ClassifySucceeded { .. } => "ClassifySucceeded"
+            .OcrSucceeded { .. } => "OcrSucceeded"
+            .TranslateSucceeded { .. } => "TranslateSucceeded"
+            .HumanApproved { .. } => "HumanApproved"
+            .HumanReviewSlaExpired => "HumanReviewSlaExpired"
+            .EnrichSucceeded { .. } => "EnrichSucceeded"
+            .ActivityDeadLettered { .. } => "ActivityDeadLettered"
+        }
+    }
+}
+
+impl flatline.state.Machine<LegalBatchState, LegalBatchEvent, ()> for LegalBatchMachine {
+    fn initial(_m: LegalBatchMachine) -> LegalBatchState {
+        LegalBatchState {}
+    }
+
+    fn step(
+        _m: LegalBatchMachine,
+        s: LegalBatchState,
+        e: LegalBatchEvent,
+    ) -> flatline.state.Transition<LegalBatchState, ()> {
+        match e {
+            .Configure { batch_id, barrier_id, expected_total } => {
+                let res = try flatline.patterns.BatchTracker.new(expected_total)
+                match res {
+                    .Ok(tracker) => flatline.state.accept_quiet(LegalBatchState {
+                        batch_id: batch_id.clone()
+                        barrier_id: barrier_id.clone()
+                        tracker
+                        deduplicated_count: 0
+                    })
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .ChildSubmitted => {
+                let next_tracker = s.tracker
+                let res = try next_tracker.record_submitted()
+                match res {
+                    .Ok(_) => {
+                        let next = s.clone()
+                        next.tracker = next_tracker
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .ChildDeduplicated => {
+                let next = s.clone()
+                next.deduplicated_count = std.u64.saturating_add(next.deduplicated_count, 1)
+                flatline.state.accept_quiet(move next)
+            }
+            .SealAfterDedupe { unique_total } => {
+                let next_tracker = s.tracker
+                let res = try next_tracker.begin_waiting(unique_total)
+                match res {
+                    .Ok(()) => {
+                        let next = s.clone()
+                        next.tracker = next_tracker
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .BarrierReport(report) => {
+                let next_tracker = s.tracker
+                let res = try next_tracker.apply_barrier_report(report)
+                match res {
+                    .Ok(changed) => {
+                        let next = s.clone()
+                        next.tracker = next_tracker
+                        if changed {
+                            flatline.state.accept_quiet(move next)
+                        } else {
+                            flatline.state.ignore(move next, "duplicate barrier report")
+                        }
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+        }
+    }
+
+    fn events(_m: LegalBatchMachine, _s: LegalBatchState, mut _out: Vec<LegalBatchEvent>) {}
+
+    fn event_name(_m: LegalBatchMachine, e: LegalBatchEvent) -> str {
+        match e {
+            .Configure { .. } => "Configure"
+            .ChildSubmitted => "ChildSubmitted"
+            .ChildDeduplicated => "ChildDeduplicated"
+            .SealAfterDedupe { .. } => "SealAfterDedupe"
+            .BarrierReport(_) => "BarrierReport"
+        }
+    }
+
+    fn check_invariants(
+        _m: LegalBatchMachine,
+        s: LegalBatchState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.tracker.check_invariants(mut out)
+    }
+}

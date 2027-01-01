@@ -1,0 +1,538 @@
+namespace flatline.patterns.tests
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum PipelineStage {
+    Classify
+    Ocr
+    Translate
+    Enrich
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct BatchMachineState {
+    tracker: flatline.patterns.BatchTracker
+}
+
+@derive(Copy, Eq, Show)
+priv enum BatchMachineEvent {
+    SubmitDoc
+    PollPending
+    CompleteAllSucceeded
+    CompletePartialDlqOne
+    CompletePartialDlqTwo
+    RedeliverDuplicateReport
+    ReplayDlqToSucceeded
+    ReplayDlqToFailed
+}
+
+@derive(Copy, Eq, Show)
+priv enum BatchMachineCmd {
+    EmitReport(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv struct BatchMachine {}
+
+priv fn assert_no_batch_violations(b: flatline.patterns.BatchTracker) needs { std.test.Asserts } {
+    let violations: Vec<flatline.state.InvariantViolation> = []
+    b.check_invariants(mut violations)
+    assert violations.is_empty()
+}
+
+priv fn has_batch_violation(violations: [flatline.state.InvariantViolation], name: str) -> bool {
+    for v in violations {
+        if v.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_batch_report_step(
+    s: BatchMachineState,
+    report: flatline.patterns.BatchReport,
+) -> flatline.state.Transition<BatchMachineState, BatchMachineCmd> {
+    let next = s.tracker
+    let res = try next.apply_barrier_report(report)
+    match res {
+        .Ok(changed) => {
+            if changed {
+                flatline.state.accept(
+                    BatchMachineState { tracker: next },
+                    [BatchMachineCmd.EmitReport(report.revision)],
+                )
+            } else {
+                flatline.state.ignore(BatchMachineState { tracker: next }, "duplicate barrier report")
+            }
+        }
+        .Err(err) => flatline.state.reject(s, std.text.show(err))
+    }
+}
+
+impl flatline.state.Machine<BatchMachineState, BatchMachineEvent, BatchMachineCmd> for BatchMachine {
+    fn initial(_m: BatchMachine) -> BatchMachineState {
+        BatchMachineState {
+            tracker: flatline.patterns.BatchTracker.Ingesting { expected_total: 3, submitted: 0 }
+        }
+    }
+
+    fn step(
+        _m: BatchMachine,
+        s: BatchMachineState,
+        e: BatchMachineEvent,
+    ) -> flatline.state.Transition<BatchMachineState, BatchMachineCmd> {
+        match e {
+            .SubmitDoc => {
+                let next = s.tracker
+                let res = try next.record_submitted()
+                match res {
+                    .Ok(_) => flatline.state.accept_quiet(BatchMachineState { tracker: next })
+                    .Err(err) => flatline.state.reject(s, std.text.show(err))
+                }
+            }
+            .PollPending => {
+                if s.tracker.is_fully_converged() {
+                    flatline.state.reject(s, "batch already converged")
+                } else {
+                    flatline.state.accept_quiet(s)
+                }
+            }
+            .CompleteAllSucceeded => apply_batch_report_step(
+                s,
+                flatline.patterns.BatchReport {
+                    total: 3
+                    succeeded: 3
+                    failed: 0
+                    dead_lettered: 0
+                    revision: 1
+                },
+            )
+            .CompletePartialDlqOne => apply_batch_report_step(
+                s,
+                flatline.patterns.BatchReport {
+                    total: 3
+                    succeeded: 2
+                    failed: 0
+                    dead_lettered: 1
+                    revision: 1
+                },
+            )
+            .CompletePartialDlqTwo => apply_batch_report_step(
+                s,
+                flatline.patterns.BatchReport {
+                    total: 3
+                    succeeded: 1
+                    failed: 0
+                    dead_lettered: 2
+                    revision: 1
+                },
+            )
+            .RedeliverDuplicateReport => match s.tracker {
+                .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+                    apply_batch_report_step(
+                        s,
+                        flatline.patterns.BatchReport {
+                            total
+                            succeeded
+                            failed
+                            dead_lettered
+                            revision
+                        },
+                    )
+                }
+                .Ingesting { .. } | .WaitingBarrier { .. } => {
+                    flatline.state.reject(s, "no completed report to redeliver")
+                }
+            }
+            .ReplayDlqToSucceeded => match s.tracker {
+                .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+                    if dead_lettered == 0 {
+                        return flatline.state.reject(s, "no dead-lettered items to replay")
+                    }
+                    apply_batch_report_step(
+                        s,
+                        flatline.patterns.BatchReport {
+                            total
+                            succeeded: succeeded + 1
+                            failed
+                            dead_lettered: dead_lettered - 1
+                            revision: revision + 1
+                        },
+                    )
+                }
+                .Ingesting { .. } | .WaitingBarrier { .. } => {
+                    flatline.state.reject(s, "batch not completed yet")
+                }
+            }
+            .ReplayDlqToFailed => match s.tracker {
+                .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+                    if dead_lettered == 0 {
+                        return flatline.state.reject(s, "no dead-lettered items to replay")
+                    }
+                    apply_batch_report_step(
+                        s,
+                        flatline.patterns.BatchReport {
+                            total
+                            succeeded
+                            failed: failed + 1
+                            dead_lettered: dead_lettered - 1
+                            revision: revision + 1
+                        },
+                    )
+                }
+                .Ingesting { .. } | .WaitingBarrier { .. } => {
+                    flatline.state.reject(s, "batch not completed yet")
+                }
+            }
+        }
+    }
+
+    fn events(_m: BatchMachine, s: BatchMachineState, mut out: Vec<BatchMachineEvent>) {
+        match s.tracker {
+            .Ingesting { .. } => {
+                out.push(BatchMachineEvent.PollPending)
+                out.push(BatchMachineEvent.SubmitDoc)
+            }
+            .WaitingBarrier { .. } => {
+                out.push(BatchMachineEvent.PollPending)
+                out.push(BatchMachineEvent.CompleteAllSucceeded)
+                out.push(BatchMachineEvent.CompletePartialDlqOne)
+                out.push(BatchMachineEvent.CompletePartialDlqTwo)
+            }
+            .CompletedWithReport { dead_lettered, .. } => {
+                out.push(BatchMachineEvent.RedeliverDuplicateReport)
+                if dead_lettered > 0 {
+                    out.push(BatchMachineEvent.PollPending)
+                    out.push(BatchMachineEvent.ReplayDlqToSucceeded)
+                    out.push(BatchMachineEvent.ReplayDlqToFailed)
+                }
+            }
+        }
+    }
+
+    fn event_name(_m: BatchMachine, e: BatchMachineEvent) -> str {
+        match e {
+            .SubmitDoc => "SubmitDoc"
+            .PollPending => "PollPending"
+            .CompleteAllSucceeded => "CompleteAllSucceeded"
+            .CompletePartialDlqOne => "CompletePartialDlqOne"
+            .CompletePartialDlqTwo => "CompletePartialDlqTwo"
+            .RedeliverDuplicateReport => "RedeliverDuplicateReport"
+            .ReplayDlqToSucceeded => "ReplayDlqToSucceeded"
+            .ReplayDlqToFailed => "ReplayDlqToFailed"
+        }
+    }
+
+    fn check_invariants(
+        _m: BatchMachine,
+        s: BatchMachineState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.tracker.check_invariants(mut out)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum BatchPred {
+    IsIngesting
+    IsCompleted
+    HasDeadLetters
+    IsFullyConverged
+}
+
+@derive(Copy, Eq, Show)
+priv enum BatchLaw {
+    IngestProgress
+    BarrierDelivery
+    DlqReplay
+}
+
+@derive(Copy)
+priv struct BatchTemporalModel {
+    inner: flatline.state.MachineModel<BatchMachine, BatchMachineState, BatchMachineCmd>
+}
+
+impl verify.Model<BatchMachineState, BatchMachineEvent> for BatchTemporalModel {
+    fn init(m: BatchTemporalModel, mut out: Vec<BatchMachineState>) {
+        m.inner.init(mut out)
+    }
+
+    fn actions(m: BatchTemporalModel, s: BatchMachineState, mut out: Vec<BatchMachineEvent>) {
+        m.inner.actions(s, mut out)
+    }
+
+    fn step(
+        m: BatchTemporalModel,
+        s: BatchMachineState,
+        a: BatchMachineEvent,
+    ) -> Option<BatchMachineState> {
+        m.inner.step(s, a)
+    }
+
+    fn check(
+        m: BatchTemporalModel,
+        s: BatchMachineState,
+        mut broken: Vec<verify.FailureId>,
+    ) {
+        m.inner.check(s, mut broken)
+    }
+}
+
+impl verify.Named<BatchMachineEvent> for BatchTemporalModel {
+    fn action_name(m: BatchTemporalModel, a: BatchMachineEvent) -> str {
+        m.inner.action_name(a)
+    }
+}
+
+impl verify.Temporal<BatchMachineState, BatchMachineEvent, BatchPred, BatchLaw> for BatchTemporalModel {
+    fn holds(_m: BatchTemporalModel, p: BatchPred, s: BatchMachineState) -> bool {
+        match p {
+            .IsIngesting => s.tracker.phase() is .Ingesting
+            .IsCompleted => s.tracker.phase() is .CompletedWithReport
+            .HasDeadLetters => match s.tracker {
+                .CompletedWithReport { dead_lettered, .. } => dead_lettered > 0
+                .Ingesting { .. } | .WaitingBarrier { .. } => false
+            }
+            .IsFullyConverged => s.tracker.is_fully_converged()
+        }
+    }
+
+    fn law(_m: BatchTemporalModel, a: BatchMachineEvent) -> Option<BatchLaw> {
+        match a {
+            .SubmitDoc => .Some(BatchLaw.IngestProgress)
+            .CompleteAllSucceeded | .CompletePartialDlqOne | .CompletePartialDlqTwo => {
+                .Some(BatchLaw.BarrierDelivery)
+            }
+            .ReplayDlqToSucceeded | .ReplayDlqToFailed => .Some(BatchLaw.DlqReplay)
+            .PollPending | .RedeliverDuplicateReport => .None
+        }
+    }
+
+    fn law_bit(_m: BatchTemporalModel, law: BatchLaw) -> u8 {
+        match law {
+            .IngestProgress => 0
+            .BarrierDelivery => 1
+            .DlqReplay => 2
+        }
+    }
+
+    fn properties(
+        _m: BatchTemporalModel,
+        mut _props: Vec<verify.Property<BatchPred>>,
+        mut _fair: Vec<verify.Fairness<BatchLaw>>,
+    ) {}
+}
+
+@derive(Copy, Eq, Show)
+priv enum BatchPhaseEvent {
+    SubmitMore
+    FinishIngest
+    ReceiveBarrierReport
+    ConvergeDlq
+}
+
+@derive(Copy, Eq, Show)
+priv enum BatchPhaseCmd {
+    None
+}
+
+@derive(Copy, Eq, Show)
+priv struct BatchPhaseMachine {}
+
+impl flatline.state.Machine<flatline.patterns.BatchPhase, BatchPhaseEvent, BatchPhaseCmd> for BatchPhaseMachine {
+    fn initial(_m: BatchPhaseMachine) -> flatline.patterns.BatchPhase {
+        flatline.patterns.BatchPhase.Ingesting
+    }
+
+    fn step(
+        _m: BatchPhaseMachine,
+        s: flatline.patterns.BatchPhase,
+        e: BatchPhaseEvent,
+    ) -> flatline.state.Transition<flatline.patterns.BatchPhase, BatchPhaseCmd> {
+        match s {
+            .Ingesting => match e {
+                .SubmitMore => flatline.state.accept_quiet(flatline.patterns.BatchPhase.Ingesting)
+                .FinishIngest => flatline.state.accept_quiet(flatline.patterns.BatchPhase.WaitingBarrier)
+                .ReceiveBarrierReport | .ConvergeDlq => {
+                    flatline.state.reject(s, "invalid event while Ingesting")
+                }
+            }
+            .WaitingBarrier => match e {
+                .ReceiveBarrierReport => {
+                    flatline.state.accept_quiet(flatline.patterns.BatchPhase.CompletedWithReport)
+                }
+                .SubmitMore | .FinishIngest | .ConvergeDlq => {
+                    flatline.state.reject(s, "invalid event while WaitingBarrier")
+                }
+            }
+            .CompletedWithReport => match e {
+                .ConvergeDlq => {
+                    flatline.state.accept_quiet(flatline.patterns.BatchPhase.CompletedWithReport)
+                }
+                .SubmitMore | .FinishIngest | .ReceiveBarrierReport => {
+                    flatline.state.reject(s, "invalid event while CompletedWithReport")
+                }
+            }
+        }
+    }
+
+    fn events(_m: BatchPhaseMachine, s: flatline.patterns.BatchPhase, mut out: Vec<BatchPhaseEvent>) {
+        match s {
+            .Ingesting => {
+                out.push(BatchPhaseEvent.SubmitMore)
+                out.push(BatchPhaseEvent.FinishIngest)
+            }
+            .WaitingBarrier => {
+                out.push(BatchPhaseEvent.ReceiveBarrierReport)
+            }
+            .CompletedWithReport => {
+                out.push(BatchPhaseEvent.ConvergeDlq)
+            }
+        }
+    }
+
+    fn event_name(_m: BatchPhaseMachine, e: BatchPhaseEvent) -> str {
+        match e {
+            .SubmitMore => "SubmitMore"
+            .FinishIngest => "FinishIngest"
+            .ReceiveBarrierReport => "ReceiveBarrierReport"
+            .ConvergeDlq => "ConvergeDlq"
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct BrokenCountBatchMachine {}
+
+impl flatline.state.Machine<BatchMachineState, BatchMachineEvent, BatchMachineCmd> for BrokenCountBatchMachine {
+    fn initial(_m: BrokenCountBatchMachine) -> BatchMachineState {
+        BatchMachine {}.initial()
+    }
+
+    fn step(
+        _m: BrokenCountBatchMachine,
+        s: BatchMachineState,
+        e: BatchMachineEvent,
+    ) -> flatline.state.Transition<BatchMachineState, BatchMachineCmd> {
+        match e {
+            .CompletePartialDlqOne => {
+                // Mutant bug: drops a dead-lettered document so succeeded + failed + dead_lettered != total.
+                flatline.state.accept_quiet(BatchMachineState {
+                    tracker: flatline.patterns.BatchTracker.CompletedWithReport {
+                        total: 3
+                        succeeded: 2
+                        failed: 0
+                        dead_lettered: 0
+                        revision: 1
+                    }
+                })
+            }
+            .SubmitDoc | .PollPending | .CompleteAllSucceeded | .CompletePartialDlqTwo
+            | .RedeliverDuplicateReport | .ReplayDlqToSucceeded | .ReplayDlqToFailed => {
+                BatchMachine {}.step(s, e)
+            }
+        }
+    }
+
+    fn events(_m: BrokenCountBatchMachine, s: BatchMachineState, mut out: Vec<BatchMachineEvent>) {
+        BatchMachine {}.events(s, mut out)
+    }
+
+    fn event_name(_m: BrokenCountBatchMachine, e: BatchMachineEvent) -> str {
+        BatchMachine {}.event_name(e)
+    }
+
+    fn check_invariants(
+        _m: BrokenCountBatchMachine,
+        s: BatchMachineState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.tracker.check_invariants(mut out)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ZeroRevisionBatchMachine {}
+
+impl flatline.state.Machine<BatchMachineState, BatchMachineEvent, BatchMachineCmd> for ZeroRevisionBatchMachine {
+    fn initial(_m: ZeroRevisionBatchMachine) -> BatchMachineState {
+        BatchMachine {}.initial()
+    }
+
+    fn step(
+        _m: ZeroRevisionBatchMachine,
+        s: BatchMachineState,
+        e: BatchMachineEvent,
+    ) -> flatline.state.Transition<BatchMachineState, BatchMachineCmd> {
+        match e {
+            .CompleteAllSucceeded => {
+                // Mutant bug: emits CompletedWithReport at revision 0.
+                flatline.state.accept_quiet(BatchMachineState {
+                    tracker: flatline.patterns.BatchTracker.CompletedWithReport {
+                        total: 3
+                        succeeded: 3
+                        failed: 0
+                        dead_lettered: 0
+                        revision: 0
+                    }
+                })
+            }
+            .SubmitDoc | .PollPending | .CompletePartialDlqOne | .CompletePartialDlqTwo
+            | .RedeliverDuplicateReport | .ReplayDlqToSucceeded | .ReplayDlqToFailed => {
+                BatchMachine {}.step(s, e)
+            }
+        }
+    }
+
+    fn events(_m: ZeroRevisionBatchMachine, s: BatchMachineState, mut out: Vec<BatchMachineEvent>) {
+        BatchMachine {}.events(s, mut out)
+    }
+
+    fn event_name(_m: ZeroRevisionBatchMachine, e: BatchMachineEvent) -> str {
+        BatchMachine {}.event_name(e)
+    }
+
+    fn check_invariants(
+        _m: ZeroRevisionBatchMachine,
+        s: BatchMachineState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.tracker.check_invariants(mut out)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct BadActionsBatchMachine {}
+
+impl flatline.state.Machine<BatchMachineState, BatchMachineEvent, BatchMachineCmd> for BadActionsBatchMachine {
+    fn initial(_m: BadActionsBatchMachine) -> BatchMachineState {
+        BatchMachine {}.initial()
+    }
+
+    fn step(
+        _m: BadActionsBatchMachine,
+        s: BatchMachineState,
+        e: BatchMachineEvent,
+    ) -> flatline.state.Transition<BatchMachineState, BatchMachineCmd> {
+        BatchMachine {}.step(s, e)
+    }
+
+    fn events(_m: BadActionsBatchMachine, s: BatchMachineState, mut out: Vec<BatchMachineEvent>) {
+        BatchMachine {}.events(s, mut out)
+        if s.tracker.phase() is .Ingesting {
+            out.push(BatchMachineEvent.CompleteAllSucceeded)
+        }
+    }
+
+    fn event_name(_m: BadActionsBatchMachine, e: BatchMachineEvent) -> str {
+        BatchMachine {}.event_name(e)
+    }
+
+    fn check_invariants(
+        _m: BadActionsBatchMachine,
+        s: BatchMachineState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.tracker.check_invariants(mut out)
+    }
+}

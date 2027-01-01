@@ -1,0 +1,446 @@
+namespace flatline.patterns.e2e_financial_tests
+
+priv struct FinanceSimState {
+    exec_logs: std.BTreeMap<str, Vec<str>>
+    fail_journal_ids: std.BTreeMap<str, str>
+    fail_refund_ids: std.BTreeMap<str, str>
+    journal_keys: std.BTreeMap<str, str>
+    journal_exec_counts: std.BTreeMap<str, u64>
+    debit_exec_counts: std.BTreeMap<str, u64>
+}
+
+priv struct FinanceSignals {
+    on_compensated: std.tasks.CancelSource
+    on_escalated: std.tasks.CancelSource
+    on_journal_scheduled: std.tasks.CancelSource
+    on_journal_unknown: std.tasks.CancelSource
+    on_awaiting_settlement: std.tasks.CancelSource
+    on_completed: std.tasks.CancelSource
+    on_cron_ready: std.tasks.CancelSource
+}
+
+priv fn new_finance_sim_state() -> FinanceSimState {
+    FinanceSimState {
+        exec_logs: std.BTreeMap.new()
+        fail_journal_ids: std.BTreeMap.new()
+        fail_refund_ids: std.BTreeMap.new()
+        journal_keys: std.BTreeMap.new()
+        journal_exec_counts: std.BTreeMap.new()
+        debit_exec_counts: std.BTreeMap.new()
+    }
+}
+
+priv fn new_finance_signals() -> FinanceSignals {
+    FinanceSignals {
+        on_compensated: std.tasks.CancelSource.new()
+        on_escalated: std.tasks.CancelSource.new()
+        on_journal_scheduled: std.tasks.CancelSource.new()
+        on_journal_unknown: std.tasks.CancelSource.new()
+        on_awaiting_settlement: std.tasks.CancelSource.new()
+        on_completed: std.tasks.CancelSource.new()
+        on_cron_ready: std.tasks.CancelSource.new()
+    }
+}
+
+priv fn share_finance_signals(s: FinanceSignals) -> FinanceSignals {
+    FinanceSignals {
+        on_compensated: s.on_compensated.share()
+        on_escalated: s.on_escalated.share()
+        on_journal_scheduled: s.on_journal_scheduled.share()
+        on_journal_unknown: s.on_journal_unknown.share()
+        on_awaiting_settlement: s.on_awaiting_settlement.share()
+        on_completed: s.on_completed.share()
+        on_cron_ready: s.on_cron_ready.share()
+    }
+}
+
+priv fn cancel_all_finance_signals(s: FinanceSignals) {
+    s.on_compensated.cancel()
+    s.on_escalated.cancel()
+    s.on_journal_scheduled.cancel()
+    s.on_journal_unknown.cancel()
+    s.on_awaiting_settlement.cancel()
+    s.on_completed.cancel()
+    s.on_cron_ready.cancel()
+}
+
+priv fn close_finance_signals(move s: FinanceSignals) {
+    let FinanceSignals {
+        on_compensated,
+        on_escalated,
+        on_journal_scheduled,
+        on_journal_unknown,
+        on_awaiting_settlement,
+        on_completed,
+        on_cron_ready,
+    } = move s
+    std.tasks.CancelSource.close(move on_compensated)
+    std.tasks.CancelSource.close(move on_escalated)
+    std.tasks.CancelSource.close(move on_journal_scheduled)
+    std.tasks.CancelSource.close(move on_journal_unknown)
+    std.tasks.CancelSource.close(move on_awaiting_settlement)
+    std.tasks.CancelSource.close(move on_completed)
+    std.tasks.CancelSource.close(move on_cron_ready)
+}
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+priv fn decode_json_wf<T: std.Json>(raw: str) -> T fails { flatline.workflow.WorkflowError } {
+    std.json.decode<T>(raw) catch {
+        err => fail flatline.workflow.WorkflowError.Envelope(
+            flatline.workflow.EnvelopeError.DecodeFailed { detail: err.format() }
+        )
+    }
+}
+
+priv fn record_exec_step(
+    mut st: FinanceSimState,
+    workflow_id: str,
+    step_label: str,
+) {
+    let log = st.exec_logs.remove(workflow_id) ?? []
+    log.push(step_label.clone())
+    st.exec_logs.insert(workflow_id.clone(), move log)
+}
+
+priv fn bump_counter(
+    mut map: std.BTreeMap<str, u64>,
+    key: str,
+) {
+    let cur: u64 = match map.get_view(key) {
+        .Some(v) => v
+        .None => 0
+    }
+    map.insert(key.clone(), std.u64.saturating_add(cur, 1))
+}
+
+priv fn get_exec_log(
+    sim: std.sync.Shared<std.sync.Mutex<FinanceSimState>>,
+    workflow_id: str,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex(sim) { mut st =>
+        match st.exec_logs.get_view(workflow_id) {
+            .Some(v) => v.to_owned()
+            .None => []
+        }
+    }
+}
+
+priv fn get_counter(
+    sim: std.sync.Shared<std.sync.Mutex<FinanceSimState>>,
+    workflow_id: str,
+    journal: bool,
+) -> u64 {
+    std.sync.Shared.with_mutex(sim) { mut st =>
+        let opt = if journal {
+            st.journal_exec_counts.get_view(workflow_id)
+        } else {
+            st.debit_exec_counts.get_view(workflow_id)
+        }
+        match opt {
+            .Some(v) => v
+            .None => 0
+        }
+    }
+}
+
+priv layer FinanceActivityExecutor(
+    move sim: std.sync.Shared<std.sync.Mutex<FinanceSimState>>,
+): flatline.runner.ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: flatline.runner.ActivityContext) -> flatline.runner.ActivityOutcome {
+        match ctx.activity_name {
+            "reserve_wallet" => {
+                let res = try std.json.decode<ReserveWalletPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid reserve_wallet payload"
+                    }
+                }
+                std.sync.Shared.with_mutex(sim) { mut st =>
+                    record_exec_step(mut st, payload.transfer_id, "ReserveWallet")
+                }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: std.json.encode(ReserveWalletOutput {
+                        reservation_id: "res-${payload.transfer_id}-${payload.account_id}"
+                    })
+                }
+            }
+            "debit_wallet" => {
+                let res = try std.json.decode<DebitWalletPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid debit_wallet payload"
+                    }
+                }
+                std.sync.Shared.with_mutex(sim) { mut st =>
+                    record_exec_step(mut st, payload.transfer_id, "DebitWallet")
+                    bump_counter(mut st.debit_exec_counts, payload.transfer_id)
+                }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: std.json.encode(DebitWalletOutput {
+                        wallet_tx_id: "wtx-${payload.transfer_id}-${payload.reservation_id}"
+                    })
+                }
+            }
+            "push_accounting_journal" => {
+                let res = try std.json.decode<PushJournalPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid push_accounting_journal payload"
+                    }
+                }
+                let injected_fail: Option<str> = std.sync.Shared.with_mutex(sim) { mut st =>
+                    record_exec_step(mut st, payload.transfer_id, "PushAccountingJournal")
+                    bump_counter(mut st.journal_exec_counts, payload.transfer_id)
+                    match st.fail_journal_ids.get_view(payload.transfer_id) {
+                        .Some(reason) => .Some(reason.to_owned())
+                        .None => .None
+                    }
+                }
+                match injected_fail {
+                    .Some(detail) => flatline.runner.ActivityOutcome.TerminalFailure { detail }
+                    .None => flatline.runner.ActivityOutcome.Succeeded {
+                        output_json: std.json.encode(PushJournalOutput {
+                            journal_id: "j-${payload.transfer_id}"
+                        })
+                    }
+                }
+            }
+            "refund_wallet" => {
+                let res = try std.json.decode<RefundWalletPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid refund_wallet payload"
+                    }
+                }
+                let injected_fail: Option<str> = std.sync.Shared.with_mutex(sim) { mut st =>
+                    record_exec_step(mut st, payload.transfer_id, "RefundWallet")
+                    match st.fail_refund_ids.get_view(payload.transfer_id) {
+                        .Some(reason) => .Some(reason.to_owned())
+                        .None => .None
+                    }
+                }
+                match injected_fail {
+                    .Some(detail) => flatline.runner.ActivityOutcome.TerminalFailure { detail }
+                    .None => flatline.runner.ActivityOutcome.Succeeded {
+                        output_json: "{\"refunded\":\"${payload.wallet_tx_id}\",\"amount_cents\":${payload.amount_cents}}"
+                    }
+                }
+            }
+            "release_reservation" => {
+                let res = try std.json.decode<ReleaseReservationPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid release_reservation payload"
+                    }
+                }
+                std.sync.Shared.with_mutex(sim) { mut st =>
+                    record_exec_step(mut st, payload.transfer_id, "ReleaseReservation")
+                }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: "{\"released\":\"${payload.reservation_id}\"}"
+                }
+            }
+            _ => flatline.runner.ActivityOutcome.TerminalFailure {
+                detail: "unknown activity ${ctx.activity_name}"
+            }
+        }
+    }
+}
+
+priv layer FinanceWorkflowDriver(
+    move sim: std.sync.Shared<std.sync.Mutex<FinanceSimState>>,
+    move signals: FinanceSignals,
+): flatline.runner.WorkflowDriver needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} {
+    defer close_finance_signals(move signals)
+
+    fn deliver_signal(
+        workflow_id: str,
+        workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> flatline.runner.SignalDisposition fails { flatline.workflow.WorkflowError } {
+        if workflow_type == "finance.cron" {
+            if signal.signal_name != "LedgerCronTick" {
+                return .Unsupported
+            }
+            let applied = flatline.workflow.apply_event<LedgerCronMachine, LedgerCronState, LedgerCronEvent, ()>(
+                LedgerCronMachine {},
+                workflow_id,
+                1,
+                LedgerCronEvent.Tick {
+                    signal_id: signal.signal_id.clone()
+                    at_ns: wall_now_ns()
+                },
+                flatline.workflow.ApplyEventOptions {
+                    status_tag: "Running"
+                    ack_signal: .Some(signal.clone())
+                },
+                identity_upcast,
+                encode_cron_cmd,
+            )?
+            if applied.transition is .Accepted(d) && d.next.cron_runs >= 2 {
+                signals.on_cron_ready.cancel()
+            }
+            return .Committed
+        }
+
+        if workflow_type != "finance.transfer" {
+            return .Unsupported
+        }
+
+        let event = if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
+            let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            match intent.activity_name {
+                "reserve_wallet" => {
+                    let out = decode_json_wf<ReserveWalletOutput>(intent.output_json)?
+                    TransferEvent.WalletReserved { reservation_id: out.reservation_id }
+                }
+                "debit_wallet" => {
+                    let out = decode_json_wf<DebitWalletOutput>(intent.output_json)?
+                    TransferEvent.WalletDebited { wallet_tx_id: out.wallet_tx_id }
+                }
+                "push_accounting_journal" => {
+                    let out = decode_json_wf<PushJournalOutput>(intent.output_json)?
+                    TransferEvent.JournalPushed { journal_id: out.journal_id }
+                }
+                "refund_wallet" => TransferEvent.CompensationSucceeded {
+                    step: TransferStep.DebitWallet
+                }
+                "release_reservation" => TransferEvent.CompensationSucceeded {
+                    step: TransferStep.ReserveWallet
+                }
+                _ => {
+                    return .Unsupported
+                }
+            }
+        } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED {
+            let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            match intent.activity_name {
+                "push_accounting_journal" => TransferEvent.JournalPushFailed {
+                    reason: intent.error_detail
+                }
+                "refund_wallet" => TransferEvent.CompensationFailed {
+                    step: TransferStep.DebitWallet
+                    reason: intent.error_detail
+                }
+                "release_reservation" => TransferEvent.CompensationFailed {
+                    step: TransferStep.ReserveWallet
+                    reason: intent.error_detail
+                }
+                _ => {
+                    return .Unsupported
+                }
+            }
+        } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME {
+            let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            match intent.activity_name {
+                "push_accounting_journal" => TransferEvent.JournalOutcomeUnknown {
+                    idempotency_key: intent.idempotency_key
+                }
+                "refund_wallet" => TransferEvent.CompensationFailed {
+                    step: TransferStep.DebitWallet
+                    reason: "refund unknown outcome: ${intent.error_detail}"
+                }
+                "release_reservation" => TransferEvent.CompensationFailed {
+                    step: TransferStep.ReserveWallet
+                    reason: "release unknown outcome: ${intent.error_detail}"
+                }
+                _ => {
+                    return .Unsupported
+                }
+            }
+        } else if signal.signal_name == "SettlementConfirmed" {
+            let payload = decode_json_wf<SettlementConfirmedPayload>(signal.payload_json)?
+            TransferEvent.SettlementConfirmed { settlement_ref: payload.settlement_ref }
+        } else if signal.signal_name == "SettlementSlaExpired" {
+            TransferEvent.SettlementSlaExpired
+        } else {
+            return .Unsupported
+        }
+
+        let (_, cur_state) = flatline.workflow.load_state<TransferState>(
+            workflow_id,
+            1,
+            identity_upcast,
+        )?
+        let preview = TransferSagaMachine {}.step(cur_state, event)
+        let timers: Vec<flatline.workflow.TimerRecord> = []
+        let cancel_timer_ids: Vec<str> = []
+        let status_tag = transfer_stage_tag(cur_state.stage)
+
+        if preview is .Accepted(d) {
+            status_tag = transfer_stage_tag(d.next.stage)
+            if cur_state.stage != TransferStage.AwaitingSettlement
+                && d.next.stage == TransferStage.AwaitingSettlement
+                && !d.next.settlement_timer_id.is_empty()
+            {
+                let now_ns = wall_now_ns()
+                timers.push(flatline.workflow.TimerRecord {
+                    timer_id: d.next.settlement_timer_id.clone()
+                    workflow_id: workflow_id.clone()
+                    event_name: "SettlementSlaExpired"
+                    payload_json: "{}"
+                    kind: flatline.workflow.TimerKind.OneShot
+                    fire_at_ns: std.u64.saturating_add(now_ns, 86_400_000_000_000)
+                    created_at_ns: now_ns
+                    updated_at_ns: now_ns
+                })
+            }
+            if cur_state.stage == TransferStage.AwaitingSettlement
+                && d.next.stage != TransferStage.AwaitingSettlement
+                && !cur_state.settlement_timer_id.is_empty()
+            {
+                cancel_timer_ids.push(cur_state.settlement_timer_id.clone())
+            }
+        }
+
+        let applied = flatline.workflow.apply_event<TransferSagaMachine, TransferState, TransferEvent, TransferCommand>(
+            TransferSagaMachine {},
+            workflow_id,
+            1,
+            event,
+            flatline.workflow.ApplyEventOptions {
+                status_tag
+                ack_signal: .Some(signal.clone())
+                timers
+                cancel_timer_ids
+            },
+            identity_upcast,
+            encode_transfer_cmd,
+        )?
+
+        if applied.transition is .Accepted(d) {
+            match d.next.stage {
+                .PushingAccountingJournal => {
+                    if !applied.scheduled_keys.is_empty() {
+                        let key = applied.scheduled_keys[0].clone()
+                        std.sync.Shared.with_mutex(sim) { mut st =>
+                            st.journal_keys.insert(workflow_id.clone(), move key)
+                        }
+                        signals.on_journal_scheduled.cancel()
+                    }
+                }
+                .AwaitingJournalReconciliation => signals.on_journal_unknown.cancel()
+                .AwaitingSettlement => signals.on_awaiting_settlement.cancel()
+                .Completed => signals.on_completed.cancel()
+                .Compensated => signals.on_compensated.cancel()
+                .CompensationEscalated => signals.on_escalated.cancel()
+                .PendingStart
+                | .ReservingWallet
+                | .DebitingWallet
+                | .Compensating => {}
+            }
+        }
+        .Committed
+    }
+}

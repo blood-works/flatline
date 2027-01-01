@@ -1,0 +1,332 @@
+namespace flatline.sim.core
+
+priv fn make_next_submission(mut s: Session) -> PendingSubmission {
+    let seq = s.next_seq
+    s.next_seq = std.u64.saturating_add(s.next_seq, 1)
+
+    // Guarantee all 4 workflow families appear in the first 4 submissions.
+    let kind: u64 = if seq <= 4 {
+        (seq - 1) % 4
+    } else {
+        let roll = s.rng.range(100)
+        if roll < 30 {
+            0
+        } else if roll < 55 {
+            1
+        } else if roll < 80 {
+            2
+        } else {
+            3
+        }
+    }
+
+    match kind {
+        0 => {
+            let from_account = s.rng.range(BANK_ACCOUNT_COUNT)
+            let offset = 1 + s.rng.range(BANK_ACCOUNT_COUNT - 1)
+            let to_account = (from_account + offset) % BANK_ACCOUNT_COUNT
+            let amount = 250 + s.rng.range(2_500)
+            let transfer_id = "s${s.config.seed}-tx-$seq"
+            PendingSubmission.Payment(PaymentSagaSubmit {
+                transfer_id: transfer_id.clone()
+                from_account
+                to_account
+                amount
+                clearing_sla_ns: s.config.clearing_sla_ns
+                dedupe_key: .Some("dk:pay:$transfer_id")
+            })
+        }
+        1 => {
+            let sku_id = s.rng.range(SKU_COUNT)
+            let quantity = 1 + s.rng.range(4)
+            let unit_price = 500 + s.rng.range(4_500)
+            let amount_cents = std.u64.saturating_mul(quantity, unit_price)
+            let order_id = "s${s.config.seed}-ord-$seq"
+            PendingSubmission.Order(OrderFulfillmentSubmit {
+                order_id: order_id.clone()
+                sku_id
+                quantity
+                amount_cents
+                dedupe_key: .Some("dk:ord:$order_id")
+            })
+        }
+        2 => {
+            let doc_id = "s${s.config.seed}-doc-$seq"
+            let bucket = s.rng.range(100)
+            let (fast_bps, fallback_bps): (u16, u16) = if bucket < 35 {
+                let hi = (8_600 + s.rng.range(1_300)).to_u16()
+                (hi, 9_200u16)
+            } else if bucket < 60 {
+                let mid = (5_500 + s.rng.range(2_900)).to_u16()
+                let hi = (8_600 + s.rng.range(1_200)).to_u16()
+                (mid, hi)
+            } else if bucket < 85 {
+                let mid1 = (5_500 + s.rng.range(2_900)).to_u16()
+                let mid2 = (5_200 + s.rng.range(3_200)).to_u16()
+                (mid1, mid2)
+            } else {
+                let lo1 = (2_000 + s.rng.range(2_800)).to_u16()
+                let lo2 = (1_500 + s.rng.range(3_200)).to_u16()
+                (lo1, lo2)
+            }
+            PendingSubmission.Doc(DocPipelineSubmit {
+                doc_id: doc_id.clone()
+                fast_confidence_bps: fast_bps
+                fallback_confidence_bps: fallback_bps
+                review_sla_ns: s.config.review_sla_ns
+                dedupe_key: .Some("dk:doc:$doc_id")
+            })
+        }
+        _ => {
+            let batch_id = "s${s.config.seed}-batch-$seq"
+            let expected_children = 2 + s.rng.range(4)
+            PendingSubmission.Batch(BatchEtlSubmit {
+                batch_id: batch_id.clone()
+                expected_children
+                dedupe_key: .Some("dk:batch:$batch_id")
+            })
+        }
+    }
+}
+
+priv fn dispatch_submission(
+    sub: PendingSubmission,
+) -> SubmitResult needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    match sub {
+        .Payment(req) => submit_payment_saga(req)?
+        .Order(req) => submit_order_fulfillment(req)?
+        .Doc(req) => submit_doc_pipeline(req)?
+        .Batch(req) => submit_batch_etl(req)?
+    }
+}
+
+priv fn maybe_arm_batch_dlq(mut s: Session, sub: PendingSubmission) {
+    if sub is .Batch(_) {
+        let should_dlq = match s.config.profile {
+            .Steady => s.batches_dlq_candidate()
+            .BurstSpike | .ChaosStorm | .Combined => {
+                s.cached.batches.submitted == 0 || s.rng.chance_pct(35)
+            }
+        }
+        if should_dlq {
+            s.faults.push_activity_fault("process_batch_item", ForcedFault.DeadLetter)
+        }
+    }
+}
+
+priv fn Session.batches_dlq_candidate(mut s: Session) -> bool {
+    s.rng.chance_pct(20)
+}
+
+priv fn submit_or_queue_retry(
+    mut s: Session,
+    sub: PendingSubmission,
+    is_intentional_duplicate: bool,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    if !is_intentional_duplicate {
+        maybe_arm_batch_dlq(mut s, sub)
+    }
+    let res = try dispatch_submission(sub)
+    match res {
+        .Ok(submit_res) => {
+            record_tracked_id(mut s, submit_res.workflow_id)
+            if is_intentional_duplicate {
+                if submit_res.deduplicated {
+                    s.duplicate_submissions_deduped = std.u64.saturating_add(
+                        s.duplicate_submissions_deduped,
+                        1,
+                    )
+                }
+            } else {
+                s.top_level_submitted = std.u64.saturating_add(s.top_level_submitted, 1)
+                push_recent_submission(mut s, sub)
+                s.last_event = "submitted ${submit_res.workflow_id}"
+            }
+        }
+        .Err(err) => {
+            if is_workflow_fault_injected(err) {
+                if !is_intentional_duplicate {
+                    s.retry_submissions.push(sub.clone())
+                }
+                s.last_event = "recovered transient store fault on submit"
+            } else {
+                if !is_intentional_duplicate && is_workflow_store_backend(err) {
+                    s.retry_submissions.push(sub.clone())
+                }
+                fail Error.Workflow(err)
+            }
+        }
+    }
+}
+
+priv fn retry_pending_submissions(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    if s.retry_submissions.is_empty() {
+        return
+    }
+    let pending = std.mem.take(mut s.retry_submissions)
+    for idx in 0u64..pending.len() {
+        let sub = pending[idx].clone()
+        let res = try dispatch_submission(sub)
+        match res {
+            .Ok(submit_res) => {
+                record_tracked_id(mut s, submit_res.workflow_id)
+                s.top_level_submitted = std.u64.saturating_add(s.top_level_submitted, 1)
+                push_recent_submission(mut s, sub)
+                s.last_event = "retried submit ${submit_res.workflow_id}"
+            }
+            .Err(err) => {
+                if is_workflow_fault_injected(err) {
+                    s.retry_submissions.push(sub)
+                } else {
+                    if is_workflow_store_backend(err) {
+                        for rest_idx in idx..pending.len() {
+                            s.retry_submissions.push(pending[rest_idx].clone())
+                        }
+                    }
+                    fail Error.Workflow(err)
+                }
+            }
+        }
+    }
+}
+
+priv fn compute_tick_submission_budget(mut s: Session) -> u64 {
+    if s.pending_spike_burst > 0 {
+        let take = std.num.min(s.pending_spike_burst, 4)
+        s.pending_spike_burst -= take
+        return take
+    }
+    let in_flight_submissions = std.u64.saturating_add(
+        s.top_level_submitted,
+        s.retry_submissions.len(),
+    )
+    if in_flight_submissions >= s.config.target_workflows {
+        return 0
+    }
+    let remaining = s.config.target_workflows - in_flight_submissions
+    let desired: u64 = match s.config.profile {
+        .Steady => {
+            let active_window = std.num.max((s.config.total_ticks * 3) / 4, 1)
+            let target_by_now = std.u64.saturating_add(
+                std.u64.saturating_mul(s.tick, s.config.target_workflows) / active_window,
+                1,
+            )
+            if in_flight_submissions < target_by_now {
+                std.num.min(target_by_now - in_flight_submissions, 2)
+            } else {
+                0
+            }
+        }
+        .BurstSpike => {
+            if s.tick == 1 || s.tick % 10 == 0 {
+                4
+            } else if s.tick % 4 == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        .ChaosStorm => {
+            if s.tick <= 4 || s.tick % 8 == 0 {
+                2
+            } else if s.tick % 2 == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        .Combined => {
+            if s.tick == 1 || s.tick % 12 == 0 {
+                3
+            } else if s.tick % 2 == 0 {
+                1
+            } else {
+                0
+            }
+        }
+    }
+    std.num.min(desired, remaining)
+}
+
+priv fn make_submission_for_family(mut s: Session, family_idx: u64) -> PendingSubmission {
+    let seq = s.next_seq
+    s.next_seq = std.u64.saturating_add(s.next_seq, 1)
+    match family_idx % 4 {
+        0 => {
+            let from_account = s.rng.range(BANK_ACCOUNT_COUNT)
+            let offset = 1 + s.rng.range(BANK_ACCOUNT_COUNT - 1)
+            let to_account = (from_account + offset) % BANK_ACCOUNT_COUNT
+            let amount = 250 + s.rng.range(2_500)
+            let transfer_id = "s${s.config.seed}-tx-$seq"
+            PendingSubmission.Payment(PaymentSagaSubmit {
+                transfer_id: transfer_id.clone()
+                from_account
+                to_account
+                amount
+                clearing_sla_ns: s.config.clearing_sla_ns
+                dedupe_key: .Some("dk:pay:$transfer_id")
+            })
+        }
+        1 => {
+            let sku_id = s.rng.range(SKU_COUNT)
+            let quantity = 1 + s.rng.range(4)
+            let unit_price = 500 + s.rng.range(4_500)
+            let amount_cents = std.u64.saturating_mul(quantity, unit_price)
+            let order_id = "s${s.config.seed}-ord-$seq"
+            PendingSubmission.Order(OrderFulfillmentSubmit {
+                order_id: order_id.clone()
+                sku_id
+                quantity
+                amount_cents
+                dedupe_key: .Some("dk:ord:$order_id")
+            })
+        }
+        2 => {
+            let doc_id = "s${s.config.seed}-doc-$seq"
+            let bucket = s.rng.range(100)
+            let (fast_bps, fallback_bps): (u16, u16) = if bucket < 35 {
+                let hi = (8_600 + s.rng.range(1_300)).to_u16()
+                (hi, 9_200u16)
+            } else if bucket < 60 {
+                let mid = (5_500 + s.rng.range(2_900)).to_u16()
+                let hi = (8_600 + s.rng.range(1_200)).to_u16()
+                (mid, hi)
+            } else if bucket < 85 {
+                let mid1 = (5_500 + s.rng.range(2_900)).to_u16()
+                let mid2 = (5_200 + s.rng.range(3_200)).to_u16()
+                (mid1, mid2)
+            } else {
+                let lo1 = (2_000 + s.rng.range(2_800)).to_u16()
+                let lo2 = (1_500 + s.rng.range(3_200)).to_u16()
+                (lo1, lo2)
+            }
+            PendingSubmission.Doc(DocPipelineSubmit {
+                doc_id: doc_id.clone()
+                fast_confidence_bps: fast_bps
+                fallback_confidence_bps: fallback_bps
+                review_sla_ns: s.config.review_sla_ns
+                dedupe_key: .Some("dk:doc:$doc_id")
+            })
+        }
+        _ => {
+            let batch_id = "s${s.config.seed}-batch-$seq"
+            let expected_children = 2 + s.rng.range(4)
+            PendingSubmission.Batch(BatchEtlSubmit {
+                batch_id: batch_id.clone()
+                expected_children
+                dedupe_key: .Some("dk:batch:$batch_id")
+            })
+        }
+    }
+}
+
+priv fn submission_family_label(sub: PendingSubmission) -> (str, str) {
+    match sub {
+        .Payment(req) => (WF_PAYMENT_SAGA, "PAY:${req.transfer_id}")
+        .Order(req) => (WF_ORDER_FULFILLMENT, "ORD:${req.order_id}")
+        .Doc(req) => (WF_DOC_PIPELINE, "DOC:${req.doc_id}")
+        .Batch(req) => (WF_BATCH_PARENT, "ETL:${req.batch_id}")
+    }
+}

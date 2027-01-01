@@ -247,7 +247,7 @@ Historical measurements from Flatline 0.1.0 on Blood 0.0.28, using the release-o
 
 ### 6 Continuously Enforced Invariants
 
-The [simulation oracle](packages/sim-core/oracle.blood) checks these properties within each simulated world. Drain checks apply at campaign end. Simulated disk cuts exercise a storage model and do not establish hardware power-loss behaviour.
+The [simulation oracle](packages/sim-core/oracle/verify.blood) checks these properties within each simulated world. Drain checks apply at campaign end. Simulated disk cuts exercise a storage model and do not establish hardware power-loss behaviour.
 
 1. **`no_double_execution`** — Zero duplicate external side-effect executions across crashes, lease expiries, retries, duplicate webhooks, and power-cut restarts.
 2. **`money_conserved`** — Across all 8 bank accounts (`A0..A7`) plus pending clearing escrow, total money remains locked at `800,000` on every tick and after drain.
@@ -277,7 +277,7 @@ Measured on Apple arm64 with Blood `0.0.28` (`blood --frozen bench --samples 5 -
 
 ### Zero-Allocation Guards & Live-Heap Profile
 
-- **`@budget(max_heap_allocs: 0)` hot-path regression guards:** Enforced in tests across [`packages/state/state_tests.blood`](packages/state/state_tests.blood) (`Machine.step` & `Transition` predicates), [`packages/patterns/pipeline_tests.blood`](packages/patterns/pipeline_tests.blood) (`evaluate_confidence_route` & `BatchTracker` convergence), [`packages/stores/sqlite/tests/core/codec_schema_tests.blood`](packages/stores/sqlite/tests/core/codec_schema_tests.blood), and [`packages/stores/pg/tests/core/codec_schema_tests.blood`](packages/stores/pg/tests/core/codec_schema_tests.blood) (order-preserving XOR-biased `u64 <-> i64` SQL codecs).
+- **`@budget(max_heap_allocs: 0)` hot-path regression guards:** Enforced in tests across [`packages/state/state_tests.blood`](packages/state/state_tests.blood) (`Machine.step` & `Transition` predicates), [`packages/patterns/tests/unit/pipeline_verify_tests.blood`](packages/patterns/tests/unit/pipeline_verify_tests.blood) (`evaluate_confidence_route` & `BatchTracker` convergence), [`packages/stores/sqlite/tests/core/codec_schema_tests.blood`](packages/stores/sqlite/tests/core/codec_schema_tests.blood), and [`packages/stores/pg/tests/core/codec_schema_tests.blood`](packages/stores/pg/tests/core/codec_schema_tests.blood) (order-preserving XOR-biased `u64 <-> i64` SQL codecs).
 - **Deterministic multi-stage allocation profile (`blood --frozen profile flatline.bench.profile_main --alloc --heap-live --no-checksum`):**
   - `wall 9.37 ms` · `allocs 43.3K` (`20.4 MiB`, `493.5 B/alloc`)
   - **`HEAP LIVE (at exit): count 0, bytes 0B, peak 1.7 MiB`**

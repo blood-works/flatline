@@ -1,0 +1,234 @@
+namespace flatline.sim.core
+
+/// Scripted or probabilistic activity fault injected by `Executor`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ForcedFault {
+    TransientFailure
+    PermanentFailure
+    DeadLetter
+    CrashBeforeEffect
+    CrashAfterEffect
+}
+
+/// Cumulative counters of faults injected by `FaultInjector`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FaultStats {
+    pub crashes_injected: u64 = 0
+    pub transient_failures_injected: u64 = 0
+    pub permanent_failures_injected: u64 = 0
+    pub dead_letters_injected: u64 = 0
+}
+
+priv struct FaultState {
+    rng: Rng
+    config: FaultConfig
+    forced_by_key: std.BTreeMap<str, Vec<ForcedFault>>
+    forced_by_activity: std.BTreeMap<str, Vec<ForcedFault>>
+    crash_wave_remaining: u64 = 0
+    stats: FaultStats = FaultStats {}
+}
+
+/// Thread-safe deterministic chaos injector driving `Executor` fault outcomes.
+/// Transitively linear via its shared mutex handle and structurally `Shareable`; close via `FaultInjector.close`.
+pub struct FaultInjector {
+    priv state: std.sync.Shared<std.sync.Mutex<FaultState>>
+}
+
+/// Construct a new `FaultInjector` with deterministic seed and fault probabilities.
+pub fn FaultInjector.new(seed: u64, config: FaultConfig) -> FaultInjector {
+    FaultInjector {
+        state: std.sync.Shared.new_mutex(FaultState {
+            rng: Rng.new(std.u64.wrapping_add(seed, 0x517C_C1B7_2722_0A95))
+            config: config.clone()
+            forced_by_key: std.BTreeMap.new()
+            forced_by_activity: std.BTreeMap.new()
+        })
+    }
+}
+
+/// Clone a shared linear handle referencing the same `FaultInjector`.
+pub fn FaultInjector.share(f: FaultInjector) -> FaultInjector {
+    FaultInjector {
+        state: f.state.share()
+    }
+}
+
+/// Consume and release this `FaultInjector` handle.
+pub fn FaultInjector.close(move f: FaultInjector) {
+    let FaultInjector { state } = move f
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Replace the active probabilistic `FaultConfig`.
+priv fn faults_set_config(f: FaultInjector, config: FaultConfig) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.config = config.clone()
+    }
+}
+
+/// Enqueue a scripted fault to trigger on the next execution of `activity_name`.
+pub fn FaultInjector.push_activity_fault(
+    f: FaultInjector,
+    activity_name: str,
+    fault: ForcedFault,
+) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        let list: Vec<ForcedFault> = match st.forced_by_activity.get_view(activity_name) {
+            .Some(v) => v.to_owned()
+            .None => []
+        }
+        list.push(fault)
+        st.forced_by_activity.insert(activity_name.clone(), list)
+    }
+}
+
+/// Enqueue a scripted fault to trigger on the exact `idempotency_key`.
+priv fn faults_push_key_fault(
+    f: FaultInjector,
+    idempotency_key: str,
+    fault: ForcedFault,
+) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        let list: Vec<ForcedFault> = match st.forced_by_key.get_view(idempotency_key) {
+            .Some(v) => v.to_owned()
+            .None => []
+        }
+        list.push(fault)
+        st.forced_by_key.insert(idempotency_key.clone(), list)
+    }
+}
+
+/// Queue `count` immediate worker crashes (`CrashBeforeEffect` / `CrashAfterEffect`) across upcoming activities.
+pub fn FaultInjector.trigger_crash_wave(f: FaultInjector, count: u64) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.crash_wave_remaining = std.u64.saturating_add(st.crash_wave_remaining, count)
+    }
+}
+
+/// Disable all probabilistic and scripted faults (used when draining workflows to completion).
+pub fn FaultInjector.clear_faults(f: FaultInjector) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.config = FaultConfig {}
+        st.forced_by_key = std.BTreeMap.new()
+        st.forced_by_activity = std.BTreeMap.new()
+        st.crash_wave_remaining = 0
+    }
+}
+
+/// Read cumulative fault-injection counters.
+pub fn FaultInjector.stats(f: FaultInjector) -> FaultStats {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.stats
+    }
+}
+
+priv fn pop_front_fault(
+    mut table: std.BTreeMap<str, Vec<ForcedFault>>,
+    key: str,
+) -> Option<ForcedFault> {
+    let .Some(list_view) = table.get_view(key) else {
+        return .None
+    }
+    let list = list_view.to_owned()
+    if list.is_empty() {
+        let _ = table.remove(key)
+        return .None
+    }
+    let head = list[0]
+    let rest: Vec<ForcedFault> = Vec.with_capacity(list.len() - 1)
+    for i in 1u64..list.len() {
+        rest.push(list[i])
+    }
+    if rest.is_empty() {
+        let _ = table.remove(key)
+    } else {
+        table.insert(key.clone(), rest)
+    }
+    .Some(head)
+}
+
+priv fn record_fault_stat(mut stats: FaultStats, fault: ForcedFault) {
+    match fault {
+        .CrashBeforeEffect | .CrashAfterEffect => {
+            stats.crashes_injected = std.u64.saturating_add(stats.crashes_injected, 1)
+        }
+        .TransientFailure => {
+            stats.transient_failures_injected = std.u64.saturating_add(stats.transient_failures_injected, 1)
+        }
+        .PermanentFailure => {
+            stats.permanent_failures_injected = std.u64.saturating_add(stats.permanent_failures_injected, 1)
+        }
+        .DeadLetter => {
+            stats.dead_letters_injected = std.u64.saturating_add(stats.dead_letters_injected, 1)
+        }
+    }
+}
+
+priv fn is_compensation_activity(activity_name: str) -> bool {
+    activity_name == "reverse_credit"
+        || activity_name == "refund_debit"
+        || activity_name == "void_auth"
+        || activity_name == "release_stock"
+}
+
+priv fn next_injected_fault(
+    f: FaultInjector,
+    idempotency_key: str,
+    activity_name: str,
+) -> Option<ForcedFault> {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        if pop_front_fault(mut st.forced_by_key, idempotency_key) is .Some(fault) {
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        if pop_front_fault(mut st.forced_by_activity, activity_name) is .Some(fault) {
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        if st.crash_wave_remaining > 0 {
+            st.crash_wave_remaining -= 1
+            let fault = if st.rng.chance_pct(50) {
+                ForcedFault.CrashAfterEffect
+            } else {
+                ForcedFault.CrashBeforeEffect
+            }
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+
+        let cfg = st.config.clone()
+        let roll = st.rng.range(100)
+        let threshold: u64 = cfg.crash_after_effect_pct
+        if roll < threshold {
+            let fault = ForcedFault.CrashAfterEffect
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        threshold = std.u64.saturating_add(threshold, cfg.crash_pct)
+        if roll < threshold {
+            let fault = ForcedFault.CrashBeforeEffect
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        threshold = std.u64.saturating_add(threshold, cfg.transient_fail_pct)
+        if roll < threshold {
+            let fault = ForcedFault.TransientFailure
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        // Keep compensation permanent failures rare (25% of forward permanent rate)
+        // so most sagas demonstrate full LIFO rollback while still exercising Escalated.
+        let perm_pct = if is_compensation_activity(activity_name) {
+            cfg.permanent_fail_pct / 4
+        } else {
+            cfg.permanent_fail_pct
+        }
+        threshold = std.u64.saturating_add(threshold, perm_pct)
+        if roll < threshold {
+            let fault = ForcedFault.PermanentFailure
+            record_fault_stat(mut st.stats, fault)
+            return .Some(fault)
+        }
+        .None
+    }
+}

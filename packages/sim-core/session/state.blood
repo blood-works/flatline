@@ -1,0 +1,508 @@
+namespace flatline.sim.core
+
+priv const SIM_LIST_LIMIT: u64 = 100_000
+priv const MAX_RECENT_SUBMISSIONS: u64 = 12
+priv const MAX_DRAIN_ROUNDS: u64 = 256
+priv const MAX_FAULT_RETRY_ATTEMPTS: u64 = 8
+
+@derive(Eq, Show)
+priv enum PendingSubmission {
+    Payment(PaymentSagaSubmit)
+    Order(OrderFulfillmentSubmit)
+    Doc(DocPipelineSubmit)
+    Batch(BatchEtlSubmit)
+}
+
+priv struct QueueSlot {
+    config: flatline.runner.QueueConfig
+    limiter: Option<ratelimit.Limiter>
+}
+
+priv struct CachedCounters {
+    total_workflows: u64 = 0
+    total_transitions: u64 = 0
+    payments: FlowCounters = FlowCounters {}
+    orders: FlowCounters = FlowCounters {}
+    docs: FlowCounters = FlowCounters {}
+    batches: FlowCounters = FlowCounters {}
+    batch_children: FlowCounters = FlowCounters {}
+    unknown_pending: u64 = 0
+    dlq_pending: u64 = 0
+}
+
+/// Steppable, deterministic VOPR simulation session owning the RNG, external truth table,
+/// fault injector, per-queue rate limiters, retry budget, and continuous invariant tracking.
+pub linear struct Session {
+    priv config: Config
+    priv rng: Rng
+    priv world: ExternalWorld
+    priv faults: FaultInjector
+    priv queues: Vec<QueueSlot>
+    priv retry_budget: schedule.RetryBudget
+    priv tick: u64
+    priv next_seq: u64
+    priv top_level_submitted: u64
+    priv tracked_ids: Vec<str>
+    priv tracked_index: std.BTreeMap<str, bool>
+    priv retry_submissions: Vec<PendingSubmission>
+    priv recent_submissions: Vec<PendingSubmission>
+    priv webhook_decided: std.BTreeMap<str, bool>
+    priv early_webhook_sent: std.BTreeMap<str, bool>
+    priv dup_post_webhook_sent: std.BTreeMap<str, bool>
+    priv paused_queues: Vec<str>
+    priv pause_storm_active: bool
+    priv auto_unpause_at_tick: u64
+    priv pending_spike_burst: u64
+    priv pending_hard_crashes: u64
+    priv hard_crashes_injected: u64
+    priv duplicate_submissions_deduped: u64
+    priv duplicate_webhooks_ignored: u64
+    priv reconciliations: u64
+    priv dlq_replays: u64
+    priv rate_limited: u64
+    priv store_faults_injected: u64
+    priv disk_crashes_survived: u64
+    priv spikes_injected: u64
+    priv prev_total_transitions: u64
+    priv prev_executor_crashes: u64
+    priv last_history_tick: u64
+    priv tick_transitions_history: Vec<u64>
+    priv tick_workflows_history: Vec<u64>
+    priv recent_events: Vec<str>
+    priv last_event: str
+    priv cached: CachedCounters
+    priv violations: Vec<InvariantViolation>
+}
+
+priv fn push_u64_history(mut hist: Vec<u64>, val: u64, cap: u64) {
+    if cap == 0 {
+        return
+    }
+    if hist.len() < cap {
+        hist.push(val)
+        return
+    }
+    let last = hist.len() - 1
+    for idx in 0u64..last {
+        hist[idx] = hist[idx + 1]
+    }
+    hist[last] = val
+}
+
+priv fn push_recent_event(mut events: Vec<str>, move entry: str, cap: u64) {
+    if cap == 0 {
+        return
+    }
+    if events.len() < cap {
+        events.push(move entry)
+        return
+    }
+    let trimmed: Vec<str> = Vec.with_capacity(cap)
+    for idx in 1u64..events.len() {
+        trimmed.push(events[idx].clone())
+    }
+    trimmed.push(move entry)
+    events = trimmed
+}
+
+priv fn record_chaos_event(mut s: Session, entry: str) {
+    s.last_event = entry.clone()
+    push_recent_event(mut s.recent_events, entry.clone(), MAX_RECENT_EVENTS)
+}
+
+priv fn active_workflows_count(c: CachedCounters) -> u64 {
+    std.u64.saturating_add(
+        std.u64.saturating_add(c.payments.active, c.orders.active),
+        std.u64.saturating_add(c.docs.active, c.batches.active),
+    )
+}
+
+priv fn is_store_fault_injected(err: flatline.workflow.StoreError) -> bool {
+    err is .FaultInjected { .. }
+}
+
+priv fn is_store_backend(err: flatline.workflow.StoreError) -> bool {
+    err is .Backend { .. }
+}
+
+priv fn is_workflow_fault_injected(err: flatline.workflow.WorkflowError) -> bool {
+    match err {
+        .Store(se) => is_store_fault_injected(se)
+        _ => false
+    }
+}
+
+priv fn is_workflow_store_backend(err: flatline.workflow.WorkflowError) -> bool {
+    match err {
+        .Store(se) => is_store_backend(se)
+        _ => false
+    }
+}
+
+priv fn is_runner_fault_injected(err: flatline.runner.RunnerError) -> bool {
+    match err {
+        .Workflow(we) => is_workflow_fault_injected(we)
+        _ => false
+    }
+}
+
+
+priv fn record_tracked_id(mut s: Session, workflow_id: str) {
+    if !workflow_id.is_empty() && !s.tracked_index.contains(workflow_id) {
+        s.tracked_index.insert(workflow_id.clone(), true)
+        s.tracked_ids.push(workflow_id.clone())
+    }
+}
+
+priv fn push_recent_submission(mut s: Session, sub: PendingSubmission) {
+    if s.recent_submissions.len() >= MAX_RECENT_SUBMISSIONS {
+        let trimmed: Vec<PendingSubmission> = Vec.with_capacity(MAX_RECENT_SUBMISSIONS)
+        for idx in 1u64..s.recent_submissions.len() {
+            trimmed.push(s.recent_submissions[idx].clone())
+        }
+        s.recent_submissions = trimmed
+    }
+    s.recent_submissions.push(sub.clone())
+}
+
+/// Construct a new deterministic VOPR `Session` from `config`.
+pub fn Session.new(config: Config) -> Session fails { Error } {
+    if config.worker_concurrency == 0 {
+        fail Error.InvalidConfig { detail: "worker_concurrency must be > 0" }
+    }
+    let queue_configs = default_queue_configs(10_000_000, config.rate_limit_per_sec) catch {
+        err => fail Error.InvalidConfig { detail: "invalid queue retry policy: ${std.text.show(err)}" }
+    }
+    let slots: Vec<QueueSlot> = Vec.with_capacity(queue_configs.len())
+    for qc in queue_configs {
+        let lim: Option<ratelimit.Limiter> = match qc.rate_limit {
+            .Some(rl_cfg) => .Some(ratelimit.Limiter.new(rl_cfg))
+            .None => .None
+        }
+        slots.push(QueueSlot { config: qc.clone(), limiter: lim })
+    }
+
+    let world = ExternalWorld.new(config.seed)
+    let faults = FaultInjector.new(config.seed, config.fault_config)
+    let retry_budget = schedule.RetryBudget.with_initial(64, 64, 2)
+
+    Session {
+        config: config.clone()
+        rng: Rng.new(config.seed)
+        world
+        faults
+        queues: slots
+        retry_budget
+        tick: 0
+        next_seq: 1
+        top_level_submitted: 0
+        tracked_ids: []
+        tracked_index: std.BTreeMap.new()
+        retry_submissions: []
+        recent_submissions: []
+        webhook_decided: std.BTreeMap.new()
+        early_webhook_sent: std.BTreeMap.new()
+        dup_post_webhook_sent: std.BTreeMap.new()
+        paused_queues: []
+        pause_storm_active: false
+        auto_unpause_at_tick: 0
+        pending_spike_burst: 0
+        pending_hard_crashes: 0
+        hard_crashes_injected: 0
+        duplicate_submissions_deduped: 0
+        duplicate_webhooks_ignored: 0
+        reconciliations: 0
+        dlq_replays: 0
+        rate_limited: 0
+        store_faults_injected: 0
+        disk_crashes_survived: 0
+        spikes_injected: 0
+        prev_total_transitions: 0
+        prev_executor_crashes: 0
+        last_history_tick: 0
+        tick_transitions_history: []
+        tick_workflows_history: []
+        recent_events: ["[INIT] seed=${config.seed} continuous 6-invariant oracle armed"]
+        last_event: "initialized"
+        cached: CachedCounters {}
+        violations: []
+    }
+}
+
+/// Share a handle to the session's `ExternalWorld` for wiring `Executor` and `Driver` layers.
+pub fn Session.world_handle(s: Session) -> ExternalWorld {
+    s.world.share()
+}
+
+/// Share a handle to the session's `FaultInjector` for wiring the `Executor` layer.
+pub fn Session.faults_handle(s: Session) -> FaultInjector {
+    s.faults.share()
+}
+
+priv fn effective_tick_advance_ns(config: Config) -> u64 {
+    if config.tick_advance_ns > 0 {
+        config.tick_advance_ns
+    } else {
+        1_000_000_000
+    }
+}
+
+/// Consume `Session` and release all owned linear resources (`ExternalWorld`, `FaultInjector`, `RetryBudget`).
+pub fn Session.close(move s: Session) {
+    let Session {
+        world,
+        faults,
+        retry_budget,
+        ..
+    } = move s
+    ExternalWorld.close(move world)
+    FaultInjector.close(move faults)
+    schedule.RetryBudget.close(move retry_budget)
+}
+
+/// Return whether the session has recorded any invariant violation.
+pub fn Session.has_violations(s: Session) -> bool {
+    !s.violations.is_empty()
+}
+
+priv const MAX_MISSIONS_IN_FRAME: u64 = 24
+priv const INTERACTIVE_SIGNAL_LEASE_NS: u64 = 5_000_000_000
+
+priv linear struct ActivePodSlot {
+    pod_idx: u64
+    queue: str
+    node_name: str
+    ticket: Option<flatline.workflow.DispatchTicket>
+    ticks_remaining: u64
+    total_ticks: u64
+    lease_duration_ns: u64
+    crashed_cooldown: u64
+}
+
+priv fn make_pod_slot(pod_idx: u64, queue: str, node_name: str) -> ActivePodSlot {
+    ActivePodSlot {
+        pod_idx
+        queue: queue.clone()
+        node_name: node_name.clone()
+        ticket: .None
+        ticks_remaining: 0
+        total_ticks: INTERACTIVE_POD_TICKS
+        lease_duration_ns: INTERACTIVE_LEASE_TTL_NS
+        crashed_cooldown: 0
+    }
+}
+
+/// Interactive split-phase deterministic session holding real multi-tick linear
+/// `flatline.workflow.DispatchTicket`s across ticks inside 4 fixed Relay Pod slots.
+/// Contains only owned `std.Storable` fields so `sim-wasm` can box it via `std.hot.try_box_new`.
+pub linear struct InteractiveSession {
+    priv session: Session
+    priv scenario: ScenarioId
+    priv pod_0: ActivePodSlot
+    priv pod_1: ActivePodSlot
+    priv pod_2: ActivePodSlot
+    priv pod_3: ActivePodSlot
+    priv event_seq: u64
+    priv dlq_parked_total: u64
+    priv known_revisions: std.BTreeMap<str, u64>
+    priv known_terminal: std.BTreeMap<str, bool>
+}
+
+priv fn next_event_seq(mut s: InteractiveSession) -> u64 {
+    s.event_seq = std.u64.saturating_add(s.event_seq, 1)
+    s.event_seq
+}
+
+priv fn push_visual_event(
+    s: InteractiveSession,
+    mut out: Vec<VisualEvent>,
+    move ev: VisualEvent,
+) {
+    if s.session.config.enable_visual_events {
+        out.push(move ev)
+    }
+}
+
+priv fn make_default_retry_policy() -> flatline.workflow.RetryPolicy {
+    match try flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(10),
+        schedule.ms(100),
+        2,
+        .Equal,
+    ) {
+        .Ok(p) => p
+        .Err(_) => flatline.workflow.RetryPolicy.from_schedule(schedule.fixed(schedule.ms(10)))
+    }
+}
+
+priv fn make_default_queue_slots(rate_limit_per_sec: u64) -> Vec<QueueSlot> {
+    let policy = make_default_retry_policy()
+    let rate_limit: Option<ratelimit.Config> = if rate_limit_per_sec > 0 {
+        let burst = std.num.max(rate_limit_per_sec / 2, 4)
+        .Some(ratelimit.Config.per_second(rate_limit_per_sec, burst))
+    } else {
+        .None
+    }
+    let retry_budget: Option<flatline.runner.RetryBudgetConfig> =
+        .Some(flatline.runner.RetryBudgetConfig {
+            capacity: 32
+            initial: 32
+            reward: 2
+            cost: 1
+        })
+    let queues = all_sim_queues()
+    let slots: Vec<QueueSlot> = Vec.with_capacity(queues.len())
+    for q in queues {
+        let failure_action = if q == QUEUE_BATCH_CHILD {
+            flatline.workflow.FailureAction.SendToDeadLetter
+        } else {
+            flatline.workflow.FailureAction.MarkFailed
+        }
+        let lim: Option<ratelimit.Limiter> = match rate_limit {
+            .Some(rl_cfg) => .Some(ratelimit.Limiter.new(rl_cfg))
+            .None => .None
+        }
+        slots.push(QueueSlot {
+            config: flatline.runner.QueueConfig {
+                queue: q.clone()
+                max_concurrency: 1
+                lease_ttl_ns: INTERACTIVE_LEASE_TTL_NS
+                heartbeat_interval_ns: 1_500_000_000
+                retry_policy: policy.clone()
+                failure_action
+                rate_limit
+                retry_budget
+                poll_interval_ns: 10_000_000
+            }
+            limiter: lim
+        })
+    }
+    slots
+}
+
+priv fn infer_scenario(cfg: Config) -> ScenarioId {
+    if cfg.target_workflows == 0 {
+        ScenarioId.Sandbox
+    } else if cfg.fault_config.disk_crash_interval > 0 {
+        ScenarioId.EmpPowerCut
+    } else if cfg.profile == TrafficProfile.ChaosStorm {
+        ScenarioId.EwStorm
+    } else if cfg.fault_config.crash_pct >= 15 {
+        ScenarioId.CommsBlackout
+    } else {
+        ScenarioId.GreenGrid
+    }
+}
+
+priv fn failure_action_for_queue(queue: str) -> flatline.workflow.FailureAction {
+    if queue == QUEUE_BATCH_CHILD {
+        flatline.workflow.FailureAction.SendToDeadLetter
+    } else {
+        flatline.workflow.FailureAction.MarkFailed
+    }
+}
+
+priv fn is_transient_world_error(detail: str) -> bool {
+    detail.contains("timeout") || detail.contains("transient") || detail.contains("retry")
+}
+
+priv fn drop_pod_ticket_for_close(
+    move slot: ActivePodSlot,
+) needs { flatline.workflow.Store, std.sys.Clock } {
+    let ActivePodSlot { ticket, .. } = move slot
+    match move ticket {
+        .Some(t) => {
+            match try flatline.workflow.mark_unknown_outcome(move t, "interactive session closed") {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn make_interactive_session(config: Config) -> InteractiveSession {
+    let cfg = config.clone()
+    if cfg.worker_concurrency == 0 {
+        cfg.worker_concurrency = 1
+    }
+    let scenario = infer_scenario(cfg)
+    let session = Session {
+        config: cfg.clone()
+        rng: Rng.new(cfg.seed)
+        world: ExternalWorld.new(cfg.seed)
+        faults: FaultInjector.new(cfg.seed, cfg.fault_config)
+        queues: make_default_queue_slots(cfg.rate_limit_per_sec)
+        retry_budget: schedule.RetryBudget.with_initial(64, 64, 2)
+        tick: 0
+        next_seq: 1
+        top_level_submitted: 0
+        tracked_ids: []
+        tracked_index: std.BTreeMap.new()
+        retry_submissions: []
+        recent_submissions: []
+        webhook_decided: std.BTreeMap.new()
+        early_webhook_sent: std.BTreeMap.new()
+        dup_post_webhook_sent: std.BTreeMap.new()
+        paused_queues: []
+        pause_storm_active: false
+        auto_unpause_at_tick: 0
+        pending_spike_burst: 0
+        pending_hard_crashes: 0
+        hard_crashes_injected: 0
+        duplicate_submissions_deduped: 0
+        duplicate_webhooks_ignored: 0
+        reconciliations: 0
+        dlq_replays: 0
+        rate_limited: 0
+        store_faults_injected: 0
+        disk_crashes_survived: 0
+        spikes_injected: 0
+        prev_total_transitions: 0
+        prev_executor_crashes: 0
+        last_history_tick: 0
+        tick_transitions_history: []
+        tick_workflows_history: []
+        recent_events: ["[INIT] interactive C2 seed=${cfg.seed} armed"]
+        last_event: "initialized"
+        cached: CachedCounters {}
+        violations: []
+    }
+    InteractiveSession {
+        session
+        scenario
+        pod_0: make_pod_slot(0, QUEUE_PAYMENTS, "RELAY-ALPHA")
+        pod_1: make_pod_slot(1, QUEUE_ORDERS, "RELAY-BRAVO")
+        pod_2: make_pod_slot(2, QUEUE_DOCS, "RELAY-CHARLIE")
+        pod_3: make_pod_slot(3, QUEUE_BATCH_PARENT, "RELAY-DELTA")
+        event_seq: 0
+        dlq_parked_total: 0
+        known_revisions: std.BTreeMap.new()
+        known_terminal: std.BTreeMap.new()
+    }
+}
+
+/// Construct a new `InteractiveSession` with 4 fixed Relay Pod slots and visual event emission.
+pub fn InteractiveSession.new(config: Config) -> InteractiveSession {
+    make_interactive_session(config)
+}
+
+/// Consume `InteractiveSession`, safely retiring any remaining open linear `DispatchTicket`s
+/// via `flatline.workflow.mark_unknown_outcome` (ignoring store errors during shutdown cleanup).
+pub fn InteractiveSession.close(
+    move s: InteractiveSession,
+) needs { flatline.workflow.Store, std.sys.Clock } {
+    let InteractiveSession {
+        session,
+        pod_0,
+        pod_1,
+        pod_2,
+        pod_3,
+        ..
+    } = move s
+    drop_pod_ticket_for_close(move pod_0)
+    drop_pod_ticket_for_close(move pod_1)
+    drop_pod_ticket_for_close(move pod_2)
+    drop_pod_ticket_for_close(move pod_3)
+    Session.close(move session)
+}

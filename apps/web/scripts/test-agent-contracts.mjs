@@ -113,7 +113,7 @@ function register(ref) {
 }
 for (const {id} of index) register(entry(id).reference);
 for (const symbol of ["crash_pod_slot", "run_interactive_reconcile_and_replay"]) {
-  const ref = {symbol, file:"packages/sim-core/session.blood", test:"packages/sim-core/sim_core_tests.blood", command:crashTest.code};
+  const ref = {symbol, file:"packages/sim-core/session/chaos.blood", test:"packages/sim-core/tests/sim_core_tests.blood", command:crashTest.code};
   register({...ref, compiler:compilerReference(ref)});
 }
 // Batch show returns each owning file even for private symbols missing from map.

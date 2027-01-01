@@ -1,0 +1,468 @@
+namespace flatline.sim.core
+
+// =============================================================================
+// Flow 2: Order Fulfillment Saga (WF_ORDER_FULFILLMENT)
+// =============================================================================
+
+/// Coarse lifecycle phase of Flow 2 (`OrderFulfillmentMachine`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, verify.Statechart)
+pub enum OrderPhase {
+    @verify.Statechart(initial: true)
+    Pending
+    Reserving
+    Authorizing
+    Shipping
+    @verify.Statechart(terminal: true)
+    Completed
+    Compensating
+    @verify.Statechart(terminal: true)
+    Compensated
+    @verify.Statechart(terminal: true)
+    Escalated
+}
+
+/// Forward saga steps tracked by `OrderFulfillmentMachine` for LIFO compensation.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OrderStep {
+    ReserveStock
+    AuthorizeCard
+    ShipOrder
+}
+
+/// Durable state of a finite-SKU order fulfillment workflow.
+@derive(Eq, Hash, Show, std.Json, verify.Statechart)
+pub struct OrderFulfillmentState {
+    @verify.Statechart(phase: true)
+    pub phase: OrderPhase = .Pending
+    pub order_id: str = ""
+    pub sku_id: u64 = 0
+    pub quantity: u64 = 0
+    pub amount_cents: u64 = 0
+    pub saga: flatline.patterns.SagaTracker<OrderStep>
+    pub reservation_id: str = ""
+    pub auth_id: str = ""
+    pub tracking_id: str = ""
+    pub unknown_intent_key: str = ""
+}
+
+/// Domain events applied to `OrderFulfillmentMachine`.
+@derive(Eq, Show)
+pub enum OrderFulfillmentEvent {
+    Submit { order_id: str, sku_id: u64, quantity: u64, amount_cents: u64 }
+    StockReserved { reservation_id: str }
+    StockFailed { reason: str }
+    CardAuthorized { auth_id: str }
+    CardFailed { reason: str }
+    CardOutcomeUnknown { idempotency_key: str }
+    OrderShipped { tracking_id: str }
+    ShipFailed { reason: str }
+    CompensationSucceeded { step: OrderStep }
+    CompensationFailed { step: OrderStep, reason: str }
+}
+
+/// Side-effecting activity commands emitted by `OrderFulfillmentMachine`.
+@derive(Eq, Show)
+pub enum OrderFulfillmentCmd {
+    ReserveStock { order_id: str, sku_id: u64, quantity: u64 }
+    AuthorizeCard { order_id: str, amount_cents: u64 }
+    ShipOrder { order_id: str, reservation_id: str }
+    VoidAuth { order_id: str, auth_id: str }
+    ReleaseStock { order_id: str, reservation_id: str }
+}
+
+/// Pure, deterministic order fulfillment saga state machine.
+@derive(Copy, Eq, Show)
+pub struct OrderFulfillmentMachine {}
+
+/// Input parameters for submitting a new `OrderFulfillmentMachine` workflow.
+@derive(Eq, Show, std.Json)
+pub struct OrderFulfillmentSubmit {
+    pub order_id: str
+    pub sku_id: u64
+    pub quantity: u64
+    pub amount_cents: u64
+    pub dedupe_key: Option<str> = .None
+}
+
+/// Return the canonical status tag string for an `OrderPhase`.
+pub fn order_phase_tag(phase: OrderPhase) -> str {
+    match phase {
+        .Pending => "Pending"
+        .Reserving => "Reserving"
+        .Authorizing => "Authorizing"
+        .Shipping => "Shipping"
+        .Completed => "Completed"
+        .Compensating => "Compensating"
+        .Compensated => "Compensated"
+        .Escalated => "Escalated"
+    }
+}
+
+priv fn order_comp_cmd(s: OrderFulfillmentState, step: OrderStep) -> Option<OrderFulfillmentCmd> {
+    match step {
+        .AuthorizeCard => .Some(OrderFulfillmentCmd.VoidAuth {
+            order_id: s.order_id.clone()
+            auth_id: s.auth_id.clone()
+        })
+        .ReserveStock => .Some(OrderFulfillmentCmd.ReleaseStock {
+            order_id: s.order_id.clone()
+            reservation_id: s.reservation_id.clone()
+        })
+        .ShipOrder => .None
+    }
+}
+
+priv fn start_order_compensation(
+    move prev: OrderFulfillmentState,
+    move next: OrderFulfillmentState,
+    reason: str,
+    fallback: str,
+) -> flatline.state.Transition<OrderFulfillmentState, OrderFulfillmentCmd> {
+    next.unknown_intent_key = ""
+    let why = non_blank_reason(reason, fallback)
+    let comp = try next.saga.begin_compensation(why)
+    match comp {
+        .Ok(.Compensate(step)) => {
+            let .Some(cmd) = order_comp_cmd(next, step) else {
+                return flatline.state.reject(move prev, "unsupported order compensation step")
+            }
+            next.phase = OrderPhase.Compensating
+            flatline.state.accept(move next, [move cmd])
+        }
+        .Ok(.AllCompensated) => {
+            next.phase = OrderPhase.Compensated
+            flatline.state.accept_quiet(move next)
+        }
+        .Err(err) => flatline.state.reject(move prev, std.text.show(err))
+    }
+}
+
+impl flatline.state.Machine<OrderFulfillmentState, OrderFulfillmentEvent, OrderFulfillmentCmd>
+    for OrderFulfillmentMachine
+{
+    fn initial(_m: OrderFulfillmentMachine) -> OrderFulfillmentState {
+        OrderFulfillmentState {
+            saga: flatline.patterns.SagaTracker.new()
+        }
+    }
+
+    fn step(
+        _m: OrderFulfillmentMachine,
+        s: OrderFulfillmentState,
+        e: OrderFulfillmentEvent,
+    ) -> flatline.state.Transition<OrderFulfillmentState, OrderFulfillmentCmd> {
+        match e {
+            .Submit { order_id, sku_id, quantity, amount_cents } => {
+                if s.phase != OrderPhase.Pending {
+                    return flatline.state.ignore(s.clone(), "order already submitted")
+                }
+                if is_blank_text(order_id) || sku_id >= SKU_COUNT || quantity == 0 || amount_cents == 0 {
+                    return flatline.state.reject(s.clone(), "invalid order submission")
+                }
+                let next = OrderFulfillmentState {
+                    phase: OrderPhase.Reserving
+                    order_id: order_id.clone()
+                    sku_id
+                    quantity
+                    amount_cents
+                    saga: flatline.patterns.SagaTracker.new()
+                }
+                flatline.state.accept(
+                    move next,
+                    [OrderFulfillmentCmd.ReserveStock {
+                        order_id: order_id.clone()
+                        sku_id
+                        quantity
+                    }],
+                )
+            }
+            .StockReserved { reservation_id } => {
+                if s.phase != OrderPhase.Reserving {
+                    return flatline.state.ignore(s.clone(), "unexpected StockReserved")
+                }
+                if is_blank_text(reservation_id) {
+                    return flatline.state.reject(s.clone(), "reservation_id must not be blank")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(OrderStep.ReserveStock)
+                match rec {
+                    .Ok(()) => {
+                        next.reservation_id = reservation_id.clone()
+                        next.phase = OrderPhase.Authorizing
+                        flatline.state.accept(
+                            move next,
+                            [OrderFulfillmentCmd.AuthorizeCard {
+                                order_id: s.order_id.clone()
+                                amount_cents: s.amount_cents
+                            }],
+                        )
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .StockFailed { reason } => {
+                if s.phase != OrderPhase.Reserving {
+                    return flatline.state.ignore(s.clone(), "unexpected StockFailed")
+                }
+                let next = s.clone()
+                start_order_compensation(s.clone(), move next, reason, "stock reservation failed")
+            }
+            .CardOutcomeUnknown { idempotency_key } => {
+                if s.phase != OrderPhase.Authorizing {
+                    return flatline.state.ignore(s.clone(), "unexpected CardOutcomeUnknown")
+                }
+                let next = s.clone()
+                next.unknown_intent_key = idempotency_key.clone()
+                flatline.state.accept_quiet(move next)
+            }
+            .CardAuthorized { auth_id } => {
+                if s.phase != OrderPhase.Authorizing {
+                    return flatline.state.ignore(s.clone(), "unexpected CardAuthorized")
+                }
+                if is_blank_text(auth_id) {
+                    return flatline.state.reject(s.clone(), "auth_id must not be blank")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(OrderStep.AuthorizeCard)
+                match rec {
+                    .Ok(()) => {
+                        next.auth_id = auth_id.clone()
+                        next.unknown_intent_key = ""
+                        next.phase = OrderPhase.Shipping
+                        flatline.state.accept(
+                            move next,
+                            [OrderFulfillmentCmd.ShipOrder {
+                                order_id: s.order_id.clone()
+                                reservation_id: s.reservation_id.clone()
+                            }],
+                        )
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .CardFailed { reason } => {
+                if s.phase != OrderPhase.Authorizing {
+                    return flatline.state.ignore(s.clone(), "unexpected CardFailed")
+                }
+                let next = s.clone()
+                start_order_compensation(s.clone(), move next, reason, "card authorization failed")
+            }
+            .OrderShipped { tracking_id } => {
+                if s.phase != OrderPhase.Shipping {
+                    return flatline.state.ignore(s.clone(), "unexpected OrderShipped")
+                }
+                if is_blank_text(tracking_id) {
+                    return flatline.state.reject(s.clone(), "tracking_id must not be blank")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(OrderStep.ShipOrder)
+                match rec {
+                    .Ok(()) => {
+                        let done = try next.saga.mark_completed()
+                        match done {
+                            .Ok(()) => {
+                                next.tracking_id = tracking_id.clone()
+                                next.phase = OrderPhase.Completed
+                                flatline.state.accept_quiet(move next)
+                            }
+                            .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                        }
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .ShipFailed { reason } => {
+                if s.phase != OrderPhase.Shipping {
+                    return flatline.state.ignore(s.clone(), "unexpected ShipFailed")
+                }
+                let next = s.clone()
+                start_order_compensation(s.clone(), move next, reason, "shipping failed")
+            }
+            .CompensationSucceeded { step } => {
+                if s.phase != OrderPhase.Compensating {
+                    return flatline.state.ignore(s.clone(), "unexpected CompensationSucceeded")
+                }
+                let next = s.clone()
+                let comp = try next.saga.complete_compensation(step)
+                match comp {
+                    .Ok(.Compensate(next_step)) => {
+                        let .Some(cmd) = order_comp_cmd(next, next_step) else {
+                            return flatline.state.reject(s.clone(), "unsupported next order compensation step")
+                        }
+                        next.phase = OrderPhase.Compensating
+                        flatline.state.accept(move next, [move cmd])
+                    }
+                    .Ok(.AllCompensated) => {
+                        next.phase = OrderPhase.Compensated
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .CompensationFailed { step, reason } => {
+                if s.phase != OrderPhase.Compensating {
+                    return flatline.state.ignore(s.clone(), "unexpected CompensationFailed")
+                }
+                let next = s.clone()
+                let why = non_blank_reason(reason, "order compensation failed")
+                let esc = try next.saga.escalate_compensation(step, why)
+                match esc {
+                    .Ok(()) => {
+                        next.phase = OrderPhase.Escalated
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+        }
+    }
+
+    fn events(_m: OrderFulfillmentMachine, s: OrderFulfillmentState, mut out: Vec<OrderFulfillmentEvent>) {
+        match s.phase {
+            .Pending => {
+                out.push(OrderFulfillmentEvent.Submit {
+                    order_id: "ord-1"
+                    sku_id: 0
+                    quantity: 2
+                    amount_cents: 1_000
+                })
+            }
+            .Reserving => {
+                out.push(OrderFulfillmentEvent.StockReserved { reservation_id: "res-1" })
+                out.push(OrderFulfillmentEvent.StockFailed { reason: "out_of_stock" })
+            }
+            .Authorizing => {
+                if s.unknown_intent_key.is_empty() {
+                    out.push(OrderFulfillmentEvent.CardOutcomeUnknown { idempotency_key: "k-auth" })
+                }
+                out.push(OrderFulfillmentEvent.CardAuthorized { auth_id: "auth-1" })
+                out.push(OrderFulfillmentEvent.CardFailed { reason: "card_declined" })
+            }
+            .Shipping => {
+                out.push(OrderFulfillmentEvent.OrderShipped { tracking_id: "trk-1" })
+                out.push(OrderFulfillmentEvent.ShipFailed { reason: "carrier_down" })
+            }
+            .Compensating => {
+                if s.saga.pending_compensation() is .Some(active) {
+                    out.push(OrderFulfillmentEvent.CompensationSucceeded { step: active })
+                    out.push(OrderFulfillmentEvent.CompensationFailed {
+                        step: active
+                        reason: "rollback_failed"
+                    })
+                }
+            }
+            .Completed | .Compensated | .Escalated => {}
+        }
+    }
+
+    fn event_name(_m: OrderFulfillmentMachine, e: OrderFulfillmentEvent) -> str {
+        match e {
+            .Submit { .. } => "Submit"
+            .StockReserved { .. } => "StockReserved"
+            .StockFailed { .. } => "StockFailed"
+            .CardAuthorized { .. } => "CardAuthorized"
+            .CardFailed { .. } => "CardFailed"
+            .CardOutcomeUnknown { .. } => "CardOutcomeUnknown"
+            .OrderShipped { .. } => "OrderShipped"
+            .ShipFailed { .. } => "ShipFailed"
+            .CompensationSucceeded { .. } => "CompensationSucceeded"
+            .CompensationFailed { .. } => "CompensationFailed"
+        }
+    }
+
+    fn check_invariants(
+        _m: OrderFulfillmentMachine,
+        s: OrderFulfillmentState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.saga.check_invariants(mut out)
+        let expected_saga = match s.phase {
+            .Pending | .Reserving | .Authorizing | .Shipping => flatline.patterns.SagaPhase.Running
+            .Completed => flatline.patterns.SagaPhase.Completed
+            .Compensating => flatline.patterns.SagaPhase.Compensating
+            .Compensated => flatline.patterns.SagaPhase.Compensated
+            .Escalated => flatline.patterns.SagaPhase.CompensationEscalated
+        }
+        if s.saga.phase != expected_saga {
+            out.push(flatline.state.InvariantViolation {
+                name: "order_saga_phase_alignment"
+                detail: "OrderPhase disagrees with SagaTracker phase"
+            })
+        }
+        if s.phase == OrderPhase.Completed && is_blank_text(s.tracking_id) {
+            out.push(flatline.state.InvariantViolation {
+                name: "completed_order_requires_tracking"
+                detail: "Completed order must record tracking_id"
+            })
+        }
+        if s.phase != OrderPhase.Authorizing && !s.unknown_intent_key.is_empty() {
+            out.push(flatline.state.InvariantViolation {
+                name: "stray_order_unknown_key"
+                detail: "unknown_intent_key may only be set while Authorizing"
+            })
+        }
+    }
+}
+
+priv fn encode_order_cmd(cmd: OrderFulfillmentCmd) -> flatline.workflow.CommandSpec {
+    match cmd {
+        .ReserveStock { order_id, sku_id, quantity } => flatline.workflow.CommandSpec {
+            queue: QUEUE_ORDERS
+            priority: 10
+            activity_name: "reserve_stock"
+            payload_json: std.json.encode(ReserveStockPayload {
+                order_id: order_id.clone()
+                sku_id
+                quantity
+            })
+        }
+        .AuthorizeCard { order_id, amount_cents } => flatline.workflow.CommandSpec {
+            queue: QUEUE_ORDERS
+            priority: 10
+            activity_name: "authorize_card"
+            payload_json: std.json.encode(AuthorizeCardPayload {
+                order_id: order_id.clone()
+                amount_cents
+            })
+        }
+        .ShipOrder { order_id, reservation_id } => flatline.workflow.CommandSpec {
+            queue: QUEUE_ORDERS
+            priority: 5
+            activity_name: "ship_order"
+            payload_json: std.json.encode(ShipOrderPayload {
+                order_id: order_id.clone()
+                reservation_id: reservation_id.clone()
+            })
+        }
+        .VoidAuth { order_id, auth_id } => flatline.workflow.CommandSpec {
+            queue: QUEUE_ORDERS
+            priority: 20
+            activity_name: "void_auth"
+            payload_json: std.json.encode(VoidAuthPayload {
+                order_id: order_id.clone()
+                auth_id: auth_id.clone()
+            })
+        }
+        .ReleaseStock { order_id, reservation_id } => flatline.workflow.CommandSpec {
+            queue: QUEUE_ORDERS
+            priority: 20
+            activity_name: "release_stock"
+            payload_json: std.json.encode(ReleaseStockPayload {
+                order_id: order_id.clone()
+                reservation_id: reservation_id.clone()
+            })
+        }
+    }
+}
+
+/// Explore `OrderFulfillmentMachine` exhaustively and render its Mermaid `stateDiagram-v2`.
+pub fn render_order_fulfillment_statechart() -> str {
+    let sp = flatline.state.verify_spec<
+        OrderFulfillmentMachine,
+        OrderFulfillmentState,
+        OrderFulfillmentEvent,
+        OrderFulfillmentCmd,
+    >(OrderFulfillmentMachine {})
+    let found = sp.try_explore(.{ name: WF_ORDER_FULFILLMENT, deadlock: false })
+    verify.Spec.render_statechart(sp.model, WF_ORDER_FULFILLMENT, found)
+}

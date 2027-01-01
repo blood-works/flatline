@@ -1,0 +1,395 @@
+namespace flatline.patterns.e2e_financial_tests
+
+@tag("vm_only")
+test "e2e financial saga dedupes transfers, runs exact LIFO compensations on SaaS rejection, and escalates failed compensation" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(50),
+        schedule.ms(100),
+        2,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let sim_init = new_finance_sim_state()
+    sim_init.fail_journal_ids.insert("tx-1", "accounting period closed (422)")
+    sim_init.fail_journal_ids.insert("tx-2", "general ledger account frozen")
+    sim_init.fail_refund_ids.insert("tx-2", "wallet refund rejected: account closed")
+
+    let sim = std.sync.Shared.new_mutex(move sim_init)
+    defer std.sync.Shared.release_mutex(move sim)
+
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    let sigs = new_finance_signals()
+    defer close_finance_signals(move sigs)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        FinanceActivityExecutor(sim.share()),
+        FinanceWorkflowDriver(sim.share(), share_finance_signals(sigs)),
+    } {
+        // Business-key dedupe: submit "idem:tx-1" twice -> second returns Deduplicated, zero double-debit.
+        let r1 = submit_transfer("tx-1", "idem:tx-1", "acct-100", 25_000)?
+        assert r1 is .Created(_)
+
+        let r1_dup = submit_transfer("tx-1-dup", "idem:tx-1", "acct-100", 25_000)?
+        match r1_dup {
+            .Deduplicated { existing_workflow_id, .. } => assert existing_workflow_id == "tx-1"
+            .Created(_) => assert false
+        }
+        assert flatline.workflow.Store.find_by_dedupe_key("idem:tx-1")? == .Some("tx-1")
+        assert (try flatline.workflow.Store.load_workflow("tx-1-dup")) is .Err(flatline.workflow.StoreError.NotFound { .. })
+        assert flatline.workflow.Store.list_intents("tx-1-dup")?.is_empty()
+
+        // Submit tx-2 whose RefundWallet compensation will fail terminally -> CompensationEscalated.
+        let r2 = submit_transfer("tx-2", "idem:tx-2", "acct-200", 40_000)?
+        assert r2 is .Created(_)
+
+        let runner_config = flatline.runner.Config {
+            worker_id: "finance-vm-lifo-runner"
+            queues: [
+                flatline.runner.QueueConfig {
+                    queue: "wallet"
+                    max_concurrency: 2
+                    lease_ttl_ns: 2_000_000_000
+                    heartbeat_interval_ns: 500_000_000
+                    retry_policy: policy.clone()
+                    poll_interval_ns: 20_000_000
+                }
+                flatline.runner.QueueConfig {
+                    queue: "accounting"
+                    max_concurrency: 2
+                    lease_ttl_ns: 2_000_000_000
+                    heartbeat_interval_ns: 500_000_000
+                    retry_policy: policy
+                    poll_interval_ns: 20_000_000
+                }
+            ]
+            reaper_interval_ns: 500_000_000
+            timer_interval_ns: 500_000_000
+            signal_interval_ns: 10_000_000
+            signal_lease_ttl_ns: 5_000_000_000
+        }
+
+        let run_res: std.Result<flatline.runner.Stats, flatline.runner.RunnerError> =
+            .Ok(flatline.runner.Stats {})
+        let orch = LifoOrchReport {}
+
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                let r_sigs = share_finance_signals(sigs)
+                defer close_finance_signals(move r_sigs)
+
+                // LIFO defers: cancel r_stop first, then wake all milestone waiters before closing.
+                defer cancel_all_finance_signals(r_sigs)
+                defer r_stop.cancel()
+
+                flatline.runner.run_until_cancelled(runner_config, r_stop)?
+            }
+
+            let orchestrator_task = fork {
+                let o_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move o_stop)
+                defer o_stop.cancel()
+
+                let o_comp = sigs.on_compensated.share()
+                defer std.tasks.CancelSource.close(move o_comp)
+                let o_esc = sigs.on_escalated.share()
+                defer std.tasks.CancelSource.close(move o_esc)
+
+                run_lifo_orchestrator(o_stop, o_comp, o_esc)
+            }
+
+            orch = std.tasks.Task.join_ok(move orchestrator_task)
+            run_res = std.tasks.Task.join(move runner_task)
+        }
+
+        // Check runner result before orchestrator so fatal RunnerError is never masked.
+        let stats = run_res?
+
+        assert orch.aborted_reason.is_empty()
+        assert orch.tx1_compensated
+        assert orch.tx2_escalated
+
+        assert stats.signal_errors == 0
+        assert stats.unknown_outcomes == 0
+        assert stats.reaped == 0
+        assert stats.dead_lettered == 0
+        assert stats.retried == 0
+        assert stats.claimed == 9
+        assert stats.succeeded == 6
+        assert stats.failed == 3
+
+        // Verify tx-1: single debit (zero double-debit), exact LIFO compensation RefundWallet -> ReleaseReservation.
+        assert get_counter(sim, "tx-1", false) == 1
+        assert get_exec_log(sim, "tx-1") == [
+            "ReserveWallet",
+            "DebitWallet",
+            "PushAccountingJournal",
+            "RefundWallet",
+            "ReleaseReservation",
+        ]
+
+        let tx1_env = flatline.workflow.Store.load_workflow("tx-1")?
+        assert tx1_env.status_tag == "Compensated"
+        let (_, tx1) = flatline.workflow.load_state<TransferState>("tx-1", 1, identity_upcast)?
+        assert tx1.stage == TransferStage.Compensated
+        assert tx1.saga.phase == flatline.patterns.SagaPhase.Compensated
+        assert tx1.saga.compensated_steps == [TransferStep.DebitWallet, TransferStep.ReserveWallet]
+        assert tx1.saga.completed_steps.is_empty()
+        assert tx1.saga.active_compensation == .None
+        assert tx1.saga.is_terminal()
+        assert tx1.saga.remaining_compensations() == 0
+        assert tx1.saga.failure_reason == "accounting period closed (422)"
+        assert tx1.saga.escalation_reason.is_empty()
+        assert_transfer_invariants_clean(tx1)
+
+        let tx1_intents = flatline.workflow.Store.list_intents("tx-1")?
+        assert tx1_intents.len() == 5
+        let saw_tx1_journal_failed = false
+        for intent in tx1_intents {
+            if intent.activity_name == "push_accounting_journal" {
+                assert intent.status == flatline.workflow.ActivityStatus.Failed
+                assert intent.attempt == 1
+                saw_tx1_journal_failed = true
+            } else {
+                assert intent.status == flatline.workflow.ActivityStatus.Succeeded
+            }
+        }
+        assert saw_tx1_journal_failed
+
+        let tx1_audit = flatline.workflow.Store.audit_log("tx-1")?
+        assert_audit_seq_contiguous(tx1_audit)
+        assert tx1_audit[0].kind == flatline.workflow.AuditKind.Initialized
+        assert audit_has_kind(tx1_audit, flatline.workflow.AuditKind.ActivityFailed)
+        assert audit_has_kind(tx1_audit, flatline.workflow.AuditKind.ActivityCompleted)
+
+        // Verify tx-2: RefundWallet terminal failure escalates without skipping ReserveWallet or running ReleaseReservation.
+        assert get_counter(sim, "tx-2", false) == 1
+        assert get_exec_log(sim, "tx-2") == [
+            "ReserveWallet",
+            "DebitWallet",
+            "PushAccountingJournal",
+            "RefundWallet",
+        ]
+
+        let tx2_env = flatline.workflow.Store.load_workflow("tx-2")?
+        assert tx2_env.status_tag == "CompensationEscalated"
+        let (_, tx2) = flatline.workflow.load_state<TransferState>("tx-2", 1, identity_upcast)?
+        assert tx2.stage == TransferStage.CompensationEscalated
+        assert tx2.saga.phase == flatline.patterns.SagaPhase.CompensationEscalated
+        assert tx2.saga.active_compensation == .Some(TransferStep.DebitWallet)
+        assert tx2.saga.completed_steps == [TransferStep.ReserveWallet]
+        assert tx2.saga.compensated_steps.is_empty()
+        assert tx2.saga.is_terminal()
+        assert tx2.saga.remaining_compensations() == 2
+        assert tx2.saga.failure_reason == "general ledger account frozen"
+        assert tx2.saga.escalation_reason == "wallet refund rejected: account closed"
+        assert_transfer_invariants_clean(tx2)
+
+        let tx2_intents = flatline.workflow.Store.list_intents("tx-2")?
+        assert tx2_intents.len() == 4
+        assert !has_intent_named(tx2_intents, "release_reservation")
+        let tx2_audit = flatline.workflow.Store.audit_log("tx-2")?
+        assert_audit_seq_contiguous(tx2_audit)
+        assert audit_has_kind(tx2_audit, flatline.workflow.AuditKind.ActivityFailed)
+    }
+}
+
+test "e2e financial saga persists LIFO Compensated SagaTracker and audit log across SQLite close and reopen" {
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(10),
+        schedule.ms(20),
+        1,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+
+    let transfer_id = "sql-tx-1"
+    let dedupe_key = "idem:sql-tx-1"
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("flatline-finance-sqlite-e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("finance_e2e.db")?
+
+        {
+            let store = flatline.store.sqlite.Store.open(db_path)?
+            defer flatline.store.sqlite.Store.close(move store)
+
+            let sim_init = new_finance_sim_state()
+            sim_init.fail_journal_ids.insert(transfer_id.clone(), "accounting period closed (422)")
+
+            let sim = std.sync.Shared.new_mutex(move sim_init)
+            defer std.sync.Shared.release_mutex(move sim)
+
+            let shutdown = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move shutdown)
+
+            let sigs = new_finance_signals()
+            defer close_finance_signals(move sigs)
+
+            provide {
+                flatline.store.sqlite.Store.Sqlite(store.handle()),
+                FinanceActivityExecutor(sim.share()),
+                FinanceWorkflowDriver(sim.share(), share_finance_signals(sigs)),
+            } {
+                let created = submit_transfer(transfer_id, dedupe_key, "acct-sql-1", 12_500)?
+                assert created is .Created(_)
+
+                let dup = submit_transfer("sql-tx-1-dup", dedupe_key, "acct-sql-1", 12_500)?
+                match dup {
+                    .Deduplicated { existing_workflow_id, .. } => assert existing_workflow_id == transfer_id
+                    .Created(_) => assert false
+                }
+
+                let runner_config = flatline.runner.Config {
+                    worker_id: "finance-sqlite-runner"
+                    queues: [
+                        flatline.runner.QueueConfig {
+                            queue: "wallet"
+                            max_concurrency: 2
+                            lease_ttl_ns: 5_000_000_000
+                            heartbeat_interval_ns: 1_000_000_000
+                            retry_policy: policy.clone()
+                            poll_interval_ns: 10_000_000
+                        }
+                        flatline.runner.QueueConfig {
+                            queue: "accounting"
+                            max_concurrency: 2
+                            lease_ttl_ns: 5_000_000_000
+                            heartbeat_interval_ns: 1_000_000_000
+                            retry_policy: policy
+                            poll_interval_ns: 10_000_000
+                        }
+                    ]
+                    reaper_interval_ns: 50_000_000
+                    timer_interval_ns: 50_000_000
+                    signal_interval_ns: 10_000_000
+                    signal_lease_ttl_ns: 5_000_000_000
+                }
+
+                let run_res: std.Result<flatline.runner.Stats, flatline.runner.RunnerError> =
+                    .Ok(flatline.runner.Stats {})
+                let orch = SqliteSagaOrchReport {}
+
+                scope {
+                    let runner_task = fork {
+                        let r_stop = shutdown.share()
+                        defer std.tasks.CancelSource.close(move r_stop)
+                        let r_sigs = share_finance_signals(sigs)
+                        defer close_finance_signals(move r_sigs)
+
+                        // LIFO defers: cancel r_stop first, then wake all milestone waiters before closing.
+                        defer cancel_all_finance_signals(r_sigs)
+                        defer r_stop.cancel()
+
+                        flatline.runner.run_until_cancelled(runner_config, r_stop)?
+                    }
+
+                    let orchestrator_task = fork {
+                        let o_stop = shutdown.share()
+                        defer std.tasks.CancelSource.close(move o_stop)
+                        defer o_stop.cancel()
+
+                        let o_comp = sigs.on_compensated.share()
+                        defer std.tasks.CancelSource.close(move o_comp)
+
+                        run_sqlite_saga_orchestrator(o_stop, o_comp)
+                    }
+
+                    orch = std.tasks.Task.join_ok(move orchestrator_task)
+                    run_res = std.tasks.Task.join(move runner_task)
+                }
+
+                // Check runner result before orchestrator so fatal RunnerError is never masked.
+                let stats = run_res?
+
+                assert orch.aborted_reason.is_empty()
+                assert orch.compensated_reached
+                assert stats.signal_errors == 0
+                assert stats.unknown_outcomes == 0
+                assert stats.reaped == 0
+                assert stats.dead_lettered == 0
+                assert stats.retried == 0
+                assert stats.claimed == 5
+                assert stats.succeeded == 4
+                assert stats.failed == 1
+
+                assert get_counter(sim, transfer_id, false) == 1
+                assert get_exec_log(sim, transfer_id) == [
+                    "ReserveWallet",
+                    "DebitWallet",
+                    "PushAccountingJournal",
+                    "RefundWallet",
+                    "ReleaseReservation",
+                ]
+            }
+        }
+
+        // Reopen SQLite Store fresh from disk and verify persisted Compensated TransferState + full audit trail.
+        let reopened = flatline.store.sqlite.Store.open(db_path)?
+        defer flatline.store.sqlite.Store.close(move reopened)
+
+        provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+            assert flatline.workflow.Store.find_by_dedupe_key(dedupe_key)? == .Some(transfer_id.clone())
+            let env = flatline.workflow.Store.load_workflow(transfer_id)?
+            assert env.workflow_type == "finance.transfer"
+            assert env.status_tag == "Compensated"
+            assert env.dedupe_key == dedupe_key
+
+            let (_, persisted) = flatline.workflow.load_state<TransferState>(
+                transfer_id,
+                1,
+                identity_upcast,
+            )?
+            assert persisted.transfer_id == transfer_id
+            assert persisted.account_id == "acct-sql-1"
+            assert persisted.amount_cents == 12_500
+            assert persisted.stage == TransferStage.Compensated
+            assert persisted.saga.phase == flatline.patterns.SagaPhase.Compensated
+            assert persisted.saga.compensated_steps == [TransferStep.DebitWallet, TransferStep.ReserveWallet]
+            assert persisted.saga.completed_steps.is_empty()
+            assert persisted.saga.active_compensation == .None
+            assert persisted.saga.is_terminal()
+            assert persisted.saga.remaining_compensations() == 0
+            assert persisted.saga.failure_reason == "accounting period closed (422)"
+            assert persisted.saga.escalation_reason.is_empty()
+            assert_transfer_invariants_clean(persisted)
+
+            let intents = flatline.workflow.Store.list_intents(transfer_id)?
+            assert intents.len() == 5
+            let saw_failed_journal = false
+            for intent in intents {
+                if intent.activity_name == "push_accounting_journal" {
+                    assert intent.status == flatline.workflow.ActivityStatus.Failed
+                    assert intent.attempt == 1
+                    saw_failed_journal = true
+                } else {
+                    assert intent.status == flatline.workflow.ActivityStatus.Succeeded
+                }
+            }
+            assert saw_failed_journal
+
+            let audit = flatline.workflow.Store.audit_log(transfer_id)?
+            assert_audit_seq_contiguous(audit)
+            assert audit[0].kind == flatline.workflow.AuditKind.Initialized
+            assert audit_has_kind(audit, flatline.workflow.AuditKind.TransitionAccepted)
+            assert audit_has_kind(audit, flatline.workflow.AuditKind.ActivityCompleted)
+            assert audit_has_kind(audit, flatline.workflow.AuditKind.ActivityFailed)
+        }
+    }
+}

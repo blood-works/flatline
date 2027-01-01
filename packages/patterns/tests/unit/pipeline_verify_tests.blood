@@ -1,0 +1,539 @@
+namespace flatline.patterns.tests
+
+priv fn draw_bps(mut t: std.Tape) -> u16 {
+    match t.pick(12) {
+        0 => 0
+        1 => 4_999
+        2 => 5_000
+        3 => 8_499
+        4 => 8_500
+        5 => 10_000
+        6 => 10_001
+        7 => std.u16.MAX
+        _ => t.pick(12_000).to_u16()
+    }
+}
+
+priv fn draw_tier(mut t: std.Tape) -> u8 {
+    match t.pick(7) {
+        0 => 0
+        1 => 1
+        2 => 2
+        3 => 3
+        4 => 254
+        5 => 255
+        _ => t.pick(6).to_u8()
+    }
+}
+
+priv fn draw_stage(mut t: std.Tape) -> PipelineStage {
+    match t.pick(4) {
+        0 => PipelineStage.Classify
+        1 => PipelineStage.Ocr
+        2 => PipelineStage.Translate
+        _ => PipelineStage.Enrich
+    }
+}
+
+priv fn draw_count_edge(mut t: std.Tape, total: u64) -> u64 {
+    match t.pick(8) {
+        0 => 0
+        1 => 1
+        2 => total
+        3 => std.u64.saturating_add(total, 1)
+        4 => std.u64.MAX
+        5 => std.u64.MAX - 1
+        _ => t.pick(std.u64.saturating_add(total, 2))
+    }
+}
+
+test "embedded BatchMachine passes exhaustive pkg/verify safety, temporal liveness, and Statechart rendering" {
+    // 1. Exhaustive safety exploration over embedded 3-doc BatchMachine.
+    let sp = flatline.state.verify_spec<BatchMachine, BatchMachineState, BatchMachineEvent, BatchMachineCmd>(
+        BatchMachine {}
+    )
+    let found = sp.try_explore(.{ name: "batch_machine_safety", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    assert found.space.states_len() >= 6
+    assert found.space.generated_edges() > 0
+
+    // Campaign check on the good model confirms zero StepNone or invariant failures.
+    let campaign_sp = flatline.state.verify_spec<BatchMachine, BatchMachineState, BatchMachineEvent, BatchMachineCmd>(
+        BatchMachine {}
+    )
+    verify.Spec.try_campaign(move campaign_sp, .{
+        name: "batch_machine_campaign"
+        seed: 1
+        trials: 64
+        max_steps: 24
+    }).assert_ok()
+
+    // 2. Temporal liveness: unfair PollPending breaks liveness; weak fairness proves completion & DLQ convergence.
+    let temporal_sp = verify.spec<BatchTemporalModel, BatchMachineState, BatchMachineEvent>(
+        BatchTemporalModel {
+            inner: flatline.state.MachineModel { machine: BatchMachine {} }
+        }
+    )
+    let temporal_found = temporal_sp.try_explore(.{ name: "batch_machine_temporal", deadlock: false })
+    temporal_found.verdict.assert_proved()
+    assert temporal_found.space.is_exhausted()
+    assert temporal_found.space.states_len() == found.space.states_len()
+    assert temporal_found.space.generated_edges() == found.space.generated_edges()
+
+    let props: Vec<verify.Property<BatchPred>> = [
+        verify.Property.LeadsTo {
+            trigger: BatchPred.IsIngesting
+            response: BatchPred.IsCompleted
+        },
+        verify.Property.LeadsTo {
+            trigger: BatchPred.HasDeadLetters
+            response: BatchPred.IsFullyConverged
+        },
+    ]
+    let unfair: Vec<verify.Fairness<BatchLaw>> = []
+    let unfair_proof = temporal_sp.try_liveness_of(
+        temporal_found.space,
+        props,
+        unfair,
+        .{ name: "batch_machine_unfair" },
+    )
+    verify.breaks("unfair_poll_cycle", unfair_proof, .{
+        kind: .Some(verify.FailureKind.Liveness)
+    }).assert_caught()
+
+    // Also prove HasDeadLetters ~> IsFullyConverged is non-vacuous: without DlqReplay fairness,
+    // DLQ items can stall indefinitely under PollPending / RedeliverDuplicateReport.
+    let dlq_only_props: Vec<verify.Property<BatchPred>> = [
+        verify.Property.LeadsTo {
+            trigger: BatchPred.HasDeadLetters
+            response: BatchPred.IsFullyConverged
+        },
+    ]
+    let no_dlq_fair: Vec<verify.Fairness<BatchLaw>> = [
+        verify.Fairness.Weak { law: BatchLaw.IngestProgress },
+        verify.Fairness.Weak { law: BatchLaw.BarrierDelivery },
+    ]
+    let dlq_unfair_proof = temporal_sp.try_liveness_of(
+        temporal_found.space,
+        dlq_only_props,
+        no_dlq_fair,
+        .{ name: "batch_machine_dlq_unfair" },
+    )
+    verify.breaks("unfair_dlq_stall", dlq_unfair_proof, .{
+        kind: .Some(verify.FailureKind.Liveness)
+    }).assert_caught()
+
+    let fair: Vec<verify.Fairness<BatchLaw>> = [
+        verify.Fairness.Weak { law: BatchLaw.IngestProgress },
+        verify.Fairness.Weak { law: BatchLaw.BarrierDelivery },
+        verify.Fairness.Weak { law: BatchLaw.DlqReplay },
+    ]
+    temporal_sp.liveness_of(temporal_found.space, props, fair, .{ name: "batch_machine_liveness" })
+
+    // 3. Verified Mermaid Statechart rendering on BatchPhase projection Machine.
+    let phase_sp = flatline.state.verify_spec<BatchPhaseMachine, flatline.patterns.BatchPhase, BatchPhaseEvent, BatchPhaseCmd>(
+        BatchPhaseMachine {}
+    )
+    let phase_found = phase_sp.try_explore(.{ name: "batch_phase_statechart", deadlock: false })
+    phase_found.verdict.assert_proved()
+    assert phase_found.space.is_exhausted()
+    assert phase_found.space.states_len() == 3
+    assert phase_found.space.generated_edges() > 0
+
+    let phase_campaign_sp = flatline.state.verify_spec<BatchPhaseMachine, flatline.patterns.BatchPhase, BatchPhaseEvent, BatchPhaseCmd>(
+        BatchPhaseMachine {}
+    )
+    verify.Spec.try_campaign(move phase_campaign_sp, .{
+        name: "batch_phase_campaign"
+        seed: 1
+        trials: 32
+        max_steps: 16
+    }).assert_ok()
+
+    let diagram = verify.Spec.render_statechart(phase_sp.model, "batch_phase_statechart", phase_found)
+    assert diagram.starts_with("stateDiagram-v2\n")
+    assert diagram.contains("[*] --> Ingesting")
+    assert diagram.contains("WaitingBarrier")
+    assert diagram.contains("CompletedWithReport --> [*]")
+    assert !diagram.contains("NOT A PROOF")
+}
+
+test "BatchTracker mutation gates catch count-conservation violation and illegal actions" {
+    let count_sp = flatline.state.verify_spec<BrokenCountBatchMachine, BatchMachineState, BatchMachineEvent, BatchMachineCmd>(
+        BrokenCountBatchMachine {}
+    )
+    let count_found = count_sp.try_explore(.{ name: "mutant_count_conservation", deadlock: false })
+    let v_count = verify.breaks("drop_dead_letter_count", count_found.verdict, .{
+        op: .Some("completed_count_mismatch")
+        kind: .Some(verify.FailureKind.Custom("completed_count_mismatch"))
+    })
+
+    let rev_sp = flatline.state.verify_spec<ZeroRevisionBatchMachine, BatchMachineState, BatchMachineEvent, BatchMachineCmd>(
+        ZeroRevisionBatchMachine {}
+    )
+    let rev_found = rev_sp.try_explore(.{ name: "mutant_zero_revision", deadlock: false })
+    let v_rev = verify.breaks("zero_revision_completion", rev_found.verdict, .{
+        op: .Some("completed_zero_revision")
+        kind: .Some(verify.FailureKind.Custom("completed_zero_revision"))
+    })
+
+    let bad_sp = flatline.state.verify_spec<BadActionsBatchMachine, BatchMachineState, BatchMachineEvent, BatchMachineCmd>(
+        BadActionsBatchMachine {}
+    )
+    let bad_proof = verify.Spec.try_campaign(move bad_sp, .{
+        name: "mutant_bad_actions"
+        seed: 1
+        trials: 32
+        max_steps: 16
+    })
+    let v_bad = verify.breaks("offers_illegal_barrier_report_while_ingesting", bad_proof, .{
+        kind: .Some(verify.FailureKind.StepNone)
+    })
+
+    verify.assert_all_break([v_count, v_rev, v_bad])
+}
+
+@tag("vm_only")
+test "evaluate_confidence_route and BatchTracker uphold invariants across fuzzed inputs" (seed: u64, mut t: std.Tape) {
+    // Part 1: Fuzz evaluate_confidence_route across arbitrary basis points and tiers.
+    let route_trials = t.pick(20) + 8
+    t.show("route_trials", route_trials)
+    for _ in 0..route_trials {
+        let policy = flatline.patterns.ConfidencePolicy {
+            accept_bps: draw_bps(mut t)
+            escalate_bps: draw_bps(mut t)
+            max_tier: draw_tier(mut t)
+        }
+        let stage = draw_stage(mut t)
+        let next_stage: Option<PipelineStage> = if t.bool() { .Some(draw_stage(mut t)) } else { .None }
+        let tier = draw_tier(mut t)
+        let conf = draw_bps(mut t)
+
+        let res = try flatline.patterns.evaluate_confidence_route<PipelineStage>(
+            policy,
+            stage,
+            next_stage,
+            tier,
+            conf,
+        )
+        if policy.accept_bps > 10_000 || policy.escalate_bps > policy.accept_bps {
+            assert res is .Err(.InvalidPolicy { .. })
+        } else if conf > 10_000 {
+            assert res == .Err(flatline.patterns.RouteError.InvalidConfidenceBps { bps: conf })
+        } else {
+            let .Ok(dec) = res else {
+                assert false
+                return
+            }
+            if conf >= policy.accept_bps {
+                match next_stage {
+                    .Some(nxt) => assert dec == flatline.patterns.RouteDecision.Advance(nxt)
+                    .None => assert dec == flatline.patterns.RouteDecision.Complete
+                }
+            } else if tier < policy.max_tier {
+                assert dec == flatline.patterns.RouteDecision.FallbackTier {
+                    stage
+                    tier: tier + 1
+                }
+            } else if conf >= policy.escalate_bps {
+                assert dec is .EscalateHuman { .. }
+                assert dec.requires_human()
+                assert !dec.is_terminal()
+            } else {
+                assert dec is .DeadLetter { .. }
+                assert dec.is_terminal()
+                assert !dec.requires_human()
+            }
+            let encoded = std.json.encode<flatline.patterns.RouteDecision<PipelineStage>>(dec)
+            assert std.json.decode<flatline.patterns.RouteDecision<PipelineStage>>(encoded)? == dec
+        }
+    }
+
+    // Part 2: Fuzz BatchTracker transitions, arbitrary/overflowing reports, and monotonic convergence.
+    let expected_total = t.pick(6) + 1
+    let tracker = flatline.patterns.BatchTracker.new(expected_total)?
+    let ops = t.pick(28) + 1
+    t.show("batch_ops", ops)
+
+    let seen_completed = false
+    let max_rev: u64 = 0
+    let max_succeeded: u64 = 0
+    let max_failed: u64 = 0
+    let min_dlq: u64 = expected_total
+
+    for _ in 0..ops {
+        let before = tracker
+        match t.pick(6) {
+            0 => {
+                let res = try tracker.record_submitted()
+                match res {
+                    .Ok(flipped) => {
+                        if flipped {
+                            assert tracker.phase() == flatline.patterns.BatchPhase.WaitingBarrier
+                        } else {
+                            assert tracker.phase() == flatline.patterns.BatchPhase.Ingesting
+                        }
+                    }
+                    .Err(_) => assert tracker == before
+                }
+            }
+            1 => {
+                let wt = match t.pick(4) {
+                    0 => 0
+                    1 => expected_total
+                    2 => t.pick(expected_total + 2)
+                    _ => std.u64.MAX
+                }
+                let res = try tracker.begin_waiting(wt)
+                match res {
+                    .Ok(_) => assert tracker == flatline.patterns.BatchTracker.WaitingBarrier { total: wt }
+                    .Err(_) => assert tracker == before
+                }
+            }
+            2 => {
+                // Valid or converging report attempt based on current tracker state.
+                let report = match tracker {
+                    .WaitingBarrier { total } => {
+                        let s_cnt = if total == std.u64.MAX { total } else { t.pick(total + 1) }
+                        let rem = total - s_cnt
+                        let f_cnt = if rem == std.u64.MAX { rem } else { t.pick(rem + 1) }
+                        let d_cnt = rem - f_cnt
+                        flatline.patterns.BatchReport {
+                            total
+                            succeeded: s_cnt
+                            failed: f_cnt
+                            dead_lettered: d_cnt
+                            revision: 1
+                        }
+                    }
+                    .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+                        if dead_lettered > 0 && t.bool() {
+                            let to_s = t.bool()
+                            flatline.patterns.BatchReport {
+                                total
+                                succeeded: if to_s { succeeded + 1 } else { succeeded }
+                                failed: if to_s { failed } else { failed + 1 }
+                                dead_lettered: dead_lettered - 1
+                                revision: std.u64.saturating_add(revision, 1)
+                            }
+                        } else {
+                            // Exact duplicate redelivery probe.
+                            flatline.patterns.BatchReport {
+                                total
+                                succeeded
+                                failed
+                                dead_lettered
+                                revision
+                            }
+                        }
+                    }
+                    .Ingesting { expected_total: exp, .. } => flatline.patterns.BatchReport {
+                        total: exp
+                        succeeded: exp
+                        failed: 0
+                        dead_lettered: 0
+                        revision: 1
+                    }
+                }
+                let res = try tracker.apply_barrier_report(report)
+                match res {
+                    .Ok(changed) => {
+                        assert tracker.phase() == flatline.patterns.BatchPhase.CompletedWithReport
+                        if changed {
+                            assert tracker != before
+                        } else {
+                            assert tracker == before
+                        }
+                    }
+                    .Err(_) => assert tracker == before
+                }
+            }
+            3 => {
+                // Adversarial / edge-case / overflow report probe.
+                let cur_total = match tracker {
+                    .Ingesting { expected_total: exp, .. } => exp
+                    .WaitingBarrier { total } => total
+                    .CompletedWithReport { total, .. } => total
+                }
+                let report = flatline.patterns.BatchReport {
+                    total: draw_count_edge(mut t, cur_total)
+                    succeeded: draw_count_edge(mut t, cur_total)
+                    failed: draw_count_edge(mut t, cur_total)
+                    dead_lettered: draw_count_edge(mut t, cur_total)
+                    revision: match t.pick(5) {
+                        0 => 0
+                        1 => 1
+                        2 => std.u64.saturating_add(max_rev, 1)
+                        3 => std.u64.MAX
+                        _ => t.pick(5)
+                    }
+                }
+                let res = try tracker.apply_barrier_report(report)
+                match res {
+                    .Ok(changed) => {
+                        assert tracker.phase() == flatline.patterns.BatchPhase.CompletedWithReport
+                        if changed {
+                            assert tracker != before
+                        } else {
+                            assert tracker == before
+                        }
+                    }
+                    .Err(_) => assert tracker == before
+                }
+            }
+            4 => {
+                let encoded = std.json.encode<flatline.patterns.BatchTracker>(tracker)
+                let decoded = std.json.decode<flatline.patterns.BatchTracker>(encoded)?
+                assert decoded == tracker
+            }
+            _ => {
+                let _ = tracker.phase()
+                let _ = tracker.is_fully_converged()
+            }
+        }
+
+        assert_no_batch_violations(tracker)
+        match tracker {
+            .Ingesting { .. } => {
+                assert tracker.phase() == flatline.patterns.BatchPhase.Ingesting
+                assert !tracker.is_fully_converged()
+                assert !seen_completed
+            }
+            .WaitingBarrier { .. } => {
+                assert tracker.phase() == flatline.patterns.BatchPhase.WaitingBarrier
+                assert !tracker.is_fully_converged()
+                assert !seen_completed
+            }
+            .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+                assert tracker.phase() == flatline.patterns.BatchPhase.CompletedWithReport
+                assert tracker.is_fully_converged() == (dead_lettered == 0)
+                if seen_completed {
+                    assert revision >= max_rev
+                    assert succeeded >= max_succeeded
+                    assert failed >= max_failed
+                    assert dead_lettered <= min_dlq
+                } else {
+                    seen_completed = true
+                    min_dlq = dead_lettered
+                }
+                max_rev = revision
+                max_succeeded = succeeded
+                max_failed = failed
+                min_dlq = dead_lettered
+                assert total > 0
+                assert revision > 0
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_confidence_route_hot_paths(
+    policy: flatline.patterns.ConfidencePolicy,
+) -> u64 fails { flatline.patterns.RouteError } {
+    let passed: u64 = 0
+
+    let adv = flatline.patterns.evaluate_confidence_route<PipelineStage>(
+        policy,
+        PipelineStage.Ocr,
+        .Some(PipelineStage.Translate),
+        0,
+        9_200,
+    )?
+    if adv == flatline.patterns.RouteDecision.Advance(PipelineStage.Translate)
+        && !adv.is_terminal()
+        && !adv.requires_human()
+    {
+        passed += 1
+    }
+
+    let fb = flatline.patterns.evaluate_confidence_route<PipelineStage>(
+        policy,
+        PipelineStage.Ocr,
+        .Some(PipelineStage.Translate),
+        0,
+        7_000,
+    )?
+    let expected_fb = flatline.patterns.RouteDecision.FallbackTier {
+        stage: PipelineStage.Ocr
+        tier: 1
+    }
+    if fb == expected_fb
+        && !fb.is_terminal()
+        && !fb.requires_human()
+    {
+        passed += 1
+    }
+
+    let done = flatline.patterns.evaluate_confidence_route<PipelineStage>(
+        policy,
+        PipelineStage.Enrich,
+        .None,
+        1,
+        10_000,
+    )?
+    if done == flatline.patterns.RouteDecision.Complete
+        && done.is_terminal()
+        && !done.requires_human()
+    {
+        passed += 1
+    }
+
+    passed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_batch_tracker_convergence() -> u64 fails { flatline.patterns.BatchError } {
+    let tracker = flatline.patterns.BatchTracker.new(3)?
+    let flipped0 = tracker.record_submitted()?
+    let flipped1 = tracker.record_submitted()?
+    let flipped2 = tracker.record_submitted()?
+    if flipped0 || flipped1 || !flipped2 || tracker.is_fully_converged() {
+        return 0
+    }
+
+    let first_changed = tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 3
+        succeeded: 2
+        failed: 0
+        dead_lettered: 1
+        revision: 1
+    })?
+    if !first_changed || tracker.is_fully_converged() {
+        return 0
+    }
+
+    let dup_changed = tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 3
+        succeeded: 2
+        failed: 0
+        dead_lettered: 1
+        revision: 1
+    })?
+    if dup_changed || tracker.is_fully_converged() {
+        return 0
+    }
+
+    let final_changed = tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 3
+        succeeded: 3
+        failed: 0
+        dead_lettered: 0
+        revision: 2
+    })?
+    if !final_changed || !tracker.is_fully_converged() {
+        return 0
+    }
+    if tracker.phase() != flatline.patterns.BatchPhase.CompletedWithReport {
+        return 0
+    }
+
+    1
+}
+
+test "confidence routing hot paths and batch tracker convergence perform zero heap allocations" {
+    let policy = flatline.patterns.ConfidencePolicy {}
+    assert zero_alloc_confidence_route_hot_paths(policy)? == 3
+    assert zero_alloc_batch_tracker_convergence()? == 1
+}

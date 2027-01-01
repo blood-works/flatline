@@ -1,0 +1,166 @@
+namespace flatline.sim.core
+
+/// Record a survived simulated disk crash / power-cut restart (used by `SimFs` crash harnesses).
+pub fn Session.record_disk_crash(mut s: Session) {
+    s.disk_crashes_survived = std.u64.saturating_add(s.disk_crashes_survived, 1)
+    record_chaos_event(
+        mut s,
+        "[POWER CUT] SimFs WAL crash #${s.disk_crashes_survived} -> reopened cleanly",
+    )
+}
+
+/// Queue an interactive burst spike of new workflows to be submitted on upcoming ticks.
+pub fn Session.inject_traffic_spike(mut s: Session) {
+    s.pending_spike_burst = std.u64.saturating_add(s.pending_spike_burst, 6)
+    s.spikes_injected = std.u64.saturating_add(s.spikes_injected, 1)
+    record_chaos_event(
+        mut s,
+        "[SPIKE] +10x burst wave #${s.spikes_injected} injected",
+    )
+}
+
+/// Queue an interactive crash wave injecting both `UnknownOutcome` and abandoned-lease crashes.
+pub fn Session.inject_crash_wave(mut s: Session) {
+    s.faults.trigger_crash_wave(4)
+    s.pending_hard_crashes = std.u64.saturating_add(s.pending_hard_crashes, 2)
+    record_chaos_event(mut s, "[CRASH] worker kill wave -> UnknownOutcome")
+}
+
+/// Immediately run an operator reconciliation (`UnknownOutcome` -> `ExternalWorld` truth) and DLQ replay wave.
+pub fn Session.run_reconcile_and_replay_wave(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let actions = reconcile_and_replay_once(mut s)?
+    if actions == 0 {
+        record_chaos_event(mut s, "[RECONCILE] operator sweep: 0 pending intents")
+    } else {
+        s.last_event = "[RECONCILE] operator wave resolved $actions item(s)"
+    }
+}
+
+/// Toggle an interactive queue pause storm across all simulation queues.
+pub fn Session.toggle_queue_pause_storm(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    if s.pause_storm_active {
+        resume_all_queues(mut s)?
+        record_chaos_event(mut s, "[PAUSE] queue pause storm toggled OFF")
+    } else {
+        let now_ns = wall_now_ns()
+        let queues = all_sim_queues()
+        for q in queues {
+            set_queue_paused_tolerant(q, true, now_ns)?
+        }
+        s.paused_queues = queues
+        s.pause_storm_active = true
+        s.auto_unpause_at_tick = 0
+        record_chaos_event(mut s, "[PAUSE] queue pause storm toggled ON")
+    }
+}
+
+/// Refresh cached workflow/intent counters and sparkline history from `Store`.
+pub fn Session.refresh_counters(
+    mut s: Session,
+) -> (bool, u64) needs { flatline.workflow.Store } fails { Error } {
+    refresh_cached_counters(mut s)?
+}
+
+/// Inject an abandoned-lease SIGKILL crash on one ready due activity intent.
+pub fn Session.trigger_hard_sigkill_crash(
+    mut s: Session,
+    lease_ttl_ns: u64,
+    force_claim: bool,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    simulate_hard_sigkill_crash_with_ttl(mut s, lease_ttl_ns, force_claim)?
+}
+
+/// Advance one producer tick during a concurrent multi-worker soak; returns `true` while ticks remain.
+pub fn Session.step_soak_tick(
+    mut s: Session,
+    hard_crash_lease_ns: u64,
+) -> bool needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    if s.tick >= s.config.total_ticks {
+        return false
+    }
+    s.tick = std.u64.saturating_add(s.tick, 1)
+
+    retry_pending_submissions(mut s)?
+
+    let to_submit = compute_tick_submission_budget(mut s)
+    for _ in 0u64..to_submit {
+        let sub = make_next_submission(mut s)
+        submit_or_queue_retry(mut s, sub, false)?
+    }
+    if !s.recent_submissions.is_empty()
+        && s.rng.chance_pct(s.config.fault_config.duplicate_submit_pct)
+    {
+        let dup_idx = s.rng.range(s.recent_submissions.len())
+        let dup_sub = s.recent_submissions[dup_idx].clone()
+        submit_or_queue_retry(mut s, dup_sub, true)?
+    }
+
+    step_queue_pause_storm(mut s)?
+    simulate_hard_sigkill_crash_with_ttl(mut s, hard_crash_lease_ns, false)?
+    let _ = drive_external_webhooks(mut s)?
+
+    if s.tick % 3 == 0 {
+        let _ = reconcile_and_replay_once(mut s)?
+    }
+
+    s.tick < s.config.total_ticks
+}
+
+/// Disable chaos faults, resume paused queues, and retry pending submissions before soak drain.
+/// Returns `true` if all deferred submissions succeeded.
+pub fn Session.prepare_soak_drain(
+    mut s: Session,
+) -> bool needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    disable_drain_chaos(mut s)
+    resume_all_queues(mut s)?
+
+    for _ in 0u64..MAX_FAULT_RETRY_ATTEMPTS {
+        if s.retry_submissions.is_empty() {
+            break
+        }
+        retry_pending_submissions(mut s)?
+    }
+    if !s.retry_submissions.is_empty() {
+        push_violation(
+            mut s.violations,
+            "liveness_drained",
+            "",
+            s.tick,
+            "concurrent soak failed to submit ${s.retry_submissions.len()} pending retry submission(s)",
+        )
+        return false
+    }
+    true
+}
+
+/// Execute one webhook/reconcile/counter poll round while live runner pools drain.
+/// Returns `(all_terminal && active_intents == 0 && no_pending_delivery, webhook_actions, rec_actions)`.
+pub fn Session.step_soak_drain_round(
+    mut s: Session,
+) -> (bool, u64, u64) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let webhook_actions = drive_external_webhooks(mut s)?
+    let rec_actions = reconcile_and_replay_once(mut s)?
+    let (all_terminal, active_intents) = refresh_cached_counters(mut s)?
+    let pending = flatline.workflow.Store.pending_delivery(wall_now_ns()) catch {
+        err => fail Error.Store(err)
+    }
+    (all_terminal && active_intents == 0 && pending.is_none(), webhook_actions, rec_actions)
+}
+
+/// Verify all 6 global invariants with `require_drained: true` and build the final soak `Report`.
+pub fn Session.finalize_soak_report(
+    mut s: Session,
+    extra_rate_limited: u64,
+) -> Report needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    s.rate_limited = std.u64.saturating_add(s.rate_limited, extra_rate_limited)
+    let _ = refresh_cached_counters(mut s)?
+    let final_violations = verify_invariants(s.world, s.tracked_ids, s.tick, true)?
+    for v in move final_violations {
+        s.violations.push(move v)
+    }
+    build_report_from_session(mut s, 0)
+}

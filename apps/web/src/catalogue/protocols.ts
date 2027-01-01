@@ -218,7 +218,7 @@ export function batch(title: string, children: string, output: string, condition
     identity: "Partition by tenant, run ID and manifest revision. Use one child ID per expected item. Pin the input version and retain output digests across retries.",
     invariant: `Require one verified success per manifest member and check that ${condition}. Counts alone cannot establish membership. Any unresolved child blocks release.`,
     recovery: "Reload the manifest and barrier. Check for missing children after partial launch. Resume only absent submissions by stable ID. Reconcile unknown effects before replay. A dead letter needs explicit replay after diagnosis. Keep successful siblings immutable.",
-    reference: example("BatchParentMachine","Add manifest membership and domain validation. The simulation demonstrates barrier convergence and child replay.","packages/sim-core/flows.blood","packages/sim-core/sim_flows_tests.blood","batch etl e2e"),
+    reference: example("BatchParentMachine","Add manifest membership and domain validation. The simulation demonstrates barrier convergence and child replay.","packages/sim-core/flows/batch.blood","packages/sim-core/tests/flows_e2e_tests.blood","batch etl e2e"),
     ...chart("Planned", ["Released","Review"], [
       ["Planned","Start","Non-empty frozen manifest","Gathering",`Attach the barrier and record work for ${children}.`],
       ["Planned","Empty","No expected members","Review","Do not treat zero results as success."],

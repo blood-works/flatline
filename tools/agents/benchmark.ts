@@ -40,7 +40,7 @@ const CASES: Record<string, CaseSpec> = {
   ],
   saga: [
     "packages/patterns/saga.blood",
-    "packages/patterns/saga_tests.blood",
+    "packages/patterns/tests/unit/saga_unit_tests.blood",
     "SagaTracker",
     "if active != step {",
     "if active == step {",

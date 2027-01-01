@@ -1,0 +1,401 @@
+namespace flatline.sim.core
+
+priv fn tally_flow(mut c: FlowCounters, workflow_type: str, status_tag: str) {
+    c.submitted = std.u64.saturating_add(c.submitted, 1)
+    match workflow_type {
+        "sim.payment.saga" => {
+            if status_tag == "Settled" {
+                c.completed = std.u64.saturating_add(c.completed, 1)
+            } else if status_tag == "Compensated" {
+                c.compensated = std.u64.saturating_add(c.compensated, 1)
+            } else if status_tag == "Escalated" {
+                c.escalated = std.u64.saturating_add(c.escalated, 1)
+            } else {
+                c.active = std.u64.saturating_add(c.active, 1)
+            }
+        }
+        "sim.order.fulfillment" => {
+            if status_tag == "Completed" {
+                c.completed = std.u64.saturating_add(c.completed, 1)
+            } else if status_tag == "Compensated" {
+                c.compensated = std.u64.saturating_add(c.compensated, 1)
+            } else if status_tag == "Escalated" {
+                c.escalated = std.u64.saturating_add(c.escalated, 1)
+            } else {
+                c.active = std.u64.saturating_add(c.active, 1)
+            }
+        }
+        "sim.doc.pipeline" => {
+            if status_tag == "Indexed" {
+                c.completed = std.u64.saturating_add(c.completed, 1)
+            } else if status_tag == "Rejected" {
+                c.rejected = std.u64.saturating_add(c.rejected, 1)
+            } else if status_tag == "Escalated" {
+                c.escalated = std.u64.saturating_add(c.escalated, 1)
+            } else {
+                c.active = std.u64.saturating_add(c.active, 1)
+            }
+        }
+        "sim.batch.etl" => {
+            if status_tag == "Converged" {
+                c.completed = std.u64.saturating_add(c.completed, 1)
+            } else if status_tag == "Escalated" {
+                c.escalated = std.u64.saturating_add(c.escalated, 1)
+            } else {
+                c.active = std.u64.saturating_add(c.active, 1)
+            }
+        }
+        "sim.batch.child" => {
+            if status_tag == "Succeeded" {
+                c.completed = std.u64.saturating_add(c.completed, 1)
+            } else if status_tag == "Failed" {
+                c.rejected = std.u64.saturating_add(c.rejected, 1)
+            } else {
+                c.active = std.u64.saturating_add(c.active, 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn refresh_cached_counters(
+    mut s: Session,
+) -> (bool, u64) needs { flatline.workflow.Store } fails { Error } {
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: SIM_LIST_LIMIT
+    }) catch {
+        err => fail Error.Store(err)
+    }
+
+    let next = CachedCounters {}
+    let all_terminal = true
+    let active_intents: u64 = 0
+
+    for env in workflows {
+        record_tracked_id(mut s, env.workflow_id)
+        next.total_workflows = std.u64.saturating_add(next.total_workflows, 1)
+        next.total_transitions = std.u64.saturating_add(next.total_transitions, env.revision)
+        if !is_terminal_status(env.workflow_type, env.status_tag) {
+            all_terminal = false
+        }
+        match env.workflow_type {
+            "sim.payment.saga" => tally_flow(mut next.payments, env.workflow_type, env.status_tag)
+            "sim.order.fulfillment" => tally_flow(mut next.orders, env.workflow_type, env.status_tag)
+            "sim.doc.pipeline" => tally_flow(mut next.docs, env.workflow_type, env.status_tag)
+            "sim.batch.etl" => tally_flow(mut next.batches, env.workflow_type, env.status_tag)
+            "sim.batch.child" => tally_flow(mut next.batch_children, env.workflow_type, env.status_tag)
+            _ => {}
+        }
+
+        let intents = flatline.workflow.Store.list_intents(env.workflow_id) catch {
+            err => fail Error.Store(err)
+        }
+        for intent in intents {
+            match intent.status {
+                .Pending | .InFlight => {
+                    active_intents = std.u64.saturating_add(active_intents, 1)
+                }
+                .UnknownOutcome => {
+                    next.unknown_pending = std.u64.saturating_add(next.unknown_pending, 1)
+                    active_intents = std.u64.saturating_add(active_intents, 1)
+                }
+                .DeadLetter => {
+                    next.dlq_pending = std.u64.saturating_add(next.dlq_pending, 1)
+                    active_intents = std.u64.saturating_add(active_intents, 1)
+                }
+                .Succeeded | .Failed => {}
+            }
+        }
+    }
+
+    s.cached = next
+    if s.tick > s.last_history_tick {
+        let delta_tx = std.u64.saturating_sub(s.cached.total_transitions, s.prev_total_transitions)
+        push_u64_history(mut s.tick_transitions_history, delta_tx, MAX_SPARKLINE_HISTORY)
+        push_u64_history(
+            mut s.tick_workflows_history,
+            active_workflows_count(s.cached),
+            MAX_SPARKLINE_HISTORY,
+        )
+        s.prev_total_transitions = s.cached.total_transitions
+        s.last_history_tick = s.tick
+    }
+    (all_terminal, active_intents)
+}
+
+priv fn build_report_from_session(
+    mut s: Session,
+    prometheus_bytes: u64,
+) -> Report needs { std.sys.Clock } {
+    let snap = s.world.snapshot()
+    let fstats = s.faults.stats()
+    let drained = s.violations.is_empty()
+    if drained {
+        record_chaos_event(
+            mut s,
+            "[DRAINED] verified ${s.cached.total_workflows} workflows, 0 violations",
+        )
+    } else {
+        record_chaos_event(
+            mut s,
+            "[VIOLATION] drain verification failed (${s.violations.len()} violation(s))",
+        )
+    }
+
+    Report {
+        seed: s.config.seed
+        profile: s.config.profile
+        backend: s.config.backend
+        ticks_executed: s.tick
+        virtual_now_ns: wall_now_ns()
+        total_workflows: s.cached.total_workflows
+        total_transitions: s.cached.total_transitions
+        payments: s.cached.payments
+        orders: s.cached.orders
+        docs: s.cached.docs
+        batches: s.cached.batches
+        batch_children: s.cached.batch_children
+        duplicate_submissions_deduped: s.duplicate_submissions_deduped
+        duplicate_webhooks_ignored: s.duplicate_webhooks_ignored
+        worker_crashes_injected: std.u64.saturating_add(
+            fstats.crashes_injected,
+            s.hard_crashes_injected,
+        )
+        unknown_outcomes_reconciled: s.reconciliations
+        dlq_replays: s.dlq_replays
+        rate_limited: s.rate_limited
+        store_faults_injected: s.store_faults_injected
+        disk_crashes_survived: s.disk_crashes_survived
+        double_executions: snap.double_executions
+        bank_total: snap.bank_total
+        bank_pending_clearing: snap.pending_clearing
+        total_stock: snap.total_stock
+        stock_available: snap.stock_available
+        stock_reserved: snap.stock_reserved
+        stock_shipped: snap.stock_shipped
+        indexed_docs: snap.indexed_docs_count
+        batch_items_processed: snap.batch_items_processed
+        drained
+        prometheus_bytes
+        violations: s.violations.clone()
+    }
+}
+
+/// Capture an in-memory live telemetry snapshot for interactive dashboards and observers.
+pub fn Session.live_snapshot(s: Session) -> LiveSnapshot {
+    let snap = s.world.snapshot()
+    let virtual_now = std.u64.saturating_add(
+        if SIM_WALL_BASE_NS < 0 { 0 } else { SIM_WALL_BASE_NS.to_u64() },
+        std.u64.saturating_mul(s.tick, effective_tick_advance_ns(s.config)),
+    )
+    let sku_available: Vec<u64> = Vec.with_capacity(snap.skus.len())
+    let sku_reserved: Vec<u64> = Vec.with_capacity(snap.skus.len())
+    let sku_shipped: Vec<u64> = Vec.with_capacity(snap.skus.len())
+    for sku in snap.skus {
+        sku_available.push(sku.available)
+        sku_reserved.push(sku.reserved)
+        sku_shipped.push(sku.shipped)
+    }
+    LiveSnapshot {
+        seed: s.config.seed
+        profile: s.config.profile
+        backend: s.config.backend
+        tick: s.tick
+        total_ticks: s.config.total_ticks
+        virtual_now_ns: virtual_now
+        total_workflows: s.cached.total_workflows
+        target_workflows: s.config.target_workflows
+        total_transitions: s.cached.total_transitions
+        rate_limited: s.rate_limited
+        payments: s.cached.payments
+        orders: s.cached.orders
+        docs: s.cached.docs
+        batches: s.cached.batches
+        bank_total: snap.bank_total
+        bank_pending_clearing: snap.pending_clearing
+        bank_accounts: snap.accounts
+        stock_available: snap.stock_available
+        stock_reserved: snap.stock_reserved
+        stock_shipped: snap.stock_shipped
+        sku_available
+        sku_reserved
+        sku_shipped
+        double_executions: snap.double_executions
+        unknown_outcomes_pending: s.cached.unknown_pending
+        unknown_outcomes_reconciled: s.reconciliations
+        dlq_pending: s.cached.dlq_pending
+        dlq_replayed: s.dlq_replays
+        disk_crashes_survived: s.disk_crashes_survived
+        queue_pause_storm_active: s.pause_storm_active
+        last_event: s.last_event.clone()
+        tick_transitions_history: s.tick_transitions_history.clone()
+        tick_workflows_history: s.tick_workflows_history.clone()
+        recent_events: s.recent_events.clone()
+        violations: s.violations.clone()
+    }
+}
+
+priv fn pod_slot_view(slot: ActivePodSlot) -> PodSlotView {
+    match slot.ticket {
+        .Some(ref_ticket) => {
+            let pct = std.num.min(
+                (slot.ticks_remaining * 100) / std.num.max(slot.total_ticks, 1),
+                100,
+            )
+            PodSlotView {
+                pod_idx: slot.pod_idx
+                queue: ref_ticket.queue()
+                node_name: slot.node_name.clone()
+                active: true
+                workflow_id: ref_ticket.workflow_id()
+                activity: ref_ticket.activity_name()
+                attempt: ref_ticket.attempt()
+                lease_remaining_pct: pct
+                crashed_cooldown: slot.crashed_cooldown
+            }
+        }
+        .None => PodSlotView {
+            pod_idx: slot.pod_idx
+            queue: slot.queue.clone()
+            node_name: slot.node_name.clone()
+            active: false
+            workflow_id: ""
+            activity: ""
+            attempt: 0
+            lease_remaining_pct: 0
+            crashed_cooldown: slot.crashed_cooldown
+        }
+    }
+}
+
+priv fn emit_store_delta_events(
+    mut s: InteractiveSession,
+    mut events: Vec<VisualEvent>,
+) needs { flatline.workflow.Store } fails { Error } {
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: SIM_LIST_LIMIT
+    }) catch {
+        err => fail Error.Store(err)
+    }
+    for env in workflows {
+        let wf_id = env.workflow_id
+        record_tracked_id(mut s.session, wf_id)
+        let prev_rev = match s.known_revisions.get_view(wf_id) {
+            .Some(r) => r
+            .None => 0
+        }
+        let is_new = !s.known_revisions.contains(wf_id)
+        if is_new || env.revision > prev_rev {
+            s.known_revisions.insert(wf_id.clone(), env.revision)
+            let seq = next_event_seq(mut s)
+            push_visual_event(
+                s,
+                mut events,
+                VisualEvent.VaultCommitted {
+                    seq
+                    tick: s.session.tick
+                    workflow_id: wf_id.clone()
+                    revision: env.revision
+                    status_tag: env.status_tag.clone()
+                },
+            )
+        }
+        if is_terminal_status(env.workflow_type, env.status_tag)
+            && !s.known_terminal.contains(wf_id)
+        {
+            s.known_terminal.insert(wf_id.clone(), true)
+            let seq = next_event_seq(mut s)
+            push_visual_event(
+                s,
+                mut events,
+                VisualEvent.MissionFinished {
+                    seq
+                    tick: s.session.tick
+                    workflow_id: wf_id.clone()
+                    family: env.workflow_type.clone()
+                    status_tag: env.status_tag.clone()
+                },
+            )
+        }
+    }
+}
+
+priv fn build_missions_list() -> Vec<MissionBrief> needs { flatline.workflow.Store } fails { Error } {
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: SIM_LIST_LIMIT
+    }) catch {
+        err => fail Error.Store(err)
+    }
+    let out: Vec<MissionBrief> = []
+    let count: u64 = 0
+    for env in workflows {
+        if count >= MAX_MISSIONS_IN_FRAME {
+            break
+        }
+        let intents = flatline.workflow.Store.list_intents(env.workflow_id) catch {
+            err => fail Error.Store(err)
+        }
+        let pending: u64 = 0
+        let unknown: u64 = 0
+        let dlq: u64 = 0
+        for intent in intents {
+            match intent.status {
+                .Pending | .InFlight => { pending = std.u64.saturating_add(pending, 1) }
+                .UnknownOutcome => { unknown = std.u64.saturating_add(unknown, 1) }
+                .DeadLetter => { dlq = std.u64.saturating_add(dlq, 1) }
+                .Succeeded | .Failed => {}
+            }
+        }
+        out.push(MissionBrief {
+            workflow_id: env.workflow_id.clone()
+            workflow_type: env.workflow_type.clone()
+            status_tag: env.status_tag.clone()
+            revision: env.revision
+            pending_intents: pending
+            unknown_intents: unknown
+            dlq_intents: dlq
+            updated_at_ns: env.updated_at_ns
+        })
+        count = std.u64.saturating_add(count, 1)
+    }
+    out
+}
+
+priv fn build_frame_packet(
+    mut s: InteractiveSession,
+    move events: Vec<VisualEvent>,
+) -> FramePacket needs { flatline.workflow.Store } fails { Error } {
+    let _ = refresh_cached_counters(mut s.session)?
+    let missions = build_missions_list()?
+    let (consumer_deliveries, return_acks) = s.session.world.delivery_counts()
+    let paused_queues: Vec<str> = []
+    for q in all_sim_queues() {
+        let paused = flatline.workflow.Store.is_queue_paused(q) catch {
+            err => fail Error.Store(err)
+        }
+        if paused {
+            paused_queues.push(q.clone())
+        }
+    }
+    s.session.paused_queues = paused_queues.clone()
+    let pods: Vec<PodSlotView> = Vec.with_capacity(INTERACTIVE_POD_COUNT)
+    pods.push(pod_slot_view(s.pod_0))
+    pods.push(pod_slot_view(s.pod_1))
+    pods.push(pod_slot_view(s.pod_2))
+    pods.push(pod_slot_view(s.pod_3))
+    FramePacket {
+        schema_version: 1
+        source: "wasm"
+        cursor_seq: s.event_seq
+        cursor_reset: false
+        scenario: s.scenario
+        snapshot: s.session.live_snapshot()
+        pods
+        paused_queues
+        missions
+        events
+        consumer_deliveries
+        return_acks
+        dlq_parked_total: s.dlq_parked_total
+    }
+}

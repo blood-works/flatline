@@ -1,0 +1,554 @@
+namespace flatline.patterns.tests
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum TransferStep {
+    Reserve
+    Debit
+    Journal
+}
+
+@derive(Eq, Hash, Show)
+priv struct TransferState {
+    saga: flatline.patterns.SagaTracker<TransferStep>
+    executed: Vec<TransferStep>
+}
+
+@derive(Copy, Eq, Show)
+priv enum TransferEvent {
+    RecordStep(TransferStep)
+    RetryTransient
+    FinishForward
+    FailForward
+    AckCompensation(TransferStep)
+    EscalateCompensation(TransferStep)
+}
+
+@derive(Copy, Eq, Show)
+priv enum TransferCmd {
+    RunStep(TransferStep)
+    RunCompensation(TransferStep)
+    AlertOperator
+}
+
+@derive(Copy, Eq, Show)
+priv struct TransferMachine {}
+
+priv fn assert_no_violations<StepId: Eq>(t: flatline.patterns.SagaTracker<StepId>) needs { std.test.Asserts } {
+    let violations: Vec<flatline.state.InvariantViolation> = []
+    t.check_invariants(mut violations)
+    assert violations.is_empty()
+}
+
+priv fn has_violation(violations: [flatline.state.InvariantViolation], name: str) -> bool {
+    for v in violations {
+        if v.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn next_forward_step(executed: [TransferStep]) -> Option<TransferStep> {
+    match executed.len() {
+        0 => .Some(TransferStep.Reserve)
+        1 => .Some(TransferStep.Debit)
+        2 => .Some(TransferStep.Journal)
+        _ => .None
+    }
+}
+
+priv fn check_transfer_invariants(
+    s: TransferState,
+    mut out: Vec<flatline.state.InvariantViolation>,
+) {
+    s.saga.check_invariants(mut out)
+
+    let active_count: u64 = if s.saga.active_compensation.is_some() { 1 } else { 0 }
+    let accounted = std.u64.saturating_add(
+        std.u64.saturating_add(s.saga.completed_steps.len(), s.saga.compensated_steps.len()),
+        active_count,
+    )
+    if accounted != s.executed.len() {
+        out.push(flatline.state.InvariantViolation {
+            name: "saga_step_conservation"
+            detail: "accounted saga steps do not match executed forward steps"
+        })
+    }
+
+    if s.saga.phase is .Compensated {
+        if s.saga.compensated_steps.len() != s.executed.len() {
+            out.push(flatline.state.InvariantViolation {
+                name: "lifo_compensation_order"
+                detail: "compensated_steps length differs from executed steps"
+            })
+        } else {
+            let n = s.executed.len()
+            for i in 0..n {
+                let rev_idx = n - 1 - i
+                if s.saga.compensated_steps[i] != s.executed[rev_idx] {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "lifo_compensation_order"
+                        detail: "compensated_steps is not exact reverse LIFO order"
+                    })
+                    break
+                }
+            }
+        }
+    }
+}
+
+impl flatline.state.Machine<TransferState, TransferEvent, TransferCmd> for TransferMachine {
+    fn initial(_m: TransferMachine) -> TransferState {
+        TransferState {
+            saga: flatline.patterns.SagaTracker.new<TransferStep>()
+            executed: []
+        }
+    }
+
+    fn step(
+        _m: TransferMachine,
+        s: TransferState,
+        e: TransferEvent,
+    ) -> flatline.state.Transition<TransferState, TransferCmd> {
+        match e {
+            .RecordStep(step) => {
+                let expected = next_forward_step(s.executed)
+                if expected != .Some(step) {
+                    return flatline.state.reject(s.clone(), "unexpected forward step")
+                }
+                let next_saga = s.saga.clone()
+                let res = try next_saga.record_completed(step)
+                match res {
+                    .Ok(_) => {
+                        let next_exec = s.executed.clone()
+                        next_exec.push(step)
+                        let cmds: Vec<TransferCmd> = match next_forward_step(next_exec) {
+                            .Some(next_step) => [TransferCmd.RunStep(next_step)]
+                            .None => []
+                        }
+                        flatline.state.accept(
+                            TransferState { saga: next_saga, executed: next_exec },
+                            move cmds,
+                        )
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .RetryTransient => {
+                if s.saga.is_terminal() {
+                    flatline.state.reject(s.clone(), "cannot retry terminal saga")
+                } else {
+                    flatline.state.accept_quiet(s.clone())
+                }
+            }
+            .FinishForward => {
+                if s.executed.len() != 3 {
+                    return flatline.state.reject(s.clone(), "cannot finish before all steps")
+                }
+                let next_saga = s.saga.clone()
+                let res = try next_saga.mark_completed()
+                match res {
+                    .Ok(_) => flatline.state.accept_quiet(
+                        TransferState { saga: next_saga, executed: s.executed.clone() }
+                    )
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .FailForward => {
+                let next_saga = s.saga.clone()
+                let res = try next_saga.begin_compensation("forward_failed")
+                match move res {
+                    .Ok(.Compensate(comp_step)) => flatline.state.accept(
+                        TransferState { saga: next_saga, executed: s.executed.clone() },
+                        [TransferCmd.RunCompensation(comp_step)],
+                    )
+                    .Ok(.AllCompensated) => flatline.state.accept_quiet(
+                        TransferState { saga: next_saga, executed: s.executed.clone() }
+                    )
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .AckCompensation(step) => {
+                let next_saga = s.saga.clone()
+                let res = try next_saga.complete_compensation(step)
+                match move res {
+                    .Ok(.Compensate(next_comp)) => flatline.state.accept(
+                        TransferState { saga: next_saga, executed: s.executed.clone() },
+                        [TransferCmd.RunCompensation(next_comp)],
+                    )
+                    .Ok(.AllCompensated) => flatline.state.accept_quiet(
+                        TransferState { saga: next_saga, executed: s.executed.clone() }
+                    )
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .EscalateCompensation(step) => {
+                let next_saga = s.saga.clone()
+                let res = try next_saga.escalate_compensation(step, "compensation_failed")
+                match res {
+                    .Ok(_) => flatline.state.accept(
+                        TransferState { saga: next_saga, executed: s.executed.clone() },
+                        [TransferCmd.AlertOperator],
+                    )
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+        }
+    }
+
+    fn events(_m: TransferMachine, s: TransferState, mut out: Vec<TransferEvent>) {
+        match s.saga.phase {
+            .Running => {
+                out.push(TransferEvent.RetryTransient)
+                match next_forward_step(s.executed) {
+                    .Some(step) => out.push(TransferEvent.RecordStep(step))
+                    .None => out.push(TransferEvent.FinishForward)
+                }
+                out.push(TransferEvent.FailForward)
+            }
+            .Compensating => {
+                out.push(TransferEvent.RetryTransient)
+                if s.saga.pending_compensation() is .Some(active) {
+                    out.push(TransferEvent.AckCompensation(active))
+                    out.push(TransferEvent.EscalateCompensation(active))
+                }
+            }
+            .Completed | .Compensated | .CompensationEscalated => {}
+        }
+    }
+
+    fn event_name(_m: TransferMachine, e: TransferEvent) -> str {
+        match e {
+            .RecordStep(.Reserve) => "RecordReserve"
+            .RecordStep(.Debit) => "RecordDebit"
+            .RecordStep(.Journal) => "RecordJournal"
+            .RetryTransient => "RetryTransient"
+            .FinishForward => "FinishForward"
+            .FailForward => "FailForward"
+            .AckCompensation(.Reserve) => "AckReserve"
+            .AckCompensation(.Debit) => "AckDebit"
+            .AckCompensation(.Journal) => "AckJournal"
+            .EscalateCompensation(.Reserve) => "EscalateReserve"
+            .EscalateCompensation(.Debit) => "EscalateDebit"
+            .EscalateCompensation(.Journal) => "EscalateJournal"
+        }
+    }
+
+    fn check_invariants(
+        _m: TransferMachine,
+        s: TransferState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        check_transfer_invariants(s, mut out)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TransferPred {
+    IsRunning
+    IsCompensating
+    IsTerminal
+}
+
+@derive(Copy, Eq, Show)
+priv enum TransferLaw {
+    ForwardProgress
+    CompensationProgress
+}
+
+@derive(Copy)
+priv struct TransferTemporalModel {
+    inner: flatline.state.MachineModel<TransferMachine, TransferState, TransferCmd>
+}
+
+impl verify.Model<TransferState, TransferEvent> for TransferTemporalModel {
+    fn init(m: TransferTemporalModel, mut out: Vec<TransferState>) {
+        m.inner.init(mut out)
+    }
+
+    fn actions(m: TransferTemporalModel, s: TransferState, mut out: Vec<TransferEvent>) {
+        m.inner.actions(s, mut out)
+    }
+
+    fn step(m: TransferTemporalModel, s: TransferState, a: TransferEvent) -> Option<TransferState> {
+        m.inner.step(s, a)
+    }
+
+    fn check(m: TransferTemporalModel, s: TransferState, mut broken: Vec<verify.FailureId>) {
+        m.inner.check(s, mut broken)
+    }
+}
+
+impl verify.Named<TransferEvent> for TransferTemporalModel {
+    fn action_name(m: TransferTemporalModel, a: TransferEvent) -> str {
+        m.inner.action_name(a)
+    }
+}
+
+impl verify.Temporal<TransferState, TransferEvent, TransferPred, TransferLaw> for TransferTemporalModel {
+    fn holds(
+        _m: TransferTemporalModel,
+        p: TransferPred,
+        s: TransferState,
+    ) -> bool {
+        match p {
+            .IsRunning => s.saga.phase is .Running
+            .IsCompensating => s.saga.phase is .Compensating
+            .IsTerminal => s.saga.is_terminal()
+        }
+    }
+
+    fn law(
+        _m: TransferTemporalModel,
+        a: TransferEvent,
+    ) -> Option<TransferLaw> {
+        match a {
+            .RecordStep(_) | .FinishForward | .FailForward => .Some(TransferLaw.ForwardProgress)
+            .AckCompensation(_) | .EscalateCompensation(_) => .Some(TransferLaw.CompensationProgress)
+            .RetryTransient => .None
+        }
+    }
+
+    fn law_bit(
+        _m: TransferTemporalModel,
+        law: TransferLaw,
+    ) -> u8 {
+        match law {
+            .ForwardProgress => 0
+            .CompensationProgress => 1
+        }
+    }
+
+    fn properties(
+        _m: TransferTemporalModel,
+        mut _props: Vec<verify.Property<TransferPred>>,
+        mut _fair: Vec<verify.Fairness<TransferLaw>>,
+    ) {}
+}
+
+@derive(Copy, Eq, Show)
+priv enum SagaPhaseEvent {
+    CompleteForward
+    FailZeroSteps
+    FailWithSteps
+    CompensateNext
+    FinishCompensation
+    Escalate
+}
+
+@derive(Copy, Eq, Show)
+priv enum SagaPhaseCmd {
+    None
+}
+
+@derive(Copy, Eq, Show)
+priv struct SagaPhaseMachine {}
+
+impl flatline.state.Machine<flatline.patterns.SagaPhase, SagaPhaseEvent, SagaPhaseCmd> for SagaPhaseMachine {
+    fn initial(_m: SagaPhaseMachine) -> flatline.patterns.SagaPhase {
+        flatline.patterns.SagaPhase.Running
+    }
+
+    fn step(
+        _m: SagaPhaseMachine,
+        s: flatline.patterns.SagaPhase,
+        e: SagaPhaseEvent,
+    ) -> flatline.state.Transition<flatline.patterns.SagaPhase, SagaPhaseCmd> {
+        match s {
+            .Running => match e {
+                .CompleteForward => flatline.state.accept_quiet(flatline.patterns.SagaPhase.Completed)
+                .FailZeroSteps => flatline.state.accept_quiet(flatline.patterns.SagaPhase.Compensated)
+                .FailWithSteps => flatline.state.accept_quiet(flatline.patterns.SagaPhase.Compensating)
+                .CompensateNext | .FinishCompensation | .Escalate => {
+                    flatline.state.reject(s, "invalid event while Running")
+                }
+            }
+            .Compensating => match e {
+                .CompensateNext => flatline.state.accept_quiet(flatline.patterns.SagaPhase.Compensating)
+                .FinishCompensation => flatline.state.accept_quiet(flatline.patterns.SagaPhase.Compensated)
+                .Escalate => flatline.state.accept_quiet(flatline.patterns.SagaPhase.CompensationEscalated)
+                .CompleteForward | .FailZeroSteps | .FailWithSteps => {
+                    flatline.state.reject(s, "invalid event while Compensating")
+                }
+            }
+            .Completed | .Compensated | .CompensationEscalated => {
+                flatline.state.reject(s, "terminal phase")
+            }
+        }
+    }
+
+    fn events(_m: SagaPhaseMachine, s: flatline.patterns.SagaPhase, mut out: Vec<SagaPhaseEvent>) {
+        match s {
+            .Running => {
+                out.push(SagaPhaseEvent.CompleteForward)
+                out.push(SagaPhaseEvent.FailZeroSteps)
+                out.push(SagaPhaseEvent.FailWithSteps)
+            }
+            .Compensating => {
+                out.push(SagaPhaseEvent.CompensateNext)
+                out.push(SagaPhaseEvent.FinishCompensation)
+                out.push(SagaPhaseEvent.Escalate)
+            }
+            .Completed | .Compensated | .CompensationEscalated => {}
+        }
+    }
+
+    fn event_name(_m: SagaPhaseMachine, e: SagaPhaseEvent) -> str {
+        match e {
+            .CompleteForward => "CompleteForward"
+            .FailZeroSteps => "FailZeroSteps"
+            .FailWithSteps => "FailWithSteps"
+            .CompensateNext => "CompensateNext"
+            .FinishCompensation => "FinishCompensation"
+            .Escalate => "Escalate"
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct SkippedCompTransferMachine {}
+
+impl flatline.state.Machine<TransferState, TransferEvent, TransferCmd> for SkippedCompTransferMachine {
+    fn initial(_m: SkippedCompTransferMachine) -> TransferState {
+        TransferMachine {}.initial()
+    }
+
+    fn step(
+        _m: SkippedCompTransferMachine,
+        s: TransferState,
+        e: TransferEvent,
+    ) -> flatline.state.Transition<TransferState, TransferCmd> {
+        match e {
+            .AckCompensation(step) => {
+                // Mutant bug: clears remaining completed_steps and marks Compensated immediately.
+                let broken = s.saga.clone()
+                broken.compensated_steps.push(step)
+                broken.completed_steps.clear()
+                broken.active_compensation = .None
+                broken.phase = flatline.patterns.SagaPhase.Compensated
+                flatline.state.accept_quiet(
+                    TransferState { saga: broken, executed: s.executed.clone() }
+                )
+            }
+            .RecordStep(_) | .RetryTransient | .FinishForward | .FailForward | .EscalateCompensation(_) => {
+                TransferMachine {}.step(s, e)
+            }
+        }
+    }
+
+    fn events(_m: SkippedCompTransferMachine, s: TransferState, mut out: Vec<TransferEvent>) {
+        TransferMachine {}.events(s, mut out)
+    }
+
+    fn event_name(_m: SkippedCompTransferMachine, e: TransferEvent) -> str {
+        TransferMachine {}.event_name(e)
+    }
+
+    fn check_invariants(
+        _m: SkippedCompTransferMachine,
+        s: TransferState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        check_transfer_invariants(s, mut out)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PrematureCompensatedMachine {}
+
+impl flatline.state.Machine<TransferState, TransferEvent, TransferCmd> for PrematureCompensatedMachine {
+    fn initial(_m: PrematureCompensatedMachine) -> TransferState {
+        TransferMachine {}.initial()
+    }
+
+    fn step(
+        _m: PrematureCompensatedMachine,
+        s: TransferState,
+        e: TransferEvent,
+    ) -> flatline.state.Transition<TransferState, TransferCmd> {
+        match e {
+            .AckCompensation(step) => {
+                // Mutant bug: marks Compensated while leaving remaining completed_steps uncompensated.
+                let broken = s.saga.clone()
+                broken.compensated_steps.push(step)
+                broken.active_compensation = .None
+                broken.phase = flatline.patterns.SagaPhase.Compensated
+                flatline.state.accept_quiet(
+                    TransferState { saga: broken, executed: s.executed.clone() }
+                )
+            }
+            .RecordStep(_) | .RetryTransient | .FinishForward | .FailForward | .EscalateCompensation(_) => {
+                TransferMachine {}.step(s, e)
+            }
+        }
+    }
+
+    fn events(_m: PrematureCompensatedMachine, s: TransferState, mut out: Vec<TransferEvent>) {
+        TransferMachine {}.events(s, mut out)
+    }
+
+    fn event_name(_m: PrematureCompensatedMachine, e: TransferEvent) -> str {
+        TransferMachine {}.event_name(e)
+    }
+
+    fn check_invariants(
+        _m: PrematureCompensatedMachine,
+        s: TransferState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.saga.check_invariants(mut out)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct BadActionsTransferMachine {}
+
+impl flatline.state.Machine<TransferState, TransferEvent, TransferCmd> for BadActionsTransferMachine {
+    fn initial(_m: BadActionsTransferMachine) -> TransferState {
+        TransferMachine {}.initial()
+    }
+
+    fn step(
+        _m: BadActionsTransferMachine,
+        s: TransferState,
+        e: TransferEvent,
+    ) -> flatline.state.Transition<TransferState, TransferCmd> {
+        TransferMachine {}.step(s, e)
+    }
+
+    fn events(_m: BadActionsTransferMachine, s: TransferState, mut out: Vec<TransferEvent>) {
+        TransferMachine {}.events(s, mut out)
+        if s.saga.phase is .Running {
+            out.push(TransferEvent.AckCompensation(TransferStep.Reserve))
+        }
+    }
+
+    fn event_name(_m: BadActionsTransferMachine, e: TransferEvent) -> str {
+        TransferMachine {}.event_name(e)
+    }
+
+    fn check_invariants(
+        _m: BadActionsTransferMachine,
+        s: TransferState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        check_transfer_invariants(s, mut out)
+    }
+}
+
+priv fn draw_step(mut t: std.Tape) -> TransferStep {
+    match t.pick(3) {
+        0 => TransferStep.Reserve
+        1 => TransferStep.Debit
+        _ => TransferStep.Journal
+    }
+}
+
+priv fn draw_reason(mut t: std.Tape) -> str {
+    match t.pick(4) {
+        0 => ""
+        1 => "   "
+        2 => "provider_rejected"
+        _ => "gateway_unknown_outcome"
+    }
+}

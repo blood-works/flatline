@@ -1,0 +1,560 @@
+namespace flatline.sim.core
+
+// =============================================================================
+// Flow 1: Payment Ledger Transfer Saga (WF_PAYMENT_SAGA)
+// =============================================================================
+
+/// Coarse lifecycle phase of Flow 1 (`PaymentSagaMachine`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, verify.Statechart)
+pub enum PaymentPhase {
+    @verify.Statechart(initial: true)
+    Pending
+    Debiting
+    Crediting
+    Clearing
+    @verify.Statechart(terminal: true)
+    Settled
+    Compensating
+    @verify.Statechart(terminal: true)
+    Compensated
+    @verify.Statechart(terminal: true)
+    Escalated
+}
+
+/// Forward saga steps tracked by `PaymentSagaMachine` for exact LIFO compensation.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PaymentStep {
+    DebitSource
+    CreditDestination
+    ExternalClearing
+}
+
+/// Durable state of a payment transfer saga workflow.
+@derive(Eq, Hash, Show, std.Json, verify.Statechart)
+pub struct PaymentSagaState {
+    @verify.Statechart(phase: true)
+    pub phase: PaymentPhase = .Pending
+    pub transfer_id: str = ""
+    pub from_account: u64 = 0
+    pub to_account: u64 = 1
+    pub amount: u64 = 0
+    pub clearing_sla_ns: u64 = PAYMENT_CLEARING_SLA_NS
+    pub saga: flatline.patterns.SagaTracker<PaymentStep>
+    pub debit_ref: str = ""
+    pub credit_ref: str = ""
+    pub clearing_ref: str = ""
+    pub clearing_submitted: bool = false
+    pub sla_timer_id: str = ""
+    pub unknown_intent_key: str = ""
+}
+
+/// Domain events applied to `PaymentSagaMachine`.
+@derive(Eq, Show)
+pub enum PaymentSagaEvent {
+    Submit {
+        transfer_id: str
+        from_account: u64
+        to_account: u64
+        amount: u64
+        clearing_sla_ns: u64 = PAYMENT_CLEARING_SLA_NS
+    }
+    DebitSucceeded { debit_ref: str }
+    DebitFailed { reason: str }
+    DebitOutcomeUnknown { idempotency_key: str }
+    CreditSucceeded { credit_ref: str }
+    CreditFailed { reason: str }
+    CreditOutcomeUnknown { idempotency_key: str }
+    ClearingSubmitted { clearing_ref: str }
+    ClearingFailed { reason: str }
+    ClearingOutcomeUnknown { idempotency_key: str }
+    ClearingSettled
+    ClearingRejected { reason: str }
+    ClearingSlaExpired
+    CompensationSucceeded { step: PaymentStep }
+    CompensationFailed { step: PaymentStep, reason: str }
+}
+
+/// Side-effecting activity commands emitted by `PaymentSagaMachine`.
+@derive(Eq, Show)
+pub enum PaymentSagaCmd {
+    DebitSource { transfer_id: str, from_account: u64, amount: u64 }
+    CreditDestination { transfer_id: str, to_account: u64, amount: u64 }
+    SettleExternalClearing { transfer_id: str, to_account: u64, amount: u64 }
+    ReverseCredit { transfer_id: str, to_account: u64, amount: u64 }
+    RefundDebit { transfer_id: str, from_account: u64, amount: u64 }
+}
+
+/// Pure, deterministic double-entry payment transfer saga state machine.
+@derive(Copy, Eq, Show)
+pub struct PaymentSagaMachine {}
+
+/// Input parameters for submitting a new `PaymentSagaMachine` workflow.
+@derive(Eq, Show, std.Json)
+pub struct PaymentSagaSubmit {
+    pub transfer_id: str
+    pub from_account: u64
+    pub to_account: u64
+    pub amount: u64
+    pub clearing_sla_ns: u64 = PAYMENT_CLEARING_SLA_NS
+    pub dedupe_key: Option<str> = .None
+}
+
+/// Return the canonical status tag string for a `PaymentPhase`.
+pub fn payment_phase_tag(phase: PaymentPhase) -> str {
+    match phase {
+        .Pending => "Pending"
+        .Debiting => "Debiting"
+        .Crediting => "Crediting"
+        .Clearing => "Clearing"
+        .Settled => "Settled"
+        .Compensating => "Compensating"
+        .Compensated => "Compensated"
+        .Escalated => "Escalated"
+    }
+}
+
+priv fn payment_comp_cmd(s: PaymentSagaState, step: PaymentStep) -> Option<PaymentSagaCmd> {
+    match step {
+        .CreditDestination => .Some(PaymentSagaCmd.ReverseCredit {
+            transfer_id: s.transfer_id.clone()
+            to_account: s.to_account
+            amount: s.amount
+        })
+        .DebitSource => .Some(PaymentSagaCmd.RefundDebit {
+            transfer_id: s.transfer_id.clone()
+            from_account: s.from_account
+            amount: s.amount
+        })
+        .ExternalClearing => .None
+    }
+}
+
+priv fn start_payment_compensation(
+    move prev: PaymentSagaState,
+    move next: PaymentSagaState,
+    reason: str,
+    fallback: str,
+) -> flatline.state.Transition<PaymentSagaState, PaymentSagaCmd> {
+    next.sla_timer_id = ""
+    next.unknown_intent_key = ""
+    let why = non_blank_reason(reason, fallback)
+    let comp = try next.saga.begin_compensation(why)
+    match comp {
+        .Ok(.Compensate(step)) => {
+            let .Some(cmd) = payment_comp_cmd(next, step) else {
+                return flatline.state.reject(move prev, "unsupported payment compensation step")
+            }
+            next.phase = PaymentPhase.Compensating
+            flatline.state.accept(move next, [move cmd])
+        }
+        .Ok(.AllCompensated) => {
+            next.phase = PaymentPhase.Compensated
+            flatline.state.accept_quiet(move next)
+        }
+        .Err(err) => flatline.state.reject(move prev, std.text.show(err))
+    }
+}
+
+impl flatline.state.Machine<PaymentSagaState, PaymentSagaEvent, PaymentSagaCmd> for PaymentSagaMachine {
+    fn initial(_m: PaymentSagaMachine) -> PaymentSagaState {
+        PaymentSagaState {
+            saga: flatline.patterns.SagaTracker.new()
+        }
+    }
+
+    fn step(
+        _m: PaymentSagaMachine,
+        s: PaymentSagaState,
+        e: PaymentSagaEvent,
+    ) -> flatline.state.Transition<PaymentSagaState, PaymentSagaCmd> {
+        match e {
+            .Submit { transfer_id, from_account, to_account, amount, clearing_sla_ns } => {
+                if s.phase != PaymentPhase.Pending {
+                    return flatline.state.ignore(s.clone(), "payment already submitted")
+                }
+                if is_blank_text(transfer_id)
+                    || amount == 0
+                    || from_account >= BANK_ACCOUNT_COUNT
+                    || to_account >= BANK_ACCOUNT_COUNT
+                    || from_account == to_account
+                {
+                    return flatline.state.reject(s.clone(), "invalid payment transfer parameters")
+                }
+                let sla = if clearing_sla_ns == 0 { PAYMENT_CLEARING_SLA_NS } else { clearing_sla_ns }
+                let next = PaymentSagaState {
+                    phase: PaymentPhase.Debiting
+                    transfer_id: transfer_id.clone()
+                    from_account
+                    to_account
+                    amount
+                    clearing_sla_ns: sla
+                    saga: flatline.patterns.SagaTracker.new()
+                }
+                flatline.state.accept(
+                    move next,
+                    [PaymentSagaCmd.DebitSource {
+                        transfer_id: transfer_id.clone()
+                        from_account
+                        amount
+                    }],
+                )
+            }
+            .DebitOutcomeUnknown { idempotency_key } => {
+                if s.phase != PaymentPhase.Debiting {
+                    return flatline.state.ignore(s.clone(), "unexpected DebitOutcomeUnknown")
+                }
+                let next = s.clone()
+                next.unknown_intent_key = idempotency_key.clone()
+                flatline.state.accept_quiet(move next)
+            }
+            .DebitSucceeded { debit_ref } => {
+                if s.phase != PaymentPhase.Debiting {
+                    return flatline.state.ignore(s.clone(), "unexpected DebitSucceeded")
+                }
+                if is_blank_text(debit_ref) {
+                    return flatline.state.reject(s.clone(), "debit_ref must not be blank")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(PaymentStep.DebitSource)
+                match rec {
+                    .Ok(()) => {
+                        next.debit_ref = debit_ref.clone()
+                        next.unknown_intent_key = ""
+                        next.phase = PaymentPhase.Crediting
+                        flatline.state.accept(
+                            move next,
+                            [PaymentSagaCmd.CreditDestination {
+                                transfer_id: s.transfer_id.clone()
+                                to_account: s.to_account
+                                amount: s.amount
+                            }],
+                        )
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .DebitFailed { reason } => {
+                if s.phase != PaymentPhase.Debiting {
+                    return flatline.state.ignore(s.clone(), "unexpected DebitFailed")
+                }
+                let next = s.clone()
+                start_payment_compensation(s.clone(), move next, reason, "debit failed")
+            }
+            .CreditOutcomeUnknown { idempotency_key } => {
+                if s.phase != PaymentPhase.Crediting {
+                    return flatline.state.ignore(s.clone(), "unexpected CreditOutcomeUnknown")
+                }
+                let next = s.clone()
+                next.unknown_intent_key = idempotency_key.clone()
+                flatline.state.accept_quiet(move next)
+            }
+            .CreditSucceeded { credit_ref } => {
+                if s.phase != PaymentPhase.Crediting {
+                    return flatline.state.ignore(s.clone(), "unexpected CreditSucceeded")
+                }
+                if is_blank_text(credit_ref) {
+                    return flatline.state.reject(s.clone(), "credit_ref must not be blank")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(PaymentStep.CreditDestination)
+                match rec {
+                    .Ok(()) => {
+                        next.credit_ref = credit_ref.clone()
+                        next.unknown_intent_key = ""
+                        next.phase = PaymentPhase.Clearing
+                        next.clearing_submitted = false
+                        flatline.state.accept(
+                            move next,
+                            [PaymentSagaCmd.SettleExternalClearing {
+                                transfer_id: s.transfer_id.clone()
+                                to_account: s.to_account
+                                amount: s.amount
+                            }],
+                        )
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .CreditFailed { reason } => {
+                if s.phase != PaymentPhase.Crediting {
+                    return flatline.state.ignore(s.clone(), "unexpected CreditFailed")
+                }
+                let next = s.clone()
+                start_payment_compensation(s.clone(), move next, reason, "credit failed")
+            }
+            .ClearingOutcomeUnknown { idempotency_key } => {
+                if s.phase != PaymentPhase.Clearing || s.clearing_submitted {
+                    return flatline.state.ignore(s.clone(), "unexpected ClearingOutcomeUnknown")
+                }
+                let next = s.clone()
+                next.unknown_intent_key = idempotency_key.clone()
+                flatline.state.accept_quiet(move next)
+            }
+            .ClearingSubmitted { clearing_ref } => {
+                if s.phase != PaymentPhase.Clearing || s.clearing_submitted {
+                    return flatline.state.ignore(s.clone(), "unexpected ClearingSubmitted")
+                }
+                if is_blank_text(clearing_ref) {
+                    return flatline.state.reject(s.clone(), "clearing_ref must not be blank")
+                }
+                let next = s.clone()
+                next.clearing_ref = clearing_ref.clone()
+                next.clearing_submitted = true
+                next.unknown_intent_key = ""
+                next.sla_timer_id = "clearing_sla:${s.transfer_id}"
+                flatline.state.accept_quiet(move next)
+            }
+            .ClearingFailed { reason } => {
+                if s.phase != PaymentPhase.Clearing || s.clearing_submitted {
+                    return flatline.state.ignore(s.clone(), "unexpected ClearingFailed")
+                }
+                let next = s.clone()
+                start_payment_compensation(s.clone(), move next, reason, "clearing submission failed")
+            }
+            .ClearingSettled => {
+                if s.phase != PaymentPhase.Clearing || !s.clearing_submitted {
+                    return flatline.state.ignore(s.clone(), "clearing webhook ignored outside active clearing")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(PaymentStep.ExternalClearing)
+                match rec {
+                    .Ok(()) => {
+                        let done = try next.saga.mark_completed()
+                        match done {
+                            .Ok(()) => {
+                                next.sla_timer_id = ""
+                                next.phase = PaymentPhase.Settled
+                                flatline.state.accept_quiet(move next)
+                            }
+                            .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                        }
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .ClearingRejected { reason } => {
+                if s.phase != PaymentPhase.Clearing || !s.clearing_submitted {
+                    return flatline.state.ignore(s.clone(), "clearing rejection ignored outside active clearing")
+                }
+                let next = s.clone()
+                start_payment_compensation(s.clone(), move next, reason, "external clearing rejected")
+            }
+            .ClearingSlaExpired => {
+                if s.phase != PaymentPhase.Clearing || !s.clearing_submitted {
+                    return flatline.state.ignore(s.clone(), "clearing sla expired after clearing resolved")
+                }
+                let next = s.clone()
+                start_payment_compensation(s.clone(), move next, "clearing_sla_expired", "clearing_sla_expired")
+            }
+            .CompensationSucceeded { step } => {
+                if s.phase != PaymentPhase.Compensating {
+                    return flatline.state.ignore(s.clone(), "unexpected CompensationSucceeded")
+                }
+                let next = s.clone()
+                let comp = try next.saga.complete_compensation(step)
+                match comp {
+                    .Ok(.Compensate(next_step)) => {
+                        let .Some(cmd) = payment_comp_cmd(next, next_step) else {
+                            return flatline.state.reject(s.clone(), "unsupported next compensation step")
+                        }
+                        next.phase = PaymentPhase.Compensating
+                        flatline.state.accept(move next, [move cmd])
+                    }
+                    .Ok(.AllCompensated) => {
+                        next.phase = PaymentPhase.Compensated
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .CompensationFailed { step, reason } => {
+                if s.phase != PaymentPhase.Compensating {
+                    return flatline.state.ignore(s.clone(), "unexpected CompensationFailed")
+                }
+                let next = s.clone()
+                let why = non_blank_reason(reason, "payment compensation failed")
+                let esc = try next.saga.escalate_compensation(step, why)
+                match esc {
+                    .Ok(()) => {
+                        next.phase = PaymentPhase.Escalated
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+        }
+    }
+
+    fn events(_m: PaymentSagaMachine, s: PaymentSagaState, mut out: Vec<PaymentSagaEvent>) {
+        match s.phase {
+            .Pending => {
+                out.push(PaymentSagaEvent.Submit {
+                    transfer_id: "tx-1"
+                    from_account: 0
+                    to_account: 1
+                    amount: 100
+                })
+            }
+            .Debiting => {
+                if s.unknown_intent_key.is_empty() {
+                    out.push(PaymentSagaEvent.DebitOutcomeUnknown { idempotency_key: "k-deb" })
+                }
+                out.push(PaymentSagaEvent.DebitSucceeded { debit_ref: "deb-1" })
+                out.push(PaymentSagaEvent.DebitFailed { reason: "insufficient_funds" })
+            }
+            .Crediting => {
+                if s.unknown_intent_key.is_empty() {
+                    out.push(PaymentSagaEvent.CreditOutcomeUnknown { idempotency_key: "k-crd" })
+                }
+                out.push(PaymentSagaEvent.CreditSucceeded { credit_ref: "crd-1" })
+                out.push(PaymentSagaEvent.CreditFailed { reason: "acct_frozen" })
+            }
+            .Clearing => {
+                if !s.clearing_submitted {
+                    if s.unknown_intent_key.is_empty() {
+                        out.push(PaymentSagaEvent.ClearingOutcomeUnknown { idempotency_key: "k-clr" })
+                    }
+                    out.push(PaymentSagaEvent.ClearingSubmitted { clearing_ref: "clr-1" })
+                    out.push(PaymentSagaEvent.ClearingFailed { reason: "clearing_down" })
+                } else {
+                    out.push(PaymentSagaEvent.ClearingSettled)
+                    out.push(PaymentSagaEvent.ClearingRejected { reason: "rejected" })
+                    out.push(PaymentSagaEvent.ClearingSlaExpired)
+                }
+            }
+            .Compensating => {
+                if s.saga.pending_compensation() is .Some(active) {
+                    out.push(PaymentSagaEvent.CompensationSucceeded { step: active })
+                    out.push(PaymentSagaEvent.CompensationFailed {
+                        step: active
+                        reason: "rollback_failed"
+                    })
+                }
+            }
+            .Settled | .Compensated | .Escalated => {}
+        }
+    }
+
+    fn event_name(_m: PaymentSagaMachine, e: PaymentSagaEvent) -> str {
+        match e {
+            .Submit { .. } => "Submit"
+            .DebitSucceeded { .. } => "DebitSucceeded"
+            .DebitFailed { .. } => "DebitFailed"
+            .DebitOutcomeUnknown { .. } => "DebitOutcomeUnknown"
+            .CreditSucceeded { .. } => "CreditSucceeded"
+            .CreditFailed { .. } => "CreditFailed"
+            .CreditOutcomeUnknown { .. } => "CreditOutcomeUnknown"
+            .ClearingSubmitted { .. } => "ClearingSubmitted"
+            .ClearingFailed { .. } => "ClearingFailed"
+            .ClearingOutcomeUnknown { .. } => "ClearingOutcomeUnknown"
+            .ClearingSettled => "ClearingSettled"
+            .ClearingRejected { .. } => "ClearingRejected"
+            .ClearingSlaExpired => "ClearingSlaExpired"
+            .CompensationSucceeded { .. } => "CompensationSucceeded"
+            .CompensationFailed { .. } => "CompensationFailed"
+        }
+    }
+
+    fn check_invariants(
+        _m: PaymentSagaMachine,
+        s: PaymentSagaState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.saga.check_invariants(mut out)
+        let expected_saga = match s.phase {
+            .Pending | .Debiting | .Crediting | .Clearing => flatline.patterns.SagaPhase.Running
+            .Settled => flatline.patterns.SagaPhase.Completed
+            .Compensating => flatline.patterns.SagaPhase.Compensating
+            .Compensated => flatline.patterns.SagaPhase.Compensated
+            .Escalated => flatline.patterns.SagaPhase.CompensationEscalated
+        }
+        if s.saga.phase != expected_saga {
+            out.push(flatline.state.InvariantViolation {
+                name: "payment_saga_phase_alignment"
+                detail: "PaymentPhase disagrees with SagaTracker phase"
+            })
+        }
+        if s.phase == PaymentPhase.Settled && (!s.clearing_submitted || !s.sla_timer_id.is_empty()) {
+            out.push(flatline.state.InvariantViolation {
+                name: "settled_payment_clean_timer"
+                detail: "Settled payment must have clearing_submitted and cleared sla_timer_id"
+            })
+        }
+        if s.phase == PaymentPhase.Clearing && s.clearing_submitted && s.sla_timer_id.is_empty() {
+            out.push(flatline.state.InvariantViolation {
+                name: "clearing_requires_sla_timer"
+                detail: "Submitted clearing payment must carry an active sla_timer_id"
+            })
+        }
+        if s.phase != PaymentPhase.Clearing && !s.sla_timer_id.is_empty() {
+            out.push(flatline.state.InvariantViolation {
+                name: "stray_clearing_sla_timer"
+                detail: "sla_timer_id may only be populated while Clearing"
+            })
+        }
+    }
+}
+
+priv fn encode_payment_cmd(cmd: PaymentSagaCmd) -> flatline.workflow.CommandSpec {
+    match cmd {
+        .DebitSource { transfer_id, from_account, amount } => flatline.workflow.CommandSpec {
+            queue: QUEUE_PAYMENTS
+            priority: 10
+            activity_name: "debit_source"
+            payload_json: std.json.encode(DebitSourcePayload {
+                transfer_id: transfer_id.clone()
+                from_account
+                amount
+            })
+        }
+        .CreditDestination { transfer_id, to_account, amount } => flatline.workflow.CommandSpec {
+            queue: QUEUE_PAYMENTS
+            priority: 10
+            activity_name: "credit_destination"
+            payload_json: std.json.encode(CreditDestinationPayload {
+                transfer_id: transfer_id.clone()
+                to_account
+                amount
+            })
+        }
+        .SettleExternalClearing { transfer_id, to_account, amount } => flatline.workflow.CommandSpec {
+            queue: QUEUE_PAYMENTS
+            priority: 10
+            activity_name: "settle_external_clearing"
+            payload_json: std.json.encode(ClearingPayload {
+                transfer_id: transfer_id.clone()
+                to_account
+                amount
+            })
+        }
+        .ReverseCredit { transfer_id, to_account, amount } => flatline.workflow.CommandSpec {
+            queue: QUEUE_PAYMENTS
+            priority: 20
+            activity_name: "reverse_credit"
+            payload_json: std.json.encode(ReverseCreditPayload {
+                transfer_id: transfer_id.clone()
+                to_account
+                amount
+            })
+        }
+        .RefundDebit { transfer_id, from_account, amount } => flatline.workflow.CommandSpec {
+            queue: QUEUE_PAYMENTS
+            priority: 20
+            activity_name: "refund_debit"
+            payload_json: std.json.encode(RefundDebitPayload {
+                transfer_id: transfer_id.clone()
+                from_account
+                amount
+            })
+        }
+    }
+}
+
+/// Explore `PaymentSagaMachine` exhaustively and render its Mermaid `stateDiagram-v2`.
+pub fn render_payment_saga_statechart() -> str {
+    let sp = flatline.state.verify_spec<PaymentSagaMachine, PaymentSagaState, PaymentSagaEvent, PaymentSagaCmd>(
+        PaymentSagaMachine {}
+    )
+    let found = sp.try_explore(.{ name: WF_PAYMENT_SAGA, deadlock: false })
+    verify.Spec.render_statechart(sp.model, WF_PAYMENT_SAGA, found)
+}

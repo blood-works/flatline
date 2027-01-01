@@ -1,0 +1,301 @@
+namespace flatline.patterns.e2e_legal_tests
+
+test "e2e legal document pipeline persists converged BatchTracker and child audit trails across SQLite close and reopen" {
+    let retry_policy = flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(10),
+        schedule.ms(20),
+        1,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+
+    let batch_id = "batch-legal-sqlite"
+    let barrier_id = "barrier-legal-sqlite"
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("flatline-legal-sqlite-e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("legal_e2e.db")?
+
+        {
+            let store = flatline.store.sqlite.Store.open(db_path)?
+            defer flatline.store.sqlite.Store.close(move store)
+
+            let sim_ctrl = std.sync.Shared.new_mutex(LegalSimControl {
+                corrupt_ocr_fault_active: true
+                slow_ocr_enabled: false
+                slow_ocr_chunks_completed: 0
+            })
+            defer std.sync.Shared.release_mutex(move sim_ctrl)
+
+            let shutdown = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move shutdown)
+
+            let on_human_escalated = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move on_human_escalated)
+
+            let on_batch_rev1 = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move on_batch_rev1)
+
+            let on_batch_converged = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move on_batch_converged)
+
+            provide {
+                flatline.store.sqlite.Store.Sqlite(store.handle()),
+                LegalActivityExecutor(sim_ctrl.share()),
+                LegalWorkflowDriver(
+                    on_human_escalated.share(),
+                    on_batch_rev1.share(),
+                    on_batch_converged.share(),
+                ),
+            } {
+                init_legal_batch(batch_id, barrier_id, 3)?
+
+                assert submit_legal_doc(batch_id, barrier_id, "sql-doc-1", "sha256:sql-native-1", DocKind.NativeEnglishPdf)? is .Created(_)
+                assert submit_legal_doc(batch_id, barrier_id, "sql-doc-2", "sha256:sql-spanish-2", DocKind.ScannedSpanishPdf)? is .Created(_)
+                assert submit_legal_doc(batch_id, barrier_id, "sql-doc-3", "sha256:sql-corrupt-3", DocKind.CorruptScan)? is .Created(_)
+
+                // 3rd record_submitted() automatically transitions BatchTracker -> WaitingBarrier { total: 3 }.
+                let (_, ready_batch) = flatline.workflow.load_state<LegalBatchState>(batch_id, 1, identity_upcast)?
+                assert ready_batch.tracker == flatline.patterns.BatchTracker.WaitingBarrier { total: 3 }
+                assert_batch_invariants_clean(ready_batch)
+
+                let t0 = wall_now_ns()
+                flatline.workflow.create_batch_barrier(flatline.workflow.BatchBarrier {
+                    barrier_id: barrier_id.clone()
+                    parent_workflow_id: batch_id.clone()
+                    completion_event: "BatchBarrierUpdated"
+                    total: 3
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                })?
+
+                let rl = ratelimit.Config.per_second(100, 2)
+                let runner_config = flatline.runner.Config {
+                    worker_id: "legal-sqlite-runner"
+                    queues: [
+                        flatline.runner.QueueConfig {
+                            queue: "classify"
+                            max_concurrency: 2
+                            lease_ttl_ns: 5_000_000_000
+                            heartbeat_interval_ns: 1_000_000_000
+                            retry_policy: retry_policy.clone()
+                            rate_limit: .Some(rl)
+                            poll_interval_ns: 10_000_000
+                        }
+                        flatline.runner.QueueConfig {
+                            queue: "ocr"
+                            max_concurrency: 2
+                            lease_ttl_ns: 5_000_000_000
+                            heartbeat_interval_ns: 1_000_000_000
+                            retry_policy: retry_policy.clone()
+                            failure_action: flatline.workflow.FailureAction.SendToDeadLetter
+                            rate_limit: .Some(rl)
+                            poll_interval_ns: 10_000_000
+                        }
+                        flatline.runner.QueueConfig {
+                            queue: "translate"
+                            max_concurrency: 2
+                            lease_ttl_ns: 5_000_000_000
+                            heartbeat_interval_ns: 1_000_000_000
+                            retry_policy: retry_policy.clone()
+                            rate_limit: .Some(rl)
+                            poll_interval_ns: 10_000_000
+                        }
+                        flatline.runner.QueueConfig {
+                            queue: "enrich"
+                            max_concurrency: 2
+                            lease_ttl_ns: 5_000_000_000
+                            heartbeat_interval_ns: 1_000_000_000
+                            retry_policy: retry_policy
+                            rate_limit: .Some(rl)
+                            poll_interval_ns: 10_000_000
+                        }
+                    ]
+                    reaper_interval_ns: 50_000_000
+                    timer_interval_ns: 50_000_000
+                    signal_interval_ns: 10_000_000
+                    signal_lease_ttl_ns: 5_000_000_000
+                }
+
+                let run_res: std.Result<flatline.runner.Stats, flatline.runner.RunnerError> =
+                    .Ok(flatline.runner.Stats {})
+                let orch_res: std.Result<SqliteOrchReport, flatline.workflow.WorkflowError> =
+                    .Ok(SqliteOrchReport {})
+
+                scope {
+                    let runner_task = fork {
+                        let r_stop = shutdown.share()
+                        defer std.tasks.CancelSource.close(move r_stop)
+                        let r_rev1 = on_batch_rev1.share()
+                        defer std.tasks.CancelSource.close(move r_rev1)
+                        let r_conv = on_batch_converged.share()
+                        defer std.tasks.CancelSource.close(move r_conv)
+
+                        // LIFO defers: cancel r_stop first, then wake all milestone waiters before closing.
+                        defer r_conv.cancel()
+                        defer r_rev1.cancel()
+                        defer r_stop.cancel()
+
+                        flatline.runner.run_until_cancelled(runner_config, r_stop)?
+                    }
+
+                    let orchestrator_task = fork {
+                        let o_stop = shutdown.share()
+                        defer std.tasks.CancelSource.close(move o_stop)
+                        defer o_stop.cancel()
+
+                        let o_rev1 = on_batch_rev1.share()
+                        defer std.tasks.CancelSource.close(move o_rev1)
+                        let o_conv = on_batch_converged.share()
+                        defer std.tasks.CancelSource.close(move o_conv)
+                        let o_ctrl = sim_ctrl.share()
+                        defer std.sync.Shared.release_mutex(move o_ctrl)
+
+                        run_sqlite_orchestrator(
+                            batch_id,
+                            o_stop,
+                            o_rev1,
+                            o_conv,
+                            o_ctrl,
+                        )?
+                    }
+
+                    orch_res = std.tasks.Task.join(move orchestrator_task)
+                    run_res = std.tasks.Task.join(move runner_task)
+                }
+
+                // Check runner result before orchestrator so fatal RunnerError is never masked.
+                let stats = run_res?
+                let orch = orch_res?
+
+                assert orch.aborted_reason.is_empty()
+                assert orch.rev1_reached
+                match orch.rev1_batch {
+                    .Some(rev1_batch) => {
+                        assert rev1_batch.tracker == flatline.patterns.BatchTracker.CompletedWithReport {
+                            total: 3
+                            succeeded: 2
+                            failed: 0
+                            dead_lettered: 1
+                            revision: 1
+                        }
+                        assert !rev1_batch.tracker.is_fully_converged()
+                    }
+                    .None => assert false
+                }
+                assert orch.dlq_count == 1
+                assert orch.dlq_workflow_id == "sql-doc-3"
+                assert orch.replayed_status == .Some(flatline.workflow.ActivityStatus.Pending)
+                assert orch.converged_reached
+
+                assert stats.signal_errors == 0
+                assert stats.unknown_outcomes == 0
+                assert stats.reaped == 0
+                assert stats.dead_lettered == 1
+                assert stats.retried == 1
+            }
+        }
+
+        // Reopen SQLite Store fresh from disk and assert persisted parent BatchTracker + all 3 children + audit trails.
+        let reopened = flatline.store.sqlite.Store.open(db_path)?
+        defer flatline.store.sqlite.Store.close(move reopened)
+
+        provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+            let parent_env = flatline.workflow.Store.load_workflow(batch_id)?
+            assert parent_env.workflow_type == "legal.batch"
+            assert parent_env.status_tag == "Converged"
+            let (_, persisted_batch) = flatline.workflow.load_state<LegalBatchState>(batch_id, 1, identity_upcast)?
+            assert persisted_batch.tracker == flatline.patterns.BatchTracker.CompletedWithReport {
+                total: 3
+                succeeded: 3
+                failed: 0
+                dead_lettered: 0
+                revision: 2
+            }
+            assert persisted_batch.tracker.is_fully_converged()
+            assert_batch_invariants_clean(persisted_batch)
+
+            let parent_audit = flatline.workflow.Store.audit_log(batch_id)?
+            assert_audit_seq_contiguous(parent_audit)
+            assert parent_audit[0].kind == flatline.workflow.AuditKind.Initialized
+            assert audit_has_kind(parent_audit, flatline.workflow.AuditKind.BarrierCompleted)
+            assert audit_has_kind(parent_audit, flatline.workflow.AuditKind.BarrierUpdated)
+
+            let persisted_barrier = flatline.workflow.Store.load_barrier(barrier_id)?
+            assert persisted_barrier.completed
+            assert persisted_barrier.revision == 2
+            assert persisted_barrier.total == 3
+            assert persisted_barrier.succeeded == 3
+            assert persisted_barrier.failed == 0
+            assert persisted_barrier.dead_lettered == 0
+            assert flatline.workflow.Store.list_dead_letters(.None, 16)?.is_empty()
+
+            // Verify sql-doc-1 (native English PDF skipped OCR & translate).
+            assert flatline.workflow.Store.load_workflow("sql-doc-1")?.status_tag == "Succeeded"
+            let (_, d1) = flatline.workflow.load_state<LegalDocState>("sql-doc-1", 1, identity_upcast)?
+            assert d1.phase == LegalDocPhase.Succeeded
+            assert routes_contain(d1.route_history, flatline.patterns.RouteDecision.SkipTo(LegalStage.Enrich))
+            let d1_intents = flatline.workflow.Store.list_intents("sql-doc-1")?
+            assert d1_intents.len() == 2
+            assert count_intents_on_queue(d1_intents, "classify") == 1
+            assert count_intents_on_queue(d1_intents, "ocr") == 0
+            assert count_intents_on_queue(d1_intents, "translate") == 0
+            assert count_intents_on_queue(d1_intents, "enrich") == 1
+            for intent in d1_intents {
+                assert intent.status == flatline.workflow.ActivityStatus.Succeeded
+            }
+            let d1_audit = flatline.workflow.Store.audit_log("sql-doc-1")?
+            assert_audit_seq_contiguous(d1_audit)
+            assert d1_audit[0].kind == flatline.workflow.AuditKind.Initialized
+
+            // Verify sql-doc-2 (scanned Spanish PDF fell back Tier 0 -> Tier 1 -> Translate -> Enrich).
+            assert flatline.workflow.Store.load_workflow("sql-doc-2")?.status_tag == "Succeeded"
+            let (_, d2) = flatline.workflow.load_state<LegalDocState>("sql-doc-2", 1, identity_upcast)?
+            assert d2.phase == LegalDocPhase.Succeeded
+            assert d2.ocr_tier == 1
+            assert d2.ocr_confidence_bps == 9_400
+            assert d2.translated_text == "en[es]:contrato-es-sql-doc-2"
+            assert routes_contain(
+                d2.route_history,
+                flatline.patterns.RouteDecision.FallbackTier { stage: LegalStage.Ocr, tier: 1 },
+            )
+            let d2_intents = flatline.workflow.Store.list_intents("sql-doc-2")?
+            assert d2_intents.len() == 5
+            assert count_intents_on_queue(d2_intents, "ocr") == 2
+            assert count_intents_on_queue(d2_intents, "translate") == 1
+            for intent in d2_intents {
+                assert intent.status == flatline.workflow.ActivityStatus.Succeeded
+            }
+            let d2_audit = flatline.workflow.Store.audit_log("sql-doc-2")?
+            assert_audit_seq_contiguous(d2_audit)
+            assert d2_audit[0].kind == flatline.workflow.AuditKind.Initialized
+
+            // Verify sql-doc-3 (corrupt scan -> DLQ -> replay_dead_letter -> Enrich -> Succeeded).
+            assert flatline.workflow.Store.load_workflow("sql-doc-3")?.status_tag == "Succeeded"
+            let (_, d3) = flatline.workflow.load_state<LegalDocState>("sql-doc-3", 1, identity_upcast)?
+            assert d3.phase == LegalDocPhase.Succeeded
+            assert !d3.dead_letter_intent_key.is_empty()
+            assert d3.enriched_text == "enriched(auto):repaired-ocr-sql-doc-3"
+            let d3_ocr = flatline.workflow.Store.load_intent(d3.dead_letter_intent_key)?
+            assert d3_ocr.status == flatline.workflow.ActivityStatus.Succeeded
+            assert d3_ocr.attempt == 3
+            let d3_intents = flatline.workflow.Store.list_intents("sql-doc-3")?
+            assert d3_intents.len() == 3
+            for intent in d3_intents {
+                assert intent.status == flatline.workflow.ActivityStatus.Succeeded
+            }
+            let d3_audit = flatline.workflow.Store.audit_log("sql-doc-3")?
+            assert_audit_seq_contiguous(d3_audit)
+            assert d3_audit[0].kind == flatline.workflow.AuditKind.Initialized
+            assert audit_has_kind(d3_audit, flatline.workflow.AuditKind.ActivityDeadLettered)
+            assert audit_has_kind(d3_audit, flatline.workflow.AuditKind.DeadLetterReplayed)
+            assert audit_has_kind(d3_audit, flatline.workflow.AuditKind.ActivityCompleted)
+        }
+    }
+}

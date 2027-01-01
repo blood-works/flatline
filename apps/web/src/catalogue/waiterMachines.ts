@@ -126,7 +126,7 @@ function machine(rule: WaitRule): Workflow {
       boundary: "The pinned model supplies matchers and Smithy retries unmatched successes and fails unmatched errors. Flatline adds attempt fencing and a strict deadline with no final poll at expiry.",
     },
     reference: example("WaitRule", "Shared pure reducer over generated waiter data. The adapter authenticates replies, evaluates JMESPath into unique typed fields and supplies jitter. Missing or mistyped values do not match. Duplicate paths are rejected. No live AWS calls.",
-      "packages/patterns/waiter.blood", "packages/patterns/waiter_tests.blood", "WaitRule"),
+      "packages/patterns/waiter.blood", "packages/patterns/tests/unit/waiter_tests.blood", "WaitRule"),
     ...chart("Waiting", ["Succeeded", "Failed", "TimedOut"].filter(t => edges.some(edge => edge[3] === t)), edges, traces),
   };
 }

@@ -1,0 +1,330 @@
+namespace flatline.sim.core
+
+priv const ORACLE_LIST_LIMIT: u64 = 100_000
+
+priv fn push_violation(
+    mut out: Vec<InvariantViolation>,
+    invariant_name: str,
+    workflow_id: str,
+    tick: u64,
+    detail: str,
+) {
+    out.push(InvariantViolation {
+        invariant_name: invariant_name.clone()
+        workflow_id: workflow_id.clone()
+        tick
+        detail: detail.clone()
+    })
+}
+
+priv fn push_machine_violations(
+    mut out: Vec<InvariantViolation>,
+    invariant_name: str,
+    workflow_id: str,
+    tick: u64,
+    machine_viols: [flatline.state.InvariantViolation],
+) {
+    for v in machine_viols {
+        push_violation(
+            mut out,
+            invariant_name,
+            workflow_id,
+            tick,
+            "machine invariant '${v.name}' failed: ${v.detail}",
+        )
+    }
+}
+
+priv fn check_no_double_execution(
+    snap: WorldSnapshot,
+    tick: u64,
+    mut out: Vec<InvariantViolation>,
+) {
+    if snap.double_executions > 0 || !snap.duplicate_keys.is_empty() {
+        let joined = std.text.join(snap.duplicate_keys, ", ")
+        push_violation(
+            mut out,
+            "no_double_execution",
+            "",
+            tick,
+            "detected ${snap.double_executions} duplicate external execution(s): [$joined]",
+        )
+    }
+}
+
+priv fn check_world_money_totals(
+    snap: WorldSnapshot,
+    tick: u64,
+    mut out: Vec<InvariantViolation>,
+) {
+    if snap.accounts.len() != BANK_ACCOUNT_COUNT {
+        push_violation(
+            mut out,
+            "money_conserved",
+            "",
+            tick,
+            "expected $BANK_ACCOUNT_COUNT bank accounts, found ${snap.accounts.len()}",
+        )
+    }
+    let sum_accounts: u64 = 0
+    for idx in 0u64..snap.accounts.len() {
+        let bal = snap.accounts[idx]
+        if bal > INITIAL_BANK_TOTAL {
+            push_violation(
+                mut out,
+                "money_conserved",
+                "",
+                tick,
+                "account $idx balance ($bal) exceeds INITIAL_BANK_TOTAL ($INITIAL_BANK_TOTAL)",
+            )
+        }
+        sum_accounts = std.u64.saturating_add(sum_accounts, bal)
+    }
+    if snap.pending_clearing > INITIAL_BANK_TOTAL {
+        push_violation(
+            mut out,
+            "money_conserved",
+            "",
+            tick,
+            "pending_clearing (${snap.pending_clearing}) exceeds INITIAL_BANK_TOTAL ($INITIAL_BANK_TOTAL)",
+        )
+    }
+    let computed_total = std.u64.saturating_add(sum_accounts, snap.pending_clearing)
+    if computed_total != INITIAL_BANK_TOTAL || snap.bank_total != INITIAL_BANK_TOTAL {
+        push_violation(
+            mut out,
+            "money_conserved",
+            "",
+            tick,
+            "bank conservation broken: accounts_sum=$sum_accounts + pending_clearing=${snap.pending_clearing} = $computed_total (snapshot=${snap.bank_total}), expected $INITIAL_BANK_TOTAL",
+        )
+    }
+}
+
+priv fn check_world_inventory_totals(
+    snap: WorldSnapshot,
+    tick: u64,
+    mut out: Vec<InvariantViolation>,
+) {
+    if snap.skus.len() != SKU_COUNT {
+        push_violation(
+            mut out,
+            "inventory_conserved",
+            "",
+            tick,
+            "expected $SKU_COUNT SKUs, found ${snap.skus.len()}",
+        )
+    }
+    let total_avail: u64 = 0
+    let total_res: u64 = 0
+    let total_ship: u64 = 0
+    for idx in 0u64..snap.skus.len() {
+        let sku = snap.skus[idx]
+        let sku_sum = std.u64.saturating_add(
+            std.u64.saturating_add(sku.available, sku.reserved),
+            sku.shipped,
+        )
+        if sku_sum != INITIAL_SKU_STOCK {
+            push_violation(
+                mut out,
+                "inventory_conserved",
+                "",
+                tick,
+                "SKU $idx conservation broken: available=${sku.available} + reserved=${sku.reserved} + shipped=${sku.shipped} = $sku_sum, expected $INITIAL_SKU_STOCK",
+            )
+        }
+        total_avail = std.u64.saturating_add(total_avail, sku.available)
+        total_res = std.u64.saturating_add(total_res, sku.reserved)
+        total_ship = std.u64.saturating_add(total_ship, sku.shipped)
+    }
+    let total = std.u64.saturating_add(std.u64.saturating_add(total_avail, total_res), total_ship)
+    if total != INITIAL_TOTAL_STOCK || snap.total_stock != INITIAL_TOTAL_STOCK {
+        push_violation(
+            mut out,
+            "inventory_conserved",
+            "",
+            tick,
+            "total inventory conservation broken: $total (snapshot=${snap.total_stock}), expected $INITIAL_TOTAL_STOCK",
+        )
+    }
+}
+
+priv fn check_batch_parent_barrier(
+    wf_id: str,
+    st: BatchParentState,
+    tick: u64,
+    require_drained: bool,
+    mut out: Vec<InvariantViolation>,
+) needs { flatline.workflow.Store } fails { Error } {
+    let children = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        parent_workflow_id: .Some(wf_id.clone())
+        limit: ORACLE_LIST_LIMIT
+    }) catch {
+        err => fail Error.Store(err)
+    }
+
+    if st.phase == BatchParentPhase.Escalated {
+        if !children.is_empty() {
+            push_violation(
+                mut out,
+                "store_invariants",
+                wf_id,
+                tick,
+                "Escalated batch parent must have 0 children, found ${children.len()}",
+            )
+        }
+        return
+    }
+
+    if st.phase != BatchParentPhase.WaitingBarrier
+        && st.phase != BatchParentPhase.CompletedPartial
+        && st.phase != BatchParentPhase.Converged
+    {
+        return
+    }
+
+    let barrier = match try flatline.workflow.Store.load_barrier(st.barrier_id) {
+        .Ok(b) => b
+        .Err(flatline.workflow.StoreError.NotFound { .. }) => {
+            push_violation(
+                mut out,
+                "store_invariants",
+                wf_id,
+                tick,
+                "missing BatchBarrier '${st.barrier_id}' for batch parent in phase ${st.phase}",
+            )
+            return
+        }
+        .Err(err) => fail Error.Store(err)
+    }
+
+    if barrier.parent_workflow_id != wf_id {
+        push_violation(
+            mut out,
+            "store_invariants",
+            wf_id,
+            tick,
+            "BatchBarrier '${st.barrier_id}' parent_workflow_id '${barrier.parent_workflow_id}' != '$wf_id'",
+        )
+    }
+    if barrier.total != st.expected_children {
+        push_violation(
+            mut out,
+            "store_invariants",
+            wf_id,
+            tick,
+            "BatchBarrier '${st.barrier_id}' total (${barrier.total}) != expected_children (${st.expected_children})",
+        )
+    }
+
+    let recorded = std.u64.saturating_add(
+        std.u64.saturating_add(barrier.succeeded, barrier.failed),
+        barrier.dead_lettered,
+    )
+    if recorded > barrier.total {
+        push_violation(
+            mut out,
+            "store_invariants",
+            wf_id,
+            tick,
+            "BatchBarrier '${st.barrier_id}' recorded count ($recorded) exceeds total (${barrier.total})",
+        )
+    }
+
+    let actual_succeeded: u64 = 0
+    let actual_failed: u64 = 0
+    let actual_dlq: u64 = 0
+    for child in children {
+        if child.status_tag == "Succeeded" {
+            actual_succeeded = std.u64.saturating_add(actual_succeeded, 1)
+        } else if child.status_tag == "Failed" {
+            actual_failed = std.u64.saturating_add(actual_failed, 1)
+        } else if child.status_tag == "DeadLettered" {
+            actual_dlq = std.u64.saturating_add(actual_dlq, 1)
+        }
+    }
+
+    if barrier.succeeded > actual_succeeded || barrier.failed > actual_failed {
+        push_violation(
+            mut out,
+            "store_invariants",
+            wf_id,
+            tick,
+            "BatchBarrier '${st.barrier_id}' reports more terminal children (ok=${barrier.succeeded}, fail=${barrier.failed}) than actual children (ok=$actual_succeeded, fail=$actual_failed)",
+        )
+    }
+    if recorded > children.len() {
+        push_violation(
+            mut out,
+            "store_invariants",
+            wf_id,
+            tick,
+            "BatchBarrier '${st.barrier_id}' recorded ($recorded) exceeds spawned children (${children.len()})",
+        )
+    }
+
+    let must_match_exact = require_drained || st.phase == BatchParentPhase.Converged
+    if must_match_exact {
+        if children.len() != st.expected_children {
+            push_violation(
+                mut out,
+                "store_invariants",
+                wf_id,
+                tick,
+                "BatchParent expected ${st.expected_children} children, found ${children.len()}",
+            )
+        }
+        if !barrier.completed
+            || barrier.succeeded != actual_succeeded
+            || barrier.failed != actual_failed
+            || barrier.dead_lettered != actual_dlq
+            || recorded != barrier.total
+        {
+            push_violation(
+                mut out,
+                "store_invariants",
+                wf_id,
+                tick,
+                "BatchBarrier '${st.barrier_id}' mismatch with child workflows: barrier=(completed=${barrier.completed}, ok=${barrier.succeeded}, fail=${barrier.failed}, dlq=${barrier.dead_lettered}, total=${barrier.total}) vs children=(ok=$actual_succeeded, fail=$actual_failed, dlq=$actual_dlq, count=${children.len()})",
+            )
+        }
+        if st.phase == BatchParentPhase.Converged {
+            if barrier.dead_lettered != 0 {
+                push_violation(
+                    mut out,
+                    "store_invariants",
+                    wf_id,
+                    tick,
+                    "Converged batch parent has non-zero barrier.dead_lettered (${barrier.dead_lettered})",
+                )
+            }
+            match st.tracker {
+                .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+                    if total != barrier.total
+                        || succeeded != barrier.succeeded
+                        || failed != barrier.failed
+                        || dead_lettered != barrier.dead_lettered
+                        || revision != barrier.revision
+                    {
+                        push_violation(
+                            mut out,
+                            "store_invariants",
+                            wf_id,
+                            tick,
+                            "Converged BatchTracker disagrees with BatchBarrier '${st.barrier_id}'",
+                        )
+                    }
+                }
+                _ => {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "Converged BatchParentState must hold CompletedWithReport tracker",
+                    )
+                }
+            }
+        }
+    }
+}

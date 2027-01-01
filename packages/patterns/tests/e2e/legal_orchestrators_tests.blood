@@ -1,0 +1,387 @@
+namespace flatline.patterns.e2e_legal_tests
+
+priv fn init_legal_batch(
+    batch_id: str,
+    barrier_id: str,
+    expected_total: u64,
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} fails { flatline.workflow.WorkflowError } {
+    let _ = flatline.workflow.init_workflow_deduped<LegalBatchMachine, LegalBatchState, LegalBatchEvent, ()>(
+        LegalBatchMachine {},
+        batch_id,
+        1,
+        flatline.workflow.InitWorkflowOptions {
+            workflow_type: "legal.batch"
+            barrier_id: barrier_id.clone()
+            status_tag: "Ingesting"
+        },
+    )?
+    let _ = flatline.workflow.apply_event<LegalBatchMachine, LegalBatchState, LegalBatchEvent, ()>(
+        LegalBatchMachine {},
+        batch_id,
+        1,
+        LegalBatchEvent.Configure {
+            batch_id: batch_id.clone()
+            barrier_id: barrier_id.clone()
+            expected_total
+        },
+        flatline.workflow.ApplyEventOptions { status_tag: "Ingesting" },
+        identity_upcast,
+        encode_batch_cmd,
+    )?
+}
+
+priv fn submit_legal_doc(
+    batch_id: str,
+    barrier_id: str,
+    doc_id: str,
+    dedupe_key: str,
+    kind: DocKind,
+) -> flatline.workflow.CreateWorkflowResult needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} fails { flatline.workflow.WorkflowError } {
+    let created = flatline.workflow.init_workflow_deduped<LegalDocMachine, LegalDocState, LegalDocEvent, LegalDocCommand>(
+        LegalDocMachine {},
+        doc_id,
+        1,
+        flatline.workflow.InitWorkflowOptions {
+            workflow_type: "legal.doc"
+            parent_workflow_id: batch_id.clone()
+            barrier_id: barrier_id.clone()
+            dedupe_key: .Some(dedupe_key.clone())
+            status_tag: "Queued"
+        },
+    )?
+    match created {
+        .Created(_) => {
+            let _ = flatline.workflow.apply_event<LegalDocMachine, LegalDocState, LegalDocEvent, LegalDocCommand>(
+                LegalDocMachine {},
+                doc_id,
+                1,
+                LegalDocEvent.Start {
+                    doc_id: doc_id.clone()
+                    barrier_id: barrier_id.clone()
+                    kind
+                },
+                flatline.workflow.ApplyEventOptions { status_tag: "Classifying" },
+                identity_upcast,
+                encode_legal_doc_cmd,
+            )?
+            let (_, cur_batch) = flatline.workflow.load_state<LegalBatchState>(
+                batch_id,
+                1,
+                identity_upcast,
+            )?
+            let preview = LegalBatchMachine {}.step(cur_batch, LegalBatchEvent.ChildSubmitted)
+            let next_tag = match preview {
+                .Accepted(d) => batch_tracker_tag(d.next.tracker)
+                .Ignored { state, .. } | .Rejected { state, .. } => batch_tracker_tag(state.tracker)
+            }
+            let _ = flatline.workflow.apply_event<LegalBatchMachine, LegalBatchState, LegalBatchEvent, ()>(
+                LegalBatchMachine {},
+                batch_id,
+                1,
+                LegalBatchEvent.ChildSubmitted,
+                flatline.workflow.ApplyEventOptions { status_tag: next_tag },
+                identity_upcast,
+                encode_batch_cmd,
+            )?
+        }
+        .Deduplicated { .. } => {
+            let _ = flatline.workflow.apply_event<LegalBatchMachine, LegalBatchState, LegalBatchEvent, ()>(
+                LegalBatchMachine {},
+                batch_id,
+                1,
+                LegalBatchEvent.ChildDeduplicated,
+                flatline.workflow.ApplyEventOptions {},
+                identity_upcast,
+                encode_batch_cmd,
+            )?
+        }
+    }
+    created
+}
+
+priv fn assert_batch_invariants_clean(
+    state: LegalBatchState,
+) needs { std.test.Asserts } {
+    let violations: Vec<flatline.state.InvariantViolation> = []
+    LegalBatchMachine {}.check_invariants(state, mut violations)
+    assert violations.is_empty()
+}
+
+priv fn assert_audit_seq_contiguous(
+    audit: [flatline.workflow.AuditEntry],
+) needs { std.test.Asserts } {
+    assert !audit.is_empty()
+    for i in 0u64..audit.len() {
+        assert audit[i].seq == i + 1
+    }
+}
+
+priv fn audit_has_kind(
+    audit: [flatline.workflow.AuditEntry],
+    kind: flatline.workflow.AuditKind,
+) -> bool {
+    for entry in audit {
+        if entry.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn routes_contain(
+    routes: [flatline.patterns.RouteDecision<LegalStage>],
+    target: flatline.patterns.RouteDecision<LegalStage>,
+) -> bool {
+    for r in routes {
+        if r == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn routes_have_human_escalation(
+    routes: [flatline.patterns.RouteDecision<LegalStage>],
+) -> bool {
+    for r in routes {
+        if r.requires_human() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_intents_on_queue(
+    intents: [flatline.workflow.ActivityIntent],
+    queue: str,
+) -> u64 {
+    let count: u64 = 0
+    for intent in intents {
+        if intent.queue == queue {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn list_ocr_dead_letters() -> Vec<flatline.workflow.ActivityIntent> needs {
+    flatline.workflow.Store,
+} fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.Store.list_dead_letters(.Some("ocr"), 16) catch {
+        err => fail flatline.workflow.WorkflowError.Store(err)
+    }
+}
+
+@derive(Eq, Show)
+priv struct VmOrchReport {
+    aborted_reason: str = ""
+    human_escalated: bool = false
+    doc3_waiting: Option<LegalDocState> = .None
+    dup_timer_already_exists: bool = false
+    human_signal_sent: bool = false
+    rev1_reached: bool = false
+    rev1_batch: Option<LegalBatchState> = .None
+    sla_cancel_returned_false: bool = false
+    dlq_count: u64 = 0
+    dlq_workflow_id: str = ""
+    dlq_status: Option<flatline.workflow.ActivityStatus> = .None
+    dlq_attempt_before: u64 = 0
+    replayed_status: Option<flatline.workflow.ActivityStatus> = .None
+    replayed_retry_attempt: u64 = 0
+    replayed_attempt: u64 = 0
+    converged_reached: bool = false
+}
+
+priv fn run_vm_orchestrator(
+    batch_id: str,
+    stop: std.tasks.CancelSource,
+    on_human: std.tasks.CancelSource,
+    on_rev1: std.tasks.CancelSource,
+    on_conv: std.tasks.CancelSource,
+    sim_ctrl: std.sync.Shared<std.sync.Mutex<LegalSimControl>>,
+) -> VmOrchReport needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { flatline.workflow.WorkflowError } {
+    let report = VmOrchReport {}
+    let stop_tok = stop.token()
+
+    // Step A: Wait for Doc 3 to exhaust OCR tiers and enter WaitingHumanReview with SLA timer.
+    let woke_human = on_human.token().wait_timeout(30_000_000_000)
+    if !woke_human || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before doc-3 human escalation"
+        } else {
+            "timed out waiting for doc-3 human escalation"
+        }
+        return report
+    }
+    report.human_escalated = true
+
+    let (_, doc3_waiting) = flatline.workflow.load_state<LegalDocState>("doc-3", 1, identity_upcast)?
+    report.doc3_waiting = .Some(doc3_waiting)
+
+    // Positively verify SLA timer "sla:doc-3" is durably scheduled in Store.
+    let now_esc = wall_now_ns()
+    let dup_timer_res = try flatline.workflow.schedule_timer(flatline.workflow.TimerRecord {
+        timer_id: "sla:doc-3"
+        workflow_id: "doc-3"
+        event_name: "HumanReviewSlaExpired"
+        payload_json: "{}"
+        kind: flatline.workflow.TimerKind.OneShot
+        fire_at_ns: std.u64.saturating_add(now_esc, 60_000_000_000)
+        created_at_ns: now_esc
+        updated_at_ns: now_esc
+    })
+    report.dup_timer_already_exists = dup_timer_res == .Err(flatline.workflow.WorkflowError.Store(
+        flatline.workflow.StoreError.AlreadyExists { key: "sla:doc-3" }
+    ))
+
+    // Deliver external HumanApproved signal -> atomically transitions to Enrich & cancels "sla:doc-3".
+    let approval_json = std.json.encode(HumanApprovalPayload {
+        reviewer: "counsel-1"
+        approved_text: "counsel-verified-doc-3"
+    })
+    report.human_signal_sent = flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+        workflow_id: "doc-3"
+        signal_id: "sig-approve-doc-3"
+        signal_name: "HumanApproved"
+        payload_json: approval_json
+    })?
+
+    // Step B: Wait for parent batch rev 1 (3 succeeded, 1 dead_lettered, !is_fully_converged()).
+    let woke_rev1 = on_rev1.token().wait_timeout(30_000_000_000)
+    if !woke_rev1 || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before batch rev 1"
+        } else {
+            "timed out waiting for batch rev 1"
+        }
+        return report
+    }
+    report.rev1_reached = true
+
+    let (_, rev1_batch) = flatline.workflow.load_state<LegalBatchState>(batch_id, 1, identity_upcast)?
+    report.rev1_batch = .Some(rev1_batch)
+
+    // Positively verify Doc 3's SLA timer was atomically cancelled by commit_transition.
+    report.sla_cancel_returned_false = !flatline.workflow.cancel_timer("sla:doc-3")?
+
+    // Step C: Operator clears upstream OCR fault and replays Doc 4's DeadLetter OCR intent.
+    let dlq = list_ocr_dead_letters()?
+    report.dlq_count = dlq.len()
+    if dlq.len() != 1 {
+        report.aborted_reason = "expected 1 OCR dead letter, got ${dlq.len()}"
+        return report
+    }
+    report.dlq_workflow_id = dlq[0].workflow_id.clone()
+    report.dlq_status = .Some(dlq[0].status)
+    report.dlq_attempt_before = dlq[0].attempt
+
+    std.sync.Shared.with_mutex(sim_ctrl) { mut ctrl =>
+        ctrl.corrupt_ocr_fault_active = false
+    }
+    let replayed = flatline.workflow.replay_dead_letter(
+        dlq[0].idempotency_key,
+        dlq[0].attempt,
+        "operator cleared corrupt ocr codec fault",
+        flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
+    )?
+    report.replayed_status = .Some(replayed.status)
+    report.replayed_retry_attempt = replayed.retry_attempt
+    report.replayed_attempt = replayed.attempt
+
+    // Step D: Wait for Doc 4 to complete and converge BatchBarrier + parent BatchTracker to rev 2.
+    let woke_conv = on_conv.token().wait_timeout(30_000_000_000)
+    if !woke_conv || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before batch convergence"
+        } else {
+            "timed out waiting for batch convergence"
+        }
+        return report
+    }
+    report.converged_reached = true
+    report
+}
+
+@derive(Eq, Show)
+priv struct SqliteOrchReport {
+    aborted_reason: str = ""
+    rev1_reached: bool = false
+    rev1_batch: Option<LegalBatchState> = .None
+    dlq_count: u64 = 0
+    dlq_workflow_id: str = ""
+    replayed_status: Option<flatline.workflow.ActivityStatus> = .None
+    converged_reached: bool = false
+}
+
+priv fn run_sqlite_orchestrator(
+    batch_id: str,
+    stop: std.tasks.CancelSource,
+    on_rev1: std.tasks.CancelSource,
+    on_conv: std.tasks.CancelSource,
+    sim_ctrl: std.sync.Shared<std.sync.Mutex<LegalSimControl>>,
+) -> SqliteOrchReport needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { flatline.workflow.WorkflowError } {
+    let report = SqliteOrchReport {}
+    let stop_tok = stop.token()
+
+    // Wait for initial batch completion: 2 succeeded, 1 dead_lettered (revision 1).
+    let woke_rev1 = on_rev1.token().wait_timeout(15_000_000_000)
+    if !woke_rev1 || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before sqlite batch rev 1"
+        } else {
+            "timed out waiting for sqlite batch rev 1"
+        }
+        return report
+    }
+    report.rev1_reached = true
+
+    let (_, rev1_batch) = flatline.workflow.load_state<LegalBatchState>(batch_id, 1, identity_upcast)?
+    report.rev1_batch = .Some(rev1_batch)
+
+    // Clear OCR fault and replay sql-doc-3 from DLQ.
+    let dlq = list_ocr_dead_letters()?
+    report.dlq_count = dlq.len()
+    if dlq.len() != 1 {
+        report.aborted_reason = "expected 1 sqlite OCR dead letter, got ${dlq.len()}"
+        return report
+    }
+    report.dlq_workflow_id = dlq[0].workflow_id.clone()
+
+    std.sync.Shared.with_mutex(sim_ctrl) { mut ctrl =>
+        ctrl.corrupt_ocr_fault_active = false
+    }
+    let replayed = flatline.workflow.replay_dead_letter(
+        dlq[0].idempotency_key,
+        dlq[0].attempt,
+        "sqlite operator replay",
+        flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
+    )?
+    report.replayed_status = .Some(replayed.status)
+
+    // Wait for full convergence to 3/3 succeeded (revision 2).
+    let woke_conv = on_conv.token().wait_timeout(15_000_000_000)
+    if !woke_conv || stop_tok.is_cancelled() {
+        report.aborted_reason = if stop_tok.is_cancelled() {
+            "runner exited before sqlite batch convergence"
+        } else {
+            "timed out waiting for sqlite batch convergence"
+        }
+        return report
+    }
+    report.converged_reached = true
+    report
+}

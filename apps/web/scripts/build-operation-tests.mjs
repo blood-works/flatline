@@ -9,7 +9,7 @@ import { pagination } from "../src/catalogue/generated/pagination.ts";
 const inputs = operations.map(([operation,pub,,,,required,token,success,receipts,errors,tracking,status,values]) =>
   ({operation,publication:publications[pub][2],required,token,success,receipts,errors,tracking,status,values}));
 for (const [family, records] of [["operation",inputs],["waiter",waiters],["page",pagination.map(row=>row[4])]]) {
-  const path = new URL("../../../packages/patterns/" + family + "_cases_tests.blood", import.meta.url);
+  const path = new URL("../../../packages/patterns/tests/cases/" + family + "_cases_tests.blood", import.meta.url);
   const blocks = [];
   for (let i=0; i<records.length; i+=250) {
     const bytes = Buffer.from(JSON.stringify(records.slice(i,i+250)));

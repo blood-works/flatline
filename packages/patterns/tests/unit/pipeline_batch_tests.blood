@@ -1,0 +1,397 @@
+namespace flatline.patterns.tests
+
+test "BatchTracker ingests, completes on barrier report, converges DLQ replays monotonically, and rejects invalid/stale/overflowing reports" {
+    // Reject total == 0 on construction.
+    assert (try flatline.patterns.BatchTracker.new(0)) == .Err(flatline.patterns.BatchError.InvalidTotal)
+
+    let tracker = flatline.patterns.BatchTracker.new(4)?
+    assert tracker.phase() == flatline.patterns.BatchPhase.Ingesting
+    assert !tracker.is_fully_converged()
+    assert_no_batch_violations(tracker)
+
+    // Applying a barrier report while Ingesting fails without mutation.
+    let before_ing_err = tracker
+    let early_report = flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 4
+        failed: 0
+        dead_lettered: 0
+        revision: 1
+    }
+    assert (try tracker.apply_barrier_report(early_report)) is .Err(.InvalidState { .. })
+    assert tracker == before_ing_err
+
+    // begin_waiting(0) fails InvalidTotal without mutation.
+    assert (try tracker.begin_waiting(0)) == .Err(flatline.patterns.BatchError.InvalidTotal)
+    assert tracker == before_ing_err
+
+    // Submit 4 docs; exact 4th flips Ingesting -> WaitingBarrier.
+    assert !tracker.record_submitted()?
+    assert !tracker.record_submitted()?
+    assert !tracker.record_submitted()?
+    assert tracker.phase() == flatline.patterns.BatchPhase.Ingesting
+
+    // begin_waiting with total < submitted fails without mutation.
+    let before_small_wait = tracker
+    assert (try tracker.begin_waiting(2)) is .Err(.InvalidState { .. })
+    assert tracker == before_small_wait
+
+    assert tracker.record_submitted()?
+    assert tracker == flatline.patterns.BatchTracker.WaitingBarrier { total: 4 }
+    assert tracker.phase() == flatline.patterns.BatchPhase.WaitingBarrier
+    assert !tracker.is_fully_converged()
+    assert_no_batch_violations(tracker)
+
+    // Verify explicit begin_waiting path (e.g., deduped batch closing early at actual unique total).
+    let dedup_tracker = flatline.patterns.BatchTracker.new(5)?
+    assert !dedup_tracker.record_submitted()?
+    assert !dedup_tracker.record_submitted()?
+    dedup_tracker.begin_waiting(2)?
+    assert dedup_tracker == flatline.patterns.BatchTracker.WaitingBarrier { total: 2 }
+    assert (try dedup_tracker.begin_waiting(2)) is .Err(.InvalidState { .. })
+    assert_no_batch_violations(dedup_tracker)
+
+    // record_submitted fails while WaitingBarrier without mutation.
+    let before_wait_err = tracker
+    assert (try tracker.record_submitted()) is .Err(.InvalidState { .. })
+    assert tracker == before_wait_err
+
+    // Reject invalid reports while WaitingBarrier without mutation:
+    // 1. total == 0
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 0
+        succeeded: 0
+        failed: 0
+        dead_lettered: 0
+        revision: 1
+    })) == .Err(flatline.patterns.BatchError.InvalidTotal)
+    // 2. revision == 0
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 4
+        failed: 0
+        dead_lettered: 0
+        revision: 0
+    })) == .Err(flatline.patterns.BatchError.StaleRevision {
+        current_revision: 0
+        incoming_revision: 0
+    })
+    // 3. total mismatch
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 5
+        succeeded: 5
+        failed: 0
+        dead_lettered: 0
+        revision: 1
+    })) == .Err(flatline.patterns.BatchError.CountMismatch { total: 4, sum: 5 })
+    // 4. succeeded + failed + dead_lettered != total
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 2
+        failed: 1
+        dead_lettered: 0
+        revision: 1
+    })) == .Err(flatline.patterns.BatchError.CountMismatch { total: 4, sum: 3 })
+    // 5. std.u64.MAX overflow counts (must fail CountMismatch, never trap!)
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: std.u64.MAX
+        failed: 1
+        dead_lettered: 0
+        revision: 1
+    })) == .Err(flatline.patterns.BatchError.CountMismatch { total: 4, sum: std.u64.MAX })
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: std.u64.MAX
+        succeeded: std.u64.MAX
+        failed: 0
+        dead_lettered: 1
+        revision: 1
+    })) == .Err(flatline.patterns.BatchError.CountMismatch {
+        total: std.u64.MAX
+        sum: std.u64.MAX
+    })
+    assert tracker == before_wait_err
+
+    // Initial barrier report with 2 dead-lettered items transitions to CompletedWithReport.
+    let rep1 = flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 2
+        failed: 0
+        dead_lettered: 2
+        revision: 1
+    }
+    assert tracker.apply_barrier_report(rep1)?
+    assert tracker == flatline.patterns.BatchTracker.CompletedWithReport {
+        total: 4
+        succeeded: 2
+        failed: 0
+        dead_lettered: 2
+        revision: 1
+    }
+    assert tracker.phase() == flatline.patterns.BatchPhase.CompletedWithReport
+    assert !tracker.is_fully_converged()
+    assert_no_batch_violations(tracker)
+
+    // Identical revision redelivery is an idempotent no-op returning Ok(false).
+    assert !tracker.apply_barrier_report(rep1)?
+
+    // Diverging payload at the same revision fails StaleRevision without mutation.
+    let before_conv_err = tracker
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 3
+        failed: 0
+        dead_lettered: 1
+        revision: 1
+    })) == .Err(flatline.patterns.BatchError.StaleRevision {
+        current_revision: 1
+        incoming_revision: 1
+    })
+    // revision == 0 fails StaleRevision.
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 2
+        failed: 0
+        dead_lettered: 2
+        revision: 0
+    })) == .Err(flatline.patterns.BatchError.StaleRevision {
+        current_revision: 1
+        incoming_revision: 0
+    })
+    // Regressed succeeded count fails NonMonotonicConvergence.
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 1
+        failed: 1
+        dead_lettered: 2
+        revision: 2
+    })) is .Err(.NonMonotonicConvergence { .. })
+    // Increased dead_lettered fails NonMonotonicConvergence.
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 1
+        failed: 0
+        dead_lettered: 3
+        revision: 2
+    })) is .Err(.NonMonotonicConvergence { .. })
+    // Higher revision without reducing dead_lettered fails NonMonotonicConvergence.
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 2
+        failed: 0
+        dead_lettered: 2
+        revision: 2
+    })) is .Err(.NonMonotonicConvergence { .. })
+    // Total mismatch on update fails CountMismatch without mutation.
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 5
+        succeeded: 3
+        failed: 0
+        dead_lettered: 2
+        revision: 2
+    })) == .Err(flatline.patterns.BatchError.CountMismatch { total: 4, sum: 5 })
+    // Overflow counts on update fail CountMismatch without trapping.
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: std.u64.MAX
+        failed: std.u64.MAX
+        dead_lettered: std.u64.MAX
+        revision: 2
+    })) == .Err(flatline.patterns.BatchError.CountMismatch { total: 4, sum: std.u64.MAX })
+    // record_submitted and begin_waiting fail InvalidState after completion.
+    assert (try tracker.record_submitted()) is .Err(.InvalidState { .. })
+    assert (try tracker.begin_waiting(4)) is .Err(.InvalidState { .. })
+    assert tracker == before_conv_err
+
+    // First DLQ convergence: dead_lettered 2 -> 1 (1 failed), revision 1 -> 2.
+    let rep2 = flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 2
+        failed: 1
+        dead_lettered: 1
+        revision: 2
+    }
+    assert tracker.apply_barrier_report(rep2)?
+    assert !tracker.is_fully_converged()
+    assert_no_batch_violations(tracker)
+
+    // Stale revision 1 rejected after revision 2.
+    let before_rep3 = tracker
+    assert (try tracker.apply_barrier_report(rep1)) == .Err(flatline.patterns.BatchError.StaleRevision {
+        current_revision: 2
+        incoming_revision: 1
+    })
+    // Regressed failed count (1 -> 0) rejected with NonMonotonicConvergence.
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 3
+        failed: 0
+        dead_lettered: 1
+        revision: 3
+    })) is .Err(.NonMonotonicConvergence { .. })
+    assert tracker == before_rep3
+
+    // Final DLQ convergence: dead_lettered 1 -> 0 (1 succeeded), revision 2 -> 3.
+    let rep3 = flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 3
+        failed: 1
+        dead_lettered: 0
+        revision: 3
+    }
+    assert tracker.apply_barrier_report(rep3)?
+    assert tracker.is_fully_converged()
+    assert_no_batch_violations(tracker)
+
+    // Redelivery of converged report is idempotent no-op.
+    assert !tracker.apply_barrier_report(rep3)?
+
+    // Higher revision after full convergence (dead_lettered == 0) fails NonMonotonicConvergence.
+    let before_post_conv = tracker
+    assert (try tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 4
+        succeeded: 3
+        failed: 1
+        dead_lettered: 0
+        revision: 4
+    })) is .Err(.NonMonotonicConvergence { .. })
+    assert tracker == before_post_conv
+
+    // Max-u64 boundary: total == std.u64.MAX succeeds cleanly when counts sum exactly without overflow.
+    let max_tracker = flatline.patterns.BatchTracker.WaitingBarrier { total: std.u64.MAX }
+    assert max_tracker.apply_barrier_report(flatline.patterns.BatchReport {
+        total: std.u64.MAX
+        succeeded: std.u64.MAX
+        failed: 0
+        dead_lettered: 0
+        revision: 1
+    })?
+    assert max_tracker.is_fully_converged()
+    assert_no_batch_violations(max_tracker)
+
+    // JSON round-trips for all BatchTracker variants, BatchPhase, and BatchReport.
+    let states: Vec<flatline.patterns.BatchTracker> = [
+        flatline.patterns.BatchTracker.new(4)?,
+        flatline.patterns.BatchTracker.WaitingBarrier { total: 4 },
+        tracker,
+    ]
+    for st in states {
+        let encoded = std.json.encode<flatline.patterns.BatchTracker>(st)
+        let decoded = std.json.decode<flatline.patterns.BatchTracker>(encoded)?
+        assert decoded == st
+        assert !std.text.show(st).is_empty()
+    }
+    let rep_json = std.json.encode<flatline.patterns.BatchReport>(rep3)
+    assert std.json.decode<flatline.patterns.BatchReport>(rep_json)? == rep3
+    let phase_json = std.json.encode<flatline.patterns.BatchPhase>(flatline.patterns.BatchPhase.CompletedWithReport)
+    assert std.json.decode<flatline.patterns.BatchPhase>(phase_json)? == flatline.patterns.BatchPhase.CompletedWithReport
+    assert !std.text.show(flatline.patterns.BatchError.InvalidTotal).is_empty()
+}
+
+test "BatchTracker.check_invariants detects corrupted snapshots" {
+    // 1. Ingesting with expected_total == 0.
+    let zero_ing = flatline.patterns.BatchTracker.Ingesting { expected_total: 0, submitted: 0 }
+    let v1: Vec<flatline.state.InvariantViolation> = []
+    zero_ing.check_invariants(mut v1)
+    assert has_batch_violation(v1, "ingesting_zero_expected_total")
+    let before_zero_ing = zero_ing
+    assert (try zero_ing.begin_waiting(1)) is .Err(.InvalidState { .. })
+    assert zero_ing == before_zero_ing
+
+    // 2. Ingesting with submitted > expected_total.
+    let over_ing = flatline.patterns.BatchTracker.Ingesting { expected_total: 3, submitted: 4 }
+    let v2: Vec<flatline.state.InvariantViolation> = []
+    over_ing.check_invariants(mut v2)
+    assert has_batch_violation(v2, "ingesting_submitted_exceeds_expected")
+    let before_over_ing = over_ing
+    assert (try over_ing.begin_waiting(5)) is .Err(.InvalidState { .. })
+    assert over_ing == before_over_ing
+
+    // 3. Ingesting with submitted == expected_total (should have transitioned to WaitingBarrier).
+    let full_ing = flatline.patterns.BatchTracker.Ingesting { expected_total: 3, submitted: 3 }
+    let v3: Vec<flatline.state.InvariantViolation> = []
+    full_ing.check_invariants(mut v3)
+    assert has_batch_violation(v3, "ingesting_should_be_waiting")
+    let before_full_ing = full_ing
+    assert (try full_ing.begin_waiting(3)) is .Err(.InvalidState { .. })
+    assert full_ing == before_full_ing
+
+    // 4. WaitingBarrier with total == 0.
+    let zero_wait = flatline.patterns.BatchTracker.WaitingBarrier { total: 0 }
+    let v4: Vec<flatline.state.InvariantViolation> = []
+    zero_wait.check_invariants(mut v4)
+    assert has_batch_violation(v4, "waiting_zero_total")
+
+    // 5. CompletedWithReport with total == 0 and revision == 0.
+    let zero_comp = flatline.patterns.BatchTracker.CompletedWithReport {
+        total: 0
+        succeeded: 0
+        failed: 0
+        dead_lettered: 0
+        revision: 0
+    }
+    let v5: Vec<flatline.state.InvariantViolation> = []
+    zero_comp.check_invariants(mut v5)
+    assert has_batch_violation(v5, "completed_zero_total")
+    assert has_batch_violation(v5, "completed_zero_revision")
+    assert !zero_comp.is_fully_converged()
+
+    // 6. CompletedWithReport with revision == 0 on otherwise balanced counts.
+    let rev_zero = flatline.patterns.BatchTracker.CompletedWithReport {
+        total: 3
+        succeeded: 3
+        failed: 0
+        dead_lettered: 0
+        revision: 0
+    }
+    let v6: Vec<flatline.state.InvariantViolation> = []
+    rev_zero.check_invariants(mut v6)
+    assert has_batch_violation(v6, "completed_zero_revision")
+    assert !rev_zero.is_fully_converged()
+
+    // 7. CompletedWithReport with count mismatch.
+    let mismatch = flatline.patterns.BatchTracker.CompletedWithReport {
+        total: 5
+        succeeded: 2
+        failed: 1
+        dead_lettered: 1
+        revision: 1
+    }
+    let v7: Vec<flatline.state.InvariantViolation> = []
+    mismatch.check_invariants(mut v7)
+    assert has_batch_violation(v7, "completed_count_mismatch")
+    let before_corrupt = mismatch
+    assert (try mismatch.apply_barrier_report(flatline.patterns.BatchReport {
+        total: 5
+        succeeded: 3
+        failed: 2
+        dead_lettered: 0
+        revision: 2
+    })) is .Err(.InvalidState { .. })
+    assert mismatch == before_corrupt
+
+    // 8. CompletedWithReport with std.u64.MAX overflowing counts (no trap!).
+    let ovf1 = flatline.patterns.BatchTracker.CompletedWithReport {
+        total: 4
+        succeeded: std.u64.MAX
+        failed: 1
+        dead_lettered: 0
+        revision: 1
+    }
+    let v8: Vec<flatline.state.InvariantViolation> = []
+    ovf1.check_invariants(mut v8)
+    assert has_batch_violation(v8, "completed_count_overflow")
+    assert !ovf1.is_fully_converged()
+
+    let ovf2 = flatline.patterns.BatchTracker.CompletedWithReport {
+        total: std.u64.MAX
+        succeeded: std.u64.MAX
+        failed: 0
+        dead_lettered: 1
+        revision: 1
+    }
+    let v9: Vec<flatline.state.InvariantViolation> = []
+    ovf2.check_invariants(mut v9)
+    assert has_batch_violation(v9, "completed_count_overflow")
+    assert !ovf2.is_fully_converged()
+}

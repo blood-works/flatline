@@ -49,7 +49,7 @@ export function Crash({ data, close }: { data: Replay, close: () => void }) {
         : "Follow the activity through the first claim. The worker will stop at tick " + proof.faultTick + ".";
   const symbol = frame.resolution ? "run_interactive_reconcile_and_replay" : "crash_pod_slot";
   const source = {
-    symbol, file: "packages/sim-core/session.blood", test: "packages/sim-core/sim_core_tests.blood", command: data.sandbox!.command,
+    symbol, file: "packages/sim-core/session/chaos.blood", test: "packages/sim-core/tests/sim_core_tests.blood", command: data.sandbox!.command,
     scope: "The simulator has a complete record of every synthetic effect. A missing result from a real provider cannot prove non-execution.",
   };
   const reference = { ...source, compiler: compilerReference(source) };

@@ -1,0 +1,431 @@
+namespace flatline.sim.core
+
+priv fn arm_transient_store_fault(
+    mut s: Session,
+    mem: flatline.workflow.MemoryStore,
+    has_submit: bool,
+) {
+    if s.config.fault_config.store_fault_pct == 0 {
+        return
+    }
+    if !s.rng.chance_pct(s.config.fault_config.store_fault_pct) {
+        return
+    }
+    let op = match s.rng.range(11) {
+        0 => if has_submit { "create_workflow" } else { "claim_next_due" }
+        1 => "commit_transition"
+        2 => "update_intent"
+        3 => "claim_next_due"
+        4 => "claim_pending_signals"
+        5 => "claim_due_timers"
+        6 => "recover_expired"
+        7 => "ack_signal"
+        8 => "commit_noop_transition"
+        9 => "enqueue_signal"
+        _ => "record_child_outcome"
+    }
+    mem.fail_next(op)
+    s.store_faults_injected = std.u64.saturating_add(s.store_faults_injected, 1)
+    record_chaos_event(mut s, "[FAULT] transient store fault on $op")
+}
+
+/// Set paused state on `queue`, retrying transient injected store faults.
+pub fn set_queue_paused_tolerant(
+    queue: str,
+    paused: bool,
+    now_ns: u64,
+) needs { flatline.workflow.Store } fails { Error } {
+    let last_err: Option<flatline.workflow.StoreError> = .None
+    for _ in 0u64..MAX_FAULT_RETRY_ATTEMPTS {
+        let res = try flatline.workflow.Store.set_queue_paused(queue, paused, now_ns)
+        match res {
+            .Ok(()) => return
+            .Err(err) => {
+                if !is_store_fault_injected(err) {
+                    fail Error.Store(err)
+                }
+                last_err = .Some(err)
+            }
+        }
+    }
+    if last_err is .Some(err) {
+        fail Error.Store(err)
+    }
+    fail Error.Store(flatline.workflow.StoreError.Backend {
+        detail: "set_queue_paused retries exhausted on queue '$queue'"
+    })
+}
+
+priv fn resume_all_queues(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let now_ns = wall_now_ns()
+    for q in all_sim_queues() {
+        set_queue_paused_tolerant(q, false, now_ns)?
+    }
+    s.paused_queues = []
+    s.pause_storm_active = false
+    s.auto_unpause_at_tick = 0
+}
+
+priv fn step_queue_pause_storm(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    if s.auto_unpause_at_tick > 0 && s.tick >= s.auto_unpause_at_tick {
+        resume_all_queues(mut s)?
+        record_chaos_event(mut s, "[PAUSE] queue pause storm resumed")
+        return
+    }
+    if s.pause_storm_active || s.config.fault_config.queue_pause_pct == 0 {
+        return
+    }
+    if !s.rng.chance_pct(s.config.fault_config.queue_pause_pct) {
+        return
+    }
+    let now_ns = wall_now_ns()
+    let queues = all_sim_queues()
+    let idx1 = s.rng.range(queues.len())
+    let idx2 = (idx1 + 1) % queues.len()
+    set_queue_paused_tolerant(queues[idx1], true, now_ns)?
+    set_queue_paused_tolerant(queues[idx2], true, now_ns)?
+    s.paused_queues = [queues[idx1].clone(), queues[idx2].clone()]
+    s.pause_storm_active = true
+    s.auto_unpause_at_tick = std.u64.saturating_add(s.tick, 2 + s.rng.range(3))
+    record_chaos_event(mut s, "[PAUSE] paused queues [${queues[idx1]}, ${queues[idx2]}]")
+}
+
+priv fn simulate_hard_sigkill_crash_with_ttl(
+    mut s: Session,
+    lease_ttl_ns: u64,
+    force_claim: bool,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let should_crash = if force_claim {
+        true
+    } else if s.pending_hard_crashes > 0 {
+        s.pending_hard_crashes -= 1
+        true
+    } else {
+        let hard_pct = s.config.fault_config.crash_pct / 2
+        let forced_periodic = match s.config.profile {
+            .ChaosStorm | .Combined => s.tick % 10 == 0
+            .BurstSpike => s.tick % 16 == 0
+            .Steady => false
+        }
+        forced_periodic || s.rng.chance_pct(hard_pct)
+    }
+    if !should_crash {
+        return
+    }
+
+    let now_ns = wall_now_ns()
+    let queues = all_sim_queues()
+    let start_idx = s.rng.range(queues.len())
+    for offset in 0u64..queues.len() {
+        let q = queues[(start_idx + offset) % queues.len()]
+        let claim_res = try flatline.workflow.Store.claim_next_due(
+            q,
+            "sim-sigkill-worker",
+            now_ns,
+            lease_ttl_ns,
+        )
+        match claim_res {
+            .Ok(.Some(intent)) => {
+                s.hard_crashes_injected = std.u64.saturating_add(s.hard_crashes_injected, 1)
+                let after_effect = s.rng.chance_pct(50)
+                if after_effect {
+                    let _ = execute_world_intent_attempt(
+                        s.world,
+                        intent.idempotency_key,
+                        intent.activity_name,
+                        intent.payload_json,
+                        intent.attempt,
+                    )
+                    record_chaos_event(
+                        mut s,
+                        "[CRASH] SIGKILL after effect on ${intent.activity_name} -> UnknownOutcome",
+                    )
+                } else {
+                    record_chaos_event(
+                        mut s,
+                        "[CRASH] SIGKILL before effect on ${intent.activity_name} -> lease expire",
+                    )
+                }
+                return
+            }
+            .Ok(.None) => {}
+            .Err(err) => {
+                if !is_store_fault_injected(err) {
+                    fail Error.Store(err)
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn simulate_hard_sigkill_crash(
+    mut s: Session,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    simulate_hard_sigkill_crash_with_ttl(mut s, SIM_HARD_CRASH_LEASE_NS, false)?
+}
+
+priv fn crash_pod_slot(
+    mut slot: ActivePodSlot,
+    mut s_state: Session,
+    tick: u64,
+    next_seq_in: u64,
+    emit_visual: bool,
+    mut events: Vec<VisualEvent>,
+    reason_override: Option<str>,
+) -> (bool, u64) needs { flatline.workflow.Store, std.sys.Clock } {
+    let next_seq = next_seq_in
+    let taken = std.mem.replace(mut slot.ticket, .None)
+    let .Some(ticket) = move taken else {
+        return (false, next_seq)
+    }
+    let wf_id = ticket.workflow_id()
+    let key = ticket.idempotency_key()
+    let activity = ticket.activity_name()
+    let queue = ticket.queue()
+    let payload = ticket.payload_json()
+
+    let after_effect = match reason_override {
+        .Some(_) => false
+        .None => s_state.rng.chance_pct(50)
+    }
+    if after_effect {
+        let res = execute_world_intent(s_state.world, key, activity, payload)
+        let ok = res.is_ok()
+        next_seq = std.u64.saturating_add(next_seq, 1)
+        if emit_visual {
+            events.push(VisualEvent.ExternalEffectApplied {
+                seq: next_seq
+                tick
+                workflow_id: wf_id.clone()
+                activity: activity.clone()
+                target_label: tactical_target_label(activity, payload)
+                succeeded: ok
+            })
+        }
+    }
+
+    let reason = match reason_override {
+        .Some(r) => r
+        .None => if after_effect {
+            "simulated pod crash after external effect"
+        } else {
+            "simulated pod crash before external effect"
+        }
+    }
+    match try flatline.workflow.mark_unknown_outcome(move ticket, reason) {
+        .Ok(_) => {}
+        .Err(err) => {
+            record_chaos_event(
+                mut s_state,
+                "[WARN] mark_unknown_outcome failed on ${slot.node_name}: ${std.text.show(err)}",
+            )
+        }
+    }
+    slot.ticks_remaining = 0
+    slot.crashed_cooldown = 2
+    s_state.hard_crashes_injected = std.u64.saturating_add(s_state.hard_crashes_injected, 1)
+
+    if reason_override is .None {
+        next_seq = std.u64.saturating_add(next_seq, 1)
+        if emit_visual {
+            events.push(VisualEvent.PodCrashed {
+                seq: next_seq
+                tick
+                pod_idx: slot.pod_idx
+                queue
+                workflow_id: wf_id.clone()
+                activity: activity.clone()
+                after_effect
+            })
+        }
+        record_chaos_event(mut s_state, "[CRASH] ${slot.node_name} killed on $activity -> UnknownOutcome")
+    }
+    next_seq = std.u64.saturating_add(next_seq, 1)
+    if emit_visual {
+        events.push(VisualEvent.UnknownShieldRaised {
+            seq: next_seq
+            tick
+            workflow_id: wf_id
+            idempotency_key: key
+            activity
+        })
+    }
+    (true, next_seq)
+}
+
+priv fn run_interactive_reconcile_and_replay(
+    mut s: InteractiveSession,
+    mut events: Vec<VisualEvent>,
+) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: SIM_LIST_LIMIT
+    }) catch {
+        err => fail Error.Store(err)
+    }
+    let reconciled_now: u64 = 0
+    for env in workflows {
+        let intents = flatline.workflow.Store.list_intents(env.workflow_id) catch {
+            err => fail Error.Store(err)
+        }
+        for intent in intents {
+            if intent.status != flatline.workflow.ActivityStatus.UnknownOutcome {
+                continue
+            }
+            let (outcome, resolution) = match s.session.world.check_execution(intent.idempotency_key) {
+                .Some(exec) => match exec.truth {
+                    .Succeeded => (
+                        flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
+                            output_json: exec.output_json
+                        },
+                        "confirmed_succeeded",
+                    )
+                    .Failed => (
+                        flatline.workflow.ReconciliationOutcome.ConfirmedFailed {
+                            detail: exec.error_detail
+                        },
+                        "confirmed_failed",
+                    )
+                    .NotExecuted => (
+                        flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,
+                        "confirmed_not_executed",
+                    )
+                }
+                .None => (
+                    flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,
+                    "confirmed_not_executed",
+                )
+            }
+            let _ = flatline.workflow.reconcile_intent(intent.idempotency_key, intent.attempt, outcome, flatline.workflow.OperatorEvidence { actor: "simulation", reference: "external-world", late_effect_excluded: true }) catch {
+                err => fail Error.Workflow(err)
+            }
+            s.session.reconciliations = std.u64.saturating_add(s.session.reconciliations, 1)
+            reconciled_now = std.u64.saturating_add(reconciled_now, 1)
+            let seq = next_event_seq(mut s)
+            push_visual_event(
+                s,
+                mut events,
+                VisualEvent.ReconcilerProbed {
+                    seq
+                    tick: s.session.tick
+                    workflow_id: env.workflow_id.clone()
+                    idempotency_key: intent.idempotency_key.clone()
+                    resolution
+                },
+            )
+        }
+    }
+    if reconciled_now > 0 {
+        record_chaos_event(
+            mut s.session,
+            "[RECONCILE] verified & resumed $reconciled_now intent(s) from world truth",
+        )
+    }
+
+    let dlqs = flatline.workflow.Store.list_dead_letters(.None, 64) catch {
+        err => fail Error.Store(err)
+    }
+    let dlq_replayed_now: u64 = 0
+    for dlq in dlqs {
+        let _ = flatline.workflow.replay_dead_letter(
+            dlq.idempotency_key,
+            dlq.attempt,
+            "interactive_operator_replay",
+            flatline.workflow.OperatorEvidence { actor: "simulation", reference: "replay-policy" },
+        ) catch {
+            err => fail Error.Workflow(err)
+        }
+        s.session.dlq_replays = std.u64.saturating_add(s.session.dlq_replays, 1)
+        dlq_replayed_now = std.u64.saturating_add(dlq_replayed_now, 1)
+        let seq = next_event_seq(mut s)
+        push_visual_event(
+            s,
+            mut events,
+            VisualEvent.DlqReplayed {
+                seq
+                tick: s.session.tick
+                workflow_id: dlq.workflow_id.clone()
+                idempotency_key: dlq.idempotency_key.clone()
+            },
+        )
+    }
+    if dlq_replayed_now > 0 {
+        record_chaos_event(
+            mut s.session,
+            "[DLQ] replayed $dlq_replayed_now dead-letter intent(s) back to Pending",
+        )
+    }
+}
+
+priv fn drop_all_active_pods_for_power_cut(
+    mut s: InteractiveSession,
+    mut events: Vec<VisualEvent>,
+) -> u64 needs { flatline.workflow.Store, std.sys.Clock } {
+    let dropped: u64 = 0
+    let reason: Option<str> = .Some("vault power cut — volatile lease dropped")
+    let (d0, seq0) = crash_pod_slot(
+        mut s.pod_0,
+        mut s.session,
+        s.session.tick,
+        s.event_seq,
+        s.session.config.enable_visual_events,
+        mut events,
+        reason,
+    )
+    s.event_seq = seq0
+    if d0 { dropped = std.u64.saturating_add(dropped, 1) }
+
+    let (d1, seq1) = crash_pod_slot(
+        mut s.pod_1,
+        mut s.session,
+        s.session.tick,
+        s.event_seq,
+        s.session.config.enable_visual_events,
+        mut events,
+        reason,
+    )
+    s.event_seq = seq1
+    if d1 { dropped = std.u64.saturating_add(dropped, 1) }
+
+    let (d2, seq2) = crash_pod_slot(
+        mut s.pod_2,
+        mut s.session,
+        s.session.tick,
+        s.event_seq,
+        s.session.config.enable_visual_events,
+        mut events,
+        reason,
+    )
+    s.event_seq = seq2
+    if d2 { dropped = std.u64.saturating_add(dropped, 1) }
+
+    let (d3, seq3) = crash_pod_slot(
+        mut s.pod_3,
+        mut s.session,
+        s.session.tick,
+        s.event_seq,
+        s.session.config.enable_visual_events,
+        mut events,
+        reason,
+    )
+    s.event_seq = seq3
+    if d3 { dropped = std.u64.saturating_add(dropped, 1) }
+
+    s.session.record_disk_crash()
+    let cut_seq = next_event_seq(mut s)
+    push_visual_event(
+        s,
+        mut events,
+        VisualEvent.VaultPowerCut {
+            seq: cut_seq
+            tick: s.session.tick
+            crash_number: s.session.disk_crashes_survived
+            leases_dropped: dropped
+        },
+    )
+    dropped
+}

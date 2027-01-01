@@ -73,8 +73,8 @@ export const workflows: DocPage = {
     {
       id: "scenarios",
       heading: "Simulation scenarios",
-      examples: [test("Check compensation, settlement and timers", "packages/patterns/e2e_financial_saga_tests.blood"),
-        test("Run the simulator’s invariant tests", "packages/sim-core/sim_oracle_tests.blood")],
+      examples: [test("Check compensation, settlement and timers", "packages/patterns/tests/e2e/financial_reconcile_tests.blood"),
+        test("Run the simulator’s invariant tests", "packages/sim-core/tests/sim_oracle_tests.blood")],
       paragraphs: [
         "Run a [private WebAssembly session](/docs/api-reference#session) or pass the scenario’s numeric ID to sim_create. The presets use the same settings as flatline.sim.core.Config.for_scenario(scenario, seed).",
       ],

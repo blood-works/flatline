@@ -1,0 +1,545 @@
+namespace flatline.sim.core
+
+// =============================================================================
+// Flow 4: Fan-Out / Fan-In Batch ETL Parent & Child (WF_BATCH_PARENT / WF_BATCH_CHILD)
+// =============================================================================
+
+/// Coarse lifecycle phase of Flow 4 parent (`BatchParentMachine`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, verify.Statechart)
+pub enum BatchParentPhase {
+    @verify.Statechart(initial: true)
+    Pending
+    Ingesting
+    WaitingBarrier
+    CompletedPartial
+    @verify.Statechart(terminal: true)
+    Converged
+    @verify.Statechart(terminal: true)
+    Escalated
+}
+
+/// Durable state of a converging fan-out/fan-in batch ETL coordinator.
+@derive(Eq, Hash, Show, std.Json, verify.Statechart)
+pub struct BatchParentState {
+    @verify.Statechart(phase: true)
+    pub phase: BatchParentPhase = .Pending
+    pub batch_id: str = ""
+    pub barrier_id: str = ""
+    pub expected_children: u64 = 0
+    pub tracker: flatline.patterns.BatchTracker = flatline.patterns.BatchTracker.Ingesting {
+        expected_total: 1
+        submitted: 0
+    }
+    pub failure_reason: str = ""
+}
+
+/// Domain events applied to `BatchParentMachine`.
+@derive(Eq, Show)
+pub enum BatchParentEvent {
+    Submit { batch_id: str, barrier_id: str, expected_children: u64 }
+    BatchPrepared
+    PrepareFailed { reason: str }
+    BarrierReported(flatline.patterns.BatchReport)
+}
+
+/// Side-effecting activity commands emitted by `BatchParentMachine`.
+@derive(Eq, Show)
+pub enum BatchParentCmd {
+    PrepareBatch { batch_id: str, barrier_id: str, expected_children: u64 }
+}
+
+/// Pure, deterministic fan-out/fan-in batch ETL coordinator machine over `BatchTracker`.
+@derive(Copy, Eq, Show)
+pub struct BatchParentMachine {}
+
+/// Input parameters for submitting a new `BatchParentMachine` workflow.
+@derive(Eq, Show, std.Json)
+pub struct BatchEtlSubmit {
+    pub batch_id: str
+    pub expected_children: u64 = 4
+    pub dedupe_key: Option<str> = .None
+}
+
+/// Return the canonical status tag string for a `BatchParentPhase`.
+pub fn batch_parent_phase_tag(phase: BatchParentPhase) -> str {
+    match phase {
+        .Pending => "Pending"
+        .Ingesting => "Ingesting"
+        .WaitingBarrier => "WaitingBarrier"
+        .CompletedPartial => "CompletedPartial"
+        .Converged => "Converged"
+        .Escalated => "Escalated"
+    }
+}
+
+impl flatline.state.Machine<BatchParentState, BatchParentEvent, BatchParentCmd> for BatchParentMachine {
+    fn initial(_m: BatchParentMachine) -> BatchParentState {
+        BatchParentState {}
+    }
+
+    fn step(
+        _m: BatchParentMachine,
+        s: BatchParentState,
+        e: BatchParentEvent,
+    ) -> flatline.state.Transition<BatchParentState, BatchParentCmd> {
+        match e {
+            .Submit { batch_id, barrier_id, expected_children } => {
+                if s.phase != BatchParentPhase.Pending {
+                    return flatline.state.ignore(s.clone(), "batch already submitted")
+                }
+                if is_blank_text(batch_id) || is_blank_text(barrier_id) || expected_children == 0 {
+                    return flatline.state.reject(s.clone(), "invalid batch submission parameters")
+                }
+                let tracker_res = try flatline.patterns.BatchTracker.new(expected_children)
+                let tracker = match tracker_res {
+                    .Ok(t) => t
+                    .Err(err) => return flatline.state.reject(s.clone(), std.text.show(err))
+                }
+                let next = BatchParentState {
+                    phase: BatchParentPhase.Ingesting
+                    batch_id: batch_id.clone()
+                    barrier_id: barrier_id.clone()
+                    expected_children
+                    tracker
+                }
+                flatline.state.accept(
+                    move next,
+                    [BatchParentCmd.PrepareBatch {
+                        batch_id: batch_id.clone()
+                        barrier_id: barrier_id.clone()
+                        expected_children
+                    }],
+                )
+            }
+            .BatchPrepared => {
+                if s.phase != BatchParentPhase.Ingesting {
+                    return flatline.state.ignore(s.clone(), "batch already prepared")
+                }
+                let next = s.clone()
+                let wait_res = try next.tracker.begin_waiting(s.expected_children)
+                match wait_res {
+                    .Ok(()) => {
+                        next.phase = BatchParentPhase.WaitingBarrier
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .PrepareFailed { reason } => {
+                if s.phase != BatchParentPhase.Ingesting {
+                    return flatline.state.ignore(s.clone(), "unexpected PrepareFailed")
+                }
+                let next = s.clone()
+                next.phase = BatchParentPhase.Escalated
+                next.failure_reason = non_blank_reason(reason, "prepare_batch failed")
+                flatline.state.accept_quiet(move next)
+            }
+            .BarrierReported(report) => {
+                if s.phase != BatchParentPhase.WaitingBarrier && s.phase != BatchParentPhase.CompletedPartial {
+                    return flatline.state.ignore(s.clone(), "barrier report ignored in current phase")
+                }
+                let next = s.clone()
+                let apply_res = try next.tracker.apply_barrier_report(report)
+                match apply_res {
+                    .Ok(true) => {
+                        next.phase = if next.tracker.is_fully_converged() {
+                            BatchParentPhase.Converged
+                        } else {
+                            BatchParentPhase.CompletedPartial
+                        }
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Ok(false) => flatline.state.ignore(s.clone(), "duplicate barrier report redelivery")
+                    .Err(flatline.patterns.BatchError.StaleRevision { .. }) => {
+                        flatline.state.ignore(s.clone(), "stale out-of-order barrier revision")
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+        }
+    }
+
+    fn events(_m: BatchParentMachine, s: BatchParentState, mut out: Vec<BatchParentEvent>) {
+        match s.phase {
+            .Pending => {
+                out.push(BatchParentEvent.Submit {
+                    batch_id: "b1"
+                    barrier_id: "bar-1"
+                    expected_children: 2
+                })
+            }
+            .Ingesting => {
+                out.push(BatchParentEvent.BatchPrepared)
+                out.push(BatchParentEvent.PrepareFailed { reason: "prepare_failed" })
+            }
+            .WaitingBarrier => {
+                out.push(BatchParentEvent.BarrierReported(flatline.patterns.BatchReport {
+                    total: 2
+                    succeeded: 2
+                    failed: 0
+                    dead_lettered: 0
+                    revision: 1
+                }))
+                out.push(BatchParentEvent.BarrierReported(flatline.patterns.BatchReport {
+                    total: 2
+                    succeeded: 1
+                    failed: 0
+                    dead_lettered: 1
+                    revision: 1
+                }))
+                out.push(BatchParentEvent.BarrierReported(flatline.patterns.BatchReport {
+                    total: 2
+                    succeeded: 0
+                    failed: 0
+                    dead_lettered: 2
+                    revision: 1
+                }))
+            }
+            .CompletedPartial => {
+                match s.tracker {
+                    .CompletedWithReport { total, succeeded, failed, dead_lettered, revision } => {
+                        // Duplicate redelivery check
+                        out.push(BatchParentEvent.BarrierReported(flatline.patterns.BatchReport {
+                            total
+                            succeeded
+                            failed
+                            dead_lettered
+                            revision
+                        }))
+                        if dead_lettered > 0 {
+                            out.push(BatchParentEvent.BarrierReported(flatline.patterns.BatchReport {
+                                total
+                                succeeded: succeeded + 1
+                                failed
+                                dead_lettered: dead_lettered - 1
+                                revision: revision + 1
+                            }))
+                            out.push(BatchParentEvent.BarrierReported(flatline.patterns.BatchReport {
+                                total
+                                succeeded
+                                failed: failed + 1
+                                dead_lettered: dead_lettered - 1
+                                revision: revision + 1
+                            }))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Converged | .Escalated => {}
+        }
+    }
+
+    fn event_name(_m: BatchParentMachine, e: BatchParentEvent) -> str {
+        match e {
+            .Submit { .. } => "Submit"
+            .BatchPrepared => "BatchPrepared"
+            .PrepareFailed { .. } => "PrepareFailed"
+            .BarrierReported(_) => "BarrierReported"
+        }
+    }
+
+    fn check_invariants(
+        _m: BatchParentMachine,
+        s: BatchParentState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.tracker.check_invariants(mut out)
+        match s.phase {
+            .Pending | .Ingesting => {
+                if s.tracker.phase() != flatline.patterns.BatchPhase.Ingesting {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_phase_alignment"
+                        detail: "Pending/Ingesting parent must hold Ingesting BatchTracker"
+                    })
+                }
+                if !s.failure_reason.is_empty() {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_stray_failure_reason"
+                        detail: "Non-escalated batch parent must not hold failure_reason"
+                    })
+                }
+            }
+            .WaitingBarrier => {
+                if s.tracker.phase() != flatline.patterns.BatchPhase.WaitingBarrier {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_phase_alignment"
+                        detail: "WaitingBarrier parent must hold WaitingBarrier BatchTracker"
+                    })
+                }
+                if !s.failure_reason.is_empty() {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_stray_failure_reason"
+                        detail: "Non-escalated batch parent must not hold failure_reason"
+                    })
+                }
+            }
+            .CompletedPartial => {
+                if s.tracker.phase() != flatline.patterns.BatchPhase.CompletedWithReport
+                    || s.tracker.is_fully_converged()
+                {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_partial_requires_dlq"
+                        detail: "CompletedPartial parent must have remaining dead_lettered children"
+                    })
+                }
+                if !s.failure_reason.is_empty() {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_stray_failure_reason"
+                        detail: "Non-escalated batch parent must not hold failure_reason"
+                    })
+                }
+            }
+            .Converged => {
+                if !s.tracker.is_fully_converged() {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_converged_requires_zero_dlq"
+                        detail: "Converged parent must satisfy tracker.is_fully_converged()"
+                    })
+                }
+                if !s.failure_reason.is_empty() {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_stray_failure_reason"
+                        detail: "Non-escalated batch parent must not hold failure_reason"
+                    })
+                }
+            }
+            .Escalated => {
+                if s.tracker.phase() != flatline.patterns.BatchPhase.Ingesting {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_escalated_phase_alignment"
+                        detail: "Escalated batch parent must remain in Ingesting tracker phase"
+                    })
+                }
+                if is_blank_text(s.failure_reason) {
+                    out.push(flatline.state.InvariantViolation {
+                        name: "batch_parent_escalated_requires_reason"
+                        detail: "Escalated batch parent must record non-empty failure_reason"
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn encode_batch_parent_cmd(cmd: BatchParentCmd) -> flatline.workflow.CommandSpec {
+    match cmd {
+        .PrepareBatch { batch_id, barrier_id, expected_children } => flatline.workflow.CommandSpec {
+            queue: QUEUE_BATCH_PARENT
+            priority: 10
+            activity_name: "prepare_batch"
+            payload_json: std.json.encode(PrepareBatchPayload {
+                batch_id: batch_id.clone()
+                barrier_id: barrier_id.clone()
+                expected_children
+            })
+        }
+    }
+}
+
+/// Explore `BatchParentMachine` exhaustively and render its Mermaid `stateDiagram-v2`.
+pub fn render_batch_parent_statechart() -> str {
+    let sp = flatline.state.verify_spec<
+        BatchParentMachine,
+        BatchParentState,
+        BatchParentEvent,
+        BatchParentCmd,
+    >(BatchParentMachine {})
+    let found = sp.try_explore(.{ name: WF_BATCH_PARENT, deadlock: false })
+    verify.Spec.render_statechart(sp.model, WF_BATCH_PARENT, found)
+}
+
+/// Coarse lifecycle phase of Flow 4 child (`BatchChildMachine`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, verify.Statechart)
+pub enum BatchChildPhase {
+    @verify.Statechart(initial: true)
+    Pending
+    Processing
+    DeadLettered
+    @verify.Statechart(terminal: true)
+    Succeeded
+    @verify.Statechart(terminal: true)
+    Failed
+}
+
+/// Durable state of a single batch ETL child workflow.
+@derive(Eq, Hash, Show, std.Json, verify.Statechart)
+pub struct BatchChildState {
+    @verify.Statechart(phase: true)
+    pub phase: BatchChildPhase = .Pending
+    pub batch_id: str = ""
+    pub barrier_id: str = ""
+    pub child_index: u64 = 0
+    pub result_ref: str = ""
+    pub dead_letter_key: str = ""
+    pub error_detail: str = ""
+}
+
+/// Domain events applied to `BatchChildMachine`.
+@derive(Eq, Show)
+pub enum BatchChildEvent {
+    Submit { batch_id: str, barrier_id: str, child_index: u64 }
+    ItemSucceeded { result_ref: str }
+    ItemFailed { reason: str }
+    ItemDeadLettered { idempotency_key: str, reason: str }
+}
+
+/// Side-effecting activity commands emitted by `BatchChildMachine`.
+@derive(Eq, Show)
+pub enum BatchChildCmd {
+    ProcessItem { batch_id: str, barrier_id: str, child_index: u64 }
+}
+
+/// Pure, deterministic batch ETL child workflow machine supporting DLQ replay convergence.
+@derive(Copy, Eq, Show)
+pub struct BatchChildMachine {}
+
+/// Return the canonical status tag string for a `BatchChildPhase`.
+pub fn batch_child_phase_tag(phase: BatchChildPhase) -> str {
+    match phase {
+        .Pending => "Pending"
+        .Processing => "Processing"
+        .DeadLettered => "DeadLettered"
+        .Succeeded => "Succeeded"
+        .Failed => "Failed"
+    }
+}
+
+impl flatline.state.Machine<BatchChildState, BatchChildEvent, BatchChildCmd> for BatchChildMachine {
+    fn initial(_m: BatchChildMachine) -> BatchChildState {
+        BatchChildState {}
+    }
+
+    fn step(
+        _m: BatchChildMachine,
+        s: BatchChildState,
+        e: BatchChildEvent,
+    ) -> flatline.state.Transition<BatchChildState, BatchChildCmd> {
+        match e {
+            .Submit { batch_id, barrier_id, child_index } => {
+                if s.phase != BatchChildPhase.Pending {
+                    return flatline.state.ignore(s.clone(), "batch child already submitted")
+                }
+                if is_blank_text(batch_id) || is_blank_text(barrier_id) {
+                    return flatline.state.reject(s.clone(), "batch_id and barrier_id are required")
+                }
+                let next = BatchChildState {
+                    phase: BatchChildPhase.Processing
+                    batch_id: batch_id.clone()
+                    barrier_id: barrier_id.clone()
+                    child_index
+                }
+                flatline.state.accept(
+                    move next,
+                    [BatchChildCmd.ProcessItem {
+                        batch_id: batch_id.clone()
+                        barrier_id: barrier_id.clone()
+                        child_index
+                    }],
+                )
+            }
+            .ItemSucceeded { result_ref } => {
+                if s.phase != BatchChildPhase.Processing && s.phase != BatchChildPhase.DeadLettered {
+                    return flatline.state.ignore(s.clone(), "unexpected ItemSucceeded")
+                }
+                if is_blank_text(result_ref) {
+                    return flatline.state.reject(s.clone(), "result_ref must not be blank")
+                }
+                let next = s.clone()
+                next.phase = BatchChildPhase.Succeeded
+                next.result_ref = result_ref.clone()
+                next.dead_letter_key = ""
+                next.error_detail = ""
+                flatline.state.accept_quiet(move next)
+            }
+            .ItemFailed { reason } => {
+                if s.phase != BatchChildPhase.Processing && s.phase != BatchChildPhase.DeadLettered {
+                    return flatline.state.ignore(s.clone(), "unexpected ItemFailed")
+                }
+                let next = s.clone()
+                next.phase = BatchChildPhase.Failed
+                next.dead_letter_key = ""
+                next.error_detail = non_blank_reason(reason, "batch item failed")
+                flatline.state.accept_quiet(move next)
+            }
+            .ItemDeadLettered { idempotency_key, reason } => {
+                if s.phase != BatchChildPhase.Processing && s.phase != BatchChildPhase.DeadLettered {
+                    return flatline.state.ignore(s.clone(), "unexpected ItemDeadLettered")
+                }
+                let next = s.clone()
+                next.phase = BatchChildPhase.DeadLettered
+                next.dead_letter_key = idempotency_key.clone()
+                next.error_detail = non_blank_reason(reason, "batch item dead-lettered")
+                flatline.state.accept_quiet(move next)
+            }
+        }
+    }
+
+    fn events(_m: BatchChildMachine, s: BatchChildState, mut out: Vec<BatchChildEvent>) {
+        match s.phase {
+            .Pending => {
+                out.push(BatchChildEvent.Submit {
+                    batch_id: "b1"
+                    barrier_id: "bar-1"
+                    child_index: 0
+                })
+            }
+            .Processing => {
+                out.push(BatchChildEvent.ItemSucceeded { result_ref: "etl-b1-0" })
+                out.push(BatchChildEvent.ItemFailed { reason: "bad_row" })
+                out.push(BatchChildEvent.ItemDeadLettered {
+                    idempotency_key: "k-item"
+                    reason: "retry_exhausted"
+                })
+            }
+            .DeadLettered => {
+                out.push(BatchChildEvent.ItemSucceeded { result_ref: "etl-b1-0" })
+                out.push(BatchChildEvent.ItemFailed { reason: "replay_failed" })
+            }
+            .Succeeded | .Failed => {}
+        }
+    }
+
+    fn event_name(_m: BatchChildMachine, e: BatchChildEvent) -> str {
+        match e {
+            .Submit { .. } => "Submit"
+            .ItemSucceeded { .. } => "ItemSucceeded"
+            .ItemFailed { .. } => "ItemFailed"
+            .ItemDeadLettered { .. } => "ItemDeadLettered"
+        }
+    }
+
+    fn check_invariants(
+        _m: BatchChildMachine,
+        s: BatchChildState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        if s.phase == BatchChildPhase.Succeeded && is_blank_text(s.result_ref) {
+            out.push(flatline.state.InvariantViolation {
+                name: "batch_child_succeeded_requires_ref"
+                detail: "Succeeded batch child must record result_ref"
+            })
+        }
+        if s.phase == BatchChildPhase.Succeeded && !s.dead_letter_key.is_empty() {
+            out.push(flatline.state.InvariantViolation {
+                name: "batch_child_stray_dlq_key"
+                detail: "Succeeded batch child must clear dead_letter_key"
+            })
+        }
+    }
+}
+
+priv fn encode_batch_child_cmd(cmd: BatchChildCmd) -> flatline.workflow.CommandSpec {
+    match cmd {
+        .ProcessItem { batch_id, barrier_id, child_index } => flatline.workflow.CommandSpec {
+            queue: QUEUE_BATCH_CHILD
+            priority: 10
+            activity_name: "process_batch_item"
+            payload_json: std.json.encode(BatchItemPayload {
+                batch_id: batch_id.clone()
+                child_index
+                barrier_id: barrier_id.clone()
+            })
+        }
+    }
+}

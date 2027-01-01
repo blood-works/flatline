@@ -1,0 +1,524 @@
+namespace flatline.patterns.e2e_financial_tests
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum TransferStep {
+    ReserveWallet
+    DebitWallet
+    PushAccountingJournal
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum TransferStage {
+    PendingStart
+    ReservingWallet
+    DebitingWallet
+    PushingAccountingJournal
+    AwaitingJournalReconciliation
+    AwaitingSettlement
+    Compensating
+    Completed
+    Compensated
+    CompensationEscalated
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TransferState {
+    transfer_id: str = ""
+    account_id: str = ""
+    amount_cents: u64 = 0
+    stage: TransferStage = .PendingStart
+    saga: flatline.patterns.SagaTracker<TransferStep>
+    reservation_id: str = ""
+    wallet_tx_id: str = ""
+    journal_id: str = ""
+    settlement_ref: str = ""
+    settlement_timer_id: str = ""
+    unknown_journal_key: str = ""
+}
+
+@derive(Eq, Show)
+priv enum TransferEvent {
+    Start { transfer_id: str, account_id: str, amount_cents: u64 }
+    WalletReserved { reservation_id: str }
+    WalletDebited { wallet_tx_id: str }
+    JournalPushed { journal_id: str }
+    JournalPushFailed { reason: str }
+    JournalOutcomeUnknown { idempotency_key: str }
+    CompensationSucceeded { step: TransferStep }
+    CompensationFailed { step: TransferStep, reason: str }
+    SettlementConfirmed { settlement_ref: str }
+    SettlementSlaExpired
+}
+
+@derive(Eq, Show)
+priv enum TransferCommand {
+    ReserveWallet { transfer_id: str, account_id: str, amount_cents: u64 }
+    DebitWallet { transfer_id: str, account_id: str, reservation_id: str, amount_cents: u64 }
+    PushAccountingJournal { transfer_id: str, wallet_tx_id: str, amount_cents: u64 }
+    RefundWallet { transfer_id: str, wallet_tx_id: str, amount_cents: u64 }
+    ReleaseReservation { transfer_id: str, reservation_id: str }
+}
+
+@derive(Copy, Eq, Show)
+priv struct TransferSagaMachine {}
+
+@derive(Eq, Show, std.Json)
+priv struct ReserveWalletPayload {
+    transfer_id: str
+    account_id: str
+    amount_cents: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ReserveWalletOutput {
+    reservation_id: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DebitWalletPayload {
+    transfer_id: str
+    account_id: str
+    reservation_id: str
+    amount_cents: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DebitWalletOutput {
+    wallet_tx_id: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PushJournalPayload {
+    transfer_id: str
+    wallet_tx_id: str
+    amount_cents: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PushJournalOutput {
+    journal_id: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RefundWalletPayload {
+    transfer_id: str
+    wallet_tx_id: str
+    amount_cents: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ReleaseReservationPayload {
+    transfer_id: str
+    reservation_id: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SettlementConfirmedPayload {
+    settlement_ref: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LedgerCronState {
+    cron_runs: u64 = 0
+    tick_signal_ids: Vec<str> = []
+    tick_timestamps_ns: Vec<u64> = []
+}
+
+@derive(Eq, Show)
+priv enum LedgerCronEvent {
+    Tick { signal_id: str, at_ns: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct LedgerCronMachine {}
+
+priv fn identity_upcast(_ver: u32, raw: str) -> str {
+    raw.clone()
+}
+
+priv fn is_blank(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn non_blank_reason(reason: str, fallback: str) -> str {
+    if is_blank(reason) {
+        fallback.clone()
+    } else {
+        reason.clone()
+    }
+}
+
+priv fn transfer_stage_tag(stage: TransferStage) -> str {
+    match stage {
+        .PendingStart => "PendingStart"
+        .ReservingWallet => "ReservingWallet"
+        .DebitingWallet => "DebitingWallet"
+        .PushingAccountingJournal => "PushingAccountingJournal"
+        .AwaitingJournalReconciliation => "AwaitingJournalReconciliation"
+        .AwaitingSettlement => "AwaitingSettlement"
+        .Compensating => "Compensating"
+        .Completed => "Completed"
+        .Compensated => "Compensated"
+        .CompensationEscalated => "CompensationEscalated"
+    }
+}
+
+priv fn compensation_command_for(
+    state: TransferState,
+    step: TransferStep,
+) -> Option<TransferCommand> {
+    match step {
+        .DebitWallet => .Some(TransferCommand.RefundWallet {
+            transfer_id: state.transfer_id.clone()
+            wallet_tx_id: state.wallet_tx_id.clone()
+            amount_cents: state.amount_cents
+        })
+        .ReserveWallet => .Some(TransferCommand.ReleaseReservation {
+            transfer_id: state.transfer_id.clone()
+            reservation_id: state.reservation_id.clone()
+        })
+        .PushAccountingJournal => .None
+    }
+}
+
+impl flatline.state.Machine<TransferState, TransferEvent, TransferCommand> for TransferSagaMachine {
+    fn initial(_m: TransferSagaMachine) -> TransferState {
+        TransferState {
+            saga: flatline.patterns.SagaTracker.new()
+        }
+    }
+
+    fn step(
+        _m: TransferSagaMachine,
+        s: TransferState,
+        e: TransferEvent,
+    ) -> flatline.state.Transition<TransferState, TransferCommand> {
+        match e {
+            .Start { transfer_id, account_id, amount_cents } => {
+                if s.stage != TransferStage.PendingStart {
+                    return flatline.state.ignore(s.clone(), "transfer already started")
+                }
+                let next = TransferState {
+                    transfer_id: transfer_id.clone()
+                    account_id: account_id.clone()
+                    amount_cents
+                    stage: TransferStage.ReservingWallet
+                    saga: flatline.patterns.SagaTracker.new()
+                }
+                flatline.state.accept(
+                    move next,
+                    [TransferCommand.ReserveWallet {
+                        transfer_id: transfer_id.clone()
+                        account_id: account_id.clone()
+                        amount_cents
+                    }],
+                )
+            }
+            .WalletReserved { reservation_id } => {
+                if s.stage != TransferStage.ReservingWallet {
+                    return flatline.state.ignore(s.clone(), "unexpected WalletReserved")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(TransferStep.ReserveWallet)
+                match rec {
+                    .Ok(()) => {
+                        next.reservation_id = reservation_id.clone()
+                        next.stage = TransferStage.DebitingWallet
+                        flatline.state.accept(
+                            move next,
+                            [TransferCommand.DebitWallet {
+                                transfer_id: s.transfer_id.clone()
+                                account_id: s.account_id.clone()
+                                reservation_id: reservation_id.clone()
+                                amount_cents: s.amount_cents
+                            }],
+                        )
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .WalletDebited { wallet_tx_id } => {
+                if s.stage != TransferStage.DebitingWallet {
+                    return flatline.state.ignore(s.clone(), "unexpected WalletDebited")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(TransferStep.DebitWallet)
+                match rec {
+                    .Ok(()) => {
+                        next.wallet_tx_id = wallet_tx_id.clone()
+                        next.stage = TransferStage.PushingAccountingJournal
+                        flatline.state.accept(
+                            move next,
+                            [TransferCommand.PushAccountingJournal {
+                                transfer_id: s.transfer_id.clone()
+                                wallet_tx_id: wallet_tx_id.clone()
+                                amount_cents: s.amount_cents
+                            }],
+                        )
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .JournalPushed { journal_id } => {
+                if s.stage != TransferStage.PushingAccountingJournal
+                    && s.stage != TransferStage.AwaitingJournalReconciliation
+                {
+                    return flatline.state.ignore(s.clone(), "unexpected JournalPushed")
+                }
+                let next = s.clone()
+                let rec = try next.saga.record_completed(TransferStep.PushAccountingJournal)
+                match rec {
+                    .Ok(()) => {
+                        next.journal_id = journal_id.clone()
+                        next.stage = TransferStage.AwaitingSettlement
+                        next.settlement_timer_id = "settlement-sla:${s.transfer_id}"
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .JournalPushFailed { reason } => {
+                if s.stage != TransferStage.PushingAccountingJournal
+                    && s.stage != TransferStage.AwaitingJournalReconciliation
+                {
+                    return flatline.state.ignore(s.clone(), "unexpected JournalPushFailed")
+                }
+                let next = s.clone()
+                let why = non_blank_reason(reason, "accounting journal rejected")
+                let comp = try next.saga.begin_compensation(why)
+                match comp {
+                    .Ok(.Compensate(step)) => {
+                        let .Some(cmd) = compensation_command_for(next, step) else {
+                            return flatline.state.reject(s.clone(), "unsupported compensation step")
+                        }
+                        next.stage = TransferStage.Compensating
+                        flatline.state.accept(move next, [move cmd])
+                    }
+                    .Ok(.AllCompensated) => {
+                        next.stage = TransferStage.Compensated
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .JournalOutcomeUnknown { idempotency_key } => {
+                if s.stage != TransferStage.PushingAccountingJournal {
+                    return flatline.state.ignore(s.clone(), "unexpected JournalOutcomeUnknown")
+                }
+                let next = s.clone()
+                next.stage = TransferStage.AwaitingJournalReconciliation
+                next.unknown_journal_key = idempotency_key.clone()
+                flatline.state.accept_quiet(move next)
+            }
+            .CompensationSucceeded { step } => {
+                if s.stage != TransferStage.Compensating {
+                    return flatline.state.ignore(s.clone(), "unexpected CompensationSucceeded")
+                }
+                let next = s.clone()
+                let comp = try next.saga.complete_compensation(step)
+                match comp {
+                    .Ok(.Compensate(next_step)) => {
+                        let .Some(cmd) = compensation_command_for(next, next_step) else {
+                            return flatline.state.reject(s.clone(), "unsupported next compensation step")
+                        }
+                        next.stage = TransferStage.Compensating
+                        flatline.state.accept(move next, [move cmd])
+                    }
+                    .Ok(.AllCompensated) => {
+                        next.stage = TransferStage.Compensated
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .CompensationFailed { step, reason } => {
+                if s.stage != TransferStage.Compensating {
+                    return flatline.state.ignore(s.clone(), "unexpected CompensationFailed")
+                }
+                let next = s.clone()
+                let why = non_blank_reason(reason, "compensation failed")
+                let esc = try next.saga.escalate_compensation(step, why)
+                match esc {
+                    .Ok(()) => {
+                        next.stage = TransferStage.CompensationEscalated
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .SettlementConfirmed { settlement_ref } => {
+                if s.stage != TransferStage.AwaitingSettlement {
+                    return flatline.state.ignore(s.clone(), "unexpected SettlementConfirmed")
+                }
+                let next = s.clone()
+                let done = try next.saga.mark_completed()
+                match done {
+                    .Ok(()) => {
+                        next.settlement_ref = settlement_ref.clone()
+                        next.settlement_timer_id = ""
+                        next.stage = TransferStage.Completed
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+            .SettlementSlaExpired => {
+                if s.stage != TransferStage.AwaitingSettlement {
+                    return flatline.state.ignore(s.clone(), "settlement SLA expired after settlement")
+                }
+                let next = s.clone()
+                next.settlement_timer_id = ""
+                let comp = try next.saga.begin_compensation("24h settlement SLA expired")
+                match comp {
+                    .Ok(.Compensate(step)) => {
+                        next.stage = TransferStage.Compensating
+                        let .Some(cmd) = compensation_command_for(next, step) else {
+                            let esc = try next.saga.escalate_compensation(
+                                step,
+                                "cannot auto-reverse pushed journal after settlement SLA expiry",
+                            )
+                            match esc {
+                                .Ok(()) => {
+                                    next.stage = TransferStage.CompensationEscalated
+                                    return flatline.state.accept_quiet(move next)
+                                }
+                                .Err(err) => return flatline.state.reject(s.clone(), std.text.show(err))
+                            }
+                        }
+                        flatline.state.accept(move next, [move cmd])
+                    }
+                    .Ok(.AllCompensated) => {
+                        next.stage = TransferStage.Compensated
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))
+                }
+            }
+        }
+    }
+
+    fn events(_m: TransferSagaMachine, _s: TransferState, mut _out: Vec<TransferEvent>) {}
+
+    fn event_name(_m: TransferSagaMachine, e: TransferEvent) -> str {
+        match e {
+            .Start { .. } => "Start"
+            .WalletReserved { .. } => "WalletReserved"
+            .WalletDebited { .. } => "WalletDebited"
+            .JournalPushed { .. } => "JournalPushed"
+            .JournalPushFailed { .. } => "JournalPushFailed"
+            .JournalOutcomeUnknown { .. } => "JournalOutcomeUnknown"
+            .CompensationSucceeded { .. } => "CompensationSucceeded"
+            .CompensationFailed { .. } => "CompensationFailed"
+            .SettlementConfirmed { .. } => "SettlementConfirmed"
+            .SettlementSlaExpired => "SettlementSlaExpired"
+        }
+    }
+
+    fn check_invariants(
+        _m: TransferSagaMachine,
+        s: TransferState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        s.saga.check_invariants(mut out)
+    }
+}
+
+priv fn encode_transfer_cmd(cmd: TransferCommand) -> flatline.workflow.CommandSpec {
+    match cmd {
+        .ReserveWallet { transfer_id, account_id, amount_cents } => flatline.workflow.CommandSpec {
+            queue: "wallet"
+            priority: 10
+            activity_name: "reserve_wallet"
+            payload_json: std.json.encode(ReserveWalletPayload {
+                transfer_id: transfer_id.clone()
+                account_id: account_id.clone()
+                amount_cents
+            })
+        }
+        .DebitWallet { transfer_id, account_id, reservation_id, amount_cents } => flatline.workflow.CommandSpec {
+            queue: "wallet"
+            priority: 10
+            activity_name: "debit_wallet"
+            payload_json: std.json.encode(DebitWalletPayload {
+                transfer_id: transfer_id.clone()
+                account_id: account_id.clone()
+                reservation_id: reservation_id.clone()
+                amount_cents
+            })
+        }
+        .PushAccountingJournal { transfer_id, wallet_tx_id, amount_cents } => flatline.workflow.CommandSpec {
+            queue: "accounting"
+            priority: 5
+            activity_name: "push_accounting_journal"
+            payload_json: std.json.encode(PushJournalPayload {
+                transfer_id: transfer_id.clone()
+                wallet_tx_id: wallet_tx_id.clone()
+                amount_cents
+            })
+        }
+        .RefundWallet { transfer_id, wallet_tx_id, amount_cents } => flatline.workflow.CommandSpec {
+            queue: "wallet"
+            priority: 20
+            activity_name: "refund_wallet"
+            payload_json: std.json.encode(RefundWalletPayload {
+                transfer_id: transfer_id.clone()
+                wallet_tx_id: wallet_tx_id.clone()
+                amount_cents
+            })
+        }
+        .ReleaseReservation { transfer_id, reservation_id } => flatline.workflow.CommandSpec {
+            queue: "wallet"
+            priority: 20
+            activity_name: "release_reservation"
+            payload_json: std.json.encode(ReleaseReservationPayload {
+                transfer_id: transfer_id.clone()
+                reservation_id: reservation_id.clone()
+            })
+        }
+    }
+}
+
+impl flatline.state.Machine<LedgerCronState, LedgerCronEvent, ()> for LedgerCronMachine {
+    fn initial(_m: LedgerCronMachine) -> LedgerCronState {
+        LedgerCronState {}
+    }
+
+    fn step(
+        _m: LedgerCronMachine,
+        s: LedgerCronState,
+        e: LedgerCronEvent,
+    ) -> flatline.state.Transition<LedgerCronState, ()> {
+        match e {
+            .Tick { signal_id, at_ns } => {
+                let next = s.clone()
+                next.cron_runs = std.u64.saturating_add(next.cron_runs, 1)
+                next.tick_signal_ids.push(signal_id.clone())
+                next.tick_timestamps_ns.push(at_ns)
+                flatline.state.accept_quiet(move next)
+            }
+        }
+    }
+
+    fn events(_m: LedgerCronMachine, _s: LedgerCronState, mut _out: Vec<LedgerCronEvent>) {}
+
+    fn event_name(_m: LedgerCronMachine, e: LedgerCronEvent) -> str {
+        match e {
+            .Tick { .. } => "Tick"
+        }
+    }
+}
+
+priv fn encode_cron_cmd(_cmd: ()) -> flatline.workflow.CommandSpec {
+    flatline.workflow.CommandSpec {
+        queue: "accounting"
+        priority: 0
+        activity_name: "noop"
+        payload_json: "{}"
+    }
+}

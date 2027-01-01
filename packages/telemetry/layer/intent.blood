@@ -1,0 +1,391 @@
+namespace flatline.telemetry
+
+priv fn instr_claim_intent(
+    recorder: Recorder,
+    idempotency_key: str,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    definition_version: u32,
+) -> flatline.workflow.ActivityIntent needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.claim_intent")
+    span.set_str("idempotency_key", idempotency_key)
+    span.set_str("owner", owner)
+    let res = try flatline.workflow.Store.claim_intent(idempotency_key, owner, now_ns, lease_ttl_ns, definition_version)
+    match res {
+        .Ok(intent) => {
+            let mono_ns = std.sys.Clock.now()
+            record_in_flight(recorder, intent.idempotency_key, intent.attempt, mono_ns)
+            inc_counter(recorder.intents_claimed_total, METRIC_INTENTS_CLAIMED_TOTAL, [intent.queue.clone()])
+            span.set_str("workflow_id", intent.workflow_id)
+            span.set_str("queue", intent.queue)
+            span.set_str("activity_name", intent.activity_name)
+            span.set_int("attempt", u64_to_otel_i64(intent.attempt))
+            finish_span_ok(recorder, move span)
+            std.Log.info(
+                "activity intent claimed",
+                [
+                    std.log.Field.Str("workflow_id", intent.workflow_id),
+                    std.log.Field.Str("idempotency_key", intent.idempotency_key),
+                    std.log.Field.Str("queue", intent.queue),
+                    std.log.Field.Str("owner", owner),
+                    std.log.Field.Uint("attempt", intent.attempt),
+                ],
+            )
+            intent
+        }
+        .Err(err) => {
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "claim_intent failed",
+                [
+                    std.log.Field.Str("idempotency_key", idempotency_key),
+                    std.log.Field.Str("owner", owner),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_claim_next_due(
+    recorder: Recorder,
+    queue: str,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    definition_version: u32,
+) -> Option<flatline.workflow.ActivityIntent> needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.claim_next_due")
+    span.set_str("queue", queue)
+    span.set_str("owner", owner)
+    let res = try flatline.workflow.Store.claim_next_due(queue, owner, now_ns, lease_ttl_ns, definition_version)
+    match res {
+        .Ok(maybe_intent) => {
+            match maybe_intent {
+                .Some(intent) => {
+                    let mono_ns = std.sys.Clock.now()
+                    record_in_flight(recorder, intent.idempotency_key, intent.attempt, mono_ns)
+                    inc_counter(recorder.intents_claimed_total, METRIC_INTENTS_CLAIMED_TOTAL, [intent.queue.clone()])
+                    span.set_bool("claimed", true)
+                    span.set_str("workflow_id", intent.workflow_id)
+                    span.set_str("idempotency_key", intent.idempotency_key)
+                    span.set_str("activity_name", intent.activity_name)
+                    span.set_int("attempt", u64_to_otel_i64(intent.attempt))
+                    finish_span_ok(recorder, move span)
+                    std.Log.info(
+                        "activity intent claimed from queue",
+                        [
+                            std.log.Field.Str("workflow_id", intent.workflow_id),
+                            std.log.Field.Str("idempotency_key", intent.idempotency_key),
+                            std.log.Field.Str("queue", intent.queue),
+                            std.log.Field.Str("owner", owner),
+                            std.log.Field.Uint("attempt", intent.attempt),
+                        ],
+                    )
+                    .Some(intent)
+                }
+                .None => {
+                    span.set_bool("claimed", false)
+                    finish_span_ok(recorder, move span)
+                    std.Log.debug(
+                        "no due activity intent available",
+                        [
+                            std.log.Field.Str("queue", queue),
+                            std.log.Field.Str("owner", owner),
+                        ],
+                    )
+                    .None
+                }
+            }
+        }
+        .Err(err) => {
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "claim_next_due failed",
+                [
+                    std.log.Field.Str("queue", queue),
+                    std.log.Field.Str("owner", owner),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_update_intent(
+    recorder: Recorder,
+    expected_attempt: u64,
+    expected_owner: str,
+    intent: flatline.workflow.ActivityIntent,
+    audit: flatline.workflow.AuditEntry,
+) needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let status_str = activity_status_label(intent.status)
+    let span = start_store_span(recorder, "flatline.store.update_intent")
+    span.set_str("workflow_id", intent.workflow_id)
+    span.set_str("idempotency_key", intent.idempotency_key)
+    span.set_str("queue", intent.queue)
+    span.set_str("status", status_str)
+    span.set_int("attempt", u64_to_otel_i64(expected_attempt))
+    let res = try flatline.workflow.Store.update_intent(expected_attempt, expected_owner, intent, audit)
+    match res {
+        .Ok(()) => {
+            if take_in_flight(recorder, intent.idempotency_key, expected_attempt) is .Some(start_ns) {
+                let end_ns = std.sys.Clock.now()
+                let dur_secs = std.u64.saturating_sub(end_ns, start_ns).to_f64() / NANOS_PER_SECOND_F64
+                observe_activity_duration_logged(recorder, intent.queue, intent.status, dur_secs)
+            }
+            match intent.status {
+                .DeadLetter => {
+                    inc_counter(recorder.dead_letters_total, METRIC_DEAD_LETTERS_TOTAL, [intent.queue.clone()])
+                }
+                .UnknownOutcome => {
+                    inc_counter(recorder.unknown_outcomes_total, METRIC_UNKNOWN_OUTCOMES_TOTAL, ["marked_unknown"])
+                }
+                .Pending | .InFlight | .Succeeded | .Failed => {}
+            }
+            finish_span_ok(recorder, move span)
+            if intent.status is .DeadLetter | .UnknownOutcome | .Failed {
+                std.Log.warn(
+                    "activity intent updated with abnormal status",
+                    [
+                        std.log.Field.Str("workflow_id", intent.workflow_id),
+                        std.log.Field.Str("idempotency_key", intent.idempotency_key),
+                        std.log.Field.Str("queue", intent.queue),
+                        std.log.Field.Str("status", status_str),
+                        std.log.Field.Uint("attempt", expected_attempt),
+                    ],
+                )
+            } else {
+                std.Log.info(
+                    "activity intent updated",
+                    [
+                        std.log.Field.Str("workflow_id", intent.workflow_id),
+                        std.log.Field.Str("idempotency_key", intent.idempotency_key),
+                        std.log.Field.Str("queue", intent.queue),
+                        std.log.Field.Str("status", status_str),
+                        std.log.Field.Uint("attempt", expected_attempt),
+                    ],
+                )
+            }
+        }
+        .Err(err) => {
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "update_intent failed",
+                [
+                    std.log.Field.Str("workflow_id", intent.workflow_id),
+                    std.log.Field.Str("idempotency_key", intent.idempotency_key),
+                    std.log.Field.Str("queue", intent.queue),
+                    std.log.Field.Uint("expected_attempt", expected_attempt),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_reconcile_intent_record(
+    recorder: Recorder,
+    idempotency_key: str,
+    expected_attempt: u64,
+    outcome: flatline.workflow.ReconciliationOutcome,
+    now_ns: u64,
+    evidence: flatline.workflow.OperatorEvidence,
+) -> flatline.workflow.ActivityIntent needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let outcome_str = reconciliation_outcome_label(outcome)
+    let span = start_store_span(recorder, "flatline.store.reconcile_intent_record")
+    span.set_str("idempotency_key", idempotency_key)
+    span.set_str("reconciliation_outcome", outcome_str)
+    span.set_int("expected_attempt", u64_to_otel_i64(expected_attempt))
+    let res = try flatline.workflow.Store.reconcile_intent_record(
+        idempotency_key,
+        expected_attempt,
+        outcome,
+        now_ns,
+        evidence,
+    )
+    match res {
+        .Ok(intent) => {
+            let status_str = activity_status_label(intent.status)
+            span.set_str("workflow_id", intent.workflow_id)
+            span.set_str("queue", intent.queue)
+            span.set_str("status", status_str)
+            finish_span_ok(recorder, move span)
+            std.Log.info(
+                "activity intent reconciled",
+                [
+                    std.log.Field.Str("workflow_id", intent.workflow_id),
+                    std.log.Field.Str("idempotency_key", intent.idempotency_key),
+                    std.log.Field.Str("queue", intent.queue),
+                    std.log.Field.Str("status", status_str),
+                    std.log.Field.Str("outcome", outcome_str),
+                ],
+            )
+            intent
+        }
+        .Err(err) => {
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "reconcile_intent_record failed",
+                [
+                    std.log.Field.Str("idempotency_key", idempotency_key),
+                    std.log.Field.Str("outcome", outcome_str),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_replay_dead_letter(
+    recorder: Recorder,
+    idempotency_key: str,
+    expected_attempt: u64,
+    now_ns: u64,
+    reason: str,
+    evidence: flatline.workflow.OperatorEvidence,
+) -> flatline.workflow.ActivityIntent needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.replay_dead_letter")
+    span.set_str("idempotency_key", idempotency_key)
+    span.set_int("expected_attempt", u64_to_otel_i64(expected_attempt))
+    let res = try flatline.workflow.Store.replay_dead_letter(idempotency_key, expected_attempt, now_ns, reason, evidence)
+    match res {
+        .Ok(intent) => {
+            span.set_str("workflow_id", intent.workflow_id)
+            span.set_str("queue", intent.queue)
+            span.set_int("attempt", u64_to_otel_i64(intent.attempt))
+            finish_span_ok(recorder, move span)
+            std.Log.info(
+                "dead letter intent replayed",
+                [
+                    std.log.Field.Str("workflow_id", intent.workflow_id),
+                    std.log.Field.Str("idempotency_key", intent.idempotency_key),
+                    std.log.Field.Str("queue", intent.queue),
+                    std.log.Field.Str("reason", reason),
+                ],
+            )
+            intent
+        }
+        .Err(err) => {
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "replay_dead_letter failed",
+                [
+                    std.log.Field.Str("idempotency_key", idempotency_key),
+                    std.log.Field.Str("reason", reason),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_recover_expired(
+    recorder: Recorder,
+    workflow_id: Option<str>,
+    now_ns: u64,
+    limit: u64,
+) -> Vec<flatline.workflow.ActivityIntent> needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.recover_expired")
+    let wf_scope = match workflow_id {
+        .Some(wf_id) => {
+            span.set_str("workflow_id", wf_id)
+            wf_id
+        }
+        .None => "*"
+    }
+    span.set_int("limit", u64_to_otel_i64(limit))
+    let res = try flatline.workflow.Store.recover_expired(workflow_id, now_ns, limit)
+    match res {
+        .Ok(recovered) => {
+            remove_in_flight_intents(recorder, recovered.view_of())
+            add_counter(recorder.unknown_outcomes_total, METRIC_UNKNOWN_OUTCOMES_TOTAL, ["lease_recovered"], recovered.len())
+            span.set_int("recovered_count", u64_to_otel_i64(recovered.len()))
+            finish_span_ok(recorder, move span)
+            if !recovered.is_empty() {
+                std.Log.warn(
+                    "expired activity leases recovered to unknown outcome",
+                    [
+                        std.log.Field.Str("workflow_id", wf_scope),
+                        std.log.Field.Uint("recovered_count", recovered.len()),
+                    ],
+                )
+            }
+            recovered
+        }
+        .Err(err) => {
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "recover_expired failed",
+                [
+                    std.log.Field.Str("workflow_id", wf_scope),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_set_queue_paused(
+    recorder: Recorder,
+    queue: str,
+    paused: bool,
+    now_ns: u64,
+) needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.set_queue_paused")
+    span.set_str("queue", queue)
+    span.set_bool("paused", paused)
+    let res = try flatline.workflow.Store.set_queue_paused(queue, paused, now_ns)
+    match res {
+        .Ok(()) => {
+            finish_span_ok(recorder, move span)
+            std.Log.info(
+                "queue pause state updated",
+                [
+                    std.log.Field.Str("queue", queue),
+                    std.log.Field.Bool("paused", paused),
+                ],
+            )
+        }
+        .Err(err) => {
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "set_queue_paused failed",
+                [
+                    std.log.Field.Str("queue", queue),
+                    std.log.Field.Bool("paused", paused),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}

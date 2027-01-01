@@ -58,8 +58,13 @@ assert.ok(publisher.indexOf("priv fn publish_event") > 0, "Missing agent tool tu
 // The simulator catalogue shows one handler. The walkthrough follows the
 // entire step function. Keep these extracts separate from CLI catalogue packs.
 const replay = {};
-const flows = read("packages/sim-core/flows.blood");
-for (const symbol of ["PaymentSagaMachine", "OrderFulfillmentMachine", "DocPipelineMachine", "BatchParentMachine"]) {
+for (const [symbol, flow] of [
+  ["PaymentSagaMachine", "payment"],
+  ["OrderFulfillmentMachine", "order"],
+  ["DocPipelineMachine", "doc"],
+  ["BatchParentMachine", "batch"],
+]) {
+  const flows = read(`packages/sim-core/flows/${flow}.blood`);
   const impl = flows.indexOf("for " + symbol);
   const start = flows.indexOf("    fn step(", impl);
   const end = flows.indexOf("\n    fn events(", start);
@@ -69,7 +74,7 @@ for (const symbol of ["PaymentSagaMachine", "OrderFulfillmentMachine", "DocPipel
 // Design-only adaptations cite these related tests without a reducer of their own.
 for (const [symbol, file, label] of [
   ["reconcile_intent", "packages/workflow/tests/intent_recovery_tests.blood", "reconcile ConfirmedNotExecuted"],
-  ["SagaTracker", "packages/patterns/saga_tests.blood", "SagaTracker executes exact LIFO"],
+  ["SagaTracker", "packages/patterns/tests/unit/saga_unit_tests.blood", "SagaTracker executes exact LIFO"],
 ]) {
   const code = read(file);
   const start = code.indexOf('test "' + label);
@@ -77,7 +82,7 @@ for (const [symbol, file, label] of [
   assert.ok(start >= 0 && end > start, label);
   replay[symbol] = code.slice(start, end + 2);
 }
-const session = read("packages/sim-core/session.blood");
+const session = read("packages/sim-core/session/chaos.blood");
 const sandbox = {};
 for (const symbol of ["crash_pod_slot", "run_interactive_reconcile_and_replay"]) {
   const start = session.indexOf("priv fn " + symbol + "(");

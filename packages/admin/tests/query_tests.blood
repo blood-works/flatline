@@ -1,0 +1,248 @@
+namespace flatline.admin
+
+priv fn wall_now_ns_test() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall().ns
+    if ts > 0 { ts.to_u64() } else { 0 }
+}
+
+priv fn response_body_text(resp: http.Response) -> str {
+    match resp.body {
+        .Empty | .SizedEmpty(_) => ""
+        .Text(s) => s.clone()
+        .Bytes(bs) => std.text.from_utf8_slice(bs) ?? ""
+    }
+}
+
+priv fn seed_workflow(
+    workflow_id: str,
+    workflow_type: str,
+    status_tag: str,
+    parent_workflow_id: str,
+    now_ns: u64,
+) -> flatline.workflow.SnapshotEnvelope needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: workflow_id.clone()
+        workflow_type: workflow_type.clone()
+        parent_workflow_id: parent_workflow_id.clone()
+        status_tag: status_tag.clone()
+        schema_version: 1
+        revision: 0
+        state_json: r#"{"step":"init"}"#
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let _ = flatline.workflow.Store.create_workflow(
+        env,
+        .None,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: workflow_id.clone()
+            revision: 0
+            at_ns: now_ns
+            kind: flatline.workflow.AuditKind.Initialized
+            event_name: "init"
+            detail: "created"
+        },
+    )?
+    env
+}
+
+priv fn make_intent(
+    workflow_id: str,
+    revision: u64,
+    cmd_index: u64,
+    queue: str,
+    activity_name: str,
+    now_ns: u64,
+) -> flatline.workflow.ActivityIntent fails { flatline.workflow.KeyError } {
+    let key = flatline.workflow.new_idempotency_key(workflow_id, revision, cmd_index, activity_name)?
+    flatline.workflow.ActivityIntent {
+        idempotency_key: key
+        workflow_id: workflow_id.clone()
+        workflow_revision: revision
+        cmd_index
+        queue: queue.clone()
+        priority: 0
+        activity_name: activity_name.clone()
+        payload_json: r#"{"ok":true}"#
+        status: flatline.workflow.ActivityStatus.Pending
+        next_attempt_at_ns: now_ns
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+}
+
+priv fn commit_with_intents(
+    prev: flatline.workflow.SnapshotEnvelope,
+    next_status: str,
+    intents: Vec<flatline.workflow.ActivityIntent>,
+    now_ns: u64,
+) -> flatline.workflow.SnapshotEnvelope needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let next = prev.clone()
+    next.revision = prev.revision + 1
+    next.status_tag = next_status.clone()
+    next.updated_at_ns = now_ns
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: prev.revision
+        next: next.clone()
+        intents: intents.clone()
+        audit: flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: next.workflow_id.clone()
+            revision: next.revision
+            at_ns: now_ns
+            kind: flatline.workflow.AuditKind.TransitionAccepted
+            event_name: "advance"
+            detail: "scheduled intents"
+        }
+    })?
+    next
+}
+
+priv fn move_intent_to_dead_letter(
+    idempotency_key: str,
+    now_ns: u64,
+) -> flatline.workflow.ActivityIntent needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let claimed = flatline.workflow.Store.claim_intent(idempotency_key, "seed-worker", now_ns, 5_000_000_000)?
+    let updated = claimed.clone()
+    updated.status = flatline.workflow.ActivityStatus.DeadLetter
+    updated.retry_attempt = 3
+    updated.error_detail = "max retries exceeded"
+    updated.updated_at_ns = now_ns
+    flatline.workflow.Store.update_intent(
+        claimed.attempt,
+        "seed-worker",
+        updated,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: updated.workflow_id.clone()
+            revision: updated.workflow_revision
+            at_ns: now_ns
+            kind: flatline.workflow.AuditKind.ActivityDeadLettered
+            detail: "dead lettered"
+            idempotency_key: updated.idempotency_key.clone()
+        },
+    )?
+    updated
+}
+
+priv fn move_intent_to_unknown_outcome(
+    idempotency_key: str,
+    now_ns: u64,
+) -> flatline.workflow.ActivityIntent needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let claimed = flatline.workflow.Store.claim_intent(idempotency_key, "seed-worker", now_ns, 5_000_000_000)?
+    let updated = claimed.clone()
+    updated.status = flatline.workflow.ActivityStatus.UnknownOutcome
+    updated.error_detail = "worker crashed mid-flight"
+    updated.updated_at_ns = now_ns
+    flatline.workflow.Store.update_intent(
+        claimed.attempt,
+        "seed-worker",
+        updated,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: updated.workflow_id.clone()
+            revision: updated.workflow_revision
+            at_ns: now_ns
+            kind: flatline.workflow.AuditKind.ActivityUnknownOutcome
+            detail: "unknown outcome"
+            idempotency_key: updated.idempotency_key.clone()
+        },
+    )?
+    updated
+}
+
+test "admin api lists and filters workflows, inspects detail and audit, and serves mermaid statecharts" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let charts = StatechartRegistry.new()
+    defer StatechartRegistry.close(move charts)
+    let shared_charts = charts.share()
+    defer StatechartRegistry.close(move shared_charts)
+
+    let doc_chart = "stateDiagram-v2\n    [*] --> Ingested\n    Ingested --> Indexed"
+    let fin_chart = "stateDiagram-v2\n    [*] --> Reserved\n    Reserved --> Settled"
+    charts.register("doc.ingest", doc_chart)
+    shared_charts.register("fin.saga", fin_chart)
+    assert charts.get("fin.saga") == .Some(fin_chart.clone())
+
+    provide {
+        std.sys.Clock.Test
+        flatline.workflow.Store.Memory(store.handle())
+        Api.Live(charts)
+        Api.Http.App
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let t0 = wall_now_ns_test()
+
+        let doc_env = seed_workflow("wf-doc-1", "doc.ingest", "Init", "wf-batch-1", t0)?
+        let ocr_intent = make_intent("wf-doc-1", 1, 0, "ocr", "ocr", t0)?
+        let _ = commit_with_intents(doc_env, "Running", [ocr_intent], t0 + 1000)?
+
+        let _ = seed_workflow("wf-fin-1", "fin.saga", "Completed", "", t0 + 2000)?
+
+        provide { http.Call.Loopback } {
+            let client = Api.Http.Client { base: "http://local" }
+
+            let all = client.list_workflows(WorkflowListQuery {})?
+            assert all.len() == 2
+            assert all[0].workflow_id == "wf-doc-1"
+            assert all[1].workflow_id == "wf-fin-1"
+
+            let by_type = client.list_workflows(WorkflowListQuery {
+                workflow_type: .Some("doc.ingest")
+            })?
+            assert by_type.len() == 1
+            assert by_type[0].workflow_id == "wf-doc-1"
+
+            let by_status = client.list_workflows(WorkflowListQuery {
+                status_tag: .Some("Completed")
+            })?
+            assert by_status.len() == 1
+            assert by_status[0].workflow_id == "wf-fin-1"
+
+            let by_parent = client.list_workflows(WorkflowListQuery {
+                parent_workflow_id: .Some("wf-batch-1")
+            })?
+            assert by_parent.len() == 1
+            assert by_parent[0].workflow_id == "wf-doc-1"
+
+            let limited = client.list_workflows(WorkflowListQuery { limit: .Some(1) })?
+            assert limited.len() == 1
+            assert limited[0].workflow_id == "wf-doc-1"
+
+            let detail = client.inspect_workflow("wf-doc-1")?
+            assert detail.envelope.workflow_id == "wf-doc-1"
+            assert detail.envelope.workflow_type == "doc.ingest"
+            assert detail.envelope.revision == 1
+            assert detail.intents.len() == 1
+            assert detail.intents[0].idempotency_key == "8:wf-doc-1/1/0/3:ocr"
+            assert detail.audit_log.len() == 2
+            assert detail.audit_log[0].seq == 1
+            assert detail.audit_log[1].seq == 2
+
+            let audit = client.workflow_audit("wf-doc-1")?
+            assert audit.len() == 2
+            assert audit[0].kind == flatline.workflow.AuditKind.Initialized
+            assert audit[1].kind == flatline.workflow.AuditKind.TransitionAccepted
+
+            let chart_types = client.list_statecharts()?
+            assert chart_types == ["doc.ingest", "fin.saga"]
+
+            let doc_sc = client.get_statechart("doc.ingest")?
+            assert doc_sc == StatechartResponse { workflow_type: "doc.ingest", mermaid: doc_chart.clone() }
+
+            let wf_sc = client.workflow_statechart("wf-doc-1")?
+            assert wf_sc == StatechartResponse { workflow_type: "doc.ingest", mermaid: doc_chart.clone() }
+        }
+
+        let contract = Api.Http.contract()
+        assert contract.endpoints.len() == 15
+        let openapi_json = contract.openapi()
+        let parsed = std.json.Value.parse(openapi_json)?
+        assert parsed.is_object()
+        assert openapi_json.contains("/v1/workflows")
+        assert openapi_json.contains("/v1/intents/reconcile")
+    }
+}

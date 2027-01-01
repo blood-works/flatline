@@ -1,9 +1,9 @@
 import type { Workflow } from "./types.ts";
 
-function simulation(symbol: string, suite: string, scope: string): Workflow["reference"] {
-  const test = "packages/sim-core/sim_flows_tests.blood";
+function simulation(symbol: string, flow: string, suite: string, scope: string): Workflow["reference"] {
+  const test = "packages/sim-core/tests/flows_e2e_tests.blood";
   return {
-    file: "packages/sim-core/flows.blood", symbol, test,
+    file: `packages/sim-core/flows/${flow}.blood`, symbol, test,
     command: `blood --frozen test ${test} -k "${suite} e2e"`,
     scope: "Blood simulation with in-memory storage and synthetic effects. " + scope,
   };
@@ -53,7 +53,7 @@ export const references: Workflow[] = [
       { name: "Reversal refused", events: ["Submit", "DebitSucceeded", "CreditSucceeded", "ClearingFailed", "CompensationFailed"], end: "Escalated", expect: "After definitive submission failure, attempt to reverse the credit. Record the reversal failure and leave the debit untouched for investigation." },
       { name: "Simulated clearing expiry", events: ["Submit", "DebitSucceeded", "CreditSucceeded", "ClearingSubmitted", "ClearingSlaExpired", "CompensationSucceeded [credit]", "CompensationSucceeded [debit]"], end: "Compensated", expect: "Clear the timer, reverse the credit and then refund the debit. This assumes expiry precludes settlement. If late settlement is possible, require independent confirmation before reversing." },
     ],
-    reference: simulation("PaymentSagaMachine", "payment saga", "The test covers lost outcomes and clearing expiry. Supply authoritative provider lookups and retain early callbacks until the matching submission is recorded."),
+    reference: simulation("PaymentSagaMachine", "payment", "payment saga", "The test covers lost outcomes and clearing expiry. Supply authoritative provider lookups and retain early callbacks until the matching submission is recorded."),
   },
   {
     id: "retail.order-fulfilment",
@@ -89,7 +89,7 @@ export const references: Workflow[] = [
       { name: "Stock unavailable", events: ["Submit", "StockFailed"], end: "Compensated", expect: "Record no completed reservation. Neither release stock nor request authorisation." },
       { name: "Card declined", events: ["Submit", "StockReserved", "CardFailed", "CompensationSucceeded [stock]"], end: "Compensated", expect: "Release the reservation once on definitive refusal. No card hold exists to void and nothing ships." },
     ],
-    reference: simulation("OrderFulfillmentMachine", "order fulfillment", "The example ends at shipment and omits payment capture. Add separate policies for capture, backorders and returns."),
+    reference: simulation("OrderFulfillmentMachine", "order", "order fulfillment", "The example ends at shipment and omits payment capture. Add separate policies for capture, backorders and returns."),
   },
   {
     id: "documents.review-and-index",
@@ -129,7 +129,7 @@ export const references: Workflow[] = [
       { name: "Index refused fallback text", events: ["Submit", "OcrCompleted [fallback]", "OcrCompleted [accept]", "IndexFailed"], end: "Escalated", expect: "Scores of 6,200 then 8,500 select the second text. Retain that text and the definitive write failure without restarting extraction." },
       { name: "Reviewer refusal", events: ["Submit", "OcrCompleted [fallback]", "OcrCompleted [review]", "HumanRejected"], end: "Rejected", expect: "A fallback score of 5,000 still requires review. Save the rejection reason and cancel the timer without indexing." },
     ],
-    reference: simulation("DocPipelineMachine", "doc pipeline", "The fixture supplies scores directly. Calibrate real thresholds and implement version and reviewer checks at intake."),
+    reference: simulation("DocPipelineMachine", "doc", "doc pipeline", "The fixture supplies scores directly. Calibrate real thresholds and implement version and reviewer checks at intake."),
   },
   {
     id: "data.partitioned-import",
@@ -159,6 +159,6 @@ export const references: Workflow[] = [
       { name: "Preparation failure", events: ["Submit", "PrepareFailed"], end: "Escalated", expect: "Record the reason. No child jobs or empty success report." },
       { name: "Partial recovery", events: ["Submit", "BatchPrepared", "BarrierReported [partial]", "BarrierReported [partial]"], end: "CompletedPartial", expect: "Revision 1 contains two successes and two dead letters. After one authorised replay succeeds, adopt revision 2 with three successes and one dead letter. Keep the parent open." },
     ],
-    reference: simulation("BatchParentMachine", "batch etl", "The parent coordinates BatchChildMachine instances. Supply durable partition outputs and a policy for failed items before publishing the import."),
+    reference: simulation("BatchParentMachine", "batch", "batch etl", "The parent coordinates BatchChildMachine instances. Supply durable partition outputs and a policy for failed items before publishing the import."),
   },
 ];

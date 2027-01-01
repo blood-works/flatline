@@ -95,7 +95,7 @@ test("a WASM crash verifies the matching probe and exposes only observations thr
     for (const [id, family] of Object.entries(crashFamilies)) {
       assert.equal(load(id).family, family);
       const { sandbox } = load(id);
-      for (const code of Object.values(sandbox.sources)) assert.ok(read("packages/sim-core/session.blood").includes(code));
+      for (const code of Object.values(sandbox.sources)) assert.ok(read("packages/sim-core/session/chaos.blood").includes(code));
       assert.ok(sandbox.command.includes("inject_crash_pod consumes"));
       const result = crashRun(bridge, family);
       const { faultTick, checkTick, doneTick, confirmed } = result.proof;
