@@ -1,6 +1,6 @@
 # Flatline Documentation
 
-Flatline `0.1.1` development workspace targeting **Blood `0.0.28`** (Clang 16+) and **Bun `1.5.0`** across the entire workspace, CI, and Vessel web portal (zero Python, zero Node.js).
+Flatline `0.1.1` development workspace targeting **Blood `0.0.28`** (Clang 16+) and **Bun `1.5.0`** across the entire workspace, CI, and Vessel web portal (zero Python; no Node binary and no npm CLI; Bun 1.5 is the JS runtime).
 
 This directory contains **100% pure Markdown documentation** (enforced by [`scripts/check-workspace.ts`](../scripts/check-workspace.ts)). Executable verification harnesses, test fixtures, patches, and saved machine evidence live in [`verify/`](../verify/), core repository validators live in [`scripts/`](../scripts/), and the agent kit lives in [`tools/agents/`](../tools/agents/).
 

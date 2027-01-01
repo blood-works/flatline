@@ -24,8 +24,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/state/state_tests.blood
 Add each Blood member to [workspace.blood](workspace.blood). Keep library
 dependencies within `packages/` or the external dependencies declared in
 the manifest. Declare the smallest capability set the package needs. Keep
-tests beside the code in `*_tests.blood` files. The portal owns its npm
-manifest and lockfile. Use the repository root as the Docker build context.
+tests beside the code in `*_tests.blood` files. The portal owns its
+`package.json` and `bun.lock`. Use the repository root as the Docker build context.
 
 ## Before opening a pull request
 

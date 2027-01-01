@@ -16,7 +16,7 @@ Use the skills in this checkout’s `.agents/skills/` directory. Codex may list 
 
 - **Lint config:** `blood-lint.json` (`{"lexicon": true, "allow": ["lex_stutter_error"]}`) enforces Blood's naming lexicon (including `0.0.28` `banned_knob_name` across public and non-public types/services/traits) across the workspace.
 - **Agent configs:** `.opencode/opencode.jsonc`, `.opencode/opencode-swarm.json`, `.gemini/settings.json`, `GEMINI.md`, and `.geminiignore`.
-- **Release & pinned toolchain:** **Flatline `v0.1.1`** (`version: "0.1.1"` across all workspace `package.blood` manifests; see `CHANGELOG.md`) targeting **Blood 0.0.28** (`workspace.blood`, `package.lock`, Clang 16+) and **Bun 1.5+** across the entire repository (repo validators, verification harnesses, agent tooling, `apps/web` Vessel portal, and Docker web image; zero Python and zero Node.js in the repo).
+- **Release & pinned toolchain:** **Flatline `v0.1.1`** (`version: "0.1.1"` across all workspace `package.blood` manifests; see `CHANGELOG.md`) targeting **Blood 0.0.28** (`workspace.blood`, `package.lock`, Clang 16+) and **Bun 1.5+** across the entire repository (repo validators, verification harnesses, agent tooling, `apps/web` Vessel portal, and Docker web image; zero Python; no Node binary and no npm CLI; Bun 1.5 is the JS runtime).
 - **Ecosystem first:** Lean directly into Blood's standard library (`std.json`, `std.sync`, `std.sys.Clock`, `std.tasks`, `std.sim`, `std.time`, `std.Log`, `cli`, `linear` types, `service`/`layer`) and first-party packages (`pkg/verify` including `verify.Model` and `@derive(verify.Statechart)`, `pkg/schedule` including `Schedule`, `Driver`, and `RetryBudget`, `pkg/bsqlite`, `pkg/pg`, `pkg/sql`/`pkg/sql.pg`, `pkg/crypto`/`pkg/crypto.awslc`, `pkg/tls`/`pkg/tls.awslc`, `pkg/ratelimit`, `pkg/metrics`, `pkg/otel`, `pkg/http`, `pkg/tui`, and `pkg/terminal`). Do not reimplement primitives that `std` or `pkg/*` already provide.
 
 ## Compiler-first development
@@ -71,7 +71,7 @@ One person or chat owns each wider run. Run it in the background on an isolated 
 
 ## Workspace layout
 
-[workspace.blood](workspace.blood) lists 11 libraries under `packages/` and five executable packages under `apps/`, all at version `0.1.1`. The web portal has its own npm manifest in `apps/web/`.
+[workspace.blood](workspace.blood) lists 11 libraries under `packages/` and five executable packages under `apps/`, all at version `0.1.1`. The web portal has its own `package.json` and `bun.lock` in `apps/web/`.
 
 - `packages/state/` (package `flatline.state`, `caps: []`): Pure, deterministic state transition contract (`Machine`, `Decision`, `Transition`, `InvariantViolation`, `run_events`) plus a first-class `pkg/verify` model-checking (`MachineModel<M, S, Cmd>`, `verify_spec` with `S: std.Clone + std.Storable`) and `@derive(verify.Statechart)` bridge and `@budget(max_heap_allocs: 0)` step/predicate hot-path guards. Zero host capabilities, zero database/network/async/crypto/TLS dependencies, WASM-friendly.
 - `packages/workflow/` (package `flatline.workflow`, `caps: [.Clock]`, `test_caps: [.Clock, .Scheduler]`): Durable multi-worker execution kernel with versioned JSON snapshot/audit envelopes (`std.json`), injective intent-before-dispatch keys (`new_idempotency_key`, `new_intent_signal_id`, `new_intent_outbox_signal`, `new_timer_signal_id`, `new_barrier_signal_id`), `linear struct DispatchTicket`, monotonic `attempt` fencing vs. resettable `retry_attempt`, explicit `UnknownOutcome` reconciliation & `DeadLetter` replay, durable timers/cron (`schedule.CronSchedule`), leased signals (`SignalRequest`, `send_signal`) with atomic outbox & OCC `commit_noop_transition`, converging `BatchBarrier`s, retry policies over `pkg/schedule`, `Filter` queries, and a non-generic 34-op `Store` `service` with a `std.BTreeMap`-backed fault-injectable `Store.Memory` layer.
@@ -116,7 +116,7 @@ BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 # Requires wasm32-capable Clang, wasm-ld, and Bun 1.5+. Run `bun install --frozen-lockfile` in apps/web/ on first setup.
 bash apps/web/scripts/build-wasm.sh
 bun apps/web/scripts/test-wasm-abi.mjs
-(cd apps/web && bun run check && bun run build && bun run test:flows && bun run test:portal && bun run test:proxy && bun run test:architecture)
+(cd apps/web && bun run check && bun run build && bun run test:flows && bun run test:portal && bun run test:access && bun run test:proxy && bun run test:architecture)
 
 # VOPR multi-seed stress simulation & interactive live TUI
 blood --frozen run flatline.sim.main -- run --profile combined --seeds 0:5 --store simfs --json

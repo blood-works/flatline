@@ -38,7 +38,7 @@ Setup checks the local Codex CLI, registers `flatline mcp serve` by absolute pat
 
 The Blood entrypoint uses cli.Command, mcp.Session and mcp.stdio. The offline hook reads a bounded input and emits fixed guidance without including prompt content. The setup machine accepts access, registration and lookup receipts in order. A SQLite workflow journals those checkpoints. After interruption it rechecks the actual registration before attempting a change. Conflicting registrations require review. No grant is stored in the journal or Codex configuration.
 
-Bun TypeScript ([`scripts/setup.ts`](scripts/setup.ts)) handles edits to Codex JSON and Blood manifests in the packaged host adapter. Init uses an isolated staging directory, checks pinned dependencies, runs a Blood smoke test and refuses conflicting sources. The installed kit is self-contained. The [packaging script](scripts/package.ts) copies selected libraries from `packages/` and skills from `.agents/skills/` into the kit. Run `npm --prefix apps/web run catalogue:generate` from the repository root to refresh the shared recommendations and examples.
+Bun TypeScript ([`scripts/setup.ts`](scripts/setup.ts)) handles edits to Codex JSON and Blood manifests in the packaged host adapter. Init uses an isolated staging directory, checks pinned dependencies, runs a Blood smoke test and refuses conflicting sources. The installed kit is self-contained. The [packaging script](scripts/package.ts) copies selected libraries from `packages/` and skills from `.agents/skills/` into the kit. Run `bun --cwd apps/web run catalogue:generate` from the repository root to refresh the shared recommendations and examples.
 
 ```sh
 flatline --json recommend "calculate a discount"
@@ -95,8 +95,8 @@ The dead-code check targets the client because the shipped library exposes a bro
 CLI_PROJECT="$PWD/apps/dev-cli"
 bash apps/web/scripts/build-wasm.sh
 cd apps/web
-npm ci
-npm run build
+bun install --frozen-lockfile
+bun run build
 FLATLINE_ACCEPTANCE_RUNNER="$CLI_PROJECT/tests/acceptance.ts" \
-FLATLINE_ACCEPTANCE_CLI="$OUT/flatline" npm run test:access
+FLATLINE_ACCEPTANCE_CLI="$OUT/flatline" bun run test:access
 ```
