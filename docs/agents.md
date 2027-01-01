@@ -205,4 +205,4 @@ Only an explicit regression can establish that a lost reply stayed parked.
 
 Use BLOOD_NO_VERDICT_CACHE=1 for fresh evidence. Record versions, selector,
 engine, seed, elapsed time, executed, cached, failed, skipped and refused counts.
-Run the wider [repository gates](../AGENTS.md#commands) before release.
+Run the wider [repository gates](../AGENTS.md#workspace-commands) before release.

@@ -762,7 +762,7 @@ The [developer register](workflow-engine-issues.md) records 60 open entries and 
 
 ### Closing a workstream
 
-Follow [staged testing in AGENTS.md](../AGENTS.md#staged-testing-for-core-engine-changes). Start with a failing example. Check affected symbols after each fix, exercise every storage change on both databases and run affected upgrade tests immediately when persistence or recovery changes. Require the full core suite before closing a P0 workstream, the full workspace before merge and all safety checks on every release candidate.
+Follow [staged testing in packages/AGENTS.md](../packages/AGENTS.md#staged-testing-for-core-engine-changes). Start with a failing example. Check affected symbols after each fix, exercise every storage change on both databases and run affected upgrade tests immediately when persistence or recovery changes. Require the full core suite before closing a P0 workstream, the full workspace before merge and all safety checks on every release candidate.
 
 Run shared conformance through Memory, SQLite in memory and on disk, PostgreSQL and the telemetry wrapper. Capture the repaired trace, uncached results from both durable stores and a deliberate removal of the protection that makes the regression fail. For schema or API changes include the historical writer and migration test before merge. Use isolated snapshots for concurrent runs and share results only for matching source and toolchain versions.
 

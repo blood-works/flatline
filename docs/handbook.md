@@ -16,7 +16,7 @@ See [agent setup](agents.md) for prerequisites and hook review.
 
 ## Reproduce the failure locally
 
-From the checkout root, follow [the repository setup](../AGENTS.md#commands) to install the pinned toolchain and fetch the locked dependencies. Run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/workflow/handbook_tests.blood`. Both cases should execute and pass.
+From the checkout root, follow [the repository setup](../AGENTS.md#workspace-commands) to install the pinned toolchain and fetch the locked dependencies. Run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/workflow/handbook_tests.blood`. Both cases should execute and pass.
 
 1. Read the [machine and its two tests](../packages/workflow/handbook_tests.blood). Two approvals produce one command. A lost acknowledgement parks that command. The second worker cannot claim it.
 2. Ask a coding agent to trace the receipt from `reconcile_intent` through to the final state. Have it identify the trusted input, the assertion that would catch a second claim and the evidence a real provider would have to supply.

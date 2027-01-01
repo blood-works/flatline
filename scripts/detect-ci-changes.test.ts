@@ -131,6 +131,37 @@ describe("detect-ci-changes", () => {
     expect(flags.dev_cli).toBe(false);
   });
 
+  test("nested AGENTS.md edits trigger web_portal and agent_regressions without PG upgrades or Blood suites", () => {
+    const nestedFlags = classifyChanges("pull_request", ["packages/AGENTS.md", "verify/AGENTS.md"]);
+    expect(nestedFlags.run_all).toBe(false);
+    expect(nestedFlags.web_portal).toBe(true);
+    expect(nestedFlags.agent_regressions).toBe(true);
+    expect(nestedFlags.handbook).toBe(true);
+    expect(nestedFlags.blood_suites).toBe(false);
+    expect(nestedFlags.pg_upgrades).toBe(false);
+    expect(nestedFlags.containers).toBe(false);
+    expect(nestedFlags.dev_cli).toBe(false);
+
+    const prefixedAgentsFlags = classifyChanges("pull_request", [
+      "AGENTS.md",
+      "packages/stores/AGENTS.md",
+      "apps/web/AGENTS.md",
+    ]);
+    expect(prefixedAgentsFlags.run_all).toBe(false);
+    expect(prefixedAgentsFlags.web_portal).toBe(true);
+    expect(prefixedAgentsFlags.agent_regressions).toBe(true);
+    expect(prefixedAgentsFlags.handbook).toBe(true);
+    expect(prefixedAgentsFlags.blood_suites).toBe(false);
+    expect(prefixedAgentsFlags.pg_upgrades).toBe(false);
+    expect(prefixedAgentsFlags.containers).toBe(false);
+    expect(prefixedAgentsFlags.dev_cli).toBe(false);
+
+    const budgetFlags = classifyChanges("pull_request", ["scripts/architecture-budget.json"]);
+    expect(budgetFlags.run_all).toBe(false);
+    expect(budgetFlags.blood_suites).toBe(false);
+    expect(budgetFlags.pg_upgrades).toBe(false);
+  });
+
   test("formatGithubOutputs emits every flag cleanly", () => {
     const out = formatGithubOutputs(classifyChanges("pull_request", ["Dockerfile"]));
     const lines = out.trim().split("\n");

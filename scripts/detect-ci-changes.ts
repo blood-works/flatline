@@ -88,7 +88,6 @@ const DOC_ONLY_ROOT_FILES = new Set([
   "SECURITY.md",
   "LICENSE-APACHE",
   "LICENSE-MIT",
-  "AGENTS.md",
   "GEMINI.md",
   ".gitignore",
   ".gitattributes",
@@ -118,6 +117,14 @@ export function classifyChanges(eventName: string, rawFiles: readonly string[]):
     // Toolchain, workflow, lockfile, or verdict-gate changes always run 100% of CI.
     if (file.startsWith(".github/") || FULL_RUN_EXACT.has(file)) {
       return allFlags(true);
+    }
+
+    // Progressive AGENTS.md guides (root + child) validate docs, portal links, and agent regressions.
+    if (file === "AGENTS.md" || file.endsWith("/AGENTS.md")) {
+      flags.web_portal = true;
+      flags.agent_regressions = true;
+      flags.handbook = true;
+      continue;
     }
 
     // Core foundation package (`packages/state`) is consumed across engine, portal WASM, lab, and dev-cli.

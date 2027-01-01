@@ -5,7 +5,7 @@ description: Use alongside the repository Blood skill to implement, test, verify
 
 # Blood 0.0.28 Engineering Playbook
 
-For toolchain upgrades, releases or compatibility claims, follow [Release compatibility](../../../AGENTS.md#release-compatibility). Verify the exact Flatline and Blood pair. Treat 0.x as development. Target 1.0.0 together once Blood is stable and Flatline passes its independent API, upgrade and recovery checks.
+For toolchain upgrades, releases or compatibility claims, follow [Release compatibility](../../../packages/AGENTS.md#release-compatibility). Verify the exact Flatline and Blood pair. Treat 0.x as development. Target 1.0.0 together once Blood is stable and Flatline passes its independent API, upgrade and recovery checks.
 
 Read the [repository Blood skill](../blood/SKILL.md) alongside this playbook. Use [Flatline’s project instructions](../../../AGENTS.md) for package boundaries, workflow safety invariants and frozen build and test commands.
 
