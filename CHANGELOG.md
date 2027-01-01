@@ -5,6 +5,21 @@ All notable changes to Flatline are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-31
+
+Flatline 0.1.1 targets **Blood `0.0.28`**.
+
+- Added the Blood developer CLI, signed updates, project installation, agent
+  discovery and pattern recommendations. Existing CLI users can run
+  `flatline update`. Project dependencies stay pinned until explicitly updated.
+- Added passkey registration with verified email and authenticated catalogue
+  access for deployments configured with the account service.
+
+- Moved reusable Blood libraries into `packages/` and the CLI, demo, simulator,
+  benchmarks and web portal into `apps/`. Update checkout-relative dependencies,
+  test selectors and automation using the [workspace table](README.md#workspace-packages).
+  The package names and vendored install paths are unchanged. Older entries retain their original paths.
+
 ## [0.1.0] - 2026-12-30
 
 Initial release of Flatline targeting **Blood `0.0.28`** (`workspace.blood`, `package.lock`, Clang 16+).

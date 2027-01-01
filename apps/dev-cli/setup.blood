@@ -1,0 +1,113 @@
+namespace flatline.dev
+
+// Receipts only. Each external effect is inspected again on restart.
+@derive(Copy, Eq, Show, std.Json)
+priv enum Phase { Pending, Authorised, Registered, Ready }
+@derive(Copy, Eq, Show)
+priv enum Receipt { Access, Agent, Lookup, Reset }
+@derive(Copy, Eq, Show)
+priv enum Effect { None }
+@derive(Copy)
+priv struct Setup {}
+
+impl flatline.state.Machine<Phase, Receipt, Effect> for Setup {
+    fn initial(_m: Setup) -> Phase { Phase.Pending }
+    fn step(_m: Setup, s: Phase, e: Receipt) -> flatline.state.Transition<Phase, Effect> {
+        match e {
+            .Reset => flatline.state.accept_quiet(Phase.Pending)
+            .Access if s == Phase.Pending => flatline.state.accept_quiet(Phase.Authorised)
+            .Agent if s == Phase.Authorised => flatline.state.accept_quiet(Phase.Registered)
+            .Lookup if s == Phase.Registered => flatline.state.accept_quiet(Phase.Ready)
+            .Access => flatline.state.ignore(s, "already authorised")
+            .Agent if s != Phase.Pending => flatline.state.ignore(s, "already registered")
+            _ => flatline.state.reject(s, "missing prerequisite")
+        }
+    }
+    fn events(_m: Setup, s: Phase, mut out: Vec<Receipt>) {
+        match s {
+            .Pending => out.push(Receipt.Access)
+            .Authorised => out.push(Receipt.Agent)
+            .Registered => out.push(Receipt.Lookup)
+            .Ready => {}
+        }
+        if s != Phase.Pending { out.push(Receipt.Reset) }
+    }
+    fn event_name(_m: Setup, e: Receipt) -> str { std.text.show(e) }
+}
+
+priv fn record(e: Receipt) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let _ = flatline.workflow.apply_event(
+        Setup {}, "codex", 1, e, flatline.workflow.ApplyEventOptions {},
+        { _version, raw => raw.clone() },
+        { _cmd => flatline.workflow.CommandSpec { queue: "local", activity_name: "unused", payload_json: "{}" } }
+    ) catch { _ => fail Error.Io("Cannot record setup progress") }
+}
+
+priv fn inspect_setup() -> Phase needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let _ = flatline.workflow.init_workflow_deduped(Setup {}, "codex", 1,
+        flatline.workflow.InitWorkflowOptions { workflow_type: "agent.setup", dedupe_key: .Some("codex") }
+    ) catch { _ => fail Error.Io("Cannot initialise agent workflow") }
+    let (_, phase) = flatline.workflow.load_state<Phase>("codex", 1, { _v, raw => raw.clone() }) catch { _ => fail Error.Io("Cannot read setup progress") }
+    phase
+}
+
+priv fn verify_lookup() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let body = query("get_verification", r#"{"id":"resilience.backoff"}"#)?
+    let parsed = std.json.Value.parse(body) catch { _ => fail Error.Io("Invalid lookup") }
+    let id = parsed.get("id") ?? std.json.Value.Null
+    if id.as_str() != .Some("resilience.backoff") { fail Error.Io("Lookup failed") }
+    body
+}
+
+priv fn setup(base: str, browser: bool, dry: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Error } {
+    let binary = command_path()?
+    let present = installed(binary)?
+    let preview = discovery("preview", binary)?
+    if dry { return preview }
+    let dir = private_dir()?
+    let lock = std.sys.Fs.lock_path_within("$dir/setup.lock", std.time.seconds(1)) catch { _ => fail Error.Io("Setup is busy") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = flatline.store.sqlite.Store.open("$dir/setup.sqlite") catch { _ => fail Error.Io("Cannot open setup journal") }
+    defer flatline.store.sqlite.Store.close(move store)
+    provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        let phase = inspect_setup()?
+        let existing = read("$dir/origin") ?? ""
+        let sign_in = existing != base || !exists("$dir/origin") || (authenticated("me", "") catch {
+            Error.Io("invalid_token") => { std.sys.Stdio.eprintln("Access expired. Sign in again."); "" }
+            err => fail Error.Io(message(err))
+        }) == ""
+        if phase != Phase.Pending && (sign_in || !present) { record(Receipt.Reset)? }
+        if sign_in { let _ = login(base, browser)? }
+        if inspect_setup()? == Phase.Pending { record(Receipt.Access)? }
+        if !installed(binary)? {
+            let argv: Vec<str> = ["codex", "mcp", "add", "flatline"]
+            for key in ["FLATLINE_CONFIG_DIR", "FLATLINE_FILE_STORE"] {
+                if env(key) != "" {
+                    argv.push("--env")
+                    argv.push("$key=${env(key)}")
+                }
+            }
+            argv.push("--")
+            argv.push(binary.clone())
+            argv.push("mcp")
+            argv.push("serve")
+            let _ = checked(argv)?
+        }
+        if !installed(binary)? { fail Error.Io("Cannot verify Codex registration") }
+        let info = discovery("configure", binary)?
+        if inspect_setup()? == Phase.Authorised { record(Receipt.Agent)? }
+        let _ = verify_lookup()?
+        if inspect_setup()? == Phase.Registered { record(Receipt.Lookup)? }
+        if inspect_setup()? != Phase.Ready { fail Error.Io("Setup incomplete") }
+        info
+    }
+}
+
+test "setup requires access, a registration and a successful lookup" {
+    let trace = flatline.state.run_events(Setup {}, Phase.Pending, [Receipt.Agent, Receipt.Lookup])
+    assert trace.final_state == Phase.Pending
+    let verified = flatline.state.run_events(Setup {}, Phase.Pending, [Receipt.Access, Receipt.Access, Receipt.Agent, Receipt.Lookup])
+    assert verified.final_state == Phase.Ready && verified.commands.is_empty()
+    let lost = flatline.state.run_events(Setup {}, Phase.Ready, [Receipt.Reset, Receipt.Lookup])
+    assert lost.final_state == Phase.Pending
+}

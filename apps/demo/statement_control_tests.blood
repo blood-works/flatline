@@ -1,0 +1,366 @@
+namespace flatline.example.demo
+
+// A complete two-entry camt.053 statement in a single USD nostro channel.
+// The adapter validates XML and dates and maps references to stable local slots.
+// Signed balances are OPBD / CLBD. Entry amounts remain unsigned magnitudes
+// within a bounded positive i64 range until CdtDbtInd supplies the direction.
+@derive(Copy, Eq, Show)
+priv enum CamtBooking { Read, Unsupported, Debit, Credit, Reversal }
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum CamtSide { Dbit, Crdt }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct CamtRow {
+    reference: u64, end_to_end: u64, currency: u32, date: u32, cents: i64, side: CamtSide
+    booked: bool, reversal: bool
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CamtReport {
+    account: u64, currency: u32, statement: u64, sequence: u64, date: u32
+    opening: i64, closing: i64, first: CamtRow, second: CamtRow
+}
+
+priv fn camt_report() -> CamtReport {
+    CamtReport {
+        account: 101, currency: 840, statement: 501, sequence: 81, date: 20261230,
+        opening: 20000, closing: 12500,
+        first: CamtRow { reference: 8801, end_to_end: 123, currency: 840, date: 20261230, cents: 10000, side: .Dbit, booked: true, reversal: false },
+        second: CamtRow { reference: 8802, end_to_end: 124, currency: 840, date: 20261230, cents: 2500, side: .Crdt, booked: true, reversal: false },
+    }
+}
+
+priv fn camt_booking(s: CamtBooking, row: CamtRow, currency: u32, date: u32) -> flatline.state.Transition<CamtBooking, i64> {
+    if s != .Read { return flatline.state.ignore(s, "booking classified") }
+    if !row.booked || row.cents <= 0 || currency != 840 || row.currency != currency || date == 0 || row.date != date {
+        return flatline.state.accept_quiet(CamtBooking.Unsupported)
+    }
+    // RvslInd describes the prior booking. Do not negate the current movement twice.
+    let delta = if row.side == .Dbit { -row.cents } else { row.cents }
+    if row.reversal { return flatline.state.accept(CamtBooking.Reversal, [delta]) }
+    if row.side == .Dbit { return flatline.state.accept(CamtBooking.Debit, [delta]) }
+    flatline.state.accept(CamtBooking.Credit, [delta])
+}
+
+test "CamtBooking uses the reported sign exactly once even for a reversal" {
+    let p = camt_report()
+    let a = p.first
+    let b = p.second
+    assert camt_booking(.Read, a, 840, p.date) == flatline.state.accept(CamtBooking.Debit, [-10000i64])
+    assert camt_booking(.Read, b, 840, p.date) == flatline.state.accept(CamtBooking.Credit, [2500i64])
+    a.reversal = true
+    b.reversal = true
+    assert camt_booking(.Read, a, 840, p.date) == flatline.state.accept(CamtBooking.Reversal, [-10000i64])
+    assert camt_booking(.Read, b, 840, p.date) == flatline.state.accept(CamtBooking.Reversal, [2500i64])
+    assert camt_booking(.Read, a, 978, p.date).state_cloned() == .Unsupported
+    assert camt_booking(.Read, a, 840, 20261229).state_cloned() == .Unsupported
+    a.cents = std.i64.MIN
+    assert camt_booking(.Read, a, 840, p.date).state_cloned() == .Unsupported
+    b.booked = false
+    assert camt_booking(.Read, b, 840, p.date).state_cloned() == .Unsupported
+}
+
+@derive(Copy, Eq, Show)
+priv enum CamtSequence { Check, Stale, Gap, BrokenCarry, Consecutive }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct CamtCursor { account: u64, currency: u32, statement: u64, sequence: u64, date: u32, closing: i64 }
+
+priv fn camt_prior() -> CamtCursor {
+    CamtCursor { account: 101, currency: 840, statement: 500, sequence: 80, date: 20261229, closing: 20000 }
+}
+
+// Compares adjacent statement IDs only. At commit, enforce uniqueness across
+// the full channel epoch and archive corrected content under a separate review.
+priv fn camt_sequence(s: CamtSequence, prior: CamtCursor, p: CamtReport)
+    -> flatline.state.Transition<CamtSequence, CamtReport> {
+    if s != .Check { return flatline.state.ignore(s, "sequence already checked") }
+    if p.account == 0 || p.account != prior.account || p.currency != 840 || p.currency != prior.currency ||
+        prior.date == 0 || prior.statement == 0 || prior.sequence == 0 || p.statement == 0 || p.sequence == 0 {
+        return flatline.state.reject(s, "missing reference or foreign channel")
+    }
+    if p.sequence <= prior.sequence { return flatline.state.accept_quiet(CamtSequence.Stale) }
+    if p.sequence - prior.sequence != 1 || p.date <= prior.date || p.statement == prior.statement {
+        return flatline.state.accept_quiet(CamtSequence.Gap)
+    }
+    if p.opening != prior.closing { return flatline.state.accept_quiet(CamtSequence.BrokenCarry) }
+    flatline.state.accept(CamtSequence.Consecutive, [p.clone()])
+}
+
+test "CamtSequence rejects foreign accounts and checks serial, date and prior close" {
+    let c = camt_prior()
+    let p = camt_report()
+    assert camt_sequence(.Check, c, p).state_cloned() == .Consecutive
+    p.opening -= 1
+    assert camt_sequence(.Check, c, p).state_cloned() == .BrokenCarry
+    p = camt_report()
+    p.date = c.date
+    assert camt_sequence(.Check, c, p).state_cloned() == .Gap
+    p = camt_report()
+    p.statement = c.statement
+    assert camt_sequence(.Check, c, p).state_cloned() == .Gap
+    p = camt_report()
+    p.sequence += 1
+    assert camt_sequence(.Check, c, p).state_cloned() == .Gap
+    c.sequence = std.u64.MAX
+    assert camt_sequence(.Check, c, p).state_cloned() == .Stale
+    p.account += 1
+    assert camt_sequence(.Check, c, p).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum CamtRoll { Sum, Overflow, Difference, Agrees }
+
+priv fn camt_roll(s: CamtRoll, opening: i64, first: i64, second: i64, closing: i64)
+    -> flatline.state.Transition<CamtRoll, i64> {
+    if s != .Sum { return flatline.state.ignore(s, "totals checked") }
+    let .Ok(interim) = (try opening.checked_add(first)) else { return flatline.state.accept_quiet(CamtRoll.Overflow) }
+    let .Ok(total) = (try interim.checked_add(second)) else { return flatline.state.accept_quiet(CamtRoll.Overflow) }
+    if total != closing { return flatline.state.accept_quiet(CamtRoll.Difference) }
+    flatline.state.accept(CamtRoll.Agrees, [total])
+}
+
+test "CamtRoll checks each movement even when closing balance alone would fit" {
+    assert camt_roll(.Sum, 20000, -10000, 2500, 12500) == flatline.state.accept(CamtRoll.Agrees, [12500i64])
+    assert camt_roll(.Sum, 100, -300, 20, -180).state_cloned() == .Agrees
+    assert camt_roll(.Sum, 20000, -10000, 2500, 12501).state_cloned() == .Difference
+    assert camt_roll(.Sum, std.i64.MAX, 1, -1, std.i64.MAX).state_cloned() == .Overflow
+    assert camt_roll(.Sum, std.i64.MIN, 1, -2, 0).state_cloned() == .Overflow
+}
+
+@derive(Copy, Eq, Show)
+priv enum CamtFooting { Inspect, Discontinuous, InvalidBooking, OutOfBalance, Balanced }
+
+priv fn camt_footing(s: CamtFooting, prior: CamtCursor, p: CamtReport)
+    -> flatline.state.Transition<CamtFooting, CamtReport> {
+    if s != .Inspect { return flatline.state.ignore(s, "statement already inspected") }
+    let .Accepted(chain) = camt_sequence(.Check, prior, p) else { return flatline.state.reject(s, "wrong channel") }
+    if chain.next != .Consecutive { return flatline.state.accept_quiet(CamtFooting.Discontinuous) }
+    let report = chain.commands[0].clone()
+    let .Accepted(a) = camt_booking(.Read, report.first, report.currency, report.date) else {
+        return flatline.state.reject(s, "missing first movement")
+    }
+    let .Accepted(b) = camt_booking(.Read, report.second, report.currency, report.date) else {
+        return flatline.state.reject(s, "missing second movement")
+    }
+    if a.next == .Unsupported || b.next == .Unsupported { return flatline.state.accept_quiet(CamtFooting.InvalidBooking) }
+    let sum = camt_roll(.Sum, report.opening, a.commands[0], b.commands[0], report.closing)
+    if sum.state_cloned() != .Agrees { return flatline.state.accept_quiet(CamtFooting.OutOfBalance) }
+    flatline.state.accept(CamtFooting.Balanced, [move report])
+}
+
+test "CamtFooting proves continuity and includes a reversal at its booked direction" {
+    let c = camt_prior()
+    let p = camt_report()
+    assert camt_footing(.Inspect, c, p) == flatline.state.accept(CamtFooting.Balanced, [p.clone()])
+    p.second.reversal = true
+    assert camt_footing(.Inspect, c, p).state_cloned() == .Balanced
+    p.closing -= 5000
+    assert camt_footing(.Inspect, c, p).state_cloned() == .OutOfBalance
+    p.second.currency = 978
+    assert camt_footing(.Inspect, c, p).state_cloned() == .InvalidBooking
+    p.sequence += 1
+    assert camt_footing(.Inspect, c, p).state_cloned() == .Discontinuous
+}
+
+@derive(Copy, Eq, Show)
+priv enum CamtReference { Check, Missing, Duplicate, Consumed, Unique }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct CamtPosting {
+    payment: u64, reference: u64, end_to_end: u64, cents: u64
+    asset_debit: bool, settled: bool, allocated: bool
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CamtBooks {
+    account: u64, currency: u32, date: u32, first: CamtPosting, second: CamtPosting
+    used_references: Vec<u64>
+}
+
+priv fn camt_books() -> CamtBooks {
+    // Opposite ordering deliberately excludes positional matches.
+    CamtBooks {
+        account: 101, currency: 840, date: 20261230,
+        first: CamtPosting { payment: 124, reference: 8802, end_to_end: 124, cents: 2500, asset_debit: true, settled: true, allocated: false },
+        second: CamtPosting { payment: 123, reference: 8801, end_to_end: 123, cents: 10000, asset_debit: false, settled: true, allocated: false },
+        used_references: [8799],
+    }
+}
+
+priv fn camt_reference(s: CamtReference, p: CamtReport, books: CamtBooks)
+    -> flatline.state.Transition<CamtReference, CamtBooks> {
+    if s != .Check { return flatline.state.ignore(s, "references checked") }
+    if books.account == 0 || books.account != p.account || books.currency != p.currency || books.date != p.date {
+        return flatline.state.reject(s, "different local ledger window")
+    }
+    let a = books.first
+    let b = books.second
+    if a.payment == 0 || b.payment == 0 || a.reference == 0 || b.reference == 0 || a.end_to_end == 0 || b.end_to_end == 0 ||
+        p.first.reference == 0 || p.second.reference == 0 || p.first.end_to_end == 0 || p.second.end_to_end == 0 {
+        return flatline.state.accept_quiet(CamtReference.Missing)
+    }
+    if p.first.reference == p.second.reference || p.first.end_to_end == p.second.end_to_end ||
+        a.payment == b.payment || a.reference == b.reference || a.end_to_end == b.end_to_end {
+        return flatline.state.accept_quiet(CamtReference.Duplicate)
+    }
+    if a.allocated || b.allocated { return flatline.state.accept_quiet(CamtReference.Consumed) }
+    for used in books.used_references {
+        if used == p.first.reference || used == p.second.reference { return flatline.state.accept_quiet(CamtReference.Consumed) }
+    }
+    flatline.state.accept(CamtReference.Unique, [books.clone()])
+}
+
+test "CamtReference prevents reused bank entries and duplicate local allocations" {
+    let p = camt_report()
+    let b = camt_books()
+    assert camt_reference(.Check, p, b).state_cloned() == .Unique
+    b.second.payment = b.first.payment
+    assert camt_reference(.Check, p, b).state_cloned() == .Duplicate
+    b = camt_books()
+    b.first.allocated = true
+    assert camt_reference(.Check, p, b).state_cloned() == .Consumed
+    b = camt_books()
+    b.used_references.push(p.first.reference)
+    assert camt_reference(.Check, p, b).state_cloned() == .Consumed
+    p.first.reference = p.second.reference
+    assert camt_reference(.Check, p, b).state_cloned() == .Duplicate
+    p.first.end_to_end = 0
+    assert camt_reference(.Check, p, b).state_cloned() == .Missing
+    b.account += 1
+    assert camt_reference(.Check, p, b).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum CamtPair { Inspect, Unmapped, Exception, Different, Exact }
+
+priv fn camt_pair(s: CamtPair, row: CamtRow, books: CamtBooks)
+    -> flatline.state.Transition<CamtPair, CamtPosting> {
+    if s != .Inspect { return flatline.state.ignore(s, "row already compared") }
+    if !row.booked || row.reversal || row.cents <= 0 || row.currency != books.currency || row.date != books.date {
+        return flatline.state.accept_quiet(CamtPair.Exception)
+    }
+    let a = books.first.reference == row.reference
+    let b = books.second.reference == row.reference
+    if row.reference == 0 || row.end_to_end == 0 || a == b { return flatline.state.accept_quiet(CamtPair.Unmapped) }
+    let posting = if a { books.first } else { books.second }
+    if posting.end_to_end != row.end_to_end { return flatline.state.accept_quiet(CamtPair.Unmapped) }
+    if !posting.settled || posting.allocated { return flatline.state.accept_quiet(CamtPair.Exception) }
+    if posting.cents != row.cents.to_u64() || posting.asset_debit != (row.side == .Crdt) {
+        return flatline.state.accept_quiet(CamtPair.Different)
+    }
+    flatline.state.accept(CamtPair.Exact, [posting])
+}
+
+test "CamtPair requires an exact settled local asset leg in the opposite accounting direction" {
+    let p = camt_report()
+    let b = camt_books()
+    assert camt_pair(.Inspect, p.first, b) == flatline.state.accept(CamtPair.Exact, [b.second])
+    assert camt_pair(.Inspect, p.second, b) == flatline.state.accept(CamtPair.Exact, [b.first])
+    b.second.asset_debit = true
+    assert camt_pair(.Inspect, p.first, b).state_cloned() == .Different
+    b = camt_books()
+    b.second.cents += 1
+    assert camt_pair(.Inspect, p.first, b).state_cloned() == .Different
+    b.second.end_to_end += 5
+    assert camt_pair(.Inspect, p.first, b).state_cloned() == .Unmapped
+    b = camt_books()
+    b.second.settled = false
+    assert camt_pair(.Inspect, p.first, b).state_cloned() == .Exception
+    p.first.reversal = true
+    assert camt_pair(.Inspect, p.first, camt_books()).state_cloned() == .Exception
+}
+
+@derive(Copy, Eq, Show)
+priv enum CamtMatch { Compare, ReferenceConflict, Correction, Unmatched, Matched }
+
+@derive(Eq, Show, std.Json)
+priv struct CamtReceipt {
+    account: u64, currency: u32, date: u32, statement: u64, opening: i64, closing: i64
+    outgoing: u64, cents: u64, reference: u64, incoming: u64, incoming_reference: u64
+}
+
+priv fn camt_match(s: CamtMatch, p: CamtReport, books: CamtBooks)
+    -> flatline.state.Transition<CamtMatch, CamtReceipt> {
+    if s != .Compare { return flatline.state.ignore(s, "comparison closed") }
+    let .Accepted(refs) = camt_reference(.Check, p, books) else { return flatline.state.reject(s, "ledger mismatch") }
+    if refs.next != .Unique { return flatline.state.accept_quiet(CamtMatch.ReferenceConflict) }
+    let first = camt_booking(.Read, p.first, p.currency, p.date).state_cloned()
+    let second = camt_booking(.Read, p.second, p.currency, p.date).state_cloned()
+    if first == .Reversal || second == .Reversal { return flatline.state.accept_quiet(CamtMatch.Correction) }
+    if first != .Debit || second != .Credit { return flatline.state.accept_quiet(CamtMatch.Unmatched) }
+    let .Accepted(a) = camt_pair(.Inspect, p.first, refs.commands[0]) else { return flatline.state.reject(s, "first leg") }
+    let .Accepted(b) = camt_pair(.Inspect, p.second, refs.commands[0]) else { return flatline.state.reject(s, "second leg") }
+    if a.next != .Exact || b.next != .Exact { return flatline.state.accept_quiet(CamtMatch.Unmatched) }
+    flatline.state.accept(CamtMatch.Matched, [CamtReceipt {
+        account: p.account, currency: p.currency, date: p.date, statement: p.statement, opening: p.opening, closing: p.closing,
+        outgoing: a.commands[0].payment, cents: a.commands[0].cents, reference: a.commands[0].reference,
+        incoming: b.commands[0].payment, incoming_reference: b.commands[0].reference,
+    }])
+}
+
+test "CamtMatch blocks a balanced reversal, duplicate or a mismatched second posting" {
+    let p = camt_report()
+    let b = camt_books()
+    let .Accepted(d) = camt_match(.Compare, p, b) else {
+        assert false
+        return
+    }
+    assert d.next == .Matched && d.commands[0].outgoing == 123 && d.commands[0].incoming == 124
+    b.first.cents += 1
+    assert camt_match(.Compare, p, b) == flatline.state.accept_quiet(CamtMatch.Unmatched)
+    p.second.reversal = true
+    assert camt_match(.Compare, p, b) == flatline.state.accept_quiet(CamtMatch.Correction)
+    p.first.reference = p.second.reference
+    assert camt_match(.Compare, p, b) == flatline.state.accept_quiet(CamtMatch.ReferenceConflict)
+}
+
+@derive(Eq, Show, std.Json)
+priv enum CamtDesk { Ready(CamtCursor), Review(CamtCursor), Reconciled(CamtReport, CamtReceipt) }
+
+priv fn camt_reconcile(s: CamtDesk, p: CamtReport, books: CamtBooks) -> flatline.state.Transition<CamtDesk, CamtReceipt> {
+    let prior = match s {
+        .Ready(c) => c
+        .Review(_) => return flatline.state.ignore(s.clone(), "exception requires review")
+        .Reconciled(saved, _) => {
+            if saved == p { return flatline.state.ignore(s.clone(), "exact statement replay") }
+            return flatline.state.reject(s.clone(), "sealed statement window")
+        }
+    }
+    let .Accepted(f) = camt_footing(.Inspect, prior, p) else { return flatline.state.reject(s.clone(), "foreign statement") }
+    if f.next != .Balanced { return flatline.state.accept_quiet(CamtDesk.Review(prior)) }
+    let .Accepted(m) = camt_match(.Compare, f.commands[0], books) else { return flatline.state.reject(s.clone(), "foreign ledger") }
+    if m.next != .Matched { return flatline.state.accept_quiet(CamtDesk.Review(prior)) }
+    flatline.state.accept(CamtDesk.Reconciled(f.commands[0].clone(), m.commands[0].clone()), m.commands.clone())
+}
+
+test "CamtDesk integration seals both allocations once and preserves the prior position on exception" {
+    let s = CamtDesk.Ready(camt_prior())
+    let p = camt_report()
+    let b = camt_books()
+    let .Accepted(d) = camt_reconcile(s, p, b) else {
+        assert false
+        return
+    }
+    assert d.commands.len() == 1
+    let receipt = d.commands[0].clone()
+    assert receipt.cents == 10000 && receipt.reference == 8801 && receipt.closing == 12500 && receipt.outgoing == 123
+    let restored = std.json.decode<CamtDesk>(std.json.encode(d.next))?
+    assert camt_reconcile(restored, p, b).is_ignored()
+    p.first.cents += 1
+    assert camt_reconcile(restored, p, b).is_rejected()
+    let hold: flatline.state.Transition<CamtDesk, CamtReceipt> = flatline.state.accept_quiet(CamtDesk.Review(camt_prior()))
+    assert camt_reconcile(s, p, b) == hold
+    p.second.cents += 1
+    assert camt_reconcile(s, p, b) == hold
+    p = camt_report()
+    p.first.reversal = true
+    assert camt_reconcile(s, p, b) == hold
+    p = camt_report()
+    b.used_references.push(8802)
+    assert camt_reconcile(s, p, b) == hold
+    b = camt_books()
+    b.date = 20261229
+    assert camt_reconcile(s, p, b).is_rejected()
+}

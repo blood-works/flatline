@@ -7,6 +7,11 @@ For compiler upgrades, release planning and stability claims, follow the [shared
 | Codex display name | Repository skill | When to use it |
 | --- | --- | --- |
 | Flatline · Blood 0.0.28 | [`$blood`](skills/blood/SKILL.md) | Blood source, manifests, diagnostics, syntax and API signatures |
+| Blood state machines | [`$blood-state-machines`](skills/blood-state-machines/SKILL.md) | In-memory branching, repeated events and guarded transitions |
+| Flatline Architecture | [`$flatline-architecture`](skills/flatline-architecture/SKILL.md) | Discover stateful work and select the smallest design before coding |
+| Flatline Patterns | [`$flatline-patterns`](skills/flatline-patterns/SKILL.md) | Choose examples and define orchestration boundaries |
+| Flatline Review | [`$flatline-review`](skills/flatline-review/SKILL.md) | Challenge failure handling and test claims |
+| Flatline for Blood | [`$flatline`](skills/flatline/SKILL.md) | Portable skill for downstream state machines, workflows and recovery |
 | Flatline · Blood Engineering | [`$blood-engineering`](skills/blood-engineering/SKILL.md) | Alongside the toolchain skill for Flatline implementation, testing, verification, profiling and review |
 | Taste · Frontend Design | [`$design-taste-frontend`](skills/design-taste-frontend/SKILL.md) | Default for interface design and critique, with layout studies, writing guidance and responsive review |
 | Remove generic UI patterns | [`$frontend-design-deslop`](skills/frontend-design-deslop/SKILL.md) | Remove AI styling, empty copy and redundant controls |
@@ -21,7 +26,7 @@ For compiler upgrades, release planning and stability claims, follow the [shared
 | Frontend Design | [`$frontend-design`](skills/frontend-design/SKILL.md) | Optional Anthropic reference for a second opinion when requested |
 | Flatline · Frontend Design | [`$flatline-frontend-design`](skills/flatline-frontend-design/SKILL.md) | Apply the Flatline brand, explain operational failures, check technical claims and review responsive layouts |
 | Flatline · VesselJS | [`$vesseljs`](skills/vesseljs/SKILL.md) | Build and review the React portal, prerendered docs, proxy and browser simulation |
-| Flatline · Tripo 3D | [`$tripo-3d`](skills/tripo-3d/SKILL.md) | Plan, confirm costs and generate/convert `.glb` 3D assets via Tripo MCP for `web/src/scene/` |
+| Flatline · Tripo 3D | [`$tripo-3d`](skills/tripo-3d/SKILL.md) | Plan, confirm costs and generate/convert `.glb` 3D assets via Tripo MCP for `apps/web/src/scene/` |
 
 If Codex lists several skills named `blood`, select the one rooted in this checkout. The [workspace](../workspace.blood) pins Blood **0.0.28**. Check the [snapshot version](skills/blood/.version) and `blood --version` from the repository root. Look up APIs in `skills/blood/std.sig` and `skills/blood/pkg.sig` or use `blood map --sig`, `blood show --docs` and `blood guide`.
 

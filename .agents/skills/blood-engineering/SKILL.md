@@ -11,6 +11,8 @@ Read the [repository Blood skill](../blood/SKILL.md) alongside this playbook. Us
 
 **Authority rule:** Never guess Blood APIs from memory or other versions. When this guide and the installed `0.0.28` compiler disagree, the compiler, `.agents/skills/blood/{std,pkg}.sig`, `blood map --sig`, `blood show --docs`, and `blood guide <topic>` win.
 
+Follow the [consumer skill](../flatline/SKILL.md) for compiler discovery, impact tests and failure replay. Use the [agent workflow](../../../docs/agents.md) for the repository checks.
+
 ## High-Impact `0.0.28` Traps (Read Before Coding or Reviewing)
 
 | Trap | What Goes Wrong | Exact `0.0.28` Fix |
@@ -43,29 +45,25 @@ Read the [repository Blood skill](../blood/SKILL.md) alongside this playbook. Us
 - Outside the layer, close handles explicitly: `defer Store.close(move store)` or `defer Shared.release_mutex(move h)`.
 - Only roots (`main`, `test`, local-`ffi` `@export`/`@c_fn`) wire host/FFI layers; helpers declare the minimal `needs { ... }` set (`service_wiring`). Outside authorized roots, raw non-bridge `extern service`s in a layer's `needs` must be threaded through the enclosing body's own `needs`. In `0.0.28` (#12323), `std.Unsafe` may be listed beside sibling providers in the same `provide { ... }` block.
 
-```blood
-pub shareable service Store { fn load(id: str) -> str fails { StoreError } }
+Opening of [the memory layer](../../../packages/workflow/store.blood). Wire it outside the task scope.
 
-pub layer Store.Memory(move handle: Shared<Mutex<MemoryState>>): Store {
-    fn load(id: str) -> str fails { StoreError } {
-        Shared.with_mutex(handle) { mut st =>
-            let .Some(v) = st.rows.get_view_str(id) else { fail StoreError.NotFound { key: id.clone() } }
-            v.to_owned()
-        }?
+```blood
+pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store {
+    fn create_workflow(
+        env: SnapshotEnvelope,
+        dedupe_key: Option<str>,
+        audit: AuditEntry,
+    ) -> CreateWorkflowResult fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            create_workflow_in_state(mut st, env, dedupe_key, audit)?
+        }
     }
-}
-// Wire at root OUTSIDE any `scope { fork { ... } }`:
-// `provide { Store.Memory(store.handle()) } { scope { ... } }`
 ```
 
 ### Capability Injection for `crypto.Crypto` & `tls.Tls` (`0.0.28`)
 - **Library packages** (e.g. `flatline.store.pg`): depend on `crypto` and `tls` (`caps: [.Fs]`), stay FFI-free, and thread `needs { crypto.Crypto, tls.Tls }` (`init_schema` and `Store.close` need `tls.Tls`; pool-acquiring ops need `crypto.Crypto, tls.Tls`).
 - **Binary entrypoints** (e.g. `flatline.cli`, `flatline.example.demo`): depend on `crypto.awslc` (`allow_ffi: true`) and `tls.awslc` (`allow_ffi: true, caps: [.Fs, .Random]`), and wire once at root `main()`:
-  ```blood
-  provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
-      run_app()
-  }
-  ```
+  See [the CLI providers](../../../apps/cli/main.blood) for the complete provider list.
 - **Plaintext tests:** provide fail-closed `tls.Disabled` instead of `tls.awslc.Live` / `tls.Unaudited`. Remember: `blood pkg fetch` must run before `blood --frozen` so pinned AWS-LC static archives are cached in `~/.cache/blood/v1/pkgs/native/`.
 
 ### Handling `linear` Values Across `?`
@@ -75,16 +73,21 @@ pub layer Store.Memory(move handle: Shared<Mutex<MemoryState>>): Store {
 2. **Branch-dependent consumption inside the home namespace (`DispatchTicket`):** destructure/consume `move ticket` (`let DispatchTicket { .. } = move ticket` or a home helper) into discardable parts **before** any `?` call.
 3. **Branch-dependent consumption outside the home namespace:** never use bare `?` while holding a live `linear` value. Run fallible work inside `try` (borrowing only read accessors), then `match move res` so every arm consumes `move ticket`:
 
+For a lost reply, use the [executable publication example](../../../packages/workflow/handbook_tests.blood).
+
 ```blood
-let ticket = begin_activity(key, "w1", 5_000_000_000)?
-let res = try call_work(ticket.payload_json())
-match move res {
-    .Ok(out) => complete_activity(move ticket, out)?,
-    .Err(err) => {
-        let _ = fail_activity(move ticket, policy, true, std.text.show(err), 1, .None)?
-        fail err
-    },
-}
+        let ticket = begin_activity(key, "worker-a", 5_000_000_000)?
+        let parked = mark_unknown_outcome(move ticket, "reply lost")?
+        assert parked.status == ActivityStatus.UnknownOutcome
+```
+
+See [the worker outcome branches](../../../packages/runner/worker.blood) for the full match.
+Only classify confirmed safe failures as retryable. An ambiguous result must stay
+parked. Query the current signature including the exhaustion action before editing.
+
+```sh
+blood --frozen --json show --sig flatline.workflow.fail_activity
+blood --frozen --json show --sig flatline.workflow.mark_unknown_outcome
 ```
 
 - Avoid naming a `test` starting with `TypeName.` when accessing `priv` struct fields or destructuring `linear` types (it can move the test outside the type's home).
@@ -100,18 +103,20 @@ match move res {
   - **Rule:** If a test relies on `SimClock` advancing via `std.tasks.sleep`, either give it `(seed: u64, mut _t: std.Tape)` so plain `blood test` auto-routes it to the VM (note: this also opts the test into `--seeds` sweeps, and `--engine native` refuses it with `test_engine_unavailable`), **or** use `std.sys.Clock.Test` + `std.sys.Clock.Test.advance(std.time.seconds(6))` when the test must pass on both native and VM engines.
 - **Deterministic fault & crash simulation (`std.sim`):** Pair `std.sim.SimHost` (`SimClock`, `SimRandom`, `std.sys.SimFs`, `SimNet`, `SimPoll`, `SimSysEnv`, `Stdio.Null`, `Process.Test`) with `{ SimTapeStore(), SimClockStore(), SimNetStore(), SimDisk(), SimEnvStore() }` for deterministic disk faults (`Env.disk_faults`, `Env.disk_crash`), network partitions (`Env.partition_both`/`heal_all`), and exhaustive crash-cut sweeps (`CutSweepTarget` + `sim_fs_cut_sweep()`).
 
+From the seed-driven [mid-flight crash test](../../../packages/workflow/workflow_tests.blood) with a five-second lease.
+
 ```blood
-// Virtual-time fiber test (auto-routes to VM; runs cleanly under `--engine vm`)
-test "lease expires after virtual sleep" (seed: u64, mut _t: std.Tape) {
-    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let t0 = std.sys.Clock.now()
         scope {
-            let f = fork { std.tasks.sleep(std.time.seconds(6))? }
-            std.tasks.Task.join(move f)?
+            let s = fork {
+                std.tasks.sleep(std.time.seconds(6))?
+            }
+            std.tasks.Task.join(move s)?
         }
-        assert std.sys.Clock.now() - t0 >= 6_000_000_000
-    }
-}
+
+        let recovered = recover_expired_intents(.Some("wf-1"), 16)?
+        assert recovered.len() == 1
+        assert recovered[0].idempotency_key == key
+        assert recovered[0].status == ActivityStatus.UnknownOutcome
 ```
 
 ## Verification & PR Review Gate ("Green, But Proves Nothing")
@@ -124,7 +129,7 @@ Before claiming tests or verification pass, check every row:
 4. **No silent error drops or trapping external inputs:** No `catch { _ => () }`, no discarded `Task.join`, no unchecked `[i]` / `s[a..b]` / `n.to_u64()` on untrusted input, and no `{ CONST }` pattern bindings meant as constant comparisons (`#7118`).
 5. **Visibility, naming & `0.0.28` lint:** Every new item is `pub` or `priv`; cross-file assertion helpers start with `assert`/`expect`/`check`/`verify`; avoid `Ctx`/`Ctrl`/`Err`/`Opts`/`Cfg` suffixes on **both public and private** types, services, and traits (`0.0.28` `banned_knob_name` #12433); mark test-only helpers `priv` (`0.0.27` `unwired_export` #11570); `blood --frozen lint` and `blood --frozen lint --dead` are clean.
 
-## Untapped Built-In `0.0.28` Dev Tools
+## Built-In `0.0.28` Dev Tools
 
 | Tool | Command / Pattern | Best Use |
 |---|---|---|

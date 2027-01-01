@@ -1,0 +1,426 @@
+namespace flatline.example.demo
+
+// Direct bilateral USD return of an entire settled core customer payment.
+// Immutable local keys stand for complete IDs. No message is sent here.
+@derive(Copy, Eq, Show)
+priv struct FrOriginal {
+    sender: u64, receiver: u64, business_date: u32, imad: u64, uetr: u64, cents: u64, advice: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum FrOrigin { Check, Missing, Foreign, Confirmed }
+
+priv fn FrOriginal.bound(o: FrOriginal) -> bool {
+    o.sender != 0 && o.receiver != 0 && o.sender != o.receiver && o.business_date != 0 &&
+        o.imad != 0 && o.uetr != 0 && o.cents != 0 && o.advice != 0
+}
+
+priv fn FrOriginal.verify(o: FrOriginal, s: FrOrigin, stored: Option<FrOriginal>)
+    -> flatline.state.Transition<FrOrigin, FrOriginal> {
+    if s != .Check { return flatline.state.ignore(s, "already verified") }
+    let .Some(proof) = stored else { return flatline.state.accept_quiet(FrOrigin.Missing) }
+    if proof != o || !o.bound() {
+        return flatline.state.accept_quiet(FrOrigin.Foreign)
+    }
+    flatline.state.accept(FrOrigin.Confirmed, [proof])
+}
+
+priv fn fr_original() -> FrOriginal {
+    FrOriginal { sender: 11, receiver: 22, business_date: 20261230, imad: 701, uetr: 702, cents: 10000, advice: 703 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct FrCaseKey { original: FrOriginal, request: u64 }
+
+priv fn fr_case() -> FrCaseKey {
+    FrCaseKey { original: fr_original(), request: 800 }
+}
+
+test "FrOriginal requires the exact prior interbank receipt from the trusted journal" {
+    let o = fr_original()
+    assert o.verify(.Check, .None).state_cloned() == .Missing
+    assert o.verify(.Check, .Some(o)) == flatline.state.accept(FrOrigin.Confirmed, [o])
+    o.advice += 1
+    assert o.verify(.Check, .Some(fr_original())).state_cloned() == .Foreign
+    o.advice = 0
+    assert o.verify(.Check, .Some(o)).state_cloned() == .Foreign
+}
+
+@derive(Copy, Eq, Show)
+priv enum FrAuthority { Review, Unauthorized, AlreadyClaimed, Approved }
+
+@derive(Eq, Show)
+priv struct FrMandate { original: FrOriginal, request: u64, approved: bool, occupied: bool }
+
+priv fn FrAuthority.review(s: FrAuthority, o: FrOriginal, m: FrMandate)
+    -> flatline.state.Transition<FrAuthority, u64> {
+    if s != .Review { return flatline.state.ignore(s, "approval checked") }
+    if !m.approved || m.original != o || m.request == 0 || m.request == o.imad {
+        return flatline.state.accept_quiet(FrAuthority.Unauthorized)
+    }
+    if m.occupied { return flatline.state.accept_quiet(FrAuthority.AlreadyClaimed) }
+    flatline.state.accept(FrAuthority.Approved, [m.request])
+}
+
+priv fn fr_mandate() -> FrMandate {
+    FrMandate { original: fr_original(), request: 800, approved: true, occupied: false }
+}
+
+test "FrAuthority blocks a second open or paid claim against the original payment" {
+    let s = FrAuthority.Review
+    let m = fr_mandate()
+    assert s.review(fr_original(), m) == flatline.state.accept(FrAuthority.Approved, [800u64])
+    m.occupied = true
+    assert s.review(fr_original(), m).state_cloned() == .AlreadyClaimed
+    m.approved = false
+    assert s.review(fr_original(), m).state_cloned() == .Unauthorized
+    m = fr_mandate()
+    m.original.cents -= 1
+    assert s.review(fr_original(), m).state_cloned() == .Unauthorized
+}
+
+@derive(Copy, Eq, Show)
+priv enum FrRequest { Select, Investigation, ValueMessage, Nonvalue }
+
+@derive(Copy, Eq, Show)
+priv enum FrKind { Camt056, Camt110, Pacs004 }
+
+priv fn FrRequest.build(s: FrRequest, o: FrOriginal, request: u64, kind: FrKind)
+    -> flatline.state.Transition<FrRequest, FrCaseKey> {
+    if s != .Select { return flatline.state.ignore(s, "selection complete") }
+    if request == 0 || request == o.imad { return flatline.state.reject(s, "new request identity required") }
+    match kind {
+        .Camt110 => flatline.state.accept_quiet(FrRequest.Investigation)
+        .Pacs004 => flatline.state.accept_quiet(FrRequest.ValueMessage)
+        .Camt056 => flatline.state.accept(FrRequest.Nonvalue, [FrCaseKey { original: o, request: request }])
+    }
+}
+
+test "FrRequest proposes only a nonvalue camt.056 to request the return" {
+    let s = FrRequest.Select
+    let o = fr_original()
+    assert s.build(o, 800, .Camt056) == flatline.state.accept(FrRequest.Nonvalue, [fr_case()])
+    assert s.build(o, 800, .Camt110).state_cloned() == .Investigation
+    assert s.build(o, 800, .Pacs004).state_cloned() == .ValueMessage
+    assert s.build(o, o.imad, .Camt056).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FrResponse { Read, Silent, Conflict, Acknowledged, Undelivered, Declined }
+
+@derive(Copy, Eq, Show)
+priv enum FrSender { Service, Participant }
+
+@derive(Copy, Eq, Show)
+priv enum FrMessage { Admi007, Camt029 }
+
+@derive(Eq, Show)
+priv struct FrReply { key: FrCaseKey, source: FrSender, message: FrMessage, authenticated: bool }
+
+priv fn FrResponse.read(s: FrResponse, key: FrCaseKey, reply: Option<FrReply>)
+    -> flatline.state.Transition<FrResponse, FrCaseKey> {
+    if s != .Read { return flatline.state.ignore(s, "response checked") }
+    let .Some(r) = reply else { return flatline.state.accept_quiet(FrResponse.Silent) }
+    if !r.authenticated || r.key != key { return flatline.state.accept_quiet(FrResponse.Conflict) }
+    match r.source {
+        .Service => {
+            if r.message == .Camt029 { return flatline.state.accept_quiet(FrResponse.Undelivered) }
+            flatline.state.accept(FrResponse.Acknowledged, [key])
+        }
+        .Participant => {
+            if r.message != .Camt029 { return flatline.state.accept_quiet(FrResponse.Conflict) }
+            flatline.state.accept_quiet(FrResponse.Declined)
+        }
+    }
+}
+
+priv fn fr_ack() -> FrReply {
+    FrReply { key: fr_case(), source: .Service, message: .Admi007, authenticated: true }
+}
+
+test "FrResponse separates a service camt.029 business error from the recipient refusal" {
+    let s = FrResponse.Read
+    let k = fr_case()
+    let a = fr_ack()
+    assert s.read(k, .None).state_cloned() == .Silent
+    assert s.read(k, .Some(a.clone())).state_cloned() == .Acknowledged
+    a.source = .Participant
+    assert s.read(k, .Some(a.clone())).state_cloned() == .Conflict
+    a.message = .Camt029
+    assert s.read(k, .Some(a.clone())).state_cloned() == .Declined
+    a.source = .Service
+    assert s.read(k, .Some(a.clone())).state_cloned() == .Undelivered
+    a.key.request += 1
+    assert s.read(k, .Some(move a)).state_cloned() == .Conflict
+}
+
+@derive(Copy, Eq, Show)
+priv enum FrValue { Read, Absent, Invalid, Processing, Failed, Credited }
+
+@derive(Copy, Eq, Show)
+priv enum FrStatus { Pdng, Rjct, Acsc }
+
+// Normalised bilateral evidence for a distinct pacs.004 and its receiving-side credit.
+@derive(Eq, Show)
+priv struct FrPosting {
+    original: FrOriginal, sender: u64, receiver: u64, business_date: u32, imad: u64, cents: u64
+    authenticated: bool, status: FrStatus, advice: u64
+}
+
+priv fn FrValue.read(s: FrValue, row: Option<FrPosting>)
+    -> flatline.state.Transition<FrValue, FrPosting> {
+    if s != .Read { return flatline.state.ignore(s, "posting consumed") }
+    let .Some(p) = row else { return flatline.state.accept_quiet(FrValue.Absent) }
+    if !p.authenticated || p.imad == 0 || p.business_date == 0 || p.cents == 0 ||
+        (p.status == .Acsc) != (p.advice != 0) { return flatline.state.accept_quiet(FrValue.Invalid) }
+    match p.status {
+        .Pdng => flatline.state.accept_quiet(FrValue.Processing)
+        .Rjct => flatline.state.accept_quiet(FrValue.Failed)
+        .Acsc => flatline.state.accept(FrValue.Credited, [p.clone()])
+    }
+}
+
+priv fn fr_posting() -> FrPosting {
+    FrPosting { original: fr_original(), sender: 22, receiver: 11, business_date: 20261231,
+        imad: 801, cents: 10000, authenticated: true, status: .Acsc, advice: 802 }
+}
+
+test "FrValue requires successful pacs.004 settlement and independent advice" {
+    let s = FrValue.Read
+    let p = fr_posting()
+    assert s.read(.None).state_cloned() == .Absent
+    assert s.read(.Some(p.clone())).state_cloned() == .Credited
+    p.advice = 0
+    assert s.read(.Some(p.clone())).state_cloned() == .Invalid
+    p.status = .Pdng
+    assert s.read(.Some(p.clone())).state_cloned() == .Processing
+    p.status = .Rjct
+    assert s.read(.Some(p.clone())).state_cloned() == .Failed
+    p.advice = 802
+    assert s.read(.Some(move p)).state_cloned() == .Invalid
+}
+
+@derive(Copy, Eq, Show)
+priv enum FrMatch { Check, WrongOrigin, WrongRoute, WrongAmount, Returned }
+
+priv fn FrMatch.check(s: FrMatch, key: FrCaseKey, p: FrPosting)
+    -> flatline.state.Transition<FrMatch, FrPosting> {
+    if s != .Check { return flatline.state.ignore(s, "comparison sealed") }
+    let o = key.original
+    if p.original != o || p.imad == o.imad || p.imad == key.request || p.business_date < o.business_date ||
+        p.advice == o.advice { return flatline.state.accept_quiet(FrMatch.WrongOrigin) }
+    if p.sender != o.receiver || p.receiver != o.sender { return flatline.state.accept_quiet(FrMatch.WrongRoute) }
+    if p.cents != o.cents { return flatline.state.accept_quiet(FrMatch.WrongAmount) }
+    if FrValue.Read.read(.Some(p.clone())).state_cloned() != .Credited {
+        return flatline.state.reject(s, "unverified return")
+    }
+    flatline.state.accept(FrMatch.Returned, [p.clone()])
+}
+
+test "FrMatch requires the reverse direct route, fresh evidence and exact full amount" {
+    let k = fr_case()
+    let s = FrMatch.Check
+    let p = fr_posting()
+    assert s.check(k, p).state_cloned() == .Returned
+    p.imad = k.request
+    assert s.check(k, p).state_cloned() == .WrongOrigin
+    p = fr_posting()
+    p.original.uetr += 1
+    assert s.check(k, p).state_cloned() == .WrongOrigin
+    p = fr_posting()
+    p.receiver = 99
+    assert s.check(k, p).state_cloned() == .WrongRoute
+    p = fr_posting()
+    p.cents -= 1
+    assert s.check(k, p).state_cloned() == .WrongAmount
+    p = fr_posting()
+    p.authenticated = false
+    assert s.check(k, p).is_rejected()
+}
+
+@derive(Copy, Eq, Show)
+priv enum FrOpening { Prepare, Unproved, Blocked, Misdirected, Requested }
+
+priv fn FrOpening.prepare(s: FrOpening, o: FrOriginal, stored: Option<FrOriginal>, m: FrMandate, kind: FrKind)
+    -> flatline.state.Transition<FrOpening, FrCaseKey> {
+    if s != .Prepare { return flatline.state.ignore(s, "case already submitted") }
+    let .Accepted(origin) = o.verify(.Check, stored) else { return flatline.state.reject(s, "bad order") }
+    if origin.next != .Confirmed { return flatline.state.accept_quiet(FrOpening.Unproved) }
+    let .Accepted(auth) = FrAuthority.Review.review(origin.commands[0], m) else { return flatline.state.reject(s, "bad mandate") }
+    if auth.next != .Approved { return flatline.state.accept_quiet(FrOpening.Blocked) }
+    let .Accepted(req) = FrRequest.Select.build(origin.commands[0], auth.commands[0], kind) else {
+        return flatline.state.reject(s, "bad request")
+    }
+    if req.next != .Nonvalue { return flatline.state.accept_quiet(FrOpening.Misdirected) }
+    flatline.state.accept(FrOpening.Requested, [req.commands[0]])
+}
+
+test "FrOpening emits a single nonvalue request from approved prior evidence" {
+    let o = fr_original()
+    let s = FrOpening.Prepare
+    let m = fr_mandate()
+    assert s.prepare(o, .Some(o), m, .Camt056) == flatline.state.accept(FrOpening.Requested, [fr_case()])
+    assert s.prepare(o, .None, m, .Camt056).state_cloned() == .Unproved
+    assert s.prepare(o, .Some(o), m, .Pacs004).state_cloned() == .Misdirected
+    m.occupied = true
+    assert s.prepare(o, .Some(o), m, .Camt056).state_cloned() == .Blocked
+}
+
+@derive(Copy, Eq, Show)
+priv enum FrResolution { Inspect, Review, Waiting, DeliveryError, Refusal, Returned }
+
+// Each observation includes the retained response and the candidate value record.
+// Conflicts require review, including a return seen after a negative response.
+priv fn FrResolution.inspect(s: FrResolution, k: FrCaseKey, reply: Option<FrReply>, row: Option<FrPosting>)
+    -> flatline.state.Transition<FrResolution, FrPosting> {
+    if s != .Inspect { return flatline.state.ignore(s, "decision complete") }
+    if !k.original.bound() || k.request == 0 ||
+        k.request == k.original.imad { return flatline.state.reject(s, "invalid case") }
+    let response = FrResponse.Read.read(k, reply).state_cloned()
+    let .Accepted(v) = FrValue.Read.read(row) else { return flatline.state.reject(s, "invalid evidence") }
+    if response == .Undelivered && v.next == .Absent { return flatline.state.accept_quiet(FrResolution.DeliveryError) }
+    if response == .Declined && v.next == .Absent { return flatline.state.accept_quiet(FrResolution.Refusal) }
+    if response != .Acknowledged { return flatline.state.accept_quiet(FrResolution.Review) }
+    if v.next == .Absent { return flatline.state.accept_quiet(FrResolution.Waiting) }
+    if v.next == .Processing && row is .Some(p) {
+        if p.original == k.original && p.sender == k.original.receiver && p.receiver == k.original.sender &&
+            p.cents == k.original.cents && p.imad != k.original.imad && p.imad != k.request &&
+            p.business_date >= k.original.business_date { return flatline.state.accept_quiet(FrResolution.Waiting) }
+    }
+    if v.next != .Credited { return flatline.state.accept_quiet(FrResolution.Review) }
+    let .Accepted(comparison) = FrMatch.Check.check(k, v.commands[0]) else {
+        return flatline.state.reject(s, "invalid comparison")
+    }
+    if comparison.next != .Returned { return flatline.state.accept_quiet(FrResolution.Review) }
+    flatline.state.accept(FrResolution.Returned, [comparison.commands[0].clone()])
+}
+
+test "FrResolution does not credit a request, acknowledgement or participant refusal" {
+    let k = fr_case()
+    let s = FrResolution.Inspect
+    let a = fr_ack()
+    let p = fr_posting()
+    assert s.inspect(k, .None, .None).state_cloned() == .Review
+    assert s.inspect(k, .Some(a.clone()), .None) == flatline.state.accept_quiet(FrResolution.Waiting)
+    assert s.inspect(k, .Some(a.clone()), .Some(p.clone())) == flatline.state.accept(FrResolution.Returned, [p.clone()])
+    a.message = .Camt029
+    assert s.inspect(k, .Some(a.clone()), .None).state_cloned() == .DeliveryError
+    a.source = .Participant
+    assert s.inspect(k, .Some(a.clone()), .None).state_cloned() == .Refusal
+    assert s.inspect(k, .Some(move a), .Some(p.clone())).state_cloned() == .Review
+    p.cents += 1
+    assert s.inspect(k, .Some(fr_ack()), .Some(move p)).state_cloned() == .Review
+}
+
+@derive(Eq, Show)
+priv struct FrCase {
+    key: FrCaseKey, stage: FrStage = .Draft, acknowledged: bool = false, candidate: Option<FrPosting> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum FrStage { Draft, Blocked, Submitted, Review, Waiting, DeliveryError, Refused, Returned }
+
+@derive(Eq, Show)
+priv enum FrNotice { Request(FrCaseKey), InterbankCredit(FrPosting) }
+
+priv fn FrCase.open(s: FrCase, stored: Option<FrOriginal>, m: FrMandate)
+    -> flatline.state.Transition<FrCase, FrNotice> {
+    if s.stage != .Draft { return flatline.state.ignore(s.clone(), "no replacement claim") }
+    let .Accepted(d) = FrOpening.Prepare.prepare(s.key.original, stored, m, .Camt056) else {
+        return flatline.state.reject(s.clone(), "invalid approval")
+    }
+    let n = s.clone()
+    if d.next != .Requested || d.commands[0] != s.key {
+        n.stage = .Blocked
+        return flatline.state.accept_quiet(move n)
+    }
+    n.stage = .Submitted
+    flatline.state.accept(move n, [FrNotice.Request(d.commands[0])])
+}
+
+priv fn FrCase.read(s: FrCase, review: bool, reply: Option<FrReply>, row: Option<FrPosting>)
+    -> flatline.state.Transition<FrCase, FrNotice> {
+    if s.stage != .Submitted && s.stage != .Waiting && s.stage != .Review {
+        return flatline.state.ignore(s.clone(), "closed or unsubmitted case")
+    }
+    if (s.stage == .Review) != review { return flatline.state.reject(s.clone(), "explicit review required") }
+    let .Accepted(d) = FrResolution.Inspect.inspect(s.key, reply, row) else {
+        return flatline.state.reject(s.clone(), "bad case")
+    }
+    let n = s.clone()
+    n.stage = .Review
+    if reply is .Some(a) {
+        if a.authenticated && a.key == s.key && a.message == .Admi007 && a.source == .Service { n.acknowledged = true }
+    }
+    if row is .Some(p) {
+        if p.authenticated && p.original == s.key.original {
+            if s.candidate is .Some(prior) {
+                let expected = prior.clone()
+                if expected.status == .Pdng && expected.advice == 0 {
+                    expected.status = p.status
+                    expected.advice = p.advice
+                }
+                if expected.status == .Acsc && expected.advice == 0 { expected.advice = p.advice }
+                if expected != p { return flatline.state.accept_quiet(move n) }
+            }
+            n.candidate = .Some(p.clone())
+        }
+    } else if s.candidate is .Some(_) { return flatline.state.accept_quiet(move n) }
+    if d.next == .Returned {
+        n.stage = .Returned
+        return flatline.state.accept(move n, [FrNotice.InterbankCredit(d.commands[0].clone())])
+    }
+    if d.next == .Waiting { n.stage = .Waiting }
+    if d.next == .DeliveryError && !n.acknowledged { n.stage = .DeliveryError }
+    if d.next == .Refusal { n.stage = .Refused }
+    flatline.state.accept_quiet(move n)
+}
+
+test "FrCase integration handles delayed returns without issuing a second request or customer refund" {
+    let o = fr_original()
+    let s = FrCase { key: fr_case() }
+    let m = fr_mandate()
+    assert s.open(.None, m).state_cloned().stage == .Blocked
+    let .Accepted(intent) = s.open(.Some(o), m) else {
+        assert false
+        return
+    }
+    assert intent.commands == [FrNotice.Request(fr_case())]
+    let sent = intent.next.clone()
+    assert sent.stage == .Submitted && sent.open(.Some(o), m).is_ignored()
+    let lost = sent.read(false, .None, .None).state_cloned()
+    assert lost.stage == .Review && lost.open(.Some(o), m).is_ignored()
+    let ack = fr_ack()
+    let p = fr_posting()
+    assert lost.read(false, .Some(ack.clone()), .Some(p.clone())).is_rejected()
+    let waiting = sent.read(false, .Some(ack.clone()), .None).state_cloned()
+    assert waiting.stage == .Waiting && waiting.acknowledged
+    assert lost.read(true, .Some(ack.clone()), .None).state_cloned() == waiting
+    let negative = fr_ack()
+    negative.message = .Camt029
+    assert sent.read(false, .Some(negative.clone()), .None).state_cloned().stage == .DeliveryError
+    assert waiting.read(false, .Some(negative.clone()), .None).state_cloned().stage == .Review
+    negative.source = .Participant
+    assert waiting.read(false, .Some(negative.clone()), .None).state_cloned().stage == .Refused
+    let pending = p.clone()
+    pending.status = .Pdng
+    pending.advice = 0
+    let tracked = waiting.read(false, .Some(ack.clone()), .Some(move pending)).state_cloned()
+    assert tracked.stage == .Waiting
+    let switched = p.clone()
+    switched.imad += 1
+    assert tracked.read(false, .Some(ack.clone()), .Some(move switched)).state_cloned().stage == .Review
+    assert tracked.read(false, .Some(move negative), .None).state_cloned().stage == .Review
+    let .Accepted(done) = tracked.read(false, .Some(ack.clone()), .Some(p.clone())) else {
+        assert false
+        return
+    }
+    assert done.next.stage == .Returned && done.commands == [FrNotice.InterbankCredit(p.clone())]
+    assert lost.read(true, .Some(ack.clone()), .Some(p.clone())).state_cloned() == done.next
+    let delayed = p.clone()
+    delayed.advice = 0
+    let unresolved = sent.read(false, .Some(ack.clone()), .Some(move delayed)).state_cloned()
+    assert unresolved.stage == .Review
+    assert unresolved.read(true, .Some(ack.clone()), .Some(p.clone())).state_cloned() == done.next
+    assert done.next.read(false, .Some(move ack), .Some(move p)).is_ignored()
+}

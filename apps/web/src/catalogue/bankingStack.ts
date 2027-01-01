@@ -1,0 +1,423 @@
+import { chart, example } from "./protocols.ts";
+import type { Authority, Workflow } from "./types.ts";
+
+const industry = "Banking";
+const specs = {
+  consent: ["Domestic Payment Consents", "pisp/domestic-payment-consents"],
+  payment: ["Domestic Payments", "pisp/domestic-payments"],
+  access: ["Account Access Consents", "aisp/account-access-consents"],
+  rows: ["Transactions", "aisp/Transactions"],
+};
+function source(page: keyof typeof specs, section: string, rule: string, boundary: string): Authority {
+  const [title, path] = specs[page];
+  return { publisher: "Open Banking Implementation Entity", title: title + " · UK Read/Write API v3.1.9",
+    url: "https://openbankinguk.github.io/read-write-api-site3/v3.1.9/resources-and-data-models/" + path + ".html",
+    section, rule, boundary: "Historical v3.1.9 profile. " + boundary };
+}
+function ref(symbol: string, scope: string, group: "machines" | "transfer" | "statement" = "machines") {
+  const file = "apps/demo/banking_" + group + "_tests.blood";
+  return example(symbol, scope, file, file, symbol);
+}
+function part(slug: string, role: string, contract: string) {
+  return { id: "banking." + slug, role, contract };
+}
+
+export const bankingMachines: Workflow[] = [
+  {
+    id: "banking.payment-consent", industry, title: "Domestic payment consent consumption", pattern: "Single-use consent",
+    summary: "Track the bank’s consent before payment creation. A consumed consent blocks another order and says nothing about settlement.",
+    keywords: "UK open banking PISP domestic payment ConsentId AwaitingAuthorisation Authorised Consumed Rejected",
+    source: source("consent", "GET /domestic-payment-consents/{ConsentId} · Status and State Model · Payment Order Consent",
+      "Customer approval changes the consent to Authorised. Rejection can reflect validation failure. Successful order creation consumes the consent independently of the payment outcome.",
+      "Tracks one created consent. The local projection tolerates missed intermediate observations and ignores older awaiting notices."),
+    owner: "The bank owns consent status. The payment initiator journals current observations.",
+    identity: "Bind bank, client, ConsentId and immutable initiation details. Authenticate the resource and order observations by StatusUpdateDateTime.",
+    invariant: "Emit eligibility once per consent. A redirect or consumed resource never authorises a fresh order.",
+    recovery: "Read current consent after interruption. Reconcile an existing order separately if consumption is observed. Escalate inconsistent final evidence.",
+    ...chart("Awaiting", ["Rejected","Consumed"], [
+      ["Awaiting","Authorised","Matching authorised resource","Authorised","Report eligibility once."],
+      ...["Awaiting","Authorised"].flatMap((from): Workflow["edges"] => [
+        [from,"Waiting","AwaitingAuthorisation observed",from,"Keep current status."],
+        [from,"Rejected","Bank rejects consent","Rejected","Block order creation."],
+        [from,"Consumed","Consent already used","Consumed","Look up the original payment."],
+      ]),
+      ["Authorised","Repeat","Same approval","Authorised","Suppress duplicate eligibility."],
+    ], [
+      ["Missed creation","Waiting Consumed","Consumed","No new order."],
+      ["Validation fails","Rejected","Rejected","Withhold eligibility."],
+      ["Approval replay","Authorised Repeat Waiting Consumed","Consumed","Issue one eligibility signal."],
+      ["Later rejection","Authorised Rejected","Rejected","Invalidate outstanding clearance."],
+    ]),
+    reference: ref("BankConsent","Tests a correlated status projection. The numeric signal is the approved consent identifier."),
+  },
+  {
+    id: "banking.funds-observation", industry, title: "Domestic funds confirmation freshness", pattern: "Time-limited observation",
+    summary: "Check available funds against an authorised payment consent and reject stale or future-dated answers.",
+    keywords: "UK open banking FundsAvailableResult FundsAvailableDateTime funds-confirmation InvalidConsentStatus",
+    source: source("consent","GET /domestic-payment-consents/{ConsentId}/funds-confirmation and OBWriteFundsConfirmationResponse1 · FundsAvailableResult",
+      "A bank can answer only for an authorised consent. A present result includes a timestamp and a boolean for availability against the consent amount.",
+      "Thirty seconds is local policy. This check neither reserves funds nor guarantees settlement. Missing results do not pass."),
+    owner: "The payment initiator validates a timestamped observation issued by the servicing bank.",
+    identity: "Scope one read to bank, consent, initiation amount, currency and request generation. Compare trusted times on a common seconds clock.",
+    invariant: "Only a matching recent affirmative result is usable. Silence and unavailable results cannot clear a payment.",
+    recovery: "Discard stale checks. Revalidate consent before another authorised read. An invalid status ends this check without a payment command.",
+    ...chart("Ready", ["Available","Short","Blocked"], [
+      ["Ready","Denied","Missing authorisation","Ready","Reject the read."],
+      ["Ready","Begin","Authorised positive consent ID","Checking","Request confirmation."],
+      ["Checking","Invalid","Wrong consent or invalid timestamp","Checking","Reject the result."],
+      ["Checking","Yes","Fresh affirmative result","Available","Keep observation time."],
+      ["Checking","No","Fresh negative result","Short","Stop clearance."],
+      ["Checking","StatusError","Invalid consent status","Blocked","Return for consent review."],
+    ], [
+      ["Fresh answer","Denied Begin Invalid Yes","Available","Keep only a fresh matching observation."],
+      ["Insufficient funds","Begin No","Short","Do not dispatch."],
+      ["Consent consumed","Begin StatusError","Blocked","Do not treat a bad request as a funds answer."],
+    ]),
+    reference: ref("FundsProbe","Tests a single confirmation, clock boundaries and consent correlation. The caller owns time normalisation."),
+  },
+  {
+    id: "banking.signatory-status", industry, title: "Corporate payment signatory decision", pattern: "Bank-reported approval quorum",
+    summary: "Track additional signers on an existing domestic payment independently of the original consent.",
+    keywords: "UK open banking MultiAuthorisation corporate dual control AwaitingFurtherAuthorisation signers",
+    source: source("payment","State Model · Multiple Authorisation and OBWriteDomesticResponse5/Data/MultiAuthorisation",
+      "AwaitingFurtherAuthorisation indicates outstanding approval. Authorised covers all required authorisers. Rejected records an authoriser’s refusal.",
+      "Only orders requiring multiple approvals. A local deadline refers unresolved cases for review without inventing a refusal."),
+    owner: "The bank evaluates the signing mandate. The corporate desk consumes its aggregate verdict.",
+    identity: "Pin the DomesticPaymentId and bank. Read MultiAuthorisation.Status from that resource and reject another order’s evidence.",
+    invariant: "Only the bank’s full authorisation can emit a positive verdict. Never count browser callbacks as signatures.",
+    recovery: "Reread the payment. Stop for manual review if the required object stays unavailable or the local deadline passes.",
+    ...chart("Awaiting", ["Approved","Refused","Review"], [
+      ["Awaiting","Further","Additional signatures needed","Awaiting","Keep waiting."],
+      ["Awaiting","Authorised","All required signatures confirmed","Approved","Emit positive verdict."],
+      ["Awaiting","Rejected","Authoriser refused","Refused","Emit negative verdict."],
+      ["Awaiting","Unresolved","Local review threshold reached","Review","Escalate without a verdict."],
+    ], [
+      ["Quorum reached","Further Authorised","Approved","Issue one approval."],
+      ["Signer declines","Rejected","Refused","No order replacement."],
+      ["No verdict","Further Unresolved","Review","Do not infer refusal."],
+    ]),
+    reference: ref("BankSignatures","Consumes the verified bank verdict for a preselected multi-authorisation payment."),
+  },
+  {
+    id: "banking.credit-settlement", industry, title: "Domestic creditor settlement evidence", pattern: "Two-sided settlement observation",
+    summary: "Separate settlement on the debtor account from confirmed creditor settlement, including acceptance without posting.",
+    keywords: "UK open banking AcceptedSettlementInProcess AcceptedSettlementCompleted AcceptedWithoutPosting AcceptedCreditSettlementCompleted",
+    source: source("payment","GET /domestic-payments/{DomesticPaymentId} · Status and State Model · Payment Order Status",
+      "AcceptedSettlementCompleted concerns the debtor account. AcceptedCreditSettlementCompleted confirms creditor settlement. AcceptedWithoutPosting lacks a creditor posting.",
+      "This local service requires creditor evidence. Banks without that final observation need separate reconciliation. Later returns are outside scope."),
+    owner: "The bank reports payment status. The desk tracks the strongest confirmed evidence for one order.",
+    identity: "Bind bank, DomesticPaymentId and original consent. Validate response identity and status timestamps before classification.",
+    invariant: "Only a creditor completion status emits the order token. Debtor settlement alone cannot mark the beneficiary credited.",
+    recovery: "Poll the same payment within the agreed budget. Escalate conflicting evidence or missing creditor confirmation without another payment.",
+    ...chart("Tracking", ["Credited","Declined","Review"], [
+      ...["Tracking","Debited"].flatMap((from): Workflow["edges"] => [
+        [from,"Interim","Pending, in process or accepted without posting",from,"Keep prior evidence."],
+        [from,"Debtor","Debtor settlement completed","Debited","Preserve debit evidence only."],
+        [from,"Creditor","Creditor settlement completed","Credited","Emit payment identity once."],
+        [from,"Deadline","Observation period exhausted","Review","Investigate without resubmission."],
+      ]),
+      ["Tracking","Rejected","Bank rejected before known debit","Declined","Report refusal."],
+      ["Debited","Rejected","Rejection conflicts with recorded debit","Review","Preserve both observations."],
+    ], [
+      ["Two sides","Interim Debtor Interim Debtor Creditor","Credited","One creditor confirmation."],
+      ["Direct proof","Creditor","Credited","No intermediate read required."],
+      ["Refused","Rejected","Declined","No completion."],
+      ["Contradiction","Debtor Rejected","Review","Retain the debit."],
+      ["Unknown","Deadline","Review","Do not pay twice."],
+      ["Debit only","Debtor Deadline","Review","No creditor assertion."],
+    ]),
+    reference: ref("CreditPosting","Maps observed payment statuses to evidence. Deadline is a local operator handoff."),
+  },
+  {
+    id: "banking.access-consent", industry, title: "Account access grant withdrawal", pattern: "Immediate access suppression",
+    summary: "Block new reads on withdrawal while tracking deletion of the bank-side account access consent.",
+    keywords: "UK open banking AISP account access consent DELETE ExpirationDateTime revocation",
+    source: source("access","GET and DELETE /account-access-consents/{ConsentId} · Account Access Consent Status and ExpirationDateTime",
+      "After customer authorisation the grant can be Authorised. A customer withdrawal at the AISP requires deletion at the bank. ExpirationDateTime bounds time-limited permissions.",
+      "Models a finite grant and customer withdrawal at the AISP. Does not rely on the legacy Revoked status or implement token exchange."),
+    owner: "The account information service owns the local read fence. The bank confirms deletion.",
+    identity: "Use provider, customer, account consent ID, revision and immutable expiry. Bind deletion to this exact grant.",
+    invariant: "A pending deletion permits no access. A successful deletion acknowledgement never restores a grant.",
+    recovery: "Persist suppression and the deletion intent together. Explicitly reconcile uncertain deletion against the bank. Treat replacement consent as a new generation.",
+    ...chart("Pending", ["Closed","Deleted"], [
+      ["Pending","Authorised","Future expiry confirmed","Active","Pin the expiry."],
+      ["Pending","Invalid","Rejected or already expired","Closed","Deny access."],
+      ["Active","Tick","Before expiry","Active","Keep the original deadline."],
+      ["Active","Expire","Deadline reached","Closed","Stop reads."],
+      ...["Pending","Active"].map((from): Workflow["edges"][number] =>
+        [from,"Withdraw","Customer withdraws through the service","Deleting","Block reads and record deletion intent."]),
+      ["Deleting","Repeat","Same withdrawal","Deleting","Do not submit again."],
+      ["Deleting","Confirmed","Verified deletion","Deleted","Close the deletion claim."],
+    ], [
+      ["Withdrawn during setup","Withdraw Confirmed","Deleted","Never enable reads."],
+      ["Withdrawal replay","Authorised Withdraw Repeat Confirmed","Deleted","One deletion intent."],
+      ["Time limit","Authorised Tick Expire","Closed","Stop at the deadline."],
+      ["Rejected","Invalid","Closed","No data request."],
+    ]),
+    reference: ref("ReadConsent","Tests local suppression, one deletion signal and finite expiry. The adapter owns token validity and bank acknowledgement."),
+  },
+  {
+    id: "banking.transaction-permissions", industry, title: "Transaction direction and field access", pattern: "Permission intersection",
+    summary: "Select the permitted transaction detail for one debit or credit before accepting account data.",
+    keywords: "UK open banking AISP ReadTransactionsBasic ReadTransactionsDetail ReadTransactionsDebits ReadTransactionsCredits",
+    source: source("rows","Permission Codes · ReadTransactionsBasic and ReadTransactionsDetail",
+      "A transaction read requires an appropriate direction and a field permission. When both field levels are present the detailed level applies.",
+      "One direction per decision. Field redaction, account selection and token validation remain adapter responsibilities."),
+    owner: "The bank and authorised reader enforce permissions on the selected account.",
+    identity: "Bind one account, consent revision, requested direction and verified permission set. Recompute on any grant change.",
+    invariant: "A direction flag alone cannot permit a read. Basic access cannot disclose detail-only fields.",
+    recovery: "Discard a stale decision on grant change. Reject an unexpected direction and quarantine any excess response fields before processing.",
+    ...chart("Checking", ["Basic","Detail","Denied"], [
+      ["Checking","BasicOnly","Direction and basic permission only","Basic","Select basic fields."],
+      ["Checking","Detailed","Direction plus detail permission","Detail","Select detailed fields."],
+      ["Checking","Missing","Direction or both field permissions absent","Denied","Return no selection."],
+    ], [
+      ["Basic debit","BasicOnly","Basic","Exclude detailed fields."],
+      ["Both levels","Detailed","Detail","Prefer detailed level."],
+      ["Credit without scope","Missing","Denied","Never use debit authority for credits."],
+    ]),
+    reference: ref("TransactionScope","Four permission flags and a requested direction determine a field profile. No account data is read."),
+  },
+  {
+    id: "banking.booking-window", industry, title: "Statement booking date intersection", pattern: "Bounded history window",
+    summary: "Intersect the requested booking interval with available history and the authorised transaction period.",
+    keywords: "UK open banking transactions fromBookingDateTime toBookingDateTime account history filtering",
+    source: source("rows","Filtering · fromBookingDateTime and toBookingDateTime",
+      "Booking filters may extend beyond consent or available history. Return the remaining valid period. The servicing bank ignores an included filter timezone.",
+      "Inputs are already normalised comparable ticks. This example uses inclusive local endpoints, finite bounds and continuous history."),
+    owner: "The account data adapter supplies verified consent and history bounds before selection.",
+    identity: "Pin account, consent version and request bounds to the same booking clock and precision. Preserve original filter text for audit.",
+    invariant: "The selected interval never exceeds any of the three inputs. No overlap produces no data request.",
+    recovery: "Recompute from the sealed request when permissions or available history change. Never extend a partial result to cover unavailable dates.",
+    ...chart("Requested", ["Allowed","Empty"], [
+      ["Requested","Invalid","At least one interval is reversed","Requested","Reject the malformed bounds."],
+      ["Requested","Overlap","Maximum start does not exceed minimum end","Allowed","Retain only the intersection."],
+      ["Requested","Disjoint","No common period","Empty","Suppress data access."],
+    ], [
+      ["Clipped range","Overlap","Allowed","Use both restrictive endpoints."],
+      ["Corrected bounds","Invalid Overlap","Allowed","Wait for valid inputs."],
+      ["Before history","Disjoint","Empty","No out-of-period query."],
+    ]),
+    reference: ref("BookingWindow","Uses integer booking ticks and tests one-tick overlap. Provider-specific date parsing remains external."),
+  },
+  {
+    id: "banking.posting-mutability", industry, title: "Mutable booked transaction revisions", pattern: "Provisional posting projection",
+    summary: "Keep a booked transaction provisional while its mutability flag allows edits. Preserve an immutable row against contradictory replacements.",
+    keywords: "UK open banking Booked Pending TransactionMutability Mutable Immutable statement revision",
+    source: source("rows","Mutability · Examples to illustrate mutability",
+      "Pending rows are mutable. Booked rows remain mutable with an explicit Mutable flag. A booked row with Immutable or no flag is immutable.",
+      "Requires stable row identity and ordered snapshots. Local quarantine handles conflicting immutable content. Reversal entries are separate rows."),
+    owner: "The account provider supplies booking state. The reader owns one version history per correlated transaction.",
+    identity: "Bind provider, account and stable transaction identity. Compare canonical full content including status and mutability. Stop when stable correlation is unavailable.",
+    invariant: "Only one immutable booking can leave the projection. Pending or explicitly mutable amounts never qualify.",
+    recovery: "Resume from the last verified snapshot. Retain prior immutable evidence on conflict and investigate before publishing any correction.",
+    ...chart("Unseen", ["Conflict"], [
+      ...["Unseen","Provisional"].flatMap((from): Workflow["edges"] => [
+        [from,"Mutable","Pending or explicitly mutable booked row","Provisional","Keep latest provisional content."],
+        [from,"Freeze","Booked with absent or immutable flag","Final","Emit canonical row once."],
+      ]),
+      ["Final","Same","Identical row","Final","Keep prior result."],
+      ["Final","Changed","Conflicting content under the same identity","Conflict","Quarantine the new observation."],
+    ], [
+      ["Booking corrected","Mutable Mutable Freeze Same","Final","Emit only the final version."],
+      ["Direct booking","Freeze","Final","An absent flag on a booked row qualifies."],
+      ["Immutable conflict","Freeze Changed","Conflict","No duplicate association."],
+    ]),
+    reference: ref("PostingRevision","Numeric tokens represent verified whole-row equality. The adapter owns ordering, stable identity and conflict evidence."),
+  },
+];
+
+export const bankingStack: Workflow[] = [
+  {
+    id: "banking.transfer-preflight", industry, title: "Domestic transfer preflight", pattern: "Consent-bound funds check",
+    summary: "Join customer authorisation with a short-lived funds observation for the exact instruction.",
+    keywords: "UK open banking confirmation payment consent funds PISP corporate transfer",
+    owner: "The initiator coordinates validation. Only the transfer desk may create an order.",
+    identity: "Pin instruction, consent, amount, currency, payer and beneficiary. Bind the observation generation and its timestamp to the same revision.",
+    invariant: "Report a single clearance for a currently authorised consent with an affirmative observation no older than thirty seconds.",
+    recovery: "Invalidate expired evidence. Recheck current status before any fresh read. A consumed resource needs reconciliation before opening another case.",
+    composition: {
+      level: "Workflow",
+      components: [
+        part("payment-consent","Consent observer","Use the eligibility signal to request a check. Rejection or prior consumption blocks clearance."),
+        part("funds-observation","Funds reader","Pass Available with its original timestamp. A shortfall or invalid consent status stops this run."),
+      ],
+      storage: "Save consent and probe intent together. Commit the timestamped clearance with the original instruction digest.",
+      failure: "Stale or foreign observations cannot advance. Block on inconclusive evidence at the local deadline and preserve any prior order reference.",
+    },
+    ...chart("Awaiting", ["Cleared","Blocked"], [
+      ["Awaiting","Authorised","Matching eligibility signal","Checking","Request one confirmation."],
+      ["Awaiting","Stop","Consent unavailable","Blocked","Withhold clearance."],
+      ["Checking","Stale","Wrong consent or stale timestamp","Checking","Reject the observation."],
+      ["Checking","Available","Matching affirmative result within thirty seconds","Cleared","Send timestamped clearance."],
+      ["Checking","Stop","No usable confirmation","Blocked","Keep payment on hold."],
+    ], [
+      ["Usable answer","Authorised Stale Available","Cleared","Preserve the original timestamp."],
+      ["Consumption discovered","Stop","Blocked","No confirmation requested."],
+      ["Funds unavailable","Authorised Stop","Blocked","Never submit from preflight."],
+    ]),
+    reference: ref("TransferPreflight","Tests correlation and age on simulated child results. The authorisation and clock are supplied by the adapter.","transfer"),
+  },
+  {
+    id: "banking.execution-monitor", industry, title: "Corporate payment evidence join", pattern: "Independent approval and posting",
+    summary: "Track a multi-authorisation payment until the bank confirms both required signatures and creditor settlement.",
+    keywords: "corporate banking signers creditor posting settlement approval out of order notifications",
+    owner: "The execution monitor correlates observations. The servicing bank owns both verdicts.",
+    identity: "Use one verified bank payment ID and immutable submission receipt. Keep independent ordered checkpoints for signatures and settlement.",
+    invariant: "Exactly one completion requires both positive results for the same order. A debit or individual signer cannot substitute.",
+    recovery: "Restore each checkpoint independently. Requery outstanding evidence within budget. Escalate contradictory or missing results and keep the original submission closed to replay.",
+    composition: {
+      level: "Workflow",
+      components: [
+        part("signatory-status","Approval observer","Report Signed only for all required authorisers. A refusal or unresolved mandate triggers review."),
+        part("credit-settlement","Posting observer","Report Credited only for creditor completion. A refusal or deadline triggers review."),
+      ],
+      storage: "Persist two evidence pointers and the unique completion signal in the payment journal. Deduplicate updates by payment and observation ID.",
+      failure: "A negative verdict stops normal confirmation, even after positive evidence on the other channel. Keep both records for investigation.",
+    },
+    ...chart("Both", ["Complete","Review"], [
+      ["Both","Signed","Approval first","NeedCredit","Save approval."],
+      ["Both","Credited","Creditor evidence first","NeedSignatures","Save creditor evidence."],
+      ["NeedCredit","Credited","Same payment credited","Complete","Issue one confirmation."],
+      ["NeedSignatures","Signed","Same payment approved","Complete","Issue one confirmation."],
+      ...["Both","NeedCredit","NeedSignatures"].map((from): Workflow["edges"][number] =>
+        [from,"Exception","Negative verdict or missing proof at deadline","Review","Refer the existing order."]),
+    ], [
+      ["Approval first","Signed Credited","Complete","Do not finish on approval alone."],
+      ["Delayed approval event","Credited Signed","Complete","Join the two records once."],
+      ["Rejected","Exception","Review","Preserve the rejection."],
+      ["Missing settlement","Signed Exception","Review","No second transfer."],
+      ["Conflicting approval","Credited Exception","Review","Retain the credit evidence."],
+    ]),
+    reference: ref("ExecutionMonitor","Tests both arrival orders, repeated approval and a mismatched payment ID.","transfer"),
+  },
+  {
+    id: "banking.transfer-desk", industry, title: "Corporate domestic transfer service", pattern: "Single submission and independent verification",
+    summary: "Clear one domestic transfer, protect against an ambiguous creation reply and verify the resulting corporate payment.",
+    keywords: "UK open banking corporate PISP payment initiation consent domestic payment unknown outcome multi authorisation settlement",
+    owner: "The corporate payment desk owns one instruction and one submission. The bank owns consent, order identity and posting evidence.",
+    identity: "Bind payer account, beneficiary, positive amount, currency, consent and immutable initiation bytes to an instruction key. Retain the bank order ID and a separately verified reconciliation reference for statement reporting.",
+    invariant: "At most one Submit per instruction. A fresh clearance still requires a current authorised consent. Completion requires a correlated order and both bank verdicts.",
+    recovery: "Fence lost creation as UnknownOutcome. Reconcile explicitly under exclusive ownership with the original key and matching receipt. Missing evidence cannot authorise another submission. Escalate when the bank cannot establish the order.",
+    composition: {
+      level: "System",
+      components: [
+        part("transfer-preflight","Eligibility coordinator","Supply Clear with the original observation time. Recheck consent and freshness at dispatch and block if either changed."),
+        part("execution-monitor","Order observer","Start only after a verified creation receipt. Confirm the same order after both bank verdicts or report an exception."),
+      ],
+      storage: "Commit the unique submission intent with its attempt fence. Journal the verified order mapping before monitoring. Publish one confirmation and a restricted reference for independent statement matching.",
+      failure: "Hold on failed checks, unresolved creation, missing creditor evidence or conflicting approvals. Never use statement matching to infer a creditor posting or to retry a transfer.",
+    },
+    ...chart("Preparing", ["Confirmed","Held"], [
+      ["Preparing","Invalid","Stale clearance or lost authority","Preparing","Reject dispatch."],
+      ["Preparing","Clear","Matching fresh clearance and current authority","Sending","Create one submission intent."],
+      ["Sending","Created","Verified original order receipt","Tracking","Monitor this payment ID."],
+      ["Sending","Lost","Creation result uncertain","Reconciling","Inspect the original order."],
+      ["Reconciling","Verified","Explicitly reconciled matching order","Tracking","Monitor without replay."],
+      ["Tracking","Confirm","Matching two-part verdict","Confirmed","Commit one order record."],
+      ...["Preparing","Sending","Reconciling","Tracking"].map((from): Workflow["edges"][number] =>
+        [from,"Hold","Case referred to the desk","Held","Fence unresolved effects and assign review."]),
+    ], [
+      ["Transfer observed","Invalid Clear Created Confirm","Confirmed","Require fresh authority at submission."],
+      ["Lost receipt","Clear Lost Verified Confirm","Confirmed","One submission despite lost response."],
+      ["Consent refused","Hold","Held","No creation."],
+      ["Submission declined","Clear Hold","Held","Retain refusal."],
+      ["No order proof","Clear Lost Hold","Held","No implicit replay."],
+      ["Conflicting results","Clear Created Hold","Held","No settlement assertion."],
+    ]),
+    reference: ref("TransferDesk","Integration drives TransferPreflight and ExecutionMonitor through a lost creation reply. Bank communication, storage, live consent checks and explicit reconciliation are adapter obligations.","transfer"),
+  },
+  {
+    id: "banking.statement-access", industry, title: "Debtor statement access review", pattern: "Expiring scoped permission",
+    summary: "Require a finite account grant and sufficient debit detail before starting statement reconciliation.",
+    keywords: "AISP consent transaction permissions account read debit detail",
+    owner: "The account information service authorises one reconciliation run with the customer’s separate permission.",
+    identity: "Bind the request to a selected account, consent ID and generation, finite expiry and detailed debit scope.",
+    invariant: "Detailed debit authority and a live consent are both required. Payment initiation permission grants no account access.",
+    recovery: "Recheck expiry and withdrawal before consuming a scope response. Block stale grants and restart only with a separately verified generation.",
+    composition: {
+      level: "Workflow",
+      components: [
+        part("access-consent","Grant supervisor","Use Active with the original expiry. Withdrawn, rejected or expired grants block the run."),
+        part("transaction-permissions","Debit permission check","Require Detail for debits. Basic access is inadequate for this local matching policy."),
+      ],
+      storage: "Save the grant generation and expiry with the requested scope. Emit one permit bound to that generation.",
+      failure: "A permission response for another consent cannot extend access. Expiry during evaluation blocks the permit.",
+    },
+    ...chart("Awaiting", ["Permitted","Denied"], [
+      ["Awaiting","Active","Live finite grant","Scoping","Check detailed debit permission."],
+      ["Awaiting","Block","No grant","Denied","Refuse a read."],
+      ["Scoping","Detail","Debit detail granted before expiry","Permitted","Send permit and original expiry."],
+      ["Scoping","Block","Insufficient permissions or expired grant","Denied","Suppress the read."],
+    ], [
+      ["Detailed access","Active Detail","Permitted","Do not renew the expiry."],
+      ["No grant","Block","Denied","Skip permission lookup."],
+      ["Limited access","Active Block","Denied","Never infer detail permission."],
+    ]),
+    reference: ref("StatementAccess","Exercises scope timing and consent correlation on a finite account grant.","statement"),
+  },
+  {
+    id: "banking.statement-entry", industry, title: "Statement debit candidate extraction", pattern: "Bounded immutable booking",
+    summary: "Find one independently correlated debit within an authorised window and wait for an immutable booking before exposing a candidate.",
+    keywords: "account statement transaction mutable booking debit reconciliation AISP",
+    owner: "The statement worker owns the bounded read and row evidence. The parent alone may link a payment.",
+    identity: "Bind account and grant to an effective booking window. Verify debit direction, currency, stable transaction ID and independently mapped payment reference.",
+    invariant: "A provisional amount cannot leave the worker. Recheck the final booking time and require positive minor units and a verified reference.",
+    recovery: "Resume the bounded read only while permission remains valid. Keep provisional changes distinct. Refer identity conflicts, out-of-window final rows and missing evidence at cutoff.",
+    composition: {
+      level: "Workflow",
+      components: [
+        part("booking-window","History limiter","Use only Allowed endpoints and do not query an empty interval."),
+        part("posting-mutability","Revision observer","Only a final immutable booking supplies the candidate. Resolve conflicting rows outside automatic matching."),
+      ],
+      storage: "Checkpoint the effective bounds and row history by grant generation. Stage the immutable candidate under restricted access with a unique delivery key.",
+      failure: "An empty window, missing reference or uncertain correlation results in a gap. Never use a nearby amount as substitute evidence.",
+    },
+    ...chart("Selecting", ["Staged","Held"], [
+      ["Selecting","Window","Valid effective interval","Watching","Request the bounded transaction read."],
+      ["Selecting","Gap","No usable period","Held","Report a coverage gap."],
+      ["Watching","Mutable","Provisional result","Watching","Wait without sending data."],
+      ["Watching","Invalid","Invalid identity, amount or booking time","Watching","Reject the candidate."],
+      ["Watching","Final","Verified immutable debit in range","Staged","Send reference and amount."],
+      ["Watching","Gap","No reliable candidate by cutoff","Held","Refer the unresolved read."],
+    ], [
+      ["Final row","Window Mutable Final","Staged","Emit the immutable amount only."],
+      ["No coverage","Gap","Held","No read for empty bounds."],
+      ["Changed date","Window Invalid Gap","Held","Exclude out-of-window postings."],
+    ]),
+    reference: ref("StatementEntry","Tests final booking boundaries. The adapter verifies account, currency, direction and canonical reference mapping.","statement"),
+  },
+  {
+    id: "banking.statement-desk", industry, title: "Independent debtor statement reconciliation", pattern: "Grant-fenced payment association",
+    summary: "Match an immutable account debit to a known payment instruction while enforcing separate customer access rights through commit.",
+    keywords: "UK open banking AISP statement reporting reconciliation matching account transaction debit withdrawal",
+    owner: "The reporting desk owns a private debtor-side association. The transfer service supplies a restricted expected payment record and receives no account data.",
+    identity: "Pin account, bank, grant generation, currency and positive expected amount. Require a unique verified mapping from transaction evidence to the expected transfer. A domestic payment ID alone need not appear in statement data.",
+    invariant: "Link one debit only with an exact reference and amount while access is live. A debtor entry cannot confirm beneficiary settlement or trigger payment creation.",
+    recovery: "Revalidate access on every read and on commit. Suppress revoked or expired work, clear temporary results and follow the approved retention policy. Reconcile uncertain link commits through the unique local record.",
+    composition: {
+      level: "System",
+      components: [
+        part("statement-access","Read authorisation","Request an independent detailed debit grant. Pass its immutable generation and expiry into every child action."),
+        part("statement-entry","Account evidence","Return one verified immutable debit candidate or a coverage gap. The parent verifies the expected reference and amount."),
+      ],
+      storage: "Persist a restricted target and grant generation. Check withdrawal, expiry and uniqueness atomically with the association. Keep the statement journal separate from transfer execution.",
+      failure: "Revocation wins over a late candidate. Purge staged data on suppression. Missing or ambiguous references and mismatched amounts go to restricted review without initiating a payment.",
+    },
+    ...chart("Requesting", ["Linked","Suppressed","Review"], [
+      ["Requesting","Permit","Current finite grant and suitable scope","Reading","Start one bounded examination."],
+      ["Requesting","Deny","Grant absent or expired","Suppressed","Clear temporary evidence."],
+      ["Reading","Withdraw","Grant withdrawn or expired before commit","Suppressed","Discard the staged result."],
+      ["Reading","Exact","Live grant, verified reference and exact amount","Linked","Link the debit once."],
+      ["Reading","Mismatch","Reference or amount differs","Review","Investigate without linking."],
+      ["Reading","Gap","Incomplete coverage","Review","Keep the payment unmatched."],
+    ], [
+      ["Confirmed debit","Permit Exact","Linked","No creditor claim."],
+      ["No permission","Deny","Suppressed","No examination."],
+      ["Withdrawal race","Permit Withdraw","Suppressed","No late association."],
+      ["Similar amount","Permit Mismatch","Review","Require a unique match."],
+      ["No candidate","Permit Gap","Review","Do not infer a failed payment."],
+    ]),
+    reference: ref("StatementDesk","Integration drives StatementAccess and StatementEntry and compares commit with and without revocation. The target and live grant fence are trusted transactional inputs.","statement"),
+  },
+];

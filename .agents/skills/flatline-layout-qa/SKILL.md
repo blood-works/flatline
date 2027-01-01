@@ -9,8 +9,8 @@ Use a local preview of the current checkout. Follow [the portal guide](../../../
 
 ## Inspect the composition
 
-- Trace the left and right edges of the wordmark, page title, section headings, body and footer against `.size` in [global CSS](../../../web/src/styles/global.css). Artwork and full-width backgrounds may deliberately extend beyond it. Check both the narrowest width and the max-width container.
-- Compare the gaps inside a group with the gaps between groups. Measure the previous bottom and next top in the rendered layout. Inspect both neighbours for compounded margins, negative offsets, unpadded section backgrounds and grid items that stretch an underline. Fix the owning container. Use [shared tokens](../../../web/src/styles/tokens.css) for repeated roles. Keep dense controls distinct from editorial sections.
+- Trace the left and right edges of the wordmark, page title, section headings, body and footer against `.size` in [global CSS](../../../apps/web/src/styles/global.css). Artwork and full-width backgrounds may deliberately extend beyond it. Check both the narrowest width and the max-width container.
+- Compare the gaps inside a group with the gaps between groups. Measure the previous bottom and next top in the rendered layout. Inspect both neighbours for compounded margins, negative offsets, unpadded section backgrounds and grid items that stretch an underline. Fix the owning container. Use [shared tokens](../../../apps/web/src/styles/tokens.css) for repeated roles. Keep dense controls distinct from editorial sections.
 - Inspect section joins, heading wraps, paragraph measure, control baselines, focus outlines, and where a two-column layout changes reading order. When an action wraps alone, adjust its label or regroup it before shrinking the type. Check at the actual breakpoint and either side of it.
 
 ## Check for repeated patterns
@@ -35,6 +35,6 @@ Review the screenshots at reading size. The tool can flag intentional full-bleed
 
 - **Home and live simulations** — Check connecting, reporting and offline states. Compare large counts, zero and missing readings. Check that legends and controls stay put as values change. Keep signals, units and sample age accurate.
 - **Statecharts** — Follow a transition through failure and recovery. Keep the explanation, counters and fallback readable. Preserve manual reconciliation for unknown outcomes.
-- **Guides and catalogue** — Check deep links, native disclosures, long identifiers and direct navigation with JavaScript disabled. Keep the [initial JS budgets](../../../web/vessel.config.json).
+- **Guides and catalogue** — Check deep links, native disclosures, long identifiers and direct navigation with JavaScript disabled. Keep the [initial JS budgets](../../../apps/web/vessel.config.json).
 
 Run the relevant checks in the portal guide. Report what changed, which widths and states were observed, and any gaps in verification.

@@ -1,0 +1,109 @@
+namespace flatline.dev
+
+priv fn query(name: str, arguments: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let body = "{\"name\":${std.json.encode(name)},\"arguments\":$arguments}"
+    authenticated("query", body)?
+}
+
+priv fn tool(name: str, description: str, key: str) -> mcp.Tool fails { mcp.Error } {
+    let extra = if name == "get_scenario" { ",\"scenario\":{\"type\":\"string\"}" } else { "" }
+    let schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"$key\":{\"type\":\"string\",\"maxLength\":256}$extra},\"required\":[\"$key\"],\"additionalProperties\":false}")?
+    mcp.Tool.new(name.clone(), description.clone(), move schema)
+}
+
+priv fn serve() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let catalog = mcp.Catalog.new(tools: [
+            tool("search_catalogue", "Find state machines, workflows, systems and API references.", "q")?,
+            tool("search_docs", "Find developer guide sections.", "q")?,
+            tool("get_pattern", "Read a catalogue entry and evidence.", "id")?,
+            tool("get_scenario", "Inspect events and guards for a scenario.", "id")?,
+            tool("get_verification", "Inspect compiler symbols and test selectors. This does not run tests.", "id")?,
+        ])?
+        let session = mcp.Session.new(mcp.Session.Config.new("flatline", version()), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let result = match try query(call.name, call.arguments_raw) {
+                        .Ok(raw) => mcp.Tool.Result {
+                            content: [.Text(raw.clone())]
+                            structured: .Some(mcp.JsonValue.parse(raw)?)
+                        }
+                        .Err(bad) => mcp.Tool.Result.error(message(bad))
+                    }
+                    let _ = session.reply_tool(call.id, move result)
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+    }
+}
+
+priv fn parent(path: str) -> str fails { Error } {
+    std.path.parent(path) catch { _ => fail Error.Io("Unrecognised installation") }
+}
+
+priv fn location() -> str needs { std.sys.Process } fails { Error } {
+    std.sys.Process.self_path() catch { _ => fail Error.Io("Cannot locate Flatline") }
+}
+
+priv fn managed() -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let path = parent(location()?)?
+    if !exists("$path/managed") { return "" }
+    parent(parent(path)?)?
+}
+
+priv fn command_path() -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let root = managed()?
+    if root == "" { return location()? }
+    "$root/current/flatline"
+}
+
+priv fn installed(command: str) -> bool needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let listing = checked(["codex", "mcp", "list", "--json"])?
+    let entries = std.json.Value.parse(listing) catch { _ => fail Error.Io("Cannot inspect Codex") }
+    if !entries.is_array() { fail Error.Io("Unrecognised Codex configuration") }
+    for i in 0..entries.len() {
+        let item = entries.at(i) ?? std.json.Value.Null
+        let name = item.get("name") ?? std.json.Value.Null
+        if name.as_str() == .Some("flatline") {
+            let t = item.get("transport") ?? std.json.Value.Null
+            let binary = t.get("command") ?? std.json.Value.Null
+            let args = t.get("args") ?? std.json.Value.Null
+            let enabled = item.get("enabled") ?? std.json.Value.Null
+            let overrides = t.get("env") ?? std.json.Value.Null
+            for key in ["FLATLINE_CONFIG_DIR", "FLATLINE_FILE_STORE"] {
+                let configured = overrides.get(key) ?? std.json.Value.Null
+                if (configured.as_str() ?? "") != env(key) { fail Error.Io("Codex uses another Flatline profile. Review codex mcp get flatline") }
+            }
+            if binary.as_str() != .Some(command.clone()) || args.encode() != r#"["mcp","serve"]"# || enabled.as_bool() != .Some(true) {
+                fail Error.Io("Existing flatline MCP entry differs or is disabled. Review codex mcp get flatline")
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn kit() -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let path = "${parent(location()?)?}/kit"
+    if !exists("$path/tools/agents/setup.py") { fail Error.Io("Install the matching release kit first") }
+    path
+}
+
+priv fn discovery(action: str, command: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    checked(["python3", "-I", "-B", "${kit()?}/tools/agents/setup.py", action.clone(), command.clone()])?
+}
+
+priv fn remove_agent() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let command = command_path()?
+    if installed(command)? {
+        let _ = checked(["codex", "mcp", "remove", "flatline"])?
+    }
+    discovery("remove", command)?
+}
