@@ -2,6 +2,11 @@
 /** Check Flatline's repository layout without fetching packages or running builds. */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import {
+  checkArchitectureBudgets,
+  discoverAgentsFiles,
+  loadArchitectureBudget,
+} from "./architecture-budget.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const errors: string[] = [];
@@ -197,11 +202,15 @@ for (const file of walkFiles(join(ROOT, "docs")).sort()) {
 }
 
 // Check all active root, docs/**, app, and skill Markdown guides for broken links and missing Blood sources.
+const budget = loadArchitectureBudget(ROOT);
 const guides: string[] = [
   ...listMatchingFiles(ROOT, (n) => n.endsWith(".md")),
   ...walkFiles(join(ROOT, "docs")).filter((f) => f.endsWith(".md")).sort(),
   join(ROOT, ".agents/README.md"),
 ];
+for (const rel of discoverAgentsFiles(ROOT, budget.skipDirs)) {
+  if (rel !== "AGENTS.md") guides.push(join(ROOT, rel));
+}
 for (const dir of readdirSync(join(ROOT, "apps"), { withFileTypes: true })) {
   if (dir.isDirectory()) {
     const readme = join(ROOT, "apps", dir.name, "README.md");
@@ -241,6 +250,8 @@ for (const guide of guides) {
     requireCondition(existsSync(target), `${relGuide} links to missing ${label}`);
   }
 }
+
+errors.push(...checkArchitectureBudgets(ROOT, budget));
 
 if (errors.length > 0) {
   console.error(errors.join("\n"));

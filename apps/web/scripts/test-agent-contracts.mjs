@@ -52,17 +52,23 @@ assert.equal(snippets.length, sources.length);
 snippets.forEach(([, excerpt], i) => assert.ok(read(sources[i]).includes(excerpt), "Stale skill example in " + sources[i]));
 
 const commands = new Set();
-// The staged suite is a shell block with a disposable database prerequisite.
+const compilerSection = read("AGENTS.md")
+  .split("## Compiler-first development")[1]
+  ?.split(/\n## /)[0] ?? "";
+assert.ok(compilerSection.length > 0, "Missing ## Compiler-first development section in AGENTS.md");
+// The staged suite lives in packages/AGENTS.md with a disposable database prerequisite.
 // Validate its commands separately. Only run the compiler queries below.
-const [queries, staged] = read("AGENTS.md").split("## Staged testing for core engine changes");
-const core = staged.split("## Release compatibility")[0];
-assert.ok(core.includes("export BLOOD_NO_VERDICT_CACHE=1"));
-assert.ok(core.includes('export FLATLINE_PG_URL="${FLATLINE_PG_URL:?'));
-assert.deepEqual(core.match(/^ +blood .+$/gm)?.map(line => line.trim()), [
+const stagedSection = read("packages/AGENTS.md")
+  .split("## Staged testing for core engine changes")[1]
+  ?.split(/\n## /)[0] ?? "";
+assert.ok(stagedSection.length > 0, "Missing ## Staged testing for core engine changes section in packages/AGENTS.md");
+assert.ok(stagedSection.includes("export BLOOD_NO_VERDICT_CACHE=1"));
+assert.ok(stagedSection.includes('export FLATLINE_PG_URL="${FLATLINE_PG_URL:?'));
+assert.deepEqual(stagedSection.match(/^ +blood .+$/gm)?.map(line => line.trim()), [
   "blood --frozen test --skip-tag pg packages/state packages/workflow packages/runner packages/stores",
   "blood --frozen test --tag pg packages/stores/pg",
 ]);
-for (const text of [consumer, engineering, read("docs/agents.md"), queries]) {
+for (const text of [consumer, engineering, read("docs/agents.md"), compilerSection]) {
   for (const [, block] of text.matchAll(/^```sh\n([\s\S]*?)\n```/gm)) {
     for (const line of block.split("\n")) {
       assert.match(line, /^blood (?:--frozen )?--json (guide|show|map|check|test) /);
