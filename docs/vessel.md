@@ -2,7 +2,7 @@
 
 Use **Vessel’s regular server build**. Vessel serves prerendered HTML alongside the live ERP feeds, the Blood editor and the optional simulation hub proxy. A static export loses the live API. The standalone executable in this release rejects the catch-all routes used by the docs and proxy. See [Vessel’s deployment guide](https://vesseljs.com/deployment).
 
-Flatline consumes [Vessel](https://vesseljs.com/) from npm. [apps/web/package.json](../apps/web/package.json) pins `vessel-react@0.2.0-alpha.32` and React 19.3.1. The package bundles the HTTP listener for supported platforms. The separate Blood compilation below builds **Flatline’s browser simulation**. You can build the portal without cloning [handotdev/vessel](https://github.com/handotdev/vessel).
+Flatline installs [Vessel](https://vesseljs.com/) from the npm registry with Bun. [apps/web/package.json](../apps/web/package.json) pins `vessel-react@0.2.0-alpha.32` and React 19.3.1. The package bundles the HTTP listener for supported platforms. The separate Blood compilation below builds **Flatline’s browser simulation**. You can build the portal without cloning [handotdev/vessel](https://github.com/handotdev/vessel).
 
 See [portal architecture](portal-architecture.md) for feature boundaries, loading behaviour and performance checks.
 

@@ -64,8 +64,14 @@ FROM oven/bun:1.5.0-slim AS portal-tools
 # The editor builds only whitelisted, capability-free transition tables.
 # Use the exact compiler verified in the WASM stage, under the non-root user.
 COPY --from=wasm-builder /opt/blood /opt/blood
+# Pin Debian 13 clang/lld from oven/bun:1.5.0-slim. The metapackages install
+# /usr/bin/clang and /usr/bin/wasm-ld; clang-19 and lld-19 freeze the toolchain.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clang lld \
+    && apt-get install -y --no-install-recommends \
+        clang=1:19.0-63 \
+        clang-19=1:19.1.7-3+b1 \
+        lld=1:19.0-63 \
+        lld-19=1:19.1.7-3+b1 \
     && rm -rf /var/lib/apt/lists/*
 ENV PATH="/opt/blood:${PATH}"
 ENV BLOOD_CC="/usr/bin/clang"

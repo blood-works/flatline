@@ -106,6 +106,10 @@ for (const dockerfile of listMatchingFiles(ROOT, (n) => n.startsWith("Dockerfile
 const portal = JSON.parse(readText("apps/web/package.json"));
 requireCondition(portal.private === true, "Expected a private web application in apps/web");
 requireCondition(
+  existsSync(join(ROOT, "apps/web/bun.lock")),
+  "Expected apps/web/bun.lock",
+);
+requireCondition(
   !existsSync(join(ROOT, "apps/web/package-lock.json")),
   "Node package-lock.json not permitted in apps/web; use bun.lock",
 );
