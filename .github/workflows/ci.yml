@@ -14,7 +14,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   BLOOD_VERSION: "0.0.28"
@@ -23,13 +23,15 @@ env:
   BLOOD_LINUX_X86_64_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
 
 jobs:
-  check-and-test:
-    name: Check, lint & test
+  # ===========================================================================
+  # Stage 1: Fast fail-fast preflight (~35s warm)
+  # ===========================================================================
+  preflight:
+    name: Preflight check, lint & unit tests
     runs-on: ubuntu-24.04
     outputs:
       evaluated: ${{ steps.source.outputs.evaluated }}
-    timeout-minutes: 60
-
+    timeout-minutes: 15
     steps:
       - &checkout
         name: Checkout repository
@@ -43,48 +45,13 @@ jobs:
         with:
           bun-version: "1.5.0"
 
-      - &clang
-        name: Verify Clang 16+ and lld
-        run: |
-          set -eu
-          if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang lld
-          fi
-          clang --version
-          wasm-ld --version
-          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
-          echo "BLOOD_WASM_LD=$(command -v wasm-ld)" >> "$GITHUB_ENV"
-
-      - &blood
-        name: Install verified Blood toolchain
-        run: |
-          set -eu
-          case "$(uname -s)-$(uname -m)" in
-            Linux-x86_64) platform=linux-x86_64; sha=$BLOOD_LINUX_X86_64_SHA256 ;;
-            Linux-aarch64) platform=linux-arm64; sha=$BLOOD_LINUX_ARM64_SHA256 ;;
-            Darwin-arm64) platform=macos-arm64; sha=$BLOOD_MACOS_ARM64_SHA256 ;;
-            *) echo "Unsupported Blood runner" >&2; exit 1 ;;
-          esac
-          archive="blood-${BLOOD_VERSION}-$platform.tar.gz"
-          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-
-          curl -fsSL "$url" -o "$tmp/$archive"
-          printf '%s  %s\n' "$sha" "$tmp/$archive" | shasum -a 256 -c -
-
-          mkdir -p "$HOME/.local/blood"
-          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
-          test -x "$HOME/.local/blood/blood"
-          test -s "$HOME/.local/blood/std-store/sysroot.k2"
-
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-          "$HOME/.local/blood/blood" --version
-
-      - &packages
-        name: Fetch pinned packages and native archives
-        run: blood pkg fetch
+      - name: Setup Blood toolchain and packages
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
 
       - &check-source
         name: Verify frozen workspace and record evaluated source
@@ -96,191 +63,164 @@ jobs:
           echo "evaluated=$source_hash" >> "$GITHUB_OUTPUT"
           echo "CHECKED_SOURCE=$source_hash" >> "$GITHUB_ENV"
 
-      - name: Check and lint
+      - name: Run workspace validators, lint, dead-code & Bun unit tests
         run: |
           set -eu
           bun scripts/check-workspace.ts
           bun scripts/check-p0-trace.ts
           bun scripts/check-roadmap.ts
-          bun test scripts/check-roadmap.test.ts
-          blood --frozen lint
-          blood --frozen lint --dead
-
-      - &node
-        name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: "apps/web/package-lock.json"
-
-      - name: Build freestanding WASM sandbox and verify ABI
-        run: |
-          set -eu
-          bash apps/web/scripts/build-wasm.sh
-          node apps/web/scripts/test-wasm-abi.mjs
-
-      - name: Typecheck, build, and test web portal
-        working-directory: apps/web
-        run: |
-          set -eu
-          npm ci
-          npm run check
-          npm run test:catalogue
-          npm run test:agents
-          sh scripts/fetch-cli.sh
-          npm run build
-          npm run test:flows
-          npm run test:architecture
-          npm run test:lab -- --all
-          npm run test:portal
-          npm run test:access
-          node scripts/test-proxy.mjs
-
-      - name: Verify the native order stream and Vessel API
-        run: |
-          set -eu
-          blood --frozen build flatline.sim.erp.main -o "$RUNNER_TEMP/flatline-erp"
-          blood --frozen build flatline.sim.rail.main --release -o "$RUNNER_TEMP/flatline-rail"
-          bun verify/rail/test-rail-recovery.ts "$RUNNER_TEMP/flatline-rail"
-          bun verify/rail/test-rail-auditor.ts "$RUNNER_TEMP/flatline-rail"
-          blood --frozen build flatline.sim.pgauditor.main --release -o "$RUNNER_TEMP/flatline-auditor"
-          bun verify/rail/test-rail-pg-auditor.ts "$RUNNER_TEMP/flatline-rail" "$RUNNER_TEMP/flatline-auditor"
-          export FLATLINE_ERP_BIN="$RUNNER_TEMP/flatline-erp"
-          node --test apps/web/scripts/test-erp-*.mjs
-          node --test apps/web/scripts/test-railway-preview.mjs apps/web/scripts/test-history.mjs apps/web/scripts/test-reliability-ui.mjs apps/web/scripts/test-network-counts.mjs apps/web/scripts/test-probe.mjs apps/web/scripts/test-throughput.mjs apps/web/scripts/test-deployment.mjs
-
-      - name: Build CLI, demo, and simulation binaries
-        run: |
-          set -eu
-          blood --frozen build flatline.cli.main -o "$RUNNER_TEMP/flatline"
-          cli_ver="$("$RUNNER_TEMP/flatline" --version)"
-          printf 'flatline %s\n' "$cli_ver"
-          grep -Eq '(^|[[:space:]])0\.1\.1$' <<< "$cli_ver"
-          blood --frozen build flatline.example.demo.main -o "$RUNNER_TEMP/flatline-demo"
-          demo_ver="$("$RUNNER_TEMP/flatline-demo" --version)"
-          printf 'flatline-demo %s\n' "$demo_ver"
-          grep -Eq '(^|[[:space:]])0\.1\.1$' <<< "$demo_ver"
-          "$RUNNER_TEMP/flatline-demo" --help >/dev/null
-          blood --frozen build flatline.sim.main -o "$RUNNER_TEMP/flatline-sim"
-          node apps/web/scripts/test-catalogue-cli.mjs "$RUNNER_TEMP/flatline"
-          bun tools/agents/test_install.ts "$RUNNER_TEMP/flatline"
-          node apps/web/scripts/test-catalogue-references.mjs "$RUNNER_TEMP/flatline-sim"
-          sim_ver="$("$RUNNER_TEMP/flatline-sim" --version)"
-          printf 'flatline-sim %s\n' "$sim_ver"
-          grep -Eq '(^|[[:space:]])0\.1\.1$' <<< "$sim_ver"
-          "$RUNNER_TEMP/flatline-sim" --help >/dev/null
-          "$RUNNER_TEMP/flatline-sim" run --profile combined --seeds 0:5 --store simfs --json >/dev/null
-
-      # The runtime examples use this job's portal, WASM and native binaries.
-      - name: Run handbook examples and verify recovery
-        working-directory: apps/web
-        run: |
-          set -eu
-          npm run test:docs-runtime -- "$RUNNER_TEMP"
-          cd ../..
-          BLOOD_OFFLINE=1 blood --frozen bench --samples 50 --warmup-ms 200 --min-ms 100
-
-  # Both suites run from a clean checkout. Keep them independent of portal
-  # compilation so catalogue growth cannot exhaust the shared job timeout.
-  handbook:
-    name: Handbook sources and catalogue examples (${{ matrix.shard }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6]
-    steps:
-      - *checkout
-      - *clang
-      - *blood
-      - *packages
-      - *node
-      - name: Verify handbook sources and run Blood selectors
-        working-directory: apps/web
-        run: |
-          set -eu
-          npm ci
-          npm run test:docs -- ${{ matrix.shard }} ${{ strategy.job-total }}
-
-  blood-tests:
-    name: Blood native, VM and release tests
-    runs-on: ubuntu-24.04
-    outputs:
-      evaluated: ${{ steps.source.outputs.evaluated }}
-    timeout-minutes: 60
-    steps:
-      - *checkout
-      - *bun
-      - *clang
-      - *blood
-      - *packages
-      - *check-source
-      - name: Run test suite
-        env:
-          BLOOD_NO_VERDICT_CACHE: "1"
-          # The disk suite replays every protocol prefix with synchronous FULL.
-          SQLITE_TIMEOUT: "flatline.store.sqlite.tests.sqlite file-backed store passes full flatline.store.conformance suite=600"
-        run: |
-          set -euo pipefail
           bun test scripts/ verify/ tools/agents/
           bun verify/verdicts/check-restart.ts verify/evidence/restart-128.jsonl
           bun verify/verdicts/check-restart.ts verify/evidence/restart-256.jsonl
-          bun verify/operations/test-restart-contention.ts
-          blood --frozen --json test --timeout="$SQLITE_TIMEOUT" --skip-tag pg | bun scripts/check-core-verdict.ts sqlite --source "$CHECKED_SOURCE"
-          BLOOD_TEST_VM=1 blood --frozen --json test --timeout="$SQLITE_TIMEOUT" --skip-tag pg |
-            bun scripts/check-core-verdict.ts sqlite --source "$CHECKED_SOURCE" --vm-preferred
-          blood --frozen --json test --engine vm --seeds 0:100 |
-            bun scripts/check-core-verdict.ts seeds --source "$CHECKED_SOURCE"
-          blood --frozen --json test --engine vm packages/state |
-            bun scripts/check-core-verdict.ts state --source "$CHECKED_SOURCE"
-          blood --frozen --json test --timeout="$SQLITE_TIMEOUT" --release --guard=underflow --skip-tag vm_only --skip-tag pg |
-            bun scripts/check-core-verdict.ts sqlite --source "$CHECKED_SOURCE" --release
+          blood --frozen lint
+          blood --frozen lint --dead
 
-      - name: Run benchmark smoke check
-        run: |
-          set -eu
-          blood --frozen bench -k bench_state_run_events --samples 3 --warmup-ms 10 --min-ms 10
-
-  agent-regressions:
-    name: Agent repair fixtures
+  # ===========================================================================
+  # Stage 2A: Blood Native, VM, Seed & Guarded Release Suites (parallel)
+  # ===========================================================================
+  blood-sqlite-native:
+    name: Blood native suite (SQLite)
+    needs: preflight
     runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
     timeout-minutes: 30
     steps:
       - *checkout
       - *bun
-      - *clang
-      - *blood
-      - *packages
-      - name: Check clean examples and planted faults
+      - name: Setup Blood toolchain, packages and object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: sqlite-dev
+      - *check-source
+      - name: Run native Blood test suite
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+          SQLITE_TIMEOUT: "flatline.store.sqlite.tests.sqlite file-backed store passes full flatline.store.conformance suite=600"
+          SOAK_TIMEOUT: "flatline.sim.crash_soak_tests.concurrent multi-queue runner soak on disk sqlite drives all 4 flows under real wall-clock concurrency=180"
+          SOAK_DUP_TIMEOUT: "flatline.sim.crash_soak_tests.concurrent soak with 100% duplicate_webhook_pct disables late webhooks during drain and leaves zero unacked signals=180"
         run: |
-          set -eu
-          bun tools/agents/consumer.ts --check
-          bun tools/agents/benchmark.ts check all
+          set -euo pipefail
+          blood --frozen --json test \
+            --timeout="$SQLITE_TIMEOUT" \
+            --timeout="$SOAK_TIMEOUT" \
+            --timeout="$SOAK_DUP_TIMEOUT" \
+            --skip-tag pg |
+            bun scripts/check-core-verdict.ts sqlite --source "$CHECKED_SOURCE"
 
-  database-catalogue:
-    name: Database catalogue engine observations
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - *checkout
-      - *bun
-      - *node
-      - name: Prepare disposable engine images
-        run: |
-          docker pull postgres:17-alpine
-          docker pull redis:7-alpine
-      - name: Check SQLite, PostgreSQL and Redis against the catalogue
-        run: npm --prefix apps/web run test:database-engines
-
-  postgres-conformance:
-    name: PostgreSQL 16 conformance and journal upgrades
+  blood-sqlite-vm:
+    name: Blood VM-preferred suite (SQLite)
+    needs: preflight
     runs-on: ubuntu-24.04
     outputs:
       evaluated: ${{ steps.source.outputs.evaluated }}
-    timeout-minutes: 60
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain, packages and object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: sqlite-dev
+      - *check-source
+      - name: Run VM-preferred Blood test suite
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+          BLOOD_TEST_VM: "1"
+          SQLITE_TIMEOUT: "flatline.store.sqlite.tests.sqlite file-backed store passes full flatline.store.conformance suite=600"
+          SOAK_TIMEOUT: "flatline.sim.crash_soak_tests.concurrent multi-queue runner soak on disk sqlite drives all 4 flows under real wall-clock concurrency=180"
+          SOAK_DUP_TIMEOUT: "flatline.sim.crash_soak_tests.concurrent soak with 100% duplicate_webhook_pct disables late webhooks during drain and leaves zero unacked signals=180"
+        run: |
+          set -euo pipefail
+          blood --frozen --json test \
+            --timeout="$SQLITE_TIMEOUT" \
+            --timeout="$SOAK_TIMEOUT" \
+            --timeout="$SOAK_DUP_TIMEOUT" \
+            --skip-tag pg |
+            bun scripts/check-core-verdict.ts sqlite --source "$CHECKED_SOURCE" --vm-preferred
 
+  blood-vm-seeds:
+    name: Blood VM seeds, state & contention
+    needs: preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain and packages
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+      - *check-source
+      - name: Run VM seed sweeps, state suite, restart contention & bench smoke
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: |
+          set -euo pipefail
+          blood --frozen --json test --engine vm --seeds 0:100 |
+            bun scripts/check-core-verdict.ts seeds --source "$CHECKED_SOURCE"
+          blood --frozen --json test --engine vm packages/state |
+            bun scripts/check-core-verdict.ts state --source "$CHECKED_SOURCE"
+          bun verify/operations/test-restart-contention.ts
+          blood --frozen bench -k bench_state_run_events --samples 3 --warmup-ms 10 --min-ms 10
+
+  blood-sqlite-release:
+    name: Blood release + underflow guard (SQLite)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 35
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain, packages and release object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: sqlite-release
+      - *check-source
+      - name: Run guarded release Blood test suite
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+          SQLITE_TIMEOUT: "flatline.store.sqlite.tests.sqlite file-backed store passes full flatline.store.conformance suite=600"
+          SOAK_TIMEOUT: "flatline.sim.crash_soak_tests.concurrent multi-queue runner soak on disk sqlite drives all 4 flows under real wall-clock concurrency=180"
+          SOAK_DUP_TIMEOUT: "flatline.sim.crash_soak_tests.concurrent soak with 100% duplicate_webhook_pct disables late webhooks during drain and leaves zero unacked signals=180"
+        run: |
+          set -euo pipefail
+          blood --frozen --json test \
+            --timeout="$SQLITE_TIMEOUT" \
+            --timeout="$SOAK_TIMEOUT" \
+            --timeout="$SOAK_DUP_TIMEOUT" \
+            --release --guard=underflow --skip-tag vm_only --skip-tag pg |
+            bun scripts/check-core-verdict.ts sqlite --source "$CHECKED_SOURCE" --release
+
+  # ===========================================================================
+  # Stage 2B: PostgreSQL 16 Conformance, Upgrades, History & Faults (parallel)
+  # ===========================================================================
+  pg-conformance:
+    name: PostgreSQL 16 conformance (dev & release)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16
@@ -295,48 +235,19 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
+      - *checkout
       - *bun
-
-      - name: Verify Clang 16+
-        run: |
-          set -eu
-          if ! command -v clang >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang
-          fi
-          clang --version
-          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
-
-      - name: Install verified Blood toolchain
-        run: |
-          set -eu
-          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-
-          curl -fsSL "$url" -o "$tmp/$archive"
-          printf '%s  %s\n' "$BLOOD_LINUX_X86_64_SHA256" "$tmp/$archive" | sha256sum -c -
-
-          mkdir -p "$HOME/.local/blood"
-          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
-          test -x "$HOME/.local/blood/blood"
-          test -s "$HOME/.local/blood/std-store/sysroot.k2"
-
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-          "$HOME/.local/blood/blood" --version
-
-      - name: Fetch pinned packages and native archives
-        run: blood pkg fetch
-
-      - name: Use PostgreSQL 16 client tools for disposable database backups
+      - name: Setup Blood toolchain, packages and PG object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: pg-conformance
+      - &pg16-client
+        name: Use PostgreSQL 16 client tools for disposable database backups
         run: |
           set -eu
           bindir=/usr/lib/postgresql/16/bin
@@ -348,7 +259,6 @@ jobs:
             "$bindir/$command" --version
           done
           echo "$bindir" >> "$GITHUB_PATH"
-
       - *check-source
       - name: Run PostgreSQL 16 conformance and concurrency tests
         env:
@@ -358,71 +268,111 @@ jobs:
           FLATLINE_PG_URL: "postgres://postgres:postgres@127.0.0.1:5432/flatline_test?sslmode=disable"
         run: |
           set -euo pipefail
-          blood --frozen --json test --timeout="$PG_TIMEOUT" --tag pg | bun scripts/check-core-verdict.ts pg --source "$CHECKED_SOURCE"
+          blood --frozen --json test --timeout="$PG_TIMEOUT" --tag pg |
+            bun scripts/check-core-verdict.ts pg --source "$CHECKED_SOURCE"
           blood --frozen --json test --timeout="$PG_TIMEOUT" --release --guard=underflow --tag pg |
             bun scripts/check-core-verdict.ts pg --source "$CHECKED_SOURCE" --release
 
-      - name: Check retained identities on restored SQLite and PostgreSQL journals
+  pg-ops-and-kit:
+    name: PostgreSQL 16 journal health & trial kit
+    needs: preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: flatline_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d flatline_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain and packages
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+      - *pg16-client
+      - *check-source
+      - name: Check retained identities and clean recovery kit installations on both stores
         env:
           PGPASSWORD: postgres
           BLOOD_NO_VERDICT_CACHE: "1"
-        run: bun verify/operations/test-journal-health.ts --pg-port 5432
+        run: |
+          set -eu
+          bun verify/operations/test-journal-health.ts --pg-port 5432
+          bun verify/trials/test-trial-kit.ts --pg-port 5432
 
-      - name: Check two clean recovery kit installations on both stores
-        env:
-          PGPASSWORD: postgres
-          BLOOD_NO_VERDICT_CACHE: "1"
-        run: bun verify/trials/test-trial-kit.ts --pg-port 5432
+  pg-upgrade-binaries:
+    name: Build historical 0.1.0 & migrator binaries
+    needs: preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain, packages and demo object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: pg-demo
+      - *check-source
 
-      - name: Check out the Flatline 0.1.0 journal writer
+      - name: Restore immutable Flatline 0.1.0 journal writer binaries
+        id: hist-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/flatline/hist-0.1.0
+          key: hist-0.1.0-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-4c5a2927-${{ hashFiles('verify/upgrades/journal-writer-0.1.0.patch', 'verify/upgrade-probes/pre-send.patch') }}
+
+      - name: Check out the Flatline 0.1.0 journal writer (on cache miss)
+        if: steps.hist-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: 4c5a2927b2de9b14029e5c6b6f0c42b783ab9fe4 # cli-v0.1.0
           path: historical-writer
           persist-credentials: false
 
-      - name: Recover historical SQLite and PostgreSQL journals
-        env:
-          PGPASSWORD: postgres
+      - name: Build immutable Flatline 0.1.0 binaries (on cache miss)
+        if: steps.hist-cache.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          mkdir "$RUNNER_TEMP/upgrade-results"
+          set -eu
+          mkdir -p "$HOME/.cache/flatline/hist-0.1.0"
           mv historical-writer "$RUNNER_TEMP/historical-writer"
           (
             cd "$RUNNER_TEMP/historical-writer"
             blood pkg fetch
-            blood --frozen build flatline.example.demo.main -o "$RUNNER_TEMP/old-demo"
+            blood --frozen build flatline.example.demo.main -o "$HOME/.cache/flatline/hist-0.1.0/old-demo"
             git apply "$GITHUB_WORKSPACE/verify/upgrades/journal-writer-0.1.0.patch"
-            blood --frozen build flatline.example.demo.main -o "$RUNNER_TEMP/inflight-demo"
+            blood --frozen build flatline.example.demo.main -o "$HOME/.cache/flatline/hist-0.1.0/inflight-demo"
             git apply -R "$GITHUB_WORKSPACE/verify/upgrades/journal-writer-0.1.0.patch"
             git apply "$GITHUB_WORKSPACE/verify/upgrade-probes/pre-send.patch"
-            blood --frozen build flatline.example.demo.main -o "$RUNNER_TEMP/pre-send-demo"
+            blood --frozen build flatline.example.demo.main -o "$HOME/.cache/flatline/hist-0.1.0/pre-send-demo"
           )
-          blood --frozen build flatline.example.demo.main -o "$RUNNER_TEMP/new-demo"
-          bun verify/upgrades/test-journal-upgrade.ts "$RUNNER_TEMP/old-demo" "$RUNNER_TEMP/new-demo" \
-            --inflight-writer "$RUNNER_TEMP/inflight-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/upgrade.log"
-          bun verify/upgrade-probes/pre_send.ts "$RUNNER_TEMP/pre-send-demo" \
-            "$RUNNER_TEMP/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/pre.log"
-          bun verify/operations/review-pages.ts "$RUNNER_TEMP/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/pages.log"
-          # Negative control for obsolete writers and a separately restored copy.
-          bun verify/upgrade-probes/old_pool.ts "$RUNNER_TEMP/old-demo" \
-            "$RUNNER_TEMP/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/old.log"
-          bun verify/upgrade-probes/late_sender.ts "$RUNNER_TEMP/pre-send-demo" \
-            "$RUNNER_TEMP/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/late.log"
 
-      - name: Verify definition upgrades and interrupted transactions on SQLite and PostgreSQL
-        env:
-          PGPASSWORD: postgres
-          BLOOD_NO_VERDICT_CACHE: "1"
+      - name: Build candidate demo and disposable probe migrators
         run: |
-          set -euo pipefail
-          bun verify/upgrades/definition-protocol.ts "$RUNNER_TEMP/old-demo" "$RUNNER_TEMP/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/protocol.log"
-          bun verify/upgrade-probes/reservations.ts "$RUNNER_TEMP/old-demo" \
-            "$RUNNER_TEMP/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/reservations.log"
-          bun verify/upgrade-probes/commands.ts "$RUNNER_TEMP/old-demo" \
-            "$RUNNER_TEMP/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/commands.log"
-          bun verify/upgrade-probes/shipping.ts "$RUNNER_TEMP/old-demo" \
-            "$RUNNER_TEMP/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/shipping.log"
+          set -eu
+          mkdir -p "$RUNNER_TEMP/upgrade-bins"
+          cp "$HOME/.cache/flatline/hist-0.1.0/"{old-demo,inflight-demo,pre-send-demo} "$RUNNER_TEMP/upgrade-bins/"
+          blood --frozen build flatline.example.demo.main -o "$RUNNER_TEMP/upgrade-bins/new-demo"
 
           # Pause only a disposable migrator. The original candidate must recover it.
           for probe in migration bind-race relay; do
@@ -432,51 +382,569 @@ jobs:
               cd "$migrator"
               git apply "$GITHUB_WORKSPACE/verify/upgrade-probes/$probe.patch"
               blood --frozen check
-              blood --frozen build flatline.example.demo.main -o "$RUNNER_TEMP/$probe-demo"
+              blood --frozen build flatline.example.demo.main -o "$RUNNER_TEMP/upgrade-bins/$probe-demo"
             )
-            if [ "$probe" = relay ]; then
-              bun verify/upgrade-probes/late_sender.ts "$RUNNER_TEMP/pre-send-demo" \
-                "$RUNNER_TEMP/new-demo" --pg-port 5432 --instrumented "$RUNNER_TEMP/relay-demo" | tee "$RUNNER_TEMP/upgrade-results/relay.log"
-              continue
-            fi
-            bun "verify/upgrade-probes/${probe//-/_}.ts" "$RUNNER_TEMP/old-demo" \
-              "$RUNNER_TEMP/new-demo" "$RUNNER_TEMP/$probe-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/$probe.log"
           done
+
+      - name: Upload upgrade test binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pg-upgrade-bins
+          path: ${{ runner.temp }}/upgrade-bins
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  pg-upgrades:
+    name: PostgreSQL 16 & SQLite journal upgrades (122 probes)
+    needs: [preflight, pg-upgrade-binaries]
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: flatline_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d flatline_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain and packages
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+      - *pg16-client
+      - *check-source
+      - name: Download upgrade test binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pg-upgrade-bins
+          path: ${{ runner.temp }}/upgrade-bins
+      - name: Recover historical journals and verify definition upgrades
+        env:
+          PGPASSWORD: postgres
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: |
+          set -euo pipefail
+          bins="$RUNNER_TEMP/upgrade-bins"
+          chmod +x "$bins/"*
+          mkdir -p "$RUNNER_TEMP/upgrade-results"
+
+          bun verify/upgrades/test-journal-upgrade.ts "$bins/old-demo" "$bins/new-demo" \
+            --inflight-writer "$bins/inflight-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/upgrade.log"
+          bun verify/upgrade-probes/pre_send.ts "$bins/pre-send-demo" \
+            "$bins/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/pre.log"
+          bun verify/operations/review-pages.ts "$bins/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/pages.log"
+          # Negative control for obsolete writers and a separately restored copy.
+          bun verify/upgrade-probes/old_pool.ts "$bins/old-demo" \
+            "$bins/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/old.log"
+          bun verify/upgrade-probes/late_sender.ts "$bins/pre-send-demo" \
+            "$bins/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/late.log"
+
+          bun verify/upgrades/definition-protocol.ts "$bins/old-demo" "$bins/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/protocol.log"
+          bun verify/upgrade-probes/reservations.ts "$bins/old-demo" \
+            "$bins/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/reservations.log"
+          bun verify/upgrade-probes/commands.ts "$bins/old-demo" \
+            "$bins/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/commands.log"
+          bun verify/upgrade-probes/shipping.ts "$bins/old-demo" \
+            "$bins/new-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/shipping.log"
+
+          bun verify/upgrade-probes/migration.ts "$bins/old-demo" \
+            "$bins/new-demo" "$bins/migration-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/migration.log"
+          bun verify/upgrade-probes/bind_race.ts "$bins/old-demo" \
+            "$bins/new-demo" "$bins/bind-race-demo" --pg-port 5432 | tee "$RUNNER_TEMP/upgrade-results/bind-race.log"
+          bun verify/upgrade-probes/late_sender.ts "$bins/pre-send-demo" \
+            "$bins/new-demo" --pg-port 5432 --instrumented "$bins/relay-demo" | tee "$RUNNER_TEMP/upgrade-results/relay.log"
 
           bun verify/verdicts/upgrade-verdict.ts "$RUNNER_TEMP/upgrade-results"
 
-          # The historical commit may be absent from a shallow candidate checkout.
-          # Give git archive read-only access to the pinned writer's local objects.
-          writer="$RUNNER_TEMP/historical-writer"
-          writer_git="$(git -C "$writer" rev-parse --absolute-git-dir)"
+  pg-history:
+    name: PostgreSQL 16 & SQLite historical fork verification
+    needs: preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: flatline_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d flatline_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain, packages and history object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: pg-faults
+      - *pg16-client
+      - *check-source
+      - name: Check out the Flatline 0.1.0 git objects
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 4c5a2927b2de9b14029e5c6b6f0c42b783ab9fe4 # cli-v0.1.0
+          path: historical-writer
+          persist-credentials: false
+      - name: Verify bounded 0.1.0 fork histories and receipt ledger
+        env:
+          PGPASSWORD: postgres
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: |
+          set -euo pipefail
+          mv historical-writer "$RUNNER_TEMP/historical-writer"
+          writer_git="$(git -C "$RUNNER_TEMP/historical-writer" rev-parse --absolute-git-dir)"
+          export GIT_ALTERNATE_OBJECT_DIRECTORIES="$writer_git/objects"
+          git cat-file -e '4c5a2927b2de9b14029e5c6b6f0c42b783ab9fe4^{commit}'
+          bun verify/trials/check-history.ts --pg-port 5432 | tee "$RUNNER_TEMP/history.log"
+          bun verify/verdicts/history-verdict.ts < "$RUNNER_TEMP/history.log"
+
+  pg-faults:
+    name: PostgreSQL 16 & SQLite fault transactions (release)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: flatline_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d flatline_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain, packages and fault object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: pg-faults
+      - *pg16-client
+      - *check-source
+      - name: Check out the Flatline 0.1.0 git objects
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 4c5a2927b2de9b14029e5c6b6f0c42b783ab9fe4 # cli-v0.1.0
+          path: historical-writer
+          persist-credentials: false
+      - name: Run release SQLite & PostgreSQL fault transaction campaign
+        env:
+          PGPASSWORD: postgres
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: |
+          set -euo pipefail
+          mv historical-writer "$RUNNER_TEMP/historical-writer"
+          writer_git="$(git -C "$RUNNER_TEMP/historical-writer" rev-parse --absolute-git-dir)"
           export GIT_ALTERNATE_OBJECT_DIRECTORIES="$writer_git/objects"
           git cat-file -e '4c5a2927b2de9b14029e5c6b6f0c42b783ab9fe4^{commit}'
           bun test verify/verdicts/fault-verdict.test.ts
-          bun verify/trials/check-history.ts --pg-port 5432 | tee "$RUNNER_TEMP/history.log"
-          bun verify/verdicts/history-verdict.ts < "$RUNNER_TEMP/history.log"
           bun verify/faults/fault_transactions.ts --historical --restore --boundaries --pg-port 5432 --release
 
+  # ===========================================================================
+  # Stage 2C: Web Portal, Catalogue, Sharded Lab, Rail/ERP & CLI/Runtime
+  # ===========================================================================
+  web-portal:
+    name: WASM sandbox & Vessel web portal
+    needs: preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain, packages and wasm-ld
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          need-lld: "true"
+      - *check-source
+      - &node
+        name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "apps/web/package-lock.json"
+      - &cli-feed-cache
+        name: Restore signed CLI release archive cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/web/public/cli/*/*.tar.gz
+          key: cli-feed-${{ hashFiles('apps/web/public/cli-release.pub', 'apps/web/public/cli/**/manifest', 'apps/web/public/cli/**/manifest.sig') }}
+      - name: Build freestanding WASM sandbox and verify ABI
+        run: |
+          set -eu
+          bash apps/web/scripts/build-wasm.sh
+          node apps/web/scripts/test-wasm-abi.mjs
+      - name: Typecheck, build, and test web portal
+        working-directory: apps/web
+        run: |
+          set -eu
+          npm ci
+          npm run check
+          npm run test:agents
+          sh scripts/fetch-cli.sh
+          npm run build
+          npm run test:flows
+          npm run test:architecture
+          npm run test:portal
+          npm run test:access
+          node scripts/test-proxy.mjs
+          node --test scripts/test-railway-preview.mjs scripts/test-history.mjs scripts/test-reliability-ui.mjs scripts/test-network-counts.mjs scripts/test-probe.mjs scripts/test-throughput.mjs scripts/test-deployment.mjs
+      - name: Upload built portal and WASM for runtime handbook verification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-portal-dist
+          path: |
+            apps/web/.vessel
+            apps/web/public/flatline_sim.wasm
+            apps/web/public/cli
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  web-catalogue:
+    name: Catalogue generators & trace checks
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *node
+      - name: Verify catalogue generators and traces
+        working-directory: apps/web
+        run: |
+          set -eu
+          npm ci
+          npm run test:catalogue
+
+  web-lab:
+    name: Interactive Blood lab compiler (${{ matrix.shard }}/4)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - *checkout
+      - name: Setup Blood toolchain and wasm-ld (no workspace packages needed)
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          need-lld: "true"
+          fetch-packages: "false"
+      - *node
+      - name: Restore Lab freestanding WASM object cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/flatline-lab
+          key: flatline-lab-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-s${{ matrix.shard }}-of-${{ strategy.job-total }}-${{ hashFiles('packages/state/machine.blood', 'apps/web/src/catalogue/**', 'apps/web/src/features/lab/**', 'apps/web/src/server/compiler.server.ts') }}
+          restore-keys: |
+            flatline-lab-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-s${{ matrix.shard }}-of-${{ strategy.job-total }}-
+            flatline-lab-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+      - name: Verify lab compiler policies for shard ${{ matrix.shard }}/${{ strategy.job-total }}
+        working-directory: apps/web
+        run: |
+          set -eu
+          export FLATLINE_LAB_CACHE="$HOME/.cache/flatline-lab"
+          mkdir -p "$FLATLINE_LAB_CACHE"
+          npm ci
+          if [ "${{ matrix.shard }}" = "1" ]; then
+            node --test scripts/test-lab.mjs
+          fi
+          node scripts/check-lab.mjs --all --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+          rm -f "$FLATLINE_LAB_CACHE/plan.key"
+
+  rail-and-erp:
+    name: Native order stream, rail & auditor
+    needs: preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain, packages and rail object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: rail-erp
+      - *check-source
+      - *node
+      - name: Verify native order stream, rail recovery and auditor
+        run: |
+          set -eu
+          blood --frozen build flatline.sim.erp.main -o "$RUNNER_TEMP/flatline-erp"
+          blood --frozen build flatline.sim.rail.main --release -o "$RUNNER_TEMP/flatline-rail"
+          bun verify/rail/test-rail-recovery.ts "$RUNNER_TEMP/flatline-rail"
+          bun verify/rail/test-rail-auditor.ts "$RUNNER_TEMP/flatline-rail"
+          blood --frozen build flatline.sim.pgauditor.main --release -o "$RUNNER_TEMP/flatline-auditor"
+          bun verify/rail/test-rail-pg-auditor.ts "$RUNNER_TEMP/flatline-rail" "$RUNNER_TEMP/flatline-auditor"
+          export FLATLINE_ERP_BIN="$RUNNER_TEMP/flatline-erp"
+          node --test apps/web/scripts/test-erp-*.mjs
+
+  cli-and-runtime:
+    name: CLI, demo, sim binaries & handbook runtime
+    needs: [preflight, web-portal]
+    runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ steps.source.outputs.evaluated }}
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain, packages and CLI object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          need-lld: "true"
+          cache-objs-scope: cli-runtime
+      - *check-source
+      - *node
+      - name: Download built portal and WASM artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-portal-dist
+          path: apps/web
+      - name: Build CLI, demo, ERP, and simulation binaries
+        run: |
+          set -eu
+          test -d apps/web/.vessel
+          test -s apps/web/public/flatline_sim.wasm
+          blood --frozen build flatline.cli.main -o "$RUNNER_TEMP/flatline"
+          cli_ver="$("$RUNNER_TEMP/flatline" --version)"
+          printf 'flatline %s\n' "$cli_ver"
+          grep -Eq '(^|[[:space:]])0\.1\.1$' <<< "$cli_ver"
+          blood --frozen build flatline.example.demo.main -o "$RUNNER_TEMP/flatline-demo"
+          demo_ver="$("$RUNNER_TEMP/flatline-demo" --version)"
+          printf 'flatline-demo %s\n' "$demo_ver"
+          grep -Eq '(^|[[:space:]])0\.1\.1$' <<< "$demo_ver"
+          "$RUNNER_TEMP/flatline-demo" --help >/dev/null
+          blood --frozen build flatline.sim.main -o "$RUNNER_TEMP/flatline-sim"
+          blood --frozen build flatline.sim.erp.main -o "$RUNNER_TEMP/flatline-erp"
+          node apps/web/scripts/test-catalogue-cli.mjs "$RUNNER_TEMP/flatline"
+          bun tools/agents/test_install.ts "$RUNNER_TEMP/flatline"
+          node apps/web/scripts/test-catalogue-references.mjs "$RUNNER_TEMP/flatline-sim"
+          sim_ver="$("$RUNNER_TEMP/flatline-sim" --version)"
+          printf 'flatline-sim %s\n' "$sim_ver"
+          grep -Eq '(^|[[:space:]])0\.1\.1$' <<< "$sim_ver"
+          "$RUNNER_TEMP/flatline-sim" --help >/dev/null
+          "$RUNNER_TEMP/flatline-sim" run --profile combined --seeds 0:5 --store simfs --json >/dev/null
+      - name: Run handbook runtime examples and offline benchmarks
+        working-directory: apps/web
+        run: |
+          set -eu
+          npm ci
+          npm run test:docs-runtime -- "$RUNNER_TEMP"
+          cd ../..
+          BLOOD_OFFLINE=1 blood --frozen bench --samples 50 --warmup-ms 200 --min-ms 100
+
+  # ===========================================================================
+  # Stage 2D: Handbook Selectors, Agent Fixtures, DB Catalogue & Docker Images
+  # ===========================================================================
+  handbook:
+    name: Handbook sources and catalogue examples (${{ matrix.shard }}/4)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - *checkout
+      - name: Setup Blood toolchain, packages and handbook object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: handbook-s${{ matrix.shard }}
+      - *node
+      - name: Verify handbook sources and run Blood selectors
+        working-directory: apps/web
+        run: |
+          set -eu
+          npm ci
+          npm run test:docs -- ${{ matrix.shard }} ${{ strategy.job-total }}
+
+  agent-regressions:
+    name: Agent repair fixtures
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *bun
+      - name: Setup Blood toolchain, packages and object cache
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: sqlite-dev
+      - name: Check clean examples and planted faults
+        run: |
+          set -eu
+          bun tools/agents/consumer.ts --check
+          bun tools/agents/benchmark.ts check all
+
+  database-catalogue:
+    name: Database catalogue engine observations
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *bun
+      - *node
+      - name: Prepare disposable engine images
+        run: |
+          docker pull postgres:17-alpine
+          docker pull redis:7-alpine
+      - name: Check SQLite, PostgreSQL and Redis against the catalogue
+        run: npm --prefix apps/web run test:database-engines
+
+  containers:
+    name: Linux image (${{ matrix.file }})
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        file: [Dockerfile, Dockerfile.blood, Dockerfile.node, Dockerfile.auditor]
+    steps:
+      - *checkout
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build from the repository root with BuildKit GHA cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          load: true
+          tags: flatline:test
+          cache-from: type=gha,scope=${{ matrix.file }}
+          cache-to: type=gha,scope=${{ matrix.file }},mode=max
+      - name: Check packaged WASM and catalogue source routes
+        if: matrix.file == 'Dockerfile'
+        run: sh scripts/test-portal-image.sh flatline:test
+
+  # ===========================================================================
+  # Stage 3: Single-source-hash Core Release Safety Gate
+  # ===========================================================================
   core-safety:
     name: Core release safety
-    needs: [check-and-test, blood-tests, agent-regressions, postgres-conformance]
+    needs:
+      - preflight
+      - blood-sqlite-native
+      - blood-sqlite-vm
+      - blood-vm-seeds
+      - blood-sqlite-release
+      - pg-conformance
+      - pg-ops-and-kit
+      - pg-upgrade-binaries
+      - pg-upgrades
+      - pg-history
+      - pg-faults
+      - web-portal
+      - web-catalogue
+      - web-lab
+      - rail-and-erp
+      - cli-and-runtime
+      - agent-regressions
     if: always()
     runs-on: ubuntu-24.04
+    outputs:
+      evaluated: ${{ needs.preflight.outputs.evaluated }}
     steps:
       - *bun
-      - name: Require every safety job on this revision
+      - name: Require every safety job on this exact source revision
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           bun -e '
             const jobs = JSON.parse(process.env.RESULTS ?? "{}");
             const results = Object.fromEntries(Object.entries(jobs).map(([name, job]) => [name, job.result]));
+            const sourceJobs = [
+              "preflight",
+              "blood-sqlite-native",
+              "blood-sqlite-vm",
+              "blood-vm-seeds",
+              "blood-sqlite-release",
+              "pg-conformance",
+              "pg-ops-and-kit",
+              "pg-upgrade-binaries",
+              "pg-upgrades",
+              "pg-history",
+              "pg-faults",
+              "web-portal",
+              "rail-and-erp",
+              "cli-and-runtime",
+            ];
             const sources = Object.fromEntries(
-              ["check-and-test", "blood-tests", "postgres-conformance"].map((name) => [name, jobs[name]?.outputs?.evaluated]),
+              sourceJobs.map((name) => [name, jobs[name]?.outputs?.evaluated]),
             );
             console.log("Evaluated Blood sources", sources);
             const vals = Object.values(sources);
-            if (!vals.every(Boolean) || new Set(vals).size !== 1) {
-              console.error("Core jobs did not verify the same source");
+            if (!vals.every((v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)) || new Set(vals).size !== 1) {
+              console.error("Core jobs did not verify the same Blood source hash");
               process.exit(1);
             }
             console.log(process.env.GITHUB_SHA, results);
@@ -486,22 +954,9 @@ jobs:
             }
           '
 
-  containers:
-    name: Linux image (${{ matrix.file }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        file: [Dockerfile, Dockerfile.blood, Dockerfile.node, Dockerfile.auditor]
-    steps:
-      - *checkout
-      - name: Build from the repository root
-        run: docker build --file "${{ matrix.file }}" --tag flatline:test .
-      - name: Check packaged WASM and catalogue source routes
-        if: matrix.file == 'Dockerfile'
-        run: sh scripts/test-portal-image.sh flatline:test
-
+  # ===========================================================================
+  # Stage 4: Cross-OS Developer CLI Packaging & Release Bundle
+  # ===========================================================================
   developer-cli:
     name: Developer CLI on ${{ matrix.runner }}
     needs: core-safety
@@ -514,12 +969,19 @@ jobs:
     steps:
       - *checkout
       - *bun
+      - *cli-feed-cache
       - name: Install the published CLI in an empty home
         run: |
           sh apps/web/scripts/fetch-cli.sh
           bun apps/web/scripts/test-cli.ts
-      - *blood
-      - *packages
+      - name: Setup Blood toolchain and packages
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
+          macos-arm64-sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          linux-arm64-sha256: ${{ env.BLOOD_LINUX_ARM64_SHA256 }}
+          linux-x86_64-sha256: ${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+          cache-objs-scope: dev-cli
       - name: Build and test the new CLI with temporary release keys
         env:
           BLOOD_CPU: generic
@@ -541,4 +1003,65 @@ jobs:
           path: ${{ runner.temp }}/flatline-cli-*.tar.gz
           compression-level: 0
           retention-days: 7
+          if-no-files-found: error
+
+  release-bundle:
+    name: Consolidate release bundle for offline signing
+    needs: [core-safety, developer-cli]
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *bun
+      - name: Download tested native CLI archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: flatline-cli-*
+          path: ${{ runner.temp }}/release-bundle
+          merge-multiple: true
+      - name: Generate verified SHA-256 sums and release manifest
+        env:
+          EVALUATED_SOURCE: ${{ needs.core-safety.outputs.evaluated }}
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/release-bundle"
+          ls -la "$dir"
+          (cd "$dir" && sha256sum flatline-cli-*.tar.gz > SHA256SUMS.txt)
+          cat "$dir/SHA256SUMS.txt"
+          bun -e '
+            import { createHash } from "node:crypto";
+            import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+            import { join } from "node:path";
+            const dir = join(process.env.RUNNER_TEMP!, "release-bundle");
+            const files = readdirSync(dir).filter((f) => f.endsWith(".tar.gz")).sort();
+            if (files.length !== 3) throw new Error(`Expected 3 CLI archives, got ${files.length}`);
+            const archives = files.map((file) => {
+              const full = join(dir, file);
+              const bytes = readFileSync(full);
+              return {
+                file,
+                bytes: statSync(full).size,
+                sha256: createHash("sha256").update(bytes).digest("hex"),
+              };
+            });
+            const pkg = JSON.parse(readFileSync("apps/web/package.json", "utf8"));
+            const manifest = {
+              flatline_version: pkg.version,
+              blood_version: process.env.BLOOD_VERSION,
+              git_sha: process.env.GITHUB_SHA,
+              git_ref: process.env.GITHUB_REF,
+              evaluated_blood_source: process.env.EVALUATED_SOURCE,
+              archives,
+            };
+            writeFileSync(join(dir, "release-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+            console.log(JSON.stringify(manifest, null, 2));
+          '
+      - name: Upload consolidated release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flatline-release-bundle
+          path: ${{ runner.temp }}/release-bundle
+          compression-level: 0
+          retention-days: 30
           if-no-files-found: error
