@@ -39,7 +39,9 @@ export function check(condition: unknown, detail: unknown): asserts condition {
 
 export async function reserveLoopbackPort(): Promise<{ server: Server; port: number }> {
   return new Promise((resolvePromise, reject) => {
-    const server = createServer();
+    const server = createServer((sock) => {
+      sock.destroy();
+    });
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address();
@@ -58,6 +60,7 @@ export function closeServer(server: Server | undefined): Promise<void> {
   return new Promise((r) => {
     try {
       server.close(() => r());
+      server.closeAllConnections?.();
     } catch {
       r();
     }
@@ -188,6 +191,7 @@ export async function exercise(
 
     const get = async (role: string, path: string): Promise<any> => {
       const res = await fetch(`http://127.0.0.1:${ports.get(role)!}${path}`, {
+        headers: { Connection: "close" },
         signal: AbortSignal.timeout(2_000),
       });
       const text = await res.text();

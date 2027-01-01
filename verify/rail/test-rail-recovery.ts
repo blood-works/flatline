@@ -59,10 +59,14 @@ export function verify(ledgers: Record<string, Record<string, any>>, limit: numb
 
   for (const [role, ledger] of Object.entries(ledgers)) {
     const domain = ledger.d;
+    const isEmpty = (v: unknown): boolean =>
+      !v ||
+      (Array.isArray(v) && v.length === 0) ||
+      (typeof v === "object" && Object.keys(v as Record<string, unknown>).length === 0);
     check(
       ledger.role === role &&
-        (!ledger.outbox || ledger.outbox.length === 0) &&
-        !domain.open,
+        isEmpty(ledger.outbox) &&
+        isEmpty(domain.open),
       role,
     );
     const count = sourceSet.has(role)
@@ -210,11 +214,13 @@ export async function exercise(
     ): Promise<any> => {
       const init: RequestInit = {
         method: packet === undefined ? "GET" : "POST",
+        headers: packet === undefined
+          ? { Connection: "close" }
+          : { "Content-Type": "application/json", Connection: "close" },
         signal: AbortSignal.timeout(2_000),
       };
       if (packet !== undefined) {
         init.body = JSON.stringify(packet);
-        init.headers = { "Content-Type": "application/json" };
       }
       const res = await fetch(`http://127.0.0.1:${ports.get(role)!}${path}`, init);
       const data = await res.text();

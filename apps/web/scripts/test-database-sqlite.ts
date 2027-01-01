@@ -558,7 +558,7 @@ const tests: [string, (h: SQLiteHarness) => void][] = [
     (h) => {
       const source = h.openRaw("case.db");
       const destination = h.openRaw("busy.db");
-      const other = h.openDb("busy.db");
+      const other = h.openRaw("busy.db");
 
       class StopOnFirstStep extends Error {
         constructor(readonly status: number) {
@@ -570,7 +570,7 @@ const tests: [string, (h: SQLiteHarness) => void][] = [
         throw new StopOnFirstStep(status);
       };
 
-      other.run("BEGIN IMMEDIATE");
+      other.execOk("BEGIN IMMEDIATE");
       let external: StopOnFirstStep | undefined;
       try {
         source.backupTo(destination, { pages: 1, progress: observe });
@@ -581,7 +581,7 @@ const tests: [string, (h: SQLiteHarness) => void][] = [
       assert.ok(external !== undefined, "Expected StopOnFirstStep on external contention");
       assert.equal(external.status, SQLITE_BUSY);
       h.event("backup-lock", "BackupBusy", "ExternalContention", true);
-      other.run("ROLLBACK");
+      other.execOk("ROLLBACK");
 
       source.execOk("BEGIN IMMEDIATE");
       source.execOk("UPDATE tasks SET version=2");
