@@ -10,7 +10,9 @@ function dataverse(section: string, rule: string, boundary: string): Authority {
   };
 }
 function reference(symbol: string, scope: string) {
-  const file = "apps/demo/repository_stack_tests.blood";
+  const file = symbol.startsWith("Deposit")
+    ? "apps/demo/tests/stacks/repository_release_stack_tests.blood"
+    : "apps/demo/tests/stacks/repository_withdrawal_stack_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 

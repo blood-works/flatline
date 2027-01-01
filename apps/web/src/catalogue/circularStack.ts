@@ -2,7 +2,7 @@ import { chart, example } from "./protocols.ts";
 import type { Authority, Edge, Workflow } from "./types.ts";
 
 const industry = "Defence communications";
-const file = "apps/demo/circular_stack_tests.blood";
+const file = "apps/demo/tests/stacks/circular_stack_tests.blood";
 const reference = (symbol:string, scope:string) => example(symbol, scope, file, file, symbol);
 function rfc(number:number, title:string, section:string, rule:string, boundary:string): Authority {
   return {publisher:"RFC Editor", title:"RFC " + number + " · " + title, section:"Section " + section,

@@ -4,7 +4,7 @@ import type { Edge, Scenario, Workflow } from "./types.ts";
 
 // An authoritative change is an observation. No reducer authorises a payment,
 // edits an ERP record, releases equipment or initiates a communication.
-const file = "apps/demo/ofbiz_lifecycles_tests.blood";
+const file = "apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood";
 function ref(name:string, scope:string) {
   return example("Ob" + name, scope, file, file, "Ob" + name + " ");
 }

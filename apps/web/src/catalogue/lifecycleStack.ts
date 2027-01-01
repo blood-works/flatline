@@ -2,7 +2,7 @@ import type { Edge, Scenario, Workflow } from "./types.ts";
 import { example } from "./protocols.ts";
 import { releases } from "./lifecycleTables.ts";
 
-const file = "apps/demo/published_lifecycles_tests.blood";
+const file = "apps/demo/tests/lifecycles/published_lifecycles_tests.blood";
 const ref = (name:string,scope:string) => example(name,scope,file,file,name+" ");
 const owners:Record<string,[string,string,string]> = {
   sylius:["Sylius","E-commerce","Named Symfony workflow actions only. Verify listeners, guards, payment evidence and installed bundle overrides separately."],

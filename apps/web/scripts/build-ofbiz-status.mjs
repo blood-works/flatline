@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { ofbizModel as model } from "../src/catalogue/ofbizTables.ts";
 
-const target = new URL("../../../apps/demo/ofbiz_status_tests.blood",import.meta.url);
+const target = new URL("../../../apps/demo/tests/lifecycles/ofbiz_status_tests.blood",import.meta.url);
 const statuses = Object.keys(model.items);
 for (const id of statuses) assert.match(id,/^[A-Z0-9_]+$/);
 const sources = [...new Set(model.changes.map(r=>model.files[r.file].module))];

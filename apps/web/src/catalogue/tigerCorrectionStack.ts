@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
-const file = "apps/demo/tiger_correction_tests.blood";
+const file = "apps/demo/tests/domains/tiger_correction_tests.blood";
 const base = {
   industry:"Banking",
   keywords:"TigerBeetle tiger beetle correcting transfers general ledger double entry accounting fee refund rebate adjustment reversal reconciliation",

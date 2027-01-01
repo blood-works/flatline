@@ -4,7 +4,7 @@ import type { Authority, Workflow } from "./types.ts";
 
 const industry = "ERP";
 function reducer(symbol:string, scope:string) {
-  const file = "apps/demo/eca_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/eca_stack_tests.blood";
   return example(symbol, "Pure OFBiz rule projection. No service execution. " + scope, file, file, symbol);
 }
 

@@ -2,7 +2,7 @@ import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
 const industry = "FX settlement";
-const file = "apps/demo/fx_wallet_tests.blood";
+const file = "apps/demo/tests/domains/fx_wallet_tests.blood";
 const docs = "https://www.airwallex.com/docs/";
 const pages = {
   quotes: ["Quotes API", "api/transactional_fx/quotes/api"],

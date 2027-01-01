@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
-const file = "apps/demo/tiger_hold_tests.blood";
+const file = "apps/demo/tests/domains/tiger_hold_tests.blood";
 const base = {
   industry:"Banking",
   keywords:"TigerBeetle tiger beetle card authorisation authorization reservation capture two-phase transfers holds debit credit pending_id void expiry",

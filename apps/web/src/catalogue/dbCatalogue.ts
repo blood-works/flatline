@@ -29,7 +29,7 @@ function record(system:DbSystem, slug:string, title:string, summary:string, reco
   const symbol = "Db"+pascal(slug);
   if (!/^[a-z][a-z0-9-]+$/.test(slug) || symbols.has(symbol) || byId.has(id)) fail("Duplicate or invalid "+id);
   symbols.add(symbol);
-  const file = "apps/demo/db_"+system.slug.replaceAll("-","_")+"_tests.blood";
+  const file = "apps/demo/tests/db/db_"+system.slug.replaceAll("-","_")+"_tests.blood";
   const scenarios:Scenario[] = [];
   const edges:Edge[] = [];
   const prefix:string[] = [];

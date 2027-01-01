@@ -1,0 +1,547 @@
+namespace flatline.example.demo
+
+priv fn response_body_text(resp: http.Response) -> str {
+    match resp.body {
+        .Empty | .SizedEmpty(_) => ""
+        .Text(s) => s.clone()
+        .Bytes(bs) => std.text.from_utf8_slice(bs) ?? ""
+    }
+}
+
+priv fn wait_for_workflow_status(
+    admin_client: flatline.admin.Api.Http.Client,
+    workflow_id: str,
+    expected_status: str,
+    stop: std.tasks.CancelSource,
+) -> Option<flatline.admin.WorkflowDetail> needs { http.Call, std.tasks.Tasks } fails { http.ClientError } {
+    let tok = stop.token()
+    for _ in 0u64..400u64 {
+        let detail = admin_client.inspect_workflow(workflow_id)?
+        if detail.envelope.status_tag == expected_status {
+            return .Some(detail)
+        }
+        let cancelled = tok.wait_timeout(15_000_000)
+        if cancelled {
+            break
+        }
+    }
+    .None
+}
+
+priv fn wait_for_unknown_intent(
+    admin_client: flatline.admin.Api.Http.Client,
+    workflow_id: str,
+    stop: std.tasks.CancelSource,
+) -> Option<flatline.workflow.ActivityIntent> needs { http.Call, std.tasks.Tasks } fails { http.ClientError } {
+    let tok = stop.token()
+    for _ in 0u64..400u64 {
+        let unknowns = admin_client.list_unknown_outcomes(flatline.admin.UnknownOutcomeQuery {
+            workflow_id: .Some(workflow_id.clone())
+        })?
+        if !unknowns.items.is_empty() {
+            return .Some(unknowns.items[0].clone())
+        }
+        let cancelled = tok.wait_timeout(15_000_000)
+        if cancelled {
+            break
+        }
+    }
+    .None
+}
+
+test "demo order machine passes exhaustive verify proofs and renders mermaid statechart" {
+    let sp = flatline.state.verify_spec<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+        OrderMachine {}
+    )
+    let found = sp.try_explore(.{ name: WORKFLOW_TYPE, deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    assert found.space.states_len() >= 8
+    assert found.space.generated_edges() > 0
+
+    verify.Spec.try_campaign(
+        flatline.state.verify_spec<OrderMachine, OrderState, OrderEvent, OrderCmd>(OrderMachine {}),
+        .{
+            name: "order_fulfillment_campaign"
+            seed: 1
+            trials: 64
+            max_steps: 32
+        },
+    ).assert_ok()
+
+    let diagram = render_order_statechart()
+    assert !diagram.is_empty()
+    assert diagram.starts_with("stateDiagram-v2\n")
+    assert diagram.contains("Pending")
+    assert diagram.contains("Reserving")
+    assert diagram.contains("Charging")
+    assert diagram.contains("Shipping")
+    assert diagram.contains("Completed")
+    assert diagram.contains("Compensating")
+    assert diagram.contains("Compensated")
+    assert diagram.contains("Escalated")
+    assert !diagram.contains("NOT A PROOF")
+}
+
+test "demo api serves health, prometheus metrics, deduped orders, and mounted admin routes" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline-demo-test" },
+        7,
+    )?
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let charts = flatline.admin.StatechartRegistry.new()
+    defer flatline.admin.StatechartRegistry.close(move charts)
+    charts.register(WORKFLOW_TYPE, render_order_statechart())
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        flatline.workflow.Store.Memory(store.handle())
+        flatline.telemetry.Store.Instrumented(recorder)
+        Api.Live(recorder, charts)
+        Api.Http.App
+        http.Call.Loopback
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+
+        // GET /health -> 200 "ok"
+        let health_resp = http.call(http.Method.Get, "/health")
+        assert health_resp.status == 200
+        assert response_body_text(health_resp) == "ok"
+
+        let demo_client = Api.Http.Client { base: "http://local" }
+        assert demo_client.health()? == "ok"
+
+        // POST /orders twice with same order_id -> 201, first deduplicated=false, second deduplicated=true
+        let req = CreateOrderRequest {
+            order_id: "ord-dedupe-1"
+            customer_id: "cust-42"
+            amount_cents: 4500
+            simulate_crash_on_charge: false
+        }
+        let first_raw = http.call(
+            http.Method.Post,
+            "/orders",
+            "Content-Type: application/json",
+            std.json.encode(req),
+        )
+        assert first_raw.status == 201
+        let first = std.json.decode<CreateOrderResponse>(response_body_text(first_raw))?
+        assert !first.deduplicated
+        assert first.workflow_id == "order:ord-dedupe-1"
+        assert first.status_tag == "Reserving"
+
+        let second = demo_client.create_order(req)?
+        assert second.deduplicated
+        assert second.workflow_id == first.workflow_id
+        assert second.status_tag == "Reserving"
+
+        let changed_amount = req.clone()
+        changed_amount.amount_cents = 500000
+        let changed_customer = req.clone()
+        changed_customer.customer_id = "cust-B"
+        for changed in [changed_amount, changed_customer] {
+            let conflict = http.call(
+                http.Method.Post,
+                "/orders",
+                "Content-Type: application/json",
+                std.json.encode(changed),
+            )
+            assert conflict.status == 409
+        }
+        assert flatline.workflow.Store.list_intents(first.workflow_id)?.len() == 1
+
+        // Mounted admin routes under /admin/v1/...
+        let admin_client = flatline.admin.Api.Http.Client { base: "http://local/admin" }
+        let workflows = admin_client.list_workflows(flatline.admin.WorkflowListQuery {})?
+        assert workflows.len() == 1
+        assert workflows[0].workflow_id == first.workflow_id
+        assert workflows[0].workflow_type == WORKFLOW_TYPE
+
+        let chart = admin_client.get_statechart(WORKFLOW_TYPE)?
+        assert chart.workflow_type == WORKFLOW_TYPE
+        assert chart.mermaid.contains("stateDiagram-v2")
+        assert chart.mermaid.contains("Completed")
+
+        // GET /metrics -> 200, Prometheus content-type, flatline_transitions_total present
+        let metrics_raw = http.call(http.Method.Get, "/metrics")
+        assert metrics_raw.status == 200
+        assert metrics_raw.content_type.contains("text/plain; version=0.0.4")
+        let metrics_body = response_body_text(metrics_raw)
+        assert metrics_body.contains("flatline_transitions_total")
+
+        let metrics_with = demo_client.metrics()?
+        assert metrics_with.status == 200
+        assert metrics_with.header("Content-Type") == .Some(metrics.CONTENT_TYPE_PROMETHEUS)
+        assert metrics_with.body.contains("flatline_transitions_total")
+    }
+}
+
+
+test "demo api rolls back deduped order after first decision failure" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline-demo-pending-recover" },
+        23,
+    )?
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let charts = flatline.admin.StatechartRegistry.new()
+    defer flatline.admin.StatechartRegistry.close(move charts)
+    charts.register(WORKFLOW_TYPE, render_order_statechart())
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        flatline.workflow.Store.Memory(store.handle())
+        flatline.telemetry.Store.Instrumented(recorder)
+        Api.Live(recorder, charts)
+        Api.Http.App
+        http.Call.Loopback
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(400))
+
+        let req = CreateOrderRequest {
+            order_id: "ord-pending-recover-1"
+            customer_id: "cust-retry"
+            amount_cents: 3200
+            simulate_crash_on_charge: false
+        }
+
+        store.fail_next("commit_transition")
+        let failed_resp = http.call(
+            http.Method.Post,
+            "/orders",
+            "Content-Type: application/json",
+            std.json.encode(req),
+        )
+        assert failed_resp.status == 500
+        let key = "order:ord-pending-recover-1"
+        let absent = try flatline.workflow.Store.load_workflow(key)
+        assert absent is .Err(flatline.workflow.StoreError.NotFound { .. })
+        assert flatline.workflow.Store.find_by_dedupe_key(key)? is .None
+        assert flatline.workflow.Store.list_intents(key)?.is_empty()
+        assert flatline.workflow.Store.audit_log(key)?.is_empty()
+
+        let retry_resp = http.call(
+            http.Method.Post,
+            "/orders",
+            "Content-Type: application/json",
+            std.json.encode(req),
+        )
+        assert retry_resp.status == 201
+        let recovered = std.json.decode<CreateOrderResponse>(response_body_text(retry_resp))?
+        assert recovered.workflow_id == "order:ord-pending-recover-1"
+        assert !recovered.deduplicated
+        assert recovered.status_tag == "Reserving"
+
+        let active = flatline.workflow.Store.load_workflow("order:ord-pending-recover-1")?
+        assert active.revision == 1
+        assert active.status_tag == "Reserving"
+        let intents = flatline.workflow.Store.list_intents("order:ord-pending-recover-1")?
+        assert intents.len() == 1
+        assert intents[0].activity_name == "reserve_inventory"
+        assert intents[0].status == flatline.workflow.ActivityStatus.Pending
+
+        // Subsequent retry remains idempotent and does not re-apply Submit or duplicate intents.
+        let demo_client = Api.Http.Client { base: "http://local" }
+        let third = demo_client.create_order(req)?
+        assert third.workflow_id == "order:ord-pending-recover-1"
+        assert third.deduplicated
+        assert third.status_tag == "Reserving"
+        assert flatline.workflow.Store.load_workflow("order:ord-pending-recover-1")?.revision == 1
+        assert flatline.workflow.Store.list_intents("order:ord-pending-recover-1")?.len() == 1
+    }
+}
+
+test "demo api refuses unbound legacy pending starts without mutating the journal" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        let id = "order:123"
+        let _ = flatline.workflow.init_workflow_deduped<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {}, id, ORDER_SCHEMA_VERSION,
+            flatline.workflow.InitWorkflowOptions {
+                dedupe_key: .Some(id.clone())
+                workflow_type: WORKFLOW_TYPE
+                status_tag: "Pending"
+            },
+        )?
+        let before = flatline.workflow.Store.load_workflow(id)?
+        for amount in [10000u64, 500000u64] {
+            let result = try submit_order_workflow(CreateOrderRequest {
+                order_id: "123"
+                customer_id: "A"
+                amount_cents: amount
+            })
+            assert result is .Err(flatline.admin.Error.Conflict { .. })
+        }
+        assert flatline.workflow.Store.load_workflow(id)? == before
+        assert flatline.workflow.Store.audit_log(id)?.len() == 1
+        assert flatline.workflow.Store.list_intents(id)?.is_empty()
+    }
+}
+
+test "demo api rejects invalid order requests with 400 BadRequest" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline-demo-validation" },
+        31,
+    )?
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let charts = flatline.admin.StatechartRegistry.new()
+    defer flatline.admin.StatechartRegistry.close(move charts)
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        flatline.workflow.Store.Memory(store.handle())
+        Api.Live(recorder, charts)
+        Api.Http.App
+        http.Call.Loopback
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(600))
+
+        let bad_requests: Vec<CreateOrderRequest> = [
+            CreateOrderRequest {
+                order_id: "   \t"
+                customer_id: "cust-1"
+                amount_cents: 100
+            }
+            CreateOrderRequest {
+                order_id: "ord/nested/1"
+                customer_id: "cust-1"
+                amount_cents: 100
+            }
+            CreateOrderRequest {
+                order_id: "ord-valid"
+                customer_id: "  \n"
+                amount_cents: 100
+            }
+            CreateOrderRequest {
+                order_id: "ord-valid"
+                customer_id: "cust-1"
+                amount_cents: 0
+            }
+        ]
+
+        for req in bad_requests {
+            let resp = http.call(
+                http.Method.Post,
+                "/orders",
+                "Content-Type: application/json",
+                std.json.encode(req),
+            )
+            assert resp.status == 400
+        }
+
+        let created = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {})?
+        assert created.is_empty()
+    }
+}
+
+test "demo resolve_store_target validates mutual exclusion and non-empty backend flags" {
+    assert resolve_store_target(.None, .None) == .Ok(StoreTarget.MemorySqlite)
+    assert resolve_store_target(.Some("/tmp/demo.db"), .None) == .Ok(StoreTarget.FileSqlite("/tmp/demo.db"))
+    assert resolve_store_target(.None, .Some("postgres://127.0.0.1/demo")) == .Ok(
+        StoreTarget.Postgres("postgres://127.0.0.1/demo")
+    )
+
+    let both = resolve_store_target(.Some("/tmp/demo.db"), .Some("postgres://127.0.0.1/demo"))
+    match both {
+        .Err(msg) => assert msg.contains("ambiguous store backend")
+        .Ok(_) => assert false
+    }
+
+    let empty_sqlite = resolve_store_target(.Some(""), .None)
+    match empty_sqlite {
+        .Err(msg) => assert msg.contains("--sqlite")
+        .Ok(_) => assert false
+    }
+
+    let empty_pg = resolve_store_target(.None, .Some(""))
+    match empty_pg {
+        .Err(msg) => assert msg.contains("--pg")
+        .Ok(_) => assert false
+    }
+}
+
+test "demo target_status_tag_for_event matches OrderMachine phase transitions" {
+    let m = OrderMachine {}
+    let s0 = m.initial()
+
+    let e_submit = OrderEvent.Submit {
+        order_id: "ord-tag-1"
+        customer_id: "cust-1"
+        amount_cents: 500
+    }
+    let .Accepted(d1) = m.step(s0, e_submit) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_submit) == order_phase_tag(d1.next.phase)
+
+    let e_inv_fail = OrderEvent.InventoryFailed { reason: "oos" }
+    let .Accepted(d_inv_fail) = m.step(d1.next, e_inv_fail) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_inv_fail) == order_phase_tag(d_inv_fail.next.phase)
+    assert target_status_tag_for_event(e_inv_fail) == "Compensated"
+
+    let e_inv_ok = OrderEvent.InventoryReserved { reservation_id: "res-1" }
+    let .Accepted(d2) = m.step(d1.next, e_inv_ok) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_inv_ok) == order_phase_tag(d2.next.phase)
+
+    let e_pay_unk = OrderEvent.PaymentOutcomeUnknown { idempotency_key: "k1" }
+    let .Accepted(d_unk) = m.step(d2.next, e_pay_unk) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_pay_unk) == order_phase_tag(d_unk.next.phase)
+
+    let e_pay_fail = OrderEvent.PaymentFailed { reason: "declined" }
+    let .Accepted(d_pay_fail) = m.step(d2.next, e_pay_fail) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_pay_fail) == order_phase_tag(d_pay_fail.next.phase)
+
+    let e_pay_ok = OrderEvent.PaymentCharged { payment_id: "pay-1" }
+    let .Accepted(d3) = m.step(d2.next, e_pay_ok) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_pay_ok) == order_phase_tag(d3.next.phase)
+
+    let e_ship_ok = OrderEvent.OrderShipped { tracking_id: "trk-1" }
+    let .Accepted(d_done) = m.step(d3.next, e_ship_ok) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_ship_ok) == order_phase_tag(d_done.next.phase)
+
+    let e_ship_fail = OrderEvent.ShippingFailed { reason: "lost" }
+    let .Accepted(d_comp1) = m.step(d3.next, e_ship_fail) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_ship_fail) == order_phase_tag(d_comp1.next.phase)
+
+    let e_comp_pay = OrderEvent.CompensationSucceeded { step: OrderStep.ChargePayment }
+    let .Accepted(d_comp2) = m.step(d_comp1.next, e_comp_pay) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_comp_pay) == order_phase_tag(d_comp2.next.phase)
+
+    let e_comp_inv = OrderEvent.CompensationSucceeded { step: OrderStep.ReserveInventory }
+    let .Accepted(d_comp_done) = m.step(d_comp2.next, e_comp_inv) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_comp_inv) == order_phase_tag(d_comp_done.next.phase)
+    assert target_status_tag_for_event(e_comp_inv) == "Compensated"
+
+    let e_comp_fail = OrderEvent.CompensationFailed {
+        step: OrderStep.ReserveInventory
+        reason: "locked"
+    }
+    let .Accepted(d_esc) = m.step(d_comp2.next, e_comp_fail) else {
+        assert false
+        return
+    }
+    assert target_status_tag_for_event(e_comp_fail) == order_phase_tag(d_esc.next.phase)
+}
+
+test "demo api serves dark-mode live web control room at GET / without route conflicts" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline-demo-ui-test" },
+        41,
+    )?
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let charts = flatline.admin.StatechartRegistry.new()
+    defer flatline.admin.StatechartRegistry.close(move charts)
+    charts.register(WORKFLOW_TYPE, render_order_statechart())
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        flatline.workflow.Store.Memory(store.handle())
+        flatline.telemetry.Store.Instrumented(recorder)
+        Api.Live(recorder, charts)
+        Api.Http.App
+        http.Call.Loopback
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(700))
+
+        // GET / returns 200 HTML with no-store cache policy and all real API bindings.
+        let root_resp = http.call(http.Method.Get, "/")
+        assert root_resp.status == 200
+        assert root_resp.content_type.contains("text/html; charset=utf-8")
+        let body = response_body_text(root_resp)
+        assert body.contains("<!DOCTYPE html>")
+        assert body.contains("Flatline")
+        assert body.contains("/admin/v1/workflows")
+        assert body.contains("/admin/v1/intents/reconcile")
+        assert body.contains("/admin/v1/intents/unknown-outcomes")
+        assert body.contains("/admin/v1/intents/dead-letters")
+        assert body.contains("/admin/v1/intents/replay")
+        assert body.contains("/admin/v1/statecharts/order.fulfillment")
+        assert body.contains("/admin/v1/queues/")
+        assert body.contains("/metrics")
+        assert body.contains("/orders")
+        assert body.contains("/health")
+
+        // Strict XSS safety: zero unsafe HTML-injection sinks anywhere in the served page.
+        assert !body.contains("innerHTML")
+        assert !body.contains("outerHTML")
+        assert !body.contains("insertAdjacentHTML")
+        assert !body.contains("document.write")
+
+        let demo_client = Api.Http.Client { base: "http://local" }
+        let idx_with = demo_client.index()?
+        assert idx_with.status == 200
+        assert idx_with.header("Content-Type") == .Some("text/html; charset=utf-8")
+        assert idx_with.header("Cache-Control") == .Some("no-store")
+        assert idx_with.body == body
+
+        // Verify zero route conflicts with /health, /metrics, POST /orders, and /admin/v1/*.
+        assert http.call(http.Method.Get, "/health").status == 200
+        assert http.call(http.Method.Get, "/metrics").status == 200
+        let post_resp = http.call(
+            http.Method.Post,
+            "/orders",
+            "Content-Type: application/json",
+            std.json.encode(CreateOrderRequest {
+                order_id: "ord-ui-route-1"
+                customer_id: "cust-ui"
+                amount_cents: 2500
+                simulate_crash_on_charge: false
+            }),
+        )
+        assert post_resp.status == 201
+        let admin_wfs = http.call(http.Method.Get, "/admin/v1/workflows")
+        assert admin_wfs.status == 200
+        assert response_body_text(admin_wfs).contains("order:ord-ui-route-1")
+        let admin_sc = http.call(http.Method.Get, "/admin/v1/statecharts/order.fulfillment")
+        assert admin_sc.status == 200
+        assert response_body_text(admin_sc).contains("stateDiagram-v2")
+    }
+}

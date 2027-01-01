@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Workflow } from "./types.ts";
 
-const file = "apps/demo/fulfilment_stack_tests.blood";
+const file = "apps/demo/tests/stacks/fulfilment_stack_tests.blood";
 function machine(symbol: string, scope: string) {
   return example(symbol, scope, file, file, symbol);
 }

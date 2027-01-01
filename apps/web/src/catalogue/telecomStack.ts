@@ -13,7 +13,7 @@ function tmf(model: 642 | 621, section: string, rule: string, boundary: string):
   };
 }
 function reference(symbol: string, scope: string) {
-  const file = "apps/demo/telecom_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/telecom_stack_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 

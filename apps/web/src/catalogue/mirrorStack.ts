@@ -3,7 +3,7 @@ import type { Workflow } from "./types.ts";
 
 const industry = "API synchronisation";
 function reducer(symbol: string, scope: string) {
-  const file = "apps/demo/mirror_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/mirror_stack_tests.blood";
   return example(symbol, "Pure orchestration over synthetic run and receipt handles. " + scope, file, file, symbol);
 }
 

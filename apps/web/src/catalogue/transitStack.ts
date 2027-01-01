@@ -3,7 +3,7 @@ import type { Authority, Workflow } from "./types.ts";
 
 const industry = "Transport";
 function reducer(symbol:string, scope:string) {
-  const file = "apps/demo/transit_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/transit_stack_tests.blood";
   return example(symbol, "Pure decisions on synthetic GTFS Realtime facts. " + scope, file, file, symbol);
 }
 function gtfs(anchor:string, section:string, rule:string, boundary:string): Authority {

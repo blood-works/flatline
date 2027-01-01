@@ -2,7 +2,7 @@ import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
 const industry = "ERP";
-const file = "apps/demo/business_central_tests.blood";
+const file = "apps/demo/tests/domains/business_central_tests.blood";
 const base = "https://learn.microsoft.com/en-us/dynamics365/business-central/dev-itpro/api-reference/v2.0/";
 const invoice = "resources/dynamics_salesinvoice";
 function source(page:string, section:string, rule:string, boundary:string):Authority {

@@ -67,7 +67,7 @@ export function reserve(title: string, pool: string, unit: string, rule: string)
     identity: `Key by tenant, ${pool} and reservation ID. Bind the positive quantity of ${unit}, eligibility version and absolute deadline to a hold generation.`,
     invariant: `Active holds plus allocations cannot exceed issued ${unit}. Recheck that ${rule} when committing. A hold can convert or release once.`,
     recovery: "Attach the expiry timer to the hold transition. Use the ledger clock at decision time, including when timer delivery is late. On a revision conflict reload the winning outcome. Terminal holds reject late changes and retain the original receipt.",
-    reference: example("ExpiringMachine", "This reducer checks allocation and expiry against one serialised ledger balance. Implement atomic pool ownership, durable timers and the business eligibility check.", "apps/demo/coordination_tests.blood", "apps/demo/coordination_tests.blood", "ExpiringMachine"),
+    reference: example("ExpiringMachine", "This reducer checks allocation and expiry against one serialised ledger balance. Implement atomic pool ownership, durable timers and the business eligibility check.", "apps/demo/tests/domains/coordination_tests.blood", "apps/demo/tests/domains/coordination_tests.blood", "ExpiringMachine"),
     ...chart("Open", ["Committed","Released","Denied"], [
       ["Open","Hold",`Quantity available and ${rule}`,"Held",`Reserve ${unit} and arm the generation timer.`],
       ["Open","Short","Insufficient free capacity","Denied","Return a shortage without a partial hold."],
@@ -103,7 +103,7 @@ export function matchPair(title: string, left: string, right: string, fields: st
     identity: `Use a shared case ID within the tenant and distinct source record IDs. Require a one-to-one relationship between ${left} and ${right}. Compare normalised ${fields} without lossy rounding.`,
     invariant: `A record can belong to only one closed pair. Both sources must agree on ${fields}. Treat split, ambiguous or corrected records as separate review cases.`,
     recovery: "Retain the first observation through restarts. Commit both unique claims before acknowledging a match. Late evidence after cut-off belongs to the existing review case. Never fabricate the other side.",
-    reference: example("PayoutMachine","Adapt the two arrival orders and conflict branch. Replace the amount comparison with the domain fields and enforce cross-case uniqueness at storage.", "apps/demo/catalogue_tests.blood","apps/demo/catalogue_tests.blood","PayoutMachine"),
+    reference: example("PayoutMachine","Adapt the two arrival orders and conflict branch. Replace the amount comparison with the domain fields and enforce cross-case uniqueness at storage.", "apps/demo/tests/domains/catalogue_tests.blood","apps/demo/tests/domains/catalogue_tests.blood","PayoutMachine"),
     ...chart("Empty", ["Matched","Review"], sides.flatMap((side,i): Edge[] => {
       const waiting = i ? "RightOnly" : "LeftOnly";
       return [
@@ -135,7 +135,7 @@ export function approve(title: string, subject: string, reviewer: string, check:
     identity: `Bind a review ID to tenant, ${subject} ID, monotonic revision and immutable content digest. Authenticate both actors. Bind decisions and timers to the assignment generation and deadline. Retain the decision ID.`,
     invariant: `Only an independent, currently authorised ${reviewer} may approve the current content. The approval covers ${check} on that revision alone.`,
     recovery: "Resume from the saved proposal and receipt. A newer revision invalidates outstanding decisions. Recheck the revision at the point of use. Treat a duplicate decision as a read and quarantine a conflicting one.",
-    reference: example("ReviewMachine", "The reducer checks assignment freshness, deadlines and reviewer independence. Authenticate identities and persist the immutable content and review journal.", "apps/demo/replication_tests.blood", "apps/demo/replication_tests.blood", "ReviewMachine"),
+    reference: example("ReviewMachine", "The reducer checks assignment freshness, deadlines and reviewer independence. Authenticate identities and persist the immutable content and review journal.", "apps/demo/tests/domains/replication_tests.blood", "apps/demo/tests/domains/replication_tests.blood", "ReviewMachine"),
     ...chart("Draft", ["Approved","Rejected","Withdrawn"], [
       ["Draft","Submit",`Complete ${subject} with author identity`,"Review","Freeze content and open one review."],
       ["Review","Approve",`Current independent ${reviewer} confirms ${check} before expiry`,"Approved","Persist the decision against the exact revision."],
@@ -169,7 +169,7 @@ export function stream(title: string, source: string, sink: string, change: stri
     identity: `Deduplicate at the sink by tenant, source generation, partition and contiguous sequence across all consumer epochs. Bind ${change} to a payload digest. Use the epoch only to fence writes.`,
     invariant: `A checkpoint through n means every change through n is durable at ${sink}. A key reused with a different payload halts the partition.`,
     recovery: `Read the committed cursor and inspect the destination receipt before advancing. For uncertain external writes reconcile the original intent explicitly. Rebuild from an agreed snapshot if ${source} cannot fill a gap. Never reset the cursor to the latest offset.`,
-    reference: example("InboxMachine", "The reducer models one immutable item under a live epoch. Supply the ordered source, fenced sink, durable receipts and explicit reconciliation of an uncertain write.", "apps/demo/replication_tests.blood", "apps/demo/replication_tests.blood", "InboxMachine"),
+    reference: example("InboxMachine", "The reducer models one immutable item under a live epoch. Supply the ordered source, fenced sink, durable receipts and explicit reconciliation of an uncertain write.", "apps/demo/tests/domains/replication_tests.blood", "apps/demo/tests/domains/replication_tests.blood", "InboxMachine"),
     ...chart("Reading", ["Applied","Blocked"], [
       ["Reading","Next","Next contiguous item under current epoch, with no prior intent or receipt","Writing",`Atomically persist one intent for ${change} and the Writing state.`],
       ["Reading","Resume","Next contiguous item matches an existing pending intent under the current fence","Writing","Resume the saved intent without creating a new one. Respect existing leases."],
@@ -254,7 +254,7 @@ export function handoff(title: string, resource: string, outgoing: string, incom
     identity: `Key by tenant, ${resource} ID and handover ID. Persist the old epoch, proposed successor, final committed cursor and receipt from the write gate.`,
     invariant: `At most one epoch may change ${resource}. A network partition or lease expiry alone never grants write authority.`,
     recovery: "Read back the authoritative epoch and cursor after a lost reply. Keep both writers blocked if ownership is ambiguous. A reversal needs a fresh epoch. Flatline worker leases cannot fence an external database on their own.",
-    reference: example("GateMachine", "This example fences a proposal and sealed cursor before enabling the next epoch. Supply the shared gate, durable drain and authenticated grant receipts.", "apps/demo/coordination_tests.blood", "apps/demo/coordination_tests.blood", "GateMachine"),
+    reference: example("GateMachine", "This example fences a proposal and sealed cursor before enabling the next epoch. Supply the shared gate, durable drain and authenticated grant receipts.", "apps/demo/tests/domains/coordination_tests.blood", "apps/demo/tests/domains/coordination_tests.blood", "GateMachine"),
     ...chart("Owned", ["Transferred","Aborted"], [
       ["Owned","Propose","Expected owner and epoch match","Draining",`Stop admitting new work at ${outgoing}.`],
       ["Owned","Stale","Expected epoch changed","Aborted","Reject the obsolete proposal."],
@@ -291,7 +291,7 @@ export function version(title: string, subject: string, destination: string, rev
     identity: "Key by tenant, entity ID, source generation and revision. Store a digest of the operation and payload. Never reset sequence numbers within a generation. Pin the authoritative generation before processing any event. Reject retired generations even if their sequence is higher.",
     invariant: `Visibility follows the highest accepted version. Withdrawal hides ${revoked} and keeps its fence. A later release requires fresh authority and a newer complete snapshot.`,
     recovery: "On generation change, fence old writers and install a verified baseline including deletion fences before admitting replay. Apply the value and watermark atomically. Retain tombstones until every stale replay source is retired. Use a synchronous authority check when stale reads are unacceptable.",
-    reference: example("RevisionFenceMachine", "The reducer pins a source generation and gates restoration on fresh authority. Supply the authoritative sequencer, visible value and atomic publication.", "apps/demo/replication_tests.blood", "apps/demo/replication_tests.blood", "RevisionFenceMachine"),
+    reference: example("RevisionFenceMachine", "The reducer pins a source generation and gates restoration on fresh authority. Supply the authoritative sequencer, visible value and atomic publication.", "apps/demo/tests/domains/replication_tests.blood", "apps/demo/tests/domains/replication_tests.blood", "RevisionFenceMachine"),
     ...chart("Empty", ["Review"], [
       ["Empty","Publish","Authorised snapshot","Visible",`Install the ${subject} and its version atomically.`],
       ["Empty","Withdraw","Valid deletion arrives first","Hidden","Write a tombstone even without a visible value."],

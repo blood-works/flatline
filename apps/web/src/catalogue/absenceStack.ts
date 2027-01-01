@@ -3,7 +3,7 @@ import type { Authority, Workflow } from "./types.ts";
 
 const industry = "Enterprise software";
 function reducer(symbol:string, scope:string) {
-  const file = "apps/demo/absence_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/absence_stack_tests.blood";
   return example(symbol, "Offline Sieve vacation decisions with synthetic mailbox handles. " + scope, file, file, symbol);
 }
 function sieve(section:string, rule:string, boundary:string, number=5230): Authority {

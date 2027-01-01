@@ -106,7 +106,7 @@ COPY --from=web-builder --chown=bun:bun /app/public ./public
 COPY --from=web-builder --chown=bun:bun /app/vessel.config.json ./vessel.config.json
 
 # Full-source view. The route selects only catalogue references by ID.
-COPY apps/demo/*_tests.blood /apps/demo/
+COPY apps/demo/tests/ /apps/demo/tests/
 COPY packages/patterns/waiter.blood packages/patterns/page.blood packages/patterns/operation.blood packages/patterns/saga_tests.blood /packages/patterns/
 COPY packages/workflow/workflow_tests.blood /packages/workflow/
 COPY packages/sim-core/session.blood packages/sim-core/flows.blood /packages/sim-core/

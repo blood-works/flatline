@@ -3,7 +3,7 @@ import type { Authority, Edge, Workflow } from "./types.ts";
 
 const industry = "Maritime";
 function reducer(symbol:string, scope:string) {
-  const file = "apps/demo/maritime_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/maritime_stack_tests.blood";
   return example(symbol, "Pure decisions on synthetic carrier records. " + scope, file, file, symbol);
 }
 function dcsa(section:string, rule:string, boundary:string): Authority {

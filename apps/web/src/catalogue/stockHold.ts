@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Workflow } from "./types.ts";
 
-const file = "apps/demo/stock_hold_tests.blood";
+const file = "apps/demo/tests/domains/stock_hold_tests.blood";
 
 export const stockHold: Workflow = {
   id: "retail.checkout-stock-hold",

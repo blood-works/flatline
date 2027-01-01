@@ -15,7 +15,7 @@ function source(page: keyof typeof specs, section: string, rule: string, boundar
     section, rule, boundary: "Historical v3.1.9 profile. " + boundary };
 }
 function ref(symbol: string, scope: string, group: "machines" | "transfer" | "statement" = "machines") {
-  const file = "apps/demo/banking_" + group + "_tests.blood";
+  const file = "apps/demo/tests/domains/banking_" + group + "_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 function part(slug: string, role: string, contract: string) {

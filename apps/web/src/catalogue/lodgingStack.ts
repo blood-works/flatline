@@ -3,7 +3,7 @@ import type { Authority, Workflow } from "./types.ts";
 
 const industry = "Hospitality";
 function reducer(symbol:string, scope:string) {
-  const file = "apps/demo/lodging_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/lodging_stack_tests.blood";
   return example(symbol, "Pure decisions on synthetic reservation handles. " + scope, file, file, symbol);
 }
 function ota(ack:boolean, section:string, rule:string, boundary:string):Authority {

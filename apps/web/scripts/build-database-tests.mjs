@@ -118,7 +118,7 @@ for(const [file,blocks] of files) {
   if(check) assert.ok(readFileSync(target,"utf8")===output,"Stale database example "+file);
   else writeFileSync(target,output);
 }
-for(const f of readdirSync(new URL("apps/demo/",root))) {
-  if(/^db_.*_tests\.blood$/.test(f)) assert.ok(targets.has("apps/demo/"+f),"Unregistered database example "+f);
+for(const f of readdirSync(new URL("apps/demo/tests/db/",root))) {
+  if(/^db_.*_tests\.blood$/.test(f)) assert.ok(targets.has("apps/demo/tests/db/"+f),"Unregistered database example "+f);
 }
 console.log(databaseMachines.length+" database machines, "+databaseStack.length+" compositions, "+files.size+" systems");

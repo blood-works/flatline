@@ -4,7 +4,7 @@ import type { Authority, Workflow } from "./types.ts";
 const mes = "Manufacturing";
 const erp = "ERP";
 function reference(symbol: string, scope: string, industry = mes) {
-  const file = industry === mes ? "apps/demo/factory_mes_tests.blood" : "apps/demo/factory_erp_tests.blood";
+  const file = industry === mes ? "apps/demo/tests/domains/factory_mes_tests.blood" : "apps/demo/tests/domains/factory_erp_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 function opc(section: string, rule: string, boundary: string): Authority {

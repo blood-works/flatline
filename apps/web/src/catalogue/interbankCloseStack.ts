@@ -1,7 +1,7 @@
 import { example } from "./protocols.ts";
 import type { Edge, Scenario, Workflow } from "./types.ts";
 
-const file = "apps/demo/interbank_close_tests.blood";
+const file = "apps/demo/tests/domains/interbank_close_tests.blood";
 const facts = [
   ["Wire", "Sender completion and authenticated receiver advice match the approved wire"],
   ["Journal", "The $100 principal and $2 income postings match the isolated book counters"],

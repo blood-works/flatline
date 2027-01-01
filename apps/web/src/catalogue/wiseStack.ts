@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Edge, Workflow } from "./types.ts";
 
-const file = "apps/demo/wise_tests.blood";
+const file = "apps/demo/tests/domains/wise_tests.blood";
 const industry = "FX settlement";
 function ref(symbol: string, scope: string) {
   return example(symbol, scope + " Synthetic data uses local tokens for immutable records and currency-specific minor units.", file, file, symbol + " ");

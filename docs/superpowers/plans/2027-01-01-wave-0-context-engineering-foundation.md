@@ -140,7 +140,7 @@ Run `bun scripts/architecture-budget.ts --print-baseline` and save `scripts/arch
 - `generatedGlobs`: current + target Wave 1–2 generated patterns (`apps/web/src/catalogue/generated/**`, `apps/web/src/catalogue/{excerpts,operations,pagination,ofbizTables,ofbizEntities,ofbizServices,lifecycleTables,waiters}.ts`, `apps/web/src/content/generated.ts`, `apps/demo/db_*_tests.blood`, `apps/demo/{published_lifecycles,ofbiz_lifecycles,ofbiz_status,ofbiz_rule_cases}_tests.blood`, `apps/demo/tests/{db,lifecycles}/**`, `packages/patterns/*_cases_tests.blood`, `packages/patterns/tests/cases/**`, `apps/cli/catalogue_pack.blood`)
 - `excludedGlobs`: `[".agents/skills/design-taste-frontend/**"]`
 - `flatRegistryDirs`: `["apps/web/src/catalogue/stacks", "apps/demo/tests/stacks", "apps/demo/tests/domains"]`
-- `singleSystemSpecimens`: `["apps/demo/erp_receipt_tests.blood", "apps/demo/fx_settlement_tests.blood"]`
+- `singleSystemSpecimens`: `["apps/demo/tests/domains/erp_receipt_tests.blood", "apps/demo/tests/domains/fx_settlement_tests.blood"]`
 - `legacyAllowlist`: exact baseline line counts for the remaining 68 oversized hand-authored files
 - `legacyDenseDirAllowlist`: exact baseline file counts for the 9 dense directories (`apps/demo`, `apps/web/src/catalogue`, `apps/web/scripts`, `apps/sim`, `packages/stores/conformance`, `packages/stores/pg`, `apps/web/src/features/reliability`, `packages/stores/sqlite`, `packages/workflow`).
 

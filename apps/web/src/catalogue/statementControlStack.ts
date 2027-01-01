@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
-const file = "apps/demo/statement_control_tests.blood";
+const file = "apps/demo/tests/domains/statement_control_tests.blood";
 const base = {
   industry:"Banking",
   keywords:"ISO 20022 camt.053 camt053 bank statement nostro reconciliation cash management SEB booked balance debit credit OPBD CLBD",

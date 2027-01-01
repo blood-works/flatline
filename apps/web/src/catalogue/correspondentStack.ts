@@ -2,7 +2,7 @@ import { chart, example } from "./protocols.ts";
 import type { Workflow } from "./types.ts";
 
 const industry = "FX settlement";
-const file = "apps/demo/correspondent_tests.blood";
+const file = "apps/demo/tests/domains/correspondent_tests.blood";
 const ref = (symbol: string, scope: string) => example(symbol, scope, file, file, symbol+" ");
 const source = (section: string, rule: string) => ({
   publisher: "Basel Committee on Banking Supervision", title: "Foreign exchange risks · RMA20",

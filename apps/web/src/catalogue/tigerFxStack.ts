@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Edge, Workflow } from "./types.ts";
 
-const file = "apps/demo/tiger_fx_tests.blood";
+const file = "apps/demo/tests/domains/tiger_fx_tests.blood";
 const base = {
   industry: "Banking",
   keywords: "TigerBeetle Tiger Beetle FX foreign exchange multi currency double entry linked transfers liquidity spread settlement USD INR",

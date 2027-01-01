@@ -18,7 +18,7 @@ const planetary = {
   section: "6D.3.1 · Bundle, Collection, and Product Versioning",
 };
 function machine(symbol: string, scope: string) {
-  const file = "apps/demo/standards_tests.blood";
+  const file = "apps/demo/tests/domains/standards_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 

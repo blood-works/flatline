@@ -2,7 +2,7 @@ import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
 const industry = "Capital markets";
-const file = "apps/demo/fix_stack_tests.blood";
+const file = "apps/demo/tests/stacks/fix_stack_tests.blood";
 const identity = "Use a fresh case key for the venue session, business date, order chain, cancellation request and immutable report interval. The adapter binds original quantity, prior cumulative fill and the report sequence.";
 function source(rule:string): Authority {
   return {

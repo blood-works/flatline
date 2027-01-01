@@ -10,7 +10,7 @@ function bagit(section: string, rule: string, boundary: string): Authority {
   };
 }
 function reference(symbol: string, scope: string) {
-  const file = "apps/demo/preservation_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/preservation_stack_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 

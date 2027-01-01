@@ -223,7 +223,7 @@ export function exportPack(binary: string, destination: string): void {
     throw new Error("Rebuild CLI for the OFBiz eligibility checker");
   }
   files.add(rules.reference.file);
-  files.add("apps/demo/ofbiz_rule_cases_tests.blood");
+  files.add("apps/demo/tests/lifecycles/ofbiz_rule_cases_tests.blood");
 
   const contents = new Map<string, Buffer>();
   contents.set("ofbiz.json", Buffer.from(JSON.stringify(status.ofbiz, null, 2), "utf8"));

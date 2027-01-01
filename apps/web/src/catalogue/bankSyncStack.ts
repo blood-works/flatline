@@ -2,7 +2,7 @@ import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
 const industry = "Banking";
-const file = "apps/demo/bank_sync_tests.blood";
+const file = "apps/demo/tests/domains/bank_sync_tests.blood";
 const ref = (symbol:string, scope:string) => example(symbol,scope,file,file,symbol+" ");
 const part = (slug:string,role:string,contract:string) => ({id:"banking."+slug,role,contract});
 function source(page:"api"|"states", section:string, rule:string, boundary:string):Authority {

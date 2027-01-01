@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Edge, Workflow } from "./types.ts";
 
-const file = "apps/demo/fedwire_return_tests.blood";
+const file = "apps/demo/tests/domains/fedwire_return_tests.blood";
 const base = {
   industry:"Banking",
   keywords:"Fedwire Funds Service ISO 20022 return request recall payment reversal interbank USD camt.056 camt.029 admi.007 pacs.004 pacs.002 UETR",

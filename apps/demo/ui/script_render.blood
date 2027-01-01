@@ -1,0 +1,475 @@
+namespace flatline.example.demo
+
+priv const CONTROL_ROOM_SCRIPT_RENDER: str = r###"<script>
+(function () {
+  "use strict";
+
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var DEMO_QUEUES = ["inventory", "payments", "shipping"];
+  var PHASES = [
+    { id: "Pending",      x: 18,  y: 26,  w: 118, h: 52, color: "#94a3b8" },
+    { id: "Reserving",    x: 168, y: 26,  w: 118, h: 52, color: "#38bdf8" },
+    { id: "Charging",     x: 318, y: 26,  w: 118, h: 52, color: "#f59e0b" },
+    { id: "Shipping",     x: 468, y: 26,  w: 118, h: 52, color: "#38bdf8" },
+    { id: "Completed",    x: 618, y: 26,  w: 122, h: 52, color: "#10b981" },
+    { id: "Compensating", x: 318, y: 136, w: 134, h: 52, color: "#f43f5e" },
+    { id: "Compensated",  x: 494, y: 136, w: 118, h: 52, color: "#a78bfa" },
+    { id: "Escalated",    x: 632, y: 136, w: 108, h: 52, color: "#f43f5e" }
+  ];
+  var EDGES = [
+    { x1: 136, y1: 52,  x2: 168, y2: 52,  color: "#475569" },
+    { x1: 286, y1: 52,  x2: 318, y2: 52,  color: "#475569" },
+    { x1: 436, y1: 52,  x2: 468, y2: 52,  color: "#475569" },
+    { x1: 586, y1: 52,  x2: 618, y2: 52,  color: "#10b981" },
+    { x1: 227, y1: 78,  x2: 530, y2: 136, color: "#f59e0b" },
+    { x1: 377, y1: 78,  x2: 377, y2: 136, color: "#f43f5e" },
+    { x1: 527, y1: 78,  x2: 410, y2: 136, color: "#f43f5e" },
+    { x1: 452, y1: 162, x2: 494, y2: 162, color: "#a78bfa" },
+    { x1: 385, y1: 188, x2: 686, y2: 188, color: "#f43f5e", curved: true }
+  ];
+
+  var state = {
+    polling: true,
+    pollTimer: null,
+    orderSeq: 1,
+    selectedWorkflowId: null,
+    phaseFilter: null,
+    mermaidLoaded: false,
+    mermaidOpen: false,
+    workflows: [],
+    unknowns: [],
+    moreUnknown: false,
+    moreDead: false,
+    dlqs: [],
+    queues: {},
+    prevTransitions: null,
+    txHistory: []
+  };
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function svgEl(tag, attrs) {
+    var node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      var keys = Object.keys(attrs);
+      for (var i = 0; i < keys.length; i++) {
+        node.setAttribute(keys[i], String(attrs[keys[i]]));
+      }
+    }
+    return node;
+  }
+
+  function setToast(msg, tone) {
+    var box = document.getElementById("action-toast");
+    box.textContent = msg;
+    box.className = "toast" + (tone ? (" " + tone) : "");
+  }
+
+  function phaseTone(phase) {
+    if (phase === "Completed") return "ok";
+    if (phase === "Charging" || phase === "Pending") return "warn";
+    if (phase === "Reserving" || phase === "Shipping") return "info";
+    if (phase === "Compensated") return "violet";
+    if (phase === "Compensating" || phase === "Escalated") return "err";
+    return "";
+  }
+
+  function formatRelativeNs(ns) {
+    if (!ns || ns <= 0) return "-";
+    var ms = Math.floor(ns / 1000000);
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) return String(ns);
+    var hh = String(d.getHours()).padStart(2, "0");
+    var mm = String(d.getMinutes()).padStart(2, "0");
+    var ss = String(d.getSeconds()).padStart(2, "0");
+    return hh + ":" + mm + ":" + ss;
+  }
+
+  function parsePrometheus(raw) {
+    var totals = {
+      transitions: 0,
+      claimed: 0,
+      succeeded: 0,
+      unknown: 0,
+      dlq: 0
+    };
+    var lines = String(raw || "").split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line || line.charAt(0) === "#") continue;
+      var parts = line.split(/\s+/);
+      if (parts.length < 2) continue;
+      var metric = parts[0];
+      var val = parseFloat(parts[1]);
+      if (isNaN(val)) continue;
+      if (metric.indexOf("flatline_transitions_total") === 0) {
+        totals.transitions += val;
+      } else if (metric.indexOf("flatline_intents_claimed_total") === 0) {
+        totals.claimed += val;
+      } else if (metric.indexOf("flatline_unknown_outcomes_total") === 0) {
+        totals.unknown += val;
+      } else if (metric.indexOf("flatline_dead_letters_total") === 0) {
+        totals.dlq += val;
+      } else if (
+        metric.indexOf("flatline_activity_duration_seconds_count") === 0 &&
+        metric.indexOf('status="Succeeded"') !== -1
+      ) {
+        totals.succeeded += val;
+      }
+    }
+    return totals;
+  }
+
+  function renderSparkline() {
+    var svg = document.getElementById("kpi-sparkline");
+    var children = [];
+    var hist = state.txHistory;
+    var w = 220;
+    var h = 36;
+    if (hist.length === 0) {
+      children.push(svgEl("line", { x1: 0, y1: h - 2, x2: w, y2: h - 2, stroke: "#232d42", "stroke-width": 1.5 }));
+      svg.replaceChildren.apply(svg, children);
+      return;
+    }
+    var maxVal = 1;
+    for (var i = 0; i < hist.length; i++) {
+      if (hist[i] > maxVal) maxVal = hist[i];
+    }
+    var barW = w / 30;
+    var offset = 30 - hist.length;
+    var pts = [];
+    for (var j = 0; j < hist.length; j++) {
+      var x = (offset + j) * barW + barW * 0.5;
+      var norm = hist[j] / maxVal;
+      var y = h - 3 - norm * (h - 8);
+      pts.push(x.toFixed(1) + "," + y.toFixed(1));
+      var bh = Math.max(2, norm * (h - 6));
+      children.push(svgEl("rect", {
+        x: ((offset + j) * barW + 1).toFixed(1),
+        y: (h - bh).toFixed(1),
+        width: Math.max(2, barW - 2).toFixed(1),
+        height: bh.toFixed(1),
+        rx: 1.5,
+        fill: hist[j] > 0 ? "rgba(56, 189, 248, 0.35)" : "rgba(35, 45, 66, 0.5)"
+      }));
+    }
+    if (pts.length >= 2) {
+      children.push(svgEl("polyline", {
+        points: pts.join(" "),
+        fill: "none",
+        stroke: "#38bdf8",
+        "stroke-width": 1.8,
+        "stroke-linejoin": "round",
+        "stroke-linecap": "round"
+      }));
+    }
+    svg.replaceChildren.apply(svg, children);
+    var latest = hist[hist.length - 1];
+    document.getElementById("kpi-spark-sub").textContent = "+" + latest + " tx last poll · " + hist.length + "/30 samples";
+  }
+
+  function renderStatechart() {
+    var svg = document.getElementById("statechart-svg");
+    var counts = {};
+    for (var i = 0; i < state.workflows.length; i++) {
+      var tag = state.workflows[i].status_tag || "Pending";
+      counts[tag] = (counts[tag] || 0) + 1;
+    }
+
+    var nodes = [];
+    var defs = svgEl("defs");
+    var marker = svgEl("marker", {
+      id: "arrow",
+      viewBox: "0 0 10 10",
+      refX: "8",
+      refY: "5",
+      markerWidth: "6",
+      markerHeight: "6",
+      orient: "auto-start-reverse"
+    });
+    marker.appendChild(svgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#64748b" }));
+    defs.appendChild(marker);
+    nodes.push(defs);
+
+    for (var e = 0; e < EDGES.length; e++) {
+      var edge = EDGES[e];
+      if (edge.curved) {
+        nodes.push(svgEl("path", {
+          d: "M " + edge.x1 + " " + edge.y1 + " Q 535 216 " + edge.x2 + " " + edge.y2,
+          fill: "none",
+          stroke: edge.color,
+          "stroke-width": "1.6",
+          "stroke-dasharray": "4 3",
+          "marker-end": "url(#arrow)",
+          opacity: "0.7"
+        }));
+      } else {
+        nodes.push(svgEl("line", {
+          x1: edge.x1, y1: edge.y1, x2: edge.x2, y2: edge.y2,
+          stroke: edge.color,
+          "stroke-width": "1.8",
+          "marker-end": "url(#arrow)",
+          opacity: "0.75"
+        }));
+      }
+    }
+
+    for (var p = 0; p < PHASES.length; p++) {
+      (function (ph) {
+        var count = counts[ph.id] || 0;
+        var active = count > 0;
+        var selected = state.phaseFilter === ph.id;
+        var g = svgEl("g", { style: "cursor:pointer;" });
+        g.addEventListener("click", function () {
+          state.phaseFilter = (state.phaseFilter === ph.id) ? null : ph.id;
+          renderPhaseFilterPill();
+          renderStatechart();
+          renderWorkflowsTable();
+        });
+        g.appendChild(svgEl("rect", {
+          x: ph.x,
+          y: ph.y,
+          width: ph.w,
+          height: ph.h,
+          rx: 9,
+          fill: selected ? "rgba(56, 189, 248, 0.22)" : (active ? "#172033" : "#0d131f"),
+          stroke: (active || selected) ? ph.color : "#263248",
+          "stroke-width": (active || selected) ? "2" : "1.2"
+        }));
+        var title = svgEl("text", {
+          x: ph.x + ph.w / 2,
+          y: ph.y + 22,
+          "text-anchor": "middle",
+          fill: active ? "#f8fafc" : "#94a3b8",
+          "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+          "font-size": "12",
+          "font-weight": "700"
+        });
+        title.textContent = ph.id;
+        g.appendChild(title);
+
+        var badge = svgEl("text", {
+          x: ph.x + ph.w / 2,
+          y: ph.y + 40,
+          "text-anchor": "middle",
+          fill: active ? ph.color : "#475569",
+          "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+          "font-size": "11",
+          "font-weight": "600"
+        });
+        badge.textContent = count + (count === 1 ? " wf" : " wfs");
+        g.appendChild(badge);
+        nodes.push(g);
+      })(PHASES[p]);
+    }
+
+    svg.replaceChildren.apply(svg, nodes);
+  }
+
+  function renderPhaseFilterPill() {
+    var pill = document.getElementById("phase-filter-pill");
+    if (!state.phaseFilter) {
+      pill.style.display = "none";
+      pill.textContent = "";
+      return;
+    }
+    pill.style.display = "inline-flex";
+    pill.className = "pill info";
+    pill.textContent = "Filter: " + state.phaseFilter + " (click to clear)";
+    pill.style.cursor = "pointer";
+    pill.onclick = function () {
+      state.phaseFilter = null;
+      renderPhaseFilterPill();
+      renderStatechart();
+      renderWorkflowsTable();
+    };
+  }
+
+  function renderQueues() {
+    var strip = document.getElementById("queue-strip");
+    var chips = [];
+    for (var i = 0; i < DEMO_QUEUES.length; i++) {
+      (function (q) {
+        var paused = !!state.queues[q];
+        var chip = el("div", "queue-chip");
+        chip.appendChild(el("span", "", "q:" + q));
+        var st = el("span", "pill " + (paused ? "warn" : "ok"), paused ? "PAUSED" : "ACTIVE");
+        chip.appendChild(st);
+        var btn = el("button", "btn btn-sm " + (paused ? "btn-emerald" : "btn-amber"), paused ? "Resume" : "Pause");
+        btn.type = "button";
+        btn.addEventListener("click", function () {
+          toggleQueue(q, !paused);
+        });
+        chip.appendChild(btn);
+        chips.push(chip);
+      })(DEMO_QUEUES[i]);
+    }
+    strip.replaceChildren.apply(strip, chips);
+  }
+
+  function suggestedSucceededOutput(intent) {
+    var orderId = intent.workflow_id || "unknown";
+    if (orderId.indexOf("order:") === 0) {
+      orderId = orderId.slice(6);
+    }
+    var name = intent.activity_name || "";
+    if (name === "charge_payment") {
+      return JSON.stringify({ payment_id: "pay-reconciled-" + orderId });
+    }
+    if (name === "reserve_inventory") {
+      return JSON.stringify({ reservation_id: "res-reconciled-" + orderId });
+    }
+    if (name === "ship_order") {
+      return JSON.stringify({ tracking_id: "trk-reconciled-" + orderId });
+    }
+    if (name === "refund_payment") {
+      return JSON.stringify({ refunded: "pay-" + orderId, amount_cents: 100 });
+    }
+    if (name === "release_inventory") {
+      return JSON.stringify({ released: "res-" + orderId });
+    }
+    return JSON.stringify({ reconciled: true });
+  }
+
+  function renderUnknownAndDlq() {
+    var unkPill = document.getElementById("unknown-count-pill");
+    unkPill.textContent = "UNK: " + state.unknowns.length + (state.moreUnknown ? "+ (use CLI for more)" : "");
+    unkPill.className = "pill " + (state.unknowns.length > 0 ? "warn" : "ok");
+
+    var dlqPill = document.getElementById("dlq-count-pill");
+    dlqPill.textContent = "DLQ: " + state.dlqs.length + (state.moreDead ? "+ (use CLI for more)" : "");
+    dlqPill.className = "pill " + (state.dlqs.length > 0 ? "err" : "ok");
+
+    var unkBox = document.getElementById("unknown-list");
+    if (state.unknowns.length === 0) {
+      unkBox.replaceChildren(el("div", "empty-box", "No parked UnknownOutcome intents. Launch a Crash-on-Charge order to test safe reconciliation."));
+    } else {
+      var cards = [];
+      for (var i = 0; i < state.unknowns.length; i++) {
+        (function (intent) {
+          var card = el("div", "intent-card");
+          var head = el("div", "intent-head");
+          head.appendChild(el("span", "", intent.workflow_id + " · " + intent.activity_name));
+          head.appendChild(el("span", "pill warn", "attempt " + intent.attempt));
+          card.appendChild(head);
+          card.appendChild(el("div", "intent-meta", "key: " + intent.idempotency_key));
+          if (intent.error_detail) {
+            card.appendChild(el("div", "intent-meta", "reason: " + intent.error_detail));
+          }
+          var btns = el("div", "intent-btns");
+          var bOk = el("button", "btn btn-sm btn-emerald", "Confirm Succeeded");
+          bOk.type = "button";
+          bOk.addEventListener("click", function () {
+            reconcileIntent(intent.idempotency_key, intent.attempt, {
+              ConfirmedSucceeded: { output_json: suggestedSucceededOutput(intent) }
+            }, "ConfirmedSucceeded");
+          });
+          var bNot = el("button", "btn btn-sm btn-cyan", "Confirm Not Executed");
+          bNot.type = "button";
+          bNot.addEventListener("click", function () {
+            reconcileIntent(intent.idempotency_key, intent.attempt, "ConfirmedNotExecuted", "ConfirmedNotExecuted");
+          });
+          var bFail = el("button", "btn btn-sm btn-rose", "Confirm Failed");
+          bFail.type = "button";
+          bFail.addEventListener("click", function () {
+            reconcileIntent(intent.idempotency_key, intent.attempt, {
+              ConfirmedFailed: { detail: "confirmed failed via control room" }
+            }, "ConfirmedFailed");
+          });
+          btns.appendChild(bOk);
+          btns.appendChild(bNot);
+          btns.appendChild(bFail);
+          card.appendChild(btns);
+          cards.push(card);
+        })(state.unknowns[i]);
+      }
+      unkBox.replaceChildren.apply(unkBox, cards);
+    }
+
+    var dlqBox = document.getElementById("dlq-list");
+    if (state.dlqs.length === 0) {
+      dlqBox.replaceChildren(el("div", "empty-box", "Dead-letter queue is empty."));
+    } else {
+      var dlqCards = [];
+      for (var j = 0; j < state.dlqs.length; j++) {
+        (function (intent) {
+          var card = el("div", "intent-card dlq");
+          var head = el("div", "intent-head");
+          head.appendChild(el("span", "", intent.workflow_id + " · " + intent.activity_name));
+          head.appendChild(el("span", "pill err", "q:" + intent.queue + " · attempt " + intent.attempt));
+          card.appendChild(head);
+          card.appendChild(el("div", "intent-meta", "key: " + intent.idempotency_key));
+          if (intent.error_detail) {
+            card.appendChild(el("div", "intent-meta", "error: " + intent.error_detail));
+          }
+          var btns = el("div", "intent-btns");
+          var bRep = el("button", "btn btn-sm btn-cyan", "Replay");
+          bRep.type = "button";
+          bRep.addEventListener("click", function () {
+            replayDeadLetter(intent.idempotency_key, intent.attempt);
+          });
+          btns.appendChild(bRep);
+          card.appendChild(btns);
+          dlqCards.push(card);
+        })(state.dlqs[j]);
+      }
+      dlqBox.replaceChildren.apply(dlqBox, dlqCards);
+    }
+  }
+
+  function renderWorkflowsTable() {
+    var tbody = document.getElementById("wf-tbody");
+    var filtered = [];
+    for (var i = 0; i < state.workflows.length; i++) {
+      var wf = state.workflows[i];
+      if (!state.phaseFilter || wf.status_tag === state.phaseFilter) {
+        filtered.push(wf);
+      }
+    }
+    filtered.sort(function (a, b) {
+      return (b.updated_at_ns || 0) - (a.updated_at_ns || 0);
+    });
+
+    document.getElementById("wf-count-pill").textContent =
+      filtered.length + (state.phaseFilter ? (" / " + state.workflows.length + " (" + state.phaseFilter + ")") : " workflows");
+
+    if (filtered.length === 0) {
+      var tr = el("tr");
+      var td = el("td", "", "No workflows match the current view.");
+      td.colSpan = 5;
+      td.style.color = "#64748b";
+      td.style.textAlign = "center";
+      td.style.padding = "18px";
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+
+    var rows = [];
+    for (var j = 0; j < filtered.length; j++) {
+      (function (wf) {
+        var tr = el("tr", state.selectedWorkflowId === wf.workflow_id ? "selected" : "");
+        tr.addEventListener("click", function () {
+          state.selectedWorkflowId = wf.workflow_id;
+          renderWorkflowsTable();
+          inspectWorkflow(wf.workflow_id);
+        });
+        tr.appendChild(el("td", "", wf.workflow_id));
+        var tdPhase = el("td");
+        tdPhase.appendChild(el("span", "pill " + phaseTone(wf.status_tag), wf.status_tag || "Pending"));
+        tr.appendChild(tdPhase);
+        tr.appendChild(el("td", "", "v" + wf.revision));
+        tr.appendChild(el("td", "", wf.workflow_type || "-"));
+        tr.appendChild(el("td", "", formatRelativeNs(wf.updated_at_ns)));
+        rows.push(tr);
+      })(filtered[j]);
+    }
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+"###

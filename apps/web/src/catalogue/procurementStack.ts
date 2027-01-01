@@ -2,7 +2,7 @@ import { chart, example } from "./protocols.ts";
 import type { Workflow } from "./types.ts";
 
 function reducer(symbol: string, scope: string) {
-  const file = "apps/demo/procurement_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/procurement_stack_tests.blood";
   return example(symbol, "Pure local policy over validated Peppol message facts. " + scope, file, file, symbol);
 }
 

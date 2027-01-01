@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Edge, Workflow } from "./types.ts";
 
-const file = "apps/demo/fx_settlement_tests.blood";
+const file = "apps/demo/tests/domains/fx_settlement_tests.blood";
 const common = {
   industry:"FX settlement",
   identity:"Pin the Airwallex account, conversion ID, approval generation, booking time, maturity instant, sell and buy currencies, exact principal amounts and included fee.",

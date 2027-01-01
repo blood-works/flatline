@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Workflow } from "./types.ts";
 
-const file = "apps/demo/returns_inspection_tests.blood";
+const file = "apps/demo/tests/domains/returns_inspection_tests.blood";
 
 export const returnsInspection: Workflow = {
   id: "retail.returns-inspection", title: "Returns inspection",

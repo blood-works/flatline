@@ -1,0 +1,395 @@
+namespace flatline.example.demo
+
+priv const CONTROL_ROOM_SCRIPT_ACTIONS: str = r###"  function renderInspector(detail, auditEntries) {
+    var body = document.getElementById("inspector-body");
+    var sub = document.getElementById("inspector-subtitle");
+    var closeBtn = document.getElementById("btn-clear-selection");
+
+    if (!detail) {
+      sub.textContent = "Select a workflow from the table to inspect";
+      closeBtn.style.display = "none";
+      body.replaceChildren(el("div", "empty-box", "No workflow selected yet. Click any workflow row to inspect its decoded OrderState JSON, activity intents, and ordered audit log."));
+      return;
+    }
+
+    var env = detail.envelope;
+    sub.textContent = env.workflow_id + " · phase=" + env.status_tag + " · rev=" + env.revision;
+    closeBtn.style.display = "inline-block";
+
+    var frag = document.createDocumentFragment();
+
+    var stateSec = el("div", "inspector-section");
+    stateSec.appendChild(el("div", "inspector-label", "Decoded State JSON (rev " + env.revision + ")"));
+    var pretty = env.state_json || "{}";
+    try {
+      pretty = JSON.stringify(JSON.parse(env.state_json), null, 2);
+    } catch (_e) {}
+    stateSec.appendChild(el("pre", "code-box", pretty));
+    frag.appendChild(stateSec);
+
+    var intentsSec = el("div", "inspector-section");
+    var intents = detail.intents || [];
+    intentsSec.appendChild(el("div", "inspector-label", "Activity Intents (" + intents.length + ")"));
+    if (intents.length === 0) {
+      intentsSec.appendChild(el("div", "empty-box", "No activity intents recorded."));
+    } else {
+      for (var i = 0; i < intents.length; i++) {
+        var it = intents[i];
+        var item = el("div", "audit-item");
+        var head = el("div", "audit-head");
+        head.appendChild(el("span", "", it.activity_name + " [q:" + it.queue + "]"));
+        head.appendChild(el("span", "", String(it.status) + " · att:" + it.attempt));
+        item.appendChild(head);
+        item.appendChild(el("div", "audit-detail", "key=" + it.idempotency_key + (it.error_detail ? (" · err=" + it.error_detail) : "")));
+        intentsSec.appendChild(item);
+      }
+    }
+    frag.appendChild(intentsSec);
+
+    var auditSec = el("div", "inspector-section");
+    var entries = auditEntries || detail.audit_log || [];
+    auditSec.appendChild(el("div", "inspector-label", "Immutable Audit Log (" + entries.length + " entries)"));
+    for (var j = 0; j < entries.length; j++) {
+      var a = entries[j];
+      var aItem = el("div", "audit-item");
+      var aHead = el("div", "audit-head");
+      aHead.appendChild(el("span", "", "#" + a.seq + " · " + String(a.kind) + (a.event_name ? (" (" + a.event_name + ")") : "")));
+      aHead.appendChild(el("span", "", "rev " + a.revision + " · " + formatRelativeNs(a.at_ns)));
+      aItem.appendChild(aHead);
+      if (a.detail || a.idempotency_key) {
+        aItem.appendChild(el("div", "audit-detail", (a.detail || "") + (a.idempotency_key ? (" [" + a.idempotency_key + "]") : "")));
+      }
+      auditSec.appendChild(aItem);
+    }
+    frag.appendChild(auditSec);
+
+    body.replaceChildren(frag);
+  }
+
+  async function inspectWorkflow(workflowId) {
+    try {
+      var enc = encodeURIComponent(workflowId);
+      var results = await Promise.all([
+        fetch("/admin/v1/workflows/" + enc),
+        fetch("/admin/v1/workflows/" + enc + "/audit")
+      ]);
+      if (state.selectedWorkflowId !== workflowId) return;
+      if (!results[0].ok) {
+        setToast("Failed to inspect " + workflowId + " (HTTP " + results[0].status + ")", "err");
+        return;
+      }
+      var detail = await results[0].json();
+      var audit = results[1].ok ? await results[1].json() : detail.audit_log;
+      if (state.selectedWorkflowId !== workflowId) return;
+      renderInspector(detail, audit);
+    } catch (err) {
+      if (state.selectedWorkflowId !== workflowId) return;
+      setToast("Inspect error: " + String(err), "err");
+    }
+  }
+
+  async function launchOrder(simulateCrash) {
+    var seq = state.orderSeq++;
+    var suffix = Date.now().toString(36).slice(-4) + "-" + seq;
+    var payload = {
+      order_id: (simulateCrash ? "crash-" : "ord-") + suffix,
+      customer_id: "cust-" + (100 + seq),
+      amount_cents: simulateCrash ? 12900 : (2500 + (seq * 700) % 9000),
+      simulate_crash_on_charge: !!simulateCrash
+    };
+    try {
+      var res = await fetch("/orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      var text = await res.text();
+      if (!res.ok) {
+        setToast("POST /orders failed (" + res.status + "): " + text, "err");
+        return null;
+      }
+      var data = JSON.parse(text);
+      setToast(
+        "Created " + data.workflow_id + " (status=" + data.status_tag + ", crash=" + payload.simulate_crash_on_charge + ")",
+        simulateCrash ? "warn" : "ok"
+      );
+      await pollAll();
+      return data;
+    } catch (err) {
+      setToast("POST /orders error: " + String(err), "err");
+      return null;
+    }
+  }
+
+  async function launchBurstMixed() {
+    setToast("Firing 10 mixed orders (8 normal + 2 crash-on-charge)...", "info");
+    var tasks = [];
+    for (var i = 0; i < 10; i++) {
+      var crash = (i === 3 || i === 7);
+      var seq = state.orderSeq++;
+      var suffix = Date.now().toString(36).slice(-4) + "-b" + seq;
+      var payload = {
+        order_id: (crash ? "crash-" : "ord-") + suffix,
+        customer_id: "burst-" + (i + 1),
+        amount_cents: 1999 + i * 500,
+        simulate_crash_on_charge: crash
+      };
+      tasks.push(fetch("/orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }));
+    }
+    try {
+      var resps = await Promise.all(tasks);
+      var okCount = 0;
+      for (var j = 0; j < resps.length; j++) {
+        if (resps[j].ok) okCount++;
+      }
+      setToast("Burst submitted: " + okCount + "/10 accepted (8 normal, 2 crash-on-charge).", "ok");
+      await pollAll();
+    } catch (err) {
+      setToast("Burst error: " + String(err), "err");
+    }
+  }
+
+  function reviewEvidence(nonExecution) {
+    var actor = window.prompt("Operator ID");
+    if (!actor) return null;
+    var reference = window.prompt("Redacted evidence reference. Do not paste the receipt.");
+    if (!reference) return null;
+    if (nonExecution && !window.confirm("Have you ruled out a delayed provider effect? A missing receipt alone is inconclusive.")) return null;
+    return { actor: actor, reference: reference, late_effect_excluded: nonExecution };
+  }
+
+  async function reconcileIntent(idempotencyKey, expectedAttempt, outcome, label) {
+    if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1) {
+      setToast("Cannot verify attempt number", "err");
+      return;
+    }
+    var evidence = reviewEvidence(label === "ConfirmedNotExecuted");
+    if (!evidence) return;
+    try {
+      var res = await fetch("/admin/v1/intents/reconcile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idempotency_key: idempotencyKey, expected_attempt: expectedAttempt, outcome: outcome, evidence: evidence })
+      });
+      var text = await res.text();
+      if (!res.ok) {
+        setToast("Reconcile failed (" + res.status + "): " + text, "err");
+        return;
+      }
+      setToast("Reconciled " + idempotencyKey + " -> " + label, "ok");
+      await pollAll();
+    } catch (err) {
+      setToast("Reconcile error: " + String(err), "err");
+    }
+  }
+
+  async function replayDeadLetter(idempotencyKey, expectedAttempt) {
+    if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1) {
+      setToast("Cannot verify attempt number", "err");
+      return;
+    }
+    var evidence = reviewEvidence(false);
+    if (!evidence) return;
+    try {
+      var res = await fetch("/admin/v1/intents/replay", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          idempotency_key: idempotencyKey,
+          expected_attempt: expectedAttempt,
+          evidence: evidence,
+          reason: "replayed via Flatline Live Control Room"
+        })
+      });
+      var text = await res.text();
+      if (!res.ok) {
+        setToast("DLQ replay failed (" + res.status + "): " + text, "err");
+        return;
+      }
+      setToast("Replayed DLQ intent " + idempotencyKey + " back to Pending.", "ok");
+      await pollAll();
+    } catch (err) {
+      setToast("DLQ replay error: " + String(err), "err");
+    }
+  }
+
+  async function toggleQueue(queueName, pause) {
+    var action = pause ? "pause" : "resume";
+    try {
+      var res = await fetch("/admin/v1/queues/" + encodeURIComponent(queueName) + "/" + action, {
+        method: "POST"
+      });
+      if (!res.ok) {
+        setToast("Queue " + action + " failed (" + res.status + ")", "err");
+        return;
+      }
+      var data = await res.json();
+      state.queues[queueName] = !!data.paused;
+      renderQueues();
+      setToast("Queue '" + queueName + "' is now " + (data.paused ? "PAUSED" : "ACTIVE") + ".", data.paused ? "warn" : "ok");
+    } catch (err) {
+      setToast("Queue toggle error: " + String(err), "err");
+    }
+  }
+
+  async function loadMermaid() {
+    var drawer = document.getElementById("mermaid-drawer");
+    try {
+      var res = await fetch("/admin/v1/statecharts/order.fulfillment");
+      if (!res.ok) {
+        drawer.textContent = "Failed to load statechart (HTTP " + res.status + ")";
+        return;
+      }
+      var data = await res.json();
+      drawer.textContent = data.mermaid || "";
+      state.mermaidLoaded = true;
+    } catch (err) {
+      drawer.textContent = "Statechart fetch error: " + String(err);
+    }
+  }
+
+  let pollInFlight = false;
+  let pollQueued = false;
+
+  async function pollAll() {
+    if (pollInFlight) {
+      pollQueued = true;
+      return;
+    }
+    pollInFlight = true;
+    try {
+      var fetches = [
+        fetch("/health"),
+        fetch("/metrics"),
+        fetch("/admin/v1/workflows"),
+        fetch("/admin/v1/intents/unknown-outcomes"),
+        fetch("/admin/v1/intents/dead-letters")
+      ];
+      for (var q = 0; q < DEMO_QUEUES.length; q++) {
+        fetches.push(fetch("/admin/v1/queues/" + encodeURIComponent(DEMO_QUEUES[q])));
+      }
+      var resps = await Promise.all(fetches);
+
+      var healthPill = document.getElementById("health-pill");
+      var healthText = document.getElementById("health-text");
+      if (resps[0].ok) {
+        var hText = (await resps[0].text()).trim();
+        healthPill.className = "pill ok";
+        healthText.textContent = "HEALTH: " + hText.toUpperCase();
+      } else {
+        healthPill.className = "pill err";
+        healthText.textContent = "HEALTH: HTTP " + resps[0].status;
+      }
+
+      if (resps[1].ok) {
+        var metricsRaw = await resps[1].text();
+        var m = parsePrometheus(metricsRaw);
+        document.getElementById("kpi-transitions").textContent = String(Math.round(m.transitions));
+        document.getElementById("kpi-claimed").textContent = String(Math.round(m.claimed));
+        document.getElementById("kpi-completed").textContent = String(Math.round(m.succeeded));
+        document.getElementById("kpi-unknown").textContent = String(Math.round(m.unknown));
+        var curTx = Math.round(m.transitions);
+        var delta = (state.prevTransitions === null) ? 0 : Math.max(0, curTx - state.prevTransitions);
+        state.prevTransitions = curTx;
+        state.txHistory.push(delta);
+        if (state.txHistory.length > 30) state.txHistory.shift();
+        renderSparkline();
+      }
+
+      if (resps[2].ok) {
+        state.workflows = await resps[2].json();
+        renderStatechart();
+        renderWorkflowsTable();
+      }
+      if (resps[3].ok) {
+        var parked = await resps[3].json();
+        state.unknowns = parked.items;
+        state.moreUnknown = parked.truncated;
+      }
+      if (resps[4].ok) {
+        var dead = await resps[4].json();
+        state.dlqs = dead.items;
+        state.moreDead = dead.truncated;
+      }
+      renderUnknownAndDlq();
+
+      for (var qi = 0; qi < DEMO_QUEUES.length; qi++) {
+        var qResp = resps[5 + qi];
+        if (qResp && qResp.ok) {
+          var qData = await qResp.json();
+          state.queues[DEMO_QUEUES[qi]] = !!qData.paused;
+        }
+      }
+      renderQueues();
+
+      if (state.selectedWorkflowId) {
+        await inspectWorkflow(state.selectedWorkflowId);
+      }
+    } catch (err) {
+      var hp = document.getElementById("health-pill");
+      hp.className = "pill err";
+      document.getElementById("health-text").textContent = "OFFLINE";
+    } finally {
+      pollInFlight = false;
+      if (pollQueued) {
+        pollQueued = false;
+        pollAll();
+      }
+    }
+  }
+
+  function startPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(function () {
+      if (state.polling && !pollInFlight) pollAll();
+    }, 1000);
+  }
+
+  document.getElementById("btn-normal-order").addEventListener("click", function () {
+    launchOrder(false);
+  });
+  document.getElementById("btn-crash-order").addEventListener("click", function () {
+    launchOrder(true);
+  });
+  document.getElementById("btn-burst-orders").addEventListener("click", function () {
+    launchBurstMixed();
+  });
+  document.getElementById("btn-refresh").addEventListener("click", function () {
+    pollAll();
+  });
+  document.getElementById("btn-toggle-poll").addEventListener("click", function () {
+    state.polling = !state.polling;
+    document.getElementById("btn-toggle-poll").textContent = state.polling ? "Pause Polling" : "Resume Polling";
+    var pp = document.getElementById("poll-pill");
+    pp.className = "pill " + (state.polling ? "info" : "warn");
+    document.getElementById("poll-text").textContent = state.polling ? "POLL 1.0s" : "POLL PAUSED";
+  });
+  document.getElementById("btn-toggle-mermaid").addEventListener("click", function () {
+    state.mermaidOpen = !state.mermaidOpen;
+    var drawer = document.getElementById("mermaid-drawer");
+    drawer.className = "mermaid-drawer" + (state.mermaidOpen ? " open" : "");
+    document.getElementById("btn-toggle-mermaid").textContent = state.mermaidOpen ? "Hide Verified Mermaid" : "Show Verified Mermaid";
+    if (state.mermaidOpen && !state.mermaidLoaded) {
+      loadMermaid();
+    }
+  });
+  document.getElementById("btn-clear-selection").addEventListener("click", function () {
+    state.selectedWorkflowId = null;
+    renderWorkflowsTable();
+    renderInspector(null, null);
+  });
+
+  renderStatechart();
+  renderQueues();
+  renderSparkline();
+  pollAll();
+  startPolling();
+})();
+</script>
+</body>
+</html>
+"###

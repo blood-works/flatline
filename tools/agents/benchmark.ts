@@ -71,16 +71,16 @@ const CASES: Record<string, CaseSpec> = {
     "An old operator decision reopens a later uncertain charge. Only accept evidence for the exact attempt being reviewed.",
   ],
   sync: [
-    "apps/demo/drive_sync_tests.blood",
-    "apps/demo/drive_sync_tests.blood",
+    "apps/demo/tests/domains/drive_sync_tests.blood",
+    "apps/demo/tests/domains/drive_sync_tests.blood",
     "DriveChangeMachine",
     "more == !page.new_start.is_empty()",
     "more && page.new_start.is_empty()",
     "A valid Drive continuation is rejected and ambiguous pages can advance the durable cursor. Preserve atomic projection across SQLite restart.",
   ],
   payment: [
-    "apps/demo/tiger_recovery_tests.blood",
-    "apps/demo/tiger_recovery_tests.blood",
+    "apps/demo/tests/domains/tiger_recovery_tests.blood",
+    "apps/demo/tests/domains/tiger_recovery_tests.blood",
     "TigerProof",
     "e.attempt != attempt || e.request",
     "e.attempt > attempt || e.request",
@@ -100,6 +100,22 @@ function fingerprint(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
+function copyPackageSources(srcDir: string, target: string): void {
+  mkdirSync(target, { recursive: true });
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = join(srcDir, entry.name);
+    const dstPath = join(target, entry.name);
+    if (entry.isDirectory()) {
+      copyPackageSources(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      const ext = extname(entry.name);
+      if (ext === ".blood" || ext === ".c") {
+        copyFileSync(srcPath, dstPath);
+      }
+    }
+  }
+}
+
 function workspace(dest: string): void {
   for (const name of ["workspace.blood", "package.lock", "blood-lint.json"]) {
     copyFileSync(join(ROOT, name), join(dest, name));
@@ -111,15 +127,7 @@ function workspace(dest: string): void {
   }
   const members = JSON.parse(match[1]!) as string[];
   for (const member of members) {
-    const target = join(dest, member);
-    mkdirSync(target, { recursive: true });
-    const srcDir = join(ROOT, member);
-    for (const entry of readdirSync(srcDir)) {
-      const ext = extname(entry);
-      if (ext === ".blood" || ext === ".c") {
-        copyFileSync(join(srcDir, entry), join(target, entry));
-      }
-    }
+    copyPackageSources(join(ROOT, member), join(dest, member));
   }
 }
 

@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Edge, Workflow } from "./types.ts";
 
-const file = "apps/demo/xero_batch_tests.blood";
+const file = "apps/demo/tests/domains/xero_batch_tests.blood";
 const base = {
   industry:"Accounting",
   keywords:"Xero batch payments PAYBATCH bills multi currency accounts payable invoice reconciliation ERP sync",

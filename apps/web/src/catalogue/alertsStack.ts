@@ -3,7 +3,7 @@ import type { Authority, Workflow } from "./types.ts";
 
 const industry = "Critical communications";
 function reducer(symbol:string, scope:string) {
-  const file = "apps/demo/alerts_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/alerts_stack_tests.blood";
   return example(symbol, "Offline synthetic Test and Exercise fixtures only. " + scope, file, file, symbol);
 }
 function cap(section:string, rule:string, boundary:string): Authority {

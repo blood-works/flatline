@@ -2,7 +2,7 @@ import { chart, example } from "./protocols.ts";
 import type { Workflow } from "./types.ts";
 
 function reducer(symbol: string, scope: string) {
-  const file = "apps/demo/sync_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/sync_stack_tests.blood";
   return example(symbol, "Pure Blood orchestration with synthetic local handles. " + scope, file, file, symbol);
 }
 

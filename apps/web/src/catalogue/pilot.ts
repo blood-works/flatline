@@ -4,7 +4,7 @@ import { returnsInspection } from "./returnsInspection.ts";
 import type { Workflow } from "./types.ts";
 
 function machine(symbol: string, scope: string): Workflow["reference"] {
-  const file = "apps/demo/catalogue_tests.blood";
+  const file = "apps/demo/tests/domains/catalogue_tests.blood";
   return {
     file, symbol, test: file,
     command: 'blood --frozen test ' + file + ' -k ' + symbol,

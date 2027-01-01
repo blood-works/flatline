@@ -3,7 +3,7 @@ import type { Workflow } from "./types.ts";
 
 const industry = "API synchronisation";
 function reference(symbol: string, scope: string) {
-  const file = "apps/demo/settlement_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/settlement_stack_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 
