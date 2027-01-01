@@ -3458,3 +3458,57 @@ test "blocked journal InvalidState propagates as RunnerError instead of lease_lo
         assert std.sync.Shared.with_mutex(calls) { mut n => n } == 1
     }
 }
+
+priv layer SlowBatchSignalDriver(
+    delivered_ids: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    advance_ns: u64,
+): WorkflowDriver needs { std.sys.Clock.TestControl } {
+    fn deliver_signal(
+        _workflow_id: str,
+        _workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        std.sync.Shared.with_mutex(delivered_ids) { mut ids =>
+            ids.push(signal.signal_id.clone())
+        }
+        std.sys.Clock.Test.advance(std.time.nanos(advance_ns))
+        .Handled
+    }
+}
+
+test "run_signal_pump_once stops batch delivery when monotonic elapsed time exceeds lease_ttl_ns" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let delivered_ids = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move delivered_ids)
+
+    provide { std.sys.Clock.Test } {
+        provide {
+            flatline.workflow.Store.Memory(store.handle())
+            SlowBatchSignalDriver(delivered_ids, 100_000_000)
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            let _ = seed_workflow_with_intents("wf-slow-batch", "pay", ["charge"])?
+            assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+                workflow_id: "wf-slow-batch"
+                signal_id: "sig-slow-1"
+                signal_name: "webhook"
+                payload_json: "{}"
+            })?
+            assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+                workflow_id: "wf-slow-batch"
+                signal_id: "sig-slow-2"
+                signal_name: "webhook"
+                payload_json: "{}"
+            })?
+
+            // Claim both signals with a 50ms lease. Delivering sig-slow-1 advances the clock by 100ms,
+            // so sig-slow-1's own ack expires and sig-slow-2 must NOT be dispatched on the expired batch.
+            let r1 = run_signal_pump_once("pump-slow", 50_000_000, 10)?
+            assert r1.claimed == 2
+            assert r1.delivered == 0
+            assert r1.failed == 1
+            assert std.sync.Shared.with_mutex(delivered_ids) { mut ids => ids.clone() } == ["sig-slow-1"]
+        }
+    }
+}
