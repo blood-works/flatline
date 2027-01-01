@@ -28,6 +28,7 @@ const kit = join(out, "kit");
 const agents = join(kit, "tools/agents");
 mkdirSync(agents, { recursive: true });
 copyFileSync(join(root, "tools/agents/install.ts"), join(agents, "install.ts"));
+cpSync(join(root, "tools/agents/install"), join(agents, "install"), { recursive: true });
 copyFileSync(join(app, "scripts/setup.ts"), join(agents, "setup.ts"));
 
 for (const name of ["package.lock", "LICENSE-MIT", "LICENSE-APACHE"]) {
