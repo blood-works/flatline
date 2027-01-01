@@ -59,11 +59,11 @@ From the repository root, reproduce that check with the same Blood 0.0.28 toolch
 
 ```sh
 draft="$(mktemp -d)/policy.blood"
-bun apps/web/scripts/lab.mjs resilience.backoff --source > "$draft"
-bun apps/web/scripts/lab.mjs resilience.backoff "$draft" Uncertain Wake
+bun apps/web/scripts/tools/lab.mjs resilience.backoff --source > "$draft"
+bun apps/web/scripts/tools/lab.mjs resilience.backoff "$draft" Uncertain Wake
 ```
 
-The [local runner](../apps/web/scripts/lab.mjs) emits JSON. Exit 0 means every state/event pair and named trace matched. Exit 1 means at least one difference, including a newly accepted event. Exit 2 means the check could not run. The browser's agent brief includes the source, current trace and result. A new edit clears the previous result.
+The [local runner](../apps/web/scripts/tools/lab.mjs) emits JSON. Exit 0 means every state/event pair and named trace matched. Exit 1 means at least one difference, including a newly accepted event. Exit 2 means the check could not run. The browser's agent brief includes the source, current trace and result. A new edit clears the previous result.
 
 The editor models a catalogue entry as a pure Blood decision function with fixed states and events. Match one event and source state per line. Return `.Some(.State)` for a transition or `.None` to leave it undefined. A defined self-loop differs from an undefined pair. Event names can denote specific evidence supplied by a fixture. These exercises assume the guards and omit command execution, provider calls and persistence. Use **Source walkthrough** and the cited native tests to check the actual implementation. **Full file** switches to file-relative lines. **Expand code** keeps the step controls with the source.
 
@@ -76,10 +76,10 @@ To connect a section to the [statechart catalogue](catalogue.md), add its sectio
 - For Blood, add or extend an executable test in the owning package. Use a source excerpt and a focused test command. Keep declarations, excerpts and natural-language assignments distinct. A partial block needs its surrounding file.
 - Run `bun run docs:generate` in `apps/web/` after changing public declarations, simulator handlers, related design tests or the publication example. Review the [generated output](../apps/web/src/content/generated.ts) with the source diff. The runtime image also packages the named source files for the full-file viewer.
 - Run `bun run test:docs` in `apps/web/`. It checks the compiler version, regenerates the public reference in memory and executes distinct focused Blood tests and queries from the guides and catalogue. Empty selections, failures, skips and refusals fail the check.
-- After building the WASM, run `bun run test:flows`. The [walkthrough checks](../apps/web/scripts/replay.test.mjs) compare source extracts, scenario branches, agent checkpoints and observed effects for all four worker crashes.
-- In `apps/web/`, run `bun run test:lab` for editor input checks, mutations and compiled handbook models. Run `bun scripts/check-lab.mjs --all` for the complete catalogue. Each distinct Blood module is built once and tested against all charts that use it.
+- After building the WASM, run `bun run test:flows`. The [walkthrough checks](../apps/web/scripts/tests/portal/replay.test.mjs) compare source extracts, scenario branches, agent checkpoints and observed effects for all four worker crashes.
+- In `apps/web/`, run `bun run test:lab` for editor input checks, mutations and compiled handbook models. Run `bun scripts/tools/check-lab.mjs --all` for the complete catalogue. Each distinct Blood module is built once and tested against all charts that use it.
 - After the WASM and Vessel builds, run `bun run test:portal`. It checks direct navigation, internal handbook links, rendered code, source excerpts, machine-readable editions, WASM exports and the proxy allowlist.
-- For a new shell example, add a corresponding check in [the runtime suite](../apps/web/scripts/test-docs-runtime.mjs). From `apps/web/` run `bun run test:docs-runtime -- "$BIN_DIR"` with the absolute directory containing the `flatline`, `flatline-demo`, `flatline-sim` and `flatline-erp` binaries built as in [CI](../.github/workflows/ci.yml). It uses disposable loopback services. CI handles dependency installation, compilation and the complete native and VM suites separately.
+- For a new shell example, add a corresponding check in [the runtime suite](../apps/web/scripts/tests/catalogue/test-docs-runtime.mjs). From `apps/web/` run `bun run test:docs-runtime -- "$BIN_DIR"` with the absolute directory containing the `flatline`, `flatline-demo`, `flatline-sim` and `flatline-erp` binaries built as in [CI](../.github/workflows/ci.yml). It uses disposable loopback services. CI handles dependency installation, compilation and the complete native and VM suites separately.
 
 The runtime suite also executes the [CLI and API examples](../apps/web/src/content/consoleExamples.ts) against the local hub. It substitutes ephemeral ports, submits a synthetic payment, reads the resulting workflow and runs the TypeScript lookup with the portal as its base URL. The performance page’s benchmark runs in CI without comparing timings across machines.
 

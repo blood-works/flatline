@@ -67,7 +67,7 @@ export async function labApi(id:string, request:Request) {
   if (!item) return problem(404,"Unknown chart");
   if (request.method === "GET") return respond({
     ...model(item), editor:"/lab/"+id, format:"POST application/json with {source}. Repeat the same POST on 202 after retryAfterMs. A 200 returns version and wasm (base64).",
-    verify:"Run bun apps/web/scripts/lab.mjs " + id + " policy.blood from the checkout. Exit 0 requires the complete transition table and all named paths to match.",
+    verify:"Run bun apps/web/scripts/tools/lab.mjs " + id + " policy.blood from the checkout. Exit 0 requires the complete transition table and all named paths to match.",
   });
   if (request.method !== "POST") return problem(405,"Use GET or POST");
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json")

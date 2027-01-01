@@ -60,7 +60,7 @@ describe("detect-ci-changes", () => {
     for (const path of [
       "apps/web/src/catalogue/pilot.ts",
       "apps/web/bun.lock",
-      "apps/web/scripts/lab.test.mjs",
+      "apps/web/scripts/tests/catalogue/lab.test.mjs",
     ]) {
       const flags = classifyChanges("pull_request", [path]);
       expect(flags.web_lab).toBe(true);
@@ -68,7 +68,7 @@ describe("detect-ci-changes", () => {
       expect(flags.dev_cli).toBe(false);
     }
     expect(classifyChanges("pull_request", ["apps/web/bun.lock"]).database_catalogue).toBe(true);
-    expect(classifyChanges("pull_request", ["apps/web/scripts/erp-stream.test.mjs"]).rail_and_erp).toBe(true);
+    expect(classifyChanges("pull_request", ["apps/web/scripts/tests/ops/erp-stream.test.mjs"]).rail_and_erp).toBe(true);
   });
 
   test("storage or workflow PR runs full Blood suites and all PG16 upgrade/fault/history suites", () => {
@@ -105,7 +105,7 @@ describe("detect-ci-changes", () => {
     for (const path of [
       "apps/dev-cli/tests/update.ts",
       "apps/web/public/install.sh",
-      "apps/web/scripts/fetch-cli.sh",
+      "apps/web/scripts/build/fetch-cli.sh",
     ]) {
       const flags = classifyChanges("pull_request", [path]);
       expect(flags.dev_cli).toBe(true);

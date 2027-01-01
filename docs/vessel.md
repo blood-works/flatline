@@ -12,8 +12,8 @@ Use Blood 0.0.28, Clang 16+ with the wasm32 target, `wasm-ld`, and Bun 1.5+. The
 
 ```sh
 blood pkg fetch
-bash apps/web/scripts/build-wasm.sh
-bun apps/web/scripts/test-wasm-abi.mjs
+bash apps/web/scripts/build/build-wasm.sh
+bun apps/web/scripts/tests/portal/test-wasm-abi.mjs
 
 cd apps/web
 bun install --frozen-lockfile
@@ -36,8 +36,8 @@ The first build writes `apps/web/public/flatline_sim.wasm`. Vessel copies public
 ## Rendering choices
 
 - **Homepage and statecharts.** Vessel prerenders the public pages. The homepage shows a stock reservation. Seven inline examples live at `/statecharts`. The hero river and the red equipment drawings use local canvas renderers. The river is illustrative. Offscreen drawings stop, and reduced motion shows the chart’s result without requiring a player.
-- **Integration examples.** The backorder and enrichment diagrams use [local TypeScript state machines](../apps/web/src/features/flows/examples.ts) and synthetic events. They restore serialised checkpoints in memory. They make no external calls. The backorder policy rechecks availability after a matching delivery, while the native order example compensates for insufficient stock. Enrichment retries on a timer only after a known pre-submission outage. [Transition tests](../apps/web/scripts/examples.test.mjs) cover restart, approval and duplicate inputs.
-- **Event provenance.** The [chart loader](../apps/web/src/features/flows/chartLoader.ts) requests the in-memory WASM engine when the first seeded chart approaches the viewport. It prepares each example on demand and reuses its trace during the visit. If the engine cannot load, the chart labels its recorded fallback. Background traffic uses separate recorded paths. Trade tickets and external marketplace, warehouse and payment messages are illustrative. No connected accounts are involved. [Flow tests](../apps/web/scripts/flows.test.mjs) compare the WASM states, events, balances and rendered paths against the [published evidence](../apps/web/public/evidence/).
+- **Integration examples.** The backorder and enrichment diagrams use [local TypeScript state machines](../apps/web/src/features/flows/examples.ts) and synthetic events. They restore serialised checkpoints in memory. They make no external calls. The backorder policy rechecks availability after a matching delivery, while the native order example compensates for insufficient stock. Enrichment retries on a timer only after a known pre-submission outage. [Transition tests](../apps/web/scripts/tests/portal/examples.test.mjs) cover restart, approval and duplicate inputs.
+- **Event provenance.** The [chart loader](../apps/web/src/features/flows/chartLoader.ts) requests the in-memory WASM engine when the first seeded chart approaches the viewport. It prepares each example on demand and reuses its trace during the visit. If the engine cannot load, the chart labels its recorded fallback. Background traffic uses separate recorded paths. Trade tickets and external marketplace, warehouse and payment messages are illustrative. No connected accounts are involved. [Flow tests](../apps/web/scripts/tests/portal/flows.test.mjs) compare the WASM states, events, balances and rendered paths against the [published evidence](../apps/web/public/evidence/).
 - **Live simulations.** The order network at `/reliability` uses measured samples from the ERP simulation. Its live feed is independent of the local simulation hub. The [statecharts](../apps/web/app/statecharts/page.tsx) and replay pages demonstrate individual failure and recovery paths.
 - **Browser code.** [vessel.config.json](../apps/web/vessel.config.json) sets a compressed initial JavaScript budget for each route. The initial budget excludes the deferred chart controller, WASM and recordings. Inspect the network waterfall for total cost.
 - **HTML pages.** Direct visits to [Why Flatline](../apps/web/app/why/page.tsx) at `/why`, `/performance`, `/docs` and its reference guides use zero initial JavaScript. The [payment guide](../apps/web/app/docs/page.tsx) links into the reference pages. The catch-all route uses `loadDoc` and lists paths with `generateStaticParams`. Keep private fields out of the entire loader result because navigation JSON also exposes it.
@@ -58,7 +58,7 @@ From any replay, choose **Edit chart in Blood**. The [editor](../apps/web/src/fe
 
 From `apps/web/`, run `bun run dev -- --no-open` and open the address printed by Vessel. The home page and `/reliability` can display the public [Railway demo](https://flatline-erp.up.railway.app/reliability) without a local ERP or credentials. The development server polls the public, read-only `/api/reliability`, `/api/deployment` and `/api/history` feeds. Only validated sample and history cursors go upstream. The demo processes synthetic orders.
 
-To opt out for one session, run `FLATLINE_ERP_URL='' bun run dev -- --no-open`. The live feeds will be unavailable unless you supply local services. Setting either `FLATLINE_ERP_URL` or `FLATLINE_AUDITOR_URL` disables the public fallback for all three feeds so local and public results stay separate. The fallback is disabled in production and when a Railway project ID is present. Test the routing offline with `bun test scripts/railway-preview.test.mjs` in `apps/web/`.
+To opt out for one session, run `FLATLINE_ERP_URL='' bun run dev -- --no-open`. The live feeds will be unavailable unless you supply local services. Setting either `FLATLINE_ERP_URL` or `FLATLINE_AUDITOR_URL` disables the public fallback for all three feeds so local and public results stay separate. The fallback is disabled in production and when a Railway project ID is present. Test the routing offline with `bun test scripts/tests/ops/railway-preview.test.mjs` in `apps/web/`.
 
 To inspect the production build, start a fresh process after the build succeeds.
 
@@ -76,13 +76,13 @@ blood --frozen run flatline.sim.main -- serve --host 127.0.0.1 --port 8081 --sql
 
 This optional local preview runs in memory. The [Railway services](#railway-service-layout) use the separate durable Blood build.
 
-Start the [native order simulator](../apps/sim/erp/erp.blood) and [read-only relay](../apps/web/scripts/erp-stream.mjs) from the repository root. The relay owns the process, so closing the page leaves the run going.
+Start the [native order simulator](../apps/sim/erp/erp.blood) and [read-only relay](../apps/web/scripts/tools/erp-stream.mjs) from the repository root. The relay owns the process, so closing the page leaves the run going.
 
 ```sh
 RUN_DIR="$(mktemp -d)"
 blood --frozen build flatline.sim.erp.main --release -o "$RUN_DIR/flatline-erp"
-FLATLINE_ERP_BIN="$RUN_DIR/flatline-erp" bun test apps/web/scripts/erp-stream.test.mjs
-FLATLINE_ERP_BIN="$RUN_DIR/flatline-erp" HOST=127.0.0.1 PORT=4336 bun apps/web/scripts/erp-stream.mjs
+FLATLINE_ERP_BIN="$RUN_DIR/flatline-erp" bun test apps/web/scripts/tests/ops/erp-stream.test.mjs
+FLATLINE_ERP_BIN="$RUN_DIR/flatline-erp" HOST=127.0.0.1 PORT=4336 bun apps/web/scripts/tools/erp-stream.mjs
 ```
 
 Start the built web service in another terminal.
@@ -203,10 +203,10 @@ bun verify/rail/test-rail-recovery.ts "$RUN_DIR/flatline-rail" --backlog
 bun verify/rail/test-rail-auditor.ts "$RUN_DIR/flatline-rail"
 blood --frozen build flatline.sim.pgauditor.main --release -o "$RUN_DIR/flatline-auditor"
 bun verify/rail/test-rail-pg-auditor.ts "$RUN_DIR/flatline-rail" "$RUN_DIR/flatline-auditor"
-bun test apps/web/scripts/reliability-ui.test.mjs apps/web/scripts/throughput.test.mjs apps/web/scripts/history.test.mjs
+bun test apps/web/scripts/tests/ops/reliability-ui.test.mjs apps/web/scripts/tests/ops/throughput.test.mjs apps/web/scripts/tests/ops/history.test.mjs
 ```
 
-The homepage and order-flow graphs buffer about 1.6 seconds of measured data to scroll continuously. They stop at the latest sample, leave gaps in the history and respect reduced motion. Run `bun test apps/web/scripts/deployment.test.mjs apps/web/scripts/probe.test.mjs apps/web/scripts/throughput.test.mjs` to check these behaviours.
+The homepage and order-flow graphs buffer about 1.6 seconds of measured data to scroll continuously. They stop at the latest sample, leave gaps in the history and respect reduced motion. Run `bun test apps/web/scripts/tests/ops/deployment.test.mjs apps/web/scripts/tests/ops/probe.test.mjs apps/web/scripts/tests/ops/throughput.test.mjs` to check these behaviours.
 
 ## Verify the production result
 
@@ -241,7 +241,7 @@ Verify the deployed WASM response. The pinned listener serves it with the correc
 
 Regenerate [the installer](../apps/web/public/install.sh) from the repository root
 with `sh apps/dev-cli/scripts/bootstrap.sh > apps/web/public/install.sh`.
-The portal image builds its CLI feed with [fetch-cli.sh](../apps/web/scripts/fetch-cli.sh).
+The portal image builds its CLI feed with [fetch-cli.sh](../apps/web/scripts/build/fetch-cli.sh).
 It verifies the signed platform manifests against the public key at
 `apps/web/public/cli-release.pub`, checks expiry and compares the archive
 digests before packaging. An expired manifest or unavailable release blocks

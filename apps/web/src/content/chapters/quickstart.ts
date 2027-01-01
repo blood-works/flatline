@@ -96,8 +96,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/state/state_tests.blood -k
       code: {
         label: "Compile flatline_sim.wasm and run ABI smoke suite",
         language: "sh",
-        code: `bash apps/web/scripts/build-wasm.sh
-bun apps/web/scripts/test-wasm-abi.mjs`,
+        code: `bash apps/web/scripts/build/build-wasm.sh
+bun apps/web/scripts/tests/portal/test-wasm-abi.mjs`,
       },
     },
     {

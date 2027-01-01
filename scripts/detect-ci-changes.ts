@@ -242,8 +242,9 @@ export function classifyChanges(eventName: string, rawFiles: readonly string[]):
         file.startsWith("apps/web/src/catalogue/") ||
         file.startsWith("apps/web/src/features/lab/") ||
         file === "apps/web/src/server/compiler.server.ts" ||
-        file === "apps/web/scripts/check-lab.mjs" ||
-        file === "apps/web/scripts/lab.test.mjs" ||
+        file === "apps/web/scripts/tools/check-lab.mjs" ||
+        file === "apps/web/scripts/tools/lab.mjs" ||
+        file === "apps/web/scripts/tests/catalogue/lab.test.mjs" ||
         file === "apps/web/package.json" ||
         file === "apps/web/bun.lock"
       ) {
@@ -251,21 +252,25 @@ export function classifyChanges(eventName: string, rawFiles: readonly string[]):
       }
       if (
         file.startsWith("apps/web/src/catalogue/") ||
-        file.startsWith("apps/web/scripts/test-database-") ||
+        file.startsWith("apps/web/scripts/tests/ops/test-database-") ||
+        file.startsWith("apps/web/scripts/tests/ops/database-sqlite-") ||
         file === "apps/web/package.json" ||
         file === "apps/web/bun.lock"
       ) {
         flags.database_catalogue = true;
       }
-      if (file === "apps/web/scripts/erp-stream.test.mjs" || file === "apps/web/scripts/erp-stream.mjs") {
+      if (
+        file === "apps/web/scripts/tests/ops/erp-stream.test.mjs" ||
+        file === "apps/web/scripts/tools/erp-stream.mjs"
+      ) {
         flags.rail_and_erp = true;
       }
       if (
         file.startsWith("apps/web/public/cli/") ||
         file === "apps/web/public/cli-release.pub" ||
         file === "apps/web/public/install.sh" ||
-        file === "apps/web/scripts/fetch-cli.sh" ||
-        file === "apps/web/scripts/test-cli.ts"
+        file === "apps/web/scripts/build/fetch-cli.sh" ||
+        file === "apps/web/scripts/tests/catalogue/test-cli.ts"
       ) {
         flags.dev_cli = true;
       }
