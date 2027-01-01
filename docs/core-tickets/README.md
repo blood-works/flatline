@@ -9,10 +9,10 @@ Use the [core reliability plan](../core-reliability.md) for status, ordering and
 ## Pick up next
 
 1. [FL-32](p2.md#fl-32) · Obtain independent application histories and run the [first-divergence comparison](../p2-coverage.md#fl-32--first-divergence). Preserve inputs and clocks for each failure.
-2. [FL-33](p2.md#fl-33) and [FL-34](p2.md#fl-34) · The [local trial kit](trial-kit/README.md) passed a [clean installation rehearsal](../p2-coverage.md#clean-installation-rehearsal). Human trials need a tagged kit and two independent authors. Run the [combined ledger check](trial-review.md) and retain the independent review and clean-install reruns.
+2. [FL-33](p2.md#fl-33) and [FL-34](p2.md#fl-34) · The [local trial kit](../../verify/trial-kit/README.md) passed a [clean installation rehearsal](../p2-coverage.md#clean-installation-rehearsal). Human trials need a tagged kit and two independent authors. Run the [combined ledger check](trial-review.md) and retain the independent review and clean-install reruns.
 3. Keep the [hosted trial](p3.md) and [release](release.md) deferred. The [local calibration](../p2-coverage.md) defines the limits of the measurements.
 
-The [P1 evidence](../p1-coverage.md) records the supported retention policy, workload and verification limits. The [P0 local inventory](p0-2027-01-01.json) records the earlier snapshot. Keep [the checklist](../core-reliability.md#execution-checklist) and [progress history](progress.md) aligned. Run the full integrated checks on later changes before merge.
+The [P1 evidence](../p1-coverage.md) records the supported retention policy, workload and verification limits. The [P0 local inventory](../../verify/evidence/p0-2027-01-01.json) records the earlier snapshot. Keep [the checklist](../core-reliability.md#execution-checklist) and [progress history](progress.md) aligned. Run the full integrated checks on later changes before merge.
 
 ## Ticket index
 

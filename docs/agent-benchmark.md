@@ -1,7 +1,7 @@
 # Fresh-agent benchmark
 
 Flatline 0.1.0 with Blood 0.0.28 on macOS arm64. Local run on 31 December 2026.
-[Results for each assignment](agent-trials.json) include timings, output sizes,
+[Results for each assignment](../verify/evidence/agent-trials.json) include timings, output sizes,
 candidate hashes and independent test counts.
 
 ## What happened
@@ -44,15 +44,15 @@ receipts. Agents used approved access to the installed Blood cache.
 
 ## Repeat a trial
 
-Use a trusted local checkout with Clang, Python 3 and the pinned Blood packages
+Use a trusted local checkout with Clang, Bun 1.5+ and the pinned Blood packages
 already fetched. The preparation commands print a new directory. Keep it outside
 the original checkout. The scripts run local tests on submitted code, so use
 the same isolation you would use for any untrusted patch.
 
 ```sh
-python3 tools/agents/benchmark.py check all
-python3 tools/agents/benchmark.py prepare retry
-python3 tools/agents/benchmark.py prepare retry --baseline
+bun tools/agents/benchmark.ts check all
+bun tools/agents/benchmark.ts prepare retry
+bun tools/agents/benchmark.ts prepare retry --baseline
 ```
 
 The original trials used retry, saga, crash, sync and payment. The 0.1.1
@@ -72,14 +72,14 @@ conversation for each directory. Give it the same assignment in each condition.
 > Git history, external sources or another agent's work.
 
 From the original checkout, score the returned directory with
-`python3 tools/agents/benchmark.py score DIRECTORY`. Inspect the diff as well.
+`bun tools/agents/benchmark.ts score DIRECTORY`. Inspect the diff as well.
 The test suite checks behaviour within its examples. A passing result does
 not rule out a hard-coded solution.
 
-For the downstream trial, run `python3 tools/agents/consumer.py`. Ask a new
+For the downstream trial, run `bun tools/agents/consumer.ts`. Ask a new
 agent to implement assignment.md in that directory using its local skills.
-Run `python3 tools/agents/consumer.py DIRECTORY` to evaluate only decision.blood
-against held-out tests. `python3 tools/agents/consumer.py --check` verifies the
+Run `bun tools/agents/consumer.ts DIRECTORY` to evaluate only decision.blood
+against held-out tests. `bun tools/agents/consumer.ts --check` verifies the
 saved passing submission. CI exercises that submission, all clean fixtures and
 each planted fault. CI does not call an agent service.
 

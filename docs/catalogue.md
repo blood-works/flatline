@@ -93,10 +93,10 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tiger_jou
 
 The Blood fixtures use synthetic ledger observations. The recovery test uses a real SQLite file. It stops after the claim, after an inconclusive read and after reconciliation but before projecting the receipt. A replacement worker must never claim the debit. The fixture exercises one payment. Enforce uniqueness of both the business key and the cluster-scoped transfer ID across payments in the application store.
 
-To check selected ledger behaviours independently, use the [official executable](https://docs.tigerbeetle.com/start/) and Python 3. The test uses the TigerBeetle 0.18.2 REPL, creates a single development replica in a temporary directory, binds an ephemeral loopback port and removes the data on exit. Allow at least 2 GiB of free disk space. It takes no provider credentials or existing cluster address.
+To check selected ledger behaviours independently, use the [official executable](https://docs.tigerbeetle.com/start/) and Bun 1.5+. The test uses the TigerBeetle 0.18.2 REPL, creates a single development replica in a temporary directory, binds an ephemeral loopback port and removes the data on exit. Allow at least 2 GiB of free disk space. It takes no provider credentials or existing cluster address.
 
 ```sh
-python3 apps/web/scripts/test-tigerbeetle.py /path/to/tigerbeetle
+bun apps/web/scripts/test-tigerbeetle.ts /path/to/tigerbeetle
 ```
 
 This probe checks duplicate IDs, changed fields, balances, partial capture, a smaller sweep and linked rollback alongside an independent payment. It also tests a compound journal rollback, successful posting and a fee correction against the unchanged original transfers. The application still owns authentication, account mapping, durable dispatch and reconciliation. Check external payment finality and accounting publication separately.
@@ -200,14 +200,14 @@ Read `support.code` for the [shared receipt journal](../apps/demo/database_journ
 A stop ends one assessment. A pending poll, lock conflict or stale snapshot needs an explicit next observation under the applicable recovery policy. Never infer dispatch permission from a passing audit. Test the adapter with the engine, driver and isolation settings used by your deployment.
 
 ```sh
-python3 apps/web/scripts/test-database-sqlite.py
-python3 apps/web/scripts/test-database-postgres.py
-python3 apps/web/scripts/test-database-document.py
+bun apps/web/scripts/test-database-sqlite.ts
+bun apps/web/scripts/test-database-postgres.ts
+bun apps/web/scripts/test-database-document.ts
 # Run all three with the same prerequisites
 npm --prefix apps/web run test:database-engines
 ```
 
-The probes use Python 3.11+ and Node 22.24+. SQLite uses temporary database files. PostgreSQL and Redis use cached Docker images `postgres:17-alpine` and `redis:7-alpine` with external networking disabled. These probes check selected event mappings. They cover neither every branch nor every engine. The offline Blood and catalogue tests require no database servers.
+The probes use Bun 1.5+ and Node 22.24+. SQLite uses temporary database files. PostgreSQL and Redis use cached Docker images `postgres:17-alpine` and `redis:7-alpine` with external networking disabled. These probes check selected event mappings. They cover neither every branch nor every engine. The offline Blood and catalogue tests require no database servers.
 
 When adding a decision, update the engine declarations in [dbPostgres.ts](../apps/web/src/catalogue/dbPostgres.ts), [dbRelational.ts](../apps/web/src/catalogue/dbRelational.ts), [dbDocument.ts](../apps/web/src/catalogue/dbDocument.ts) or [dbDistributed.ts](../apps/web/src/catalogue/dbDistributed.ts). Cite the publication and edition. The first terminal is the passing result. Other observations can share that result only when they prove the same precondition. Run `npm --prefix apps/web run catalogue:generate`, then the relevant Blood tests, engine probe and `npm --prefix apps/web run test:catalogue`. Edit the declarations and generator to correct drift.
 
@@ -301,7 +301,7 @@ The [publication index](/catalogue/v1/publications.json) groups the cited record
 
 ### Four published lifecycle projects
 
-Use [lifecycles.json](/catalogue/v1/lifecycles.json) to compare a catalogue decision with the pinned source. The [extractor](../apps/web/scripts/extract-lifecycles.py) reads 28 definitions with 220 directed transitions. These counts include repeated definitions. The catalogue exposes 23 distinct machine decisions.
+Use [lifecycles.json](/catalogue/v1/lifecycles.json) to compare a catalogue decision with the pinned source. The [extractor](../apps/web/scripts/extract-lifecycles.ts) reads 28 definitions with 220 directed transitions. These counts include repeated definitions. The catalogue exposes 23 distinct machine decisions.
 
 | Release | Definitions | Transitions | Scope |
 | --- | ---: | ---: | --- |
@@ -442,16 +442,16 @@ For JSON, check `schema`, `flatline` and `blood` first. Follow `edgeFields` to d
 
 Author records in [apps/web/src/catalogue](../apps/web/src/catalogue). Keep public IDs stable when editing titles. Add a workflow when the owner, decision or evidence changes. Add a scenario for another path through the same decision. Include a failed or uncertain path, replay behaviour, fencing and the precise scope of the cited Blood test.
 
-For operation contracts the [extractor](../apps/web/scripts/extract-contracts.py) pins upstream publications by commit. It selects explicit input and response members and deduplicates guard and receipt signatures. See [source notices](../apps/web/public/catalogue-notices.txt). To check the projection from scratch use Python 3 and Ruby with its YAML library. The download reads public specification files. It makes no service calls to the operations being modelled.
+For operation contracts the [extractor](../apps/web/scripts/extract-contracts.ts) pins upstream publications by commit. It selects explicit input and response members and deduplicates guard and receipt signatures. See [source notices](../apps/web/public/catalogue-notices.txt). To check the projection from scratch use Bun 1.5+. The download reads public specification files. It makes no service calls to the operations being modelled.
 
 ```sh
 cache="$(mktemp -d)"
-python3 apps/web/scripts/extract-contracts.py "$cache" --download --check
-python3 apps/web/scripts/extract-waiters.py "$cache" --check
-python3 apps/web/scripts/extract-pagination.py "$cache" --check
-python3 apps/web/scripts/extract-ofbiz.py "$cache" --download --check
-python3 apps/web/scripts/extract-ofbiz-services.py "$cache" --check
-python3 apps/web/scripts/extract-lifecycles.py "$cache" --download --check
+bun apps/web/scripts/extract-contracts.ts "$cache" --download --check
+bun apps/web/scripts/extract-waiters.ts "$cache" --check
+bun apps/web/scripts/extract-pagination.ts "$cache" --check
+bun apps/web/scripts/extract-ofbiz.ts "$cache" --download --check
+bun apps/web/scripts/extract-ofbiz-services.ts "$cache" --check
+bun apps/web/scripts/extract-lifecycles.ts "$cache" --download --check
 ```
 
 Omit `--download` to reuse the cache offline. Omit `--check` to regenerate the projected records when updating publications. Review the differences and notices. Run these commands from the checkout after [setting up Blood and Vessel](vessel.md).
@@ -465,9 +465,9 @@ node apps/web/scripts/test-catalogue-references.mjs
 out="$(mktemp -d)"
 blood --frozen build flatline.cli.main -o "$out/flatline"
 node apps/web/scripts/test-catalogue-cli.mjs "$out/flatline"
-python3 apps/web/scripts/export-systems.py "$out/flatline" "$out/flatline-systems.zip"
+bun apps/web/scripts/export-systems.ts "$out/flatline" "$out/flatline-systems.zip"
 ```
 
 The reference check compares the four simulator graphs with the native export. The catalogue check decodes every embedded record, verifies the operation test vectors and exercises every documented path. The [Blood contract test](../packages/patterns/operation_tests.blood) iterates over every binding, including negative cases. The native CLI check runs in an empty directory. It compares every search row, documents at each block boundary and format samples covering every pattern and evidence type.
 
-The [exporter](../apps/web/scripts/export-systems.py) builds the offline reading pack from that binary. Open `README.md` to choose a system by industry or use `index.json` to find its bundle, test selector and component IDs. Each system directory contains Markdown, JSON and two Mermaid files. The archive includes the referenced source files and test fixtures. Run the tests inside the matching checkout.
+The [exporter](../apps/web/scripts/export-systems.ts) builds the offline reading pack from that binary. Open `README.md` to choose a system by industry or use `index.json` to find its bundle, test selector and component IDs. Each system directory contains Markdown, JSON and two Mermaid files. The archive includes the referenced source files and test fixtures. Run the tests inside the matching checkout.

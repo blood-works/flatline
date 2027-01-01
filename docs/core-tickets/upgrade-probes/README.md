@@ -10,7 +10,7 @@ The demo uses synthetic orders and local executors. The tests deliberately const
 
 ## Payment results
 
-[FL-04](../p0.md#fl-04) · U05 and U10 · [Replay](receipt.py) · [Observations](receipt.json)
+[FL-04](../p0.md#fl-04) · U05 and U10 · [Replay](../../../verify/upgrade-probes/receipt.ts) · [Observations](../../../verify/upgrade-probes/receipt.json)
 
 The historical writer committed a successful payment. The fixture held its notification before delivery. The committed activity recorded `pay-receipt`. With the original result, the shipment correctly referenced that payment. With a different payment reference in the queued result alone, the order and shipment both used `different-receipt`. Both databases retained the disagreement after two reopens. A missing result field left the order charging with no shipment during the short observation window. This does not establish a permanent stall.
 
@@ -18,7 +18,7 @@ The historical writer committed a successful payment. The fixture held its notif
 
 ## Payment requests
 
-[FL-19](../p0.md#fl-19) · C100, U01, U03 and U10 · [Pending replay](pending.py) · [Pending observations](pending.json) · [Parked replay](order.py) · [Parked observations](order.json)
+[FL-19](../p0.md#fl-19) · C100, U01, U03 and U10 · [Pending replay](../../../verify/upgrade-probes/pending.ts) · [Pending observations](../../../verify/upgrade-probes/pending.json) · [Parked replay](../../../verify/upgrade-probes/order.ts) · [Parked observations](../../../verify/upgrade-probes/order.json)
 
 The 0.1.0 writer paused the payments queue and saved a never-claimed charge. The control ran once after upgrade and resume. An amount of the wrong type left the order at definition zero and attempt zero with one review entry. Three separate histories completed on both stores despite the following inconsistencies.
 
@@ -34,7 +34,7 @@ The separate parked-charge test kept the original attempt in `UnknownOutcome` th
 
 ## Database layout
 
-[FL-18](../p0.md#fl-18) · C058 · [Replay](schema.py) · [Observations](schema.json)
+[FL-18](../p0.md#fl-18) · C058 · [Replay](../../../verify/upgrade-probes/schema.ts) · [Observations](../../../verify/upgrade-probes/schema.json)
 
 These empty fixtures use the pinned historical schema declarations and version marker. The intact layout migrated. A missing progress column prevented activation and retained the original logical snapshot. Five other layouts were marked active at version 2 and served the admin query after migration and two restarts on both databases. Each lacked one required constraint or had the wrong attempt type.
 
@@ -50,7 +50,7 @@ These empty fixtures use the pinned historical schema declarations and version m
 
 ## Workflow starts
 
-[FL-02](../p0.md#fl-02) · C002 and U08 · [Replay](starts.py) · [Observations](starts.json)
+[FL-02](../p0.md#fl-02) · C002 and U08 · [Replay](../../../verify/upgrade-probes/starts.ts) · [Observations](../../../verify/upgrade-probes/starts.json)
 
 All three sequences behaved as expected on both databases. The counts in the result file are workflows, audit entries, intents, signals and timers in that order.
 
@@ -66,11 +66,11 @@ Run from an isolated Flatline checkout containing the historical Git object and 
 
 ```sh
 set -eu
-fixtures=docs/core-tickets/upgrade-probes
-python3 -B "$fixtures/schema.py" "$CANDIDATE" --pg-port "$PGPORT"
+fixtures=verify/upgrade-probes
+bun "$fixtures/schema.ts" "$CANDIDATE" --pg-port "$PGPORT"
 for name in starts pending order receipt
 do
-    python3 -B "$fixtures/$name.py" "$WRITER" "$CANDIDATE" --pg-port "$PGPORT"
+    bun "$fixtures/$name.ts" "$WRITER" "$CANDIDATE" --pg-port "$PGPORT"
 done
 ```
 

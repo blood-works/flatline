@@ -6,7 +6,7 @@ The [roadmap](core-reliability.md#execution-checklist) records decisions. The [P
 
 ## P1 verification on 1 January 2027
 
-[Local verification record](core-reliability.md#p1-follow-up-verification--1-january-2027) · [Uncached results and test selections](core-tickets/p1-d455580e41f0.json)
+[Local verification record](core-reliability.md#p1-follow-up-verification--1-january-2027) · [Uncached results and test selections](../verify/evidence/p1-d455580e41f0.json)
 
 The three review findings are fixed. The local decision covers lifetime retention and the sequential trials below. Concurrent load can still exhaust the SQLite write timeout or delay PostgreSQL beyond the drain limit.
 
@@ -30,11 +30,11 @@ C097 covers simultaneous restart. FL-27 uses the same workload for store compari
 Run from the checkout root with `PGPASSWORD` supplied for a disposable local PostgreSQL 16 cluster. The harness creates randomly named databases. The interrupted schedule disconnects the worker connections in that test database only.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 python3 scripts/operations.py --size 128 --pg-port "$PGPORT" > restart.jsonl
-python3 scripts/check-restart.py restart.jsonl
+BLOOD_NO_VERDICT_CACHE=1 bun verify/operations/operations.ts --size 128 --pg-port "$PGPORT" > restart.jsonl
+bun verify/verdicts/check-restart.ts restart.jsonl
 ```
 
-[Recorded results and SQL plans](core-tickets/restart-128.jsonl) include all eight schedules, build hash and predeclared limits. The [supervisor](../scripts/operations.py) launches one [native worker](../scripts/operations.blood.in) per process. All workers open their stores and wait for a start signal. The interrupted run loses all eight workers after open and before polling. PostgreSQL connections are explicitly terminated. SQLite loses its processes. The supervisor checks that the restart input is unchanged.
+[Recorded results and SQL plans](../verify/evidence/restart-128.jsonl) include all eight schedules, build hash and predeclared limits. The [supervisor](../verify/operations/operations.ts) launches one [native worker](../verify/operations/operations.blood.in) per process. All workers open their stores and wait for a start signal. The interrupted run loses all eight workers after open and before polling. PostgreSQL connections are explicitly terminated. SQLite loses its processes. The supervisor checks that the restart input is unchanged.
 
 Each run starts from 128 workflows, 128 due timers, 128 input signals including malformed `input-0`, 32 abandoned leases and 96 overdue retries split 80 to 16. Workers alternate queues and bound a turn to two recoveries, two timers, one claim, one review page and eight deliveries. Every retry must finish on attempt two with one heartbeat checkpoint. Each abandoned attempt must remain at attempt one in UnknownOutcome. The independent SQL check expects 128 fired timers, 383 processed signals and exactly one malformed leased input. A further idle restart must preserve the logical snapshot.
 
@@ -54,28 +54,28 @@ The host was an Apple M5 Pro with 18 logical CPUs and 48 GiB RAM running macOS 2
 
 ### Restart failures under concurrent load
 
-On 1 January 2027 two new runs on Flatline 0.1.1 and Blood 0.0.28 stopped early while other verification jobs ran on the host. The [failure record](core-tickets/restart-contention-2027-01-01.json) keeps the attempts separate from the earlier table. Source `d455580e41f0c5` produced benchmark worker `89e7a2c1db7b91`. At 128 workflows an eight-worker SQLite process exited with only `StoreError`. At 256 workflows a single PostgreSQL 16.16 worker missed the 45-second drain deadline. That deadline failed again on a second disposable server. Four focused SQLite repeats on the original worker passed. The first SQLite error cannot be identified retrospectively.
+On 1 January 2027 two new runs on Flatline 0.1.1 and Blood 0.0.28 stopped early while other verification jobs ran on the host. The [failure record](../verify/evidence/restart-contention-2027-01-01.json) keeps the attempts separate from the earlier table. Source `d455580e41f0c5` produced benchmark worker `89e7a2c1db7b91`. At 128 workflows an eight-worker SQLite process exited with only `StoreError`. At 256 workflows a single PostgreSQL 16.16 worker missed the 45-second drain deadline. That deadline failed again on a second disposable server. Four focused SQLite repeats on the original worker passed. The first SQLite error cannot be identified retrospectively.
 
-Three instrumented runs at 256 workflows and 32 SQLite workers returned `Error.Busy` during settlement, signal acknowledgement and expired lease recovery respectively. The [worker](../scripts/operations.blood.in) now reports the worker, turn and operation on failure. The supervisor reports the schedule and, on timeout, the phase and per-worker line counts. No lease, retry or timeout behaviour changed. With the final worker `c3f992cf505578`, 128 workflows at eight workers drained in 3,686.76 ms on SQLite and 2,613.00 ms on PostgreSQL. Both passed full state and idle restart checks.
+Three instrumented runs at 256 workflows and 32 SQLite workers returned `Error.Busy` during settlement, signal acknowledgement and expired lease recovery respectively. The [worker](../verify/operations/operations.blood.in) now reports the worker, turn and operation on failure. The supervisor reports the schedule and, on timeout, the phase and per-worker line counts. No lease, retry or timeout behaviour changed. With the final worker `c3f992cf505578`, 128 workflows at eight workers drained in 3,686.76 ms on SQLite and 2,613.00 ms on PostgreSQL. Both passed full state and idle restart checks.
 
-Run `BLOOD_NO_VERDICT_CACHE=1 python3 scripts/test-restart-contention.py` to hold an independent SQLite writer after worker startup. The [control](../scripts/test-restart-contention.py) failed on the original reporter. The revised process identified a busy database during recovery, left the entire journal unchanged and exited unsuccessfully as required. A new worker settled six overdue retries and parked the two abandoned attempts as `UnknownOutcome`. The next reopen changed nothing. Frozen check and lint passed. The generated worker had no matching Blood test selection, so this regression runs the native binary directly in CI.
+Run `BLOOD_NO_VERDICT_CACHE=1 bun verify/operations/test-restart-contention.ts` to hold an independent SQLite writer after worker startup. The [control](../verify/operations/test-restart-contention.ts) failed on the original reporter. The revised process identified a busy database during recovery, left the entire journal unchanged and exited unsuccessfully as required. A new worker settled six overdue retries and parked the two abandoned attempts as `UnknownOutcome`. The next reopen changed nothing. Frozen check and lint passed. The generated worker had no matching Blood test selection, so this regression runs the native binary directly in CI.
 
 ### Sequential rerun on the reviewed engine
 
-The diagnostic worker `c3f992cf505578` ran after the original worker finished. All eight [128-workflow](core-tickets/restart-diagnostic-128.jsonl) and eight [256-workflow](core-tickets/restart-diagnostic-256.jsonl) schedules passed. The slowest drain was 11.87 seconds on one PostgreSQL worker. The 32-worker SQLite run at 256 workflows drained in 2.09 seconds. Both reports rejected missing schedules, stalled queues and truncated samples in the checker controls. All timings exclude compilation and initial backlog preparation.
+The diagnostic worker `c3f992cf505578` ran after the original worker finished. All eight [128-workflow](../verify/evidence/restart-diagnostic-128.jsonl) and eight [256-workflow](../verify/evidence/restart-diagnostic-256.jsonl) schedules passed. The slowest drain was 11.87 seconds on one PostgreSQL worker. The 32-worker SQLite run at 256 workflows drained in 2.09 seconds. Both reports rejected missing schedules, stalled queues and truncated samples in the checker controls. All timings exclude compilation and initial backlog preparation.
 
 With the main database checks complete, worker `89e7a2c1db7b91` passed both matrices using the original limits. The reports include SQL plans and separate active and idle latency distributions. The last completion on the slowest schedule was within the 45-second drain limit. Maximum time to first progress across both queues was 214.05 ms. These measurements use the original reporter. The newer diagnostic worker has a different hash.
 
 | Workflows | Schedules | Maximum SQLite drain | Maximum PostgreSQL drain | Completed retries per schedule | Parked per schedule |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [128](core-tickets/p1-d455580e41f0-restart-128.jsonl) | 8 | 3,368.30 ms | 6,197.24 ms | 96 | 32 |
-| [256](core-tickets/p1-d455580e41f0-restart-256.jsonl) | 8 | 2,484.76 ms | 10,688.90 ms | 192 | 64 |
+| [128](../verify/evidence/p1-d455580e41f0-restart-128.jsonl) | 8 | 3,368.30 ms | 6,197.24 ms | 96 | 32 |
+| [256](../verify/evidence/p1-d455580e41f0-restart-256.jsonl) | 8 | 2,484.76 ms | 10,688.90 ms | 192 | 64 |
 
 Separate instrumented SQLite runs reproduced busy errors in 7 of 20 trials under load. Three traced failures occurred during recovery, intent update and signal acknowledgement. The original failed run did not identify the operation. This result gives no guarantee of progress under competing writers.
 
 ### Controlled pressure comparison
 
-On 1 January 2027 the [pressure harness](../scripts/restart-pressure.py) ran 15 fresh journals on the same host. The worker binary matched the archived diagnostic runs byte for byte (`c3f992cf505578` evaluated source, Flatline 0.1.1 with Blood 0.0.28). The [measurements](core-tickets/restart-pressure-2027-01-01.jsonl) give drain time in milliseconds, both queues' first completions, sampled memory, worker connections and p99 operation timings. Each row below used a new journal for each column, in the order shown.
+On 1 January 2027 the [pressure harness](../verify/operations/restart-pressure.ts) ran 15 fresh journals on the same host. The worker binary matched the archived diagnostic runs byte for byte (`c3f992cf505578` evaluated source, Flatline 0.1.1 with Blood 0.0.28). The [measurements](../verify/evidence/restart-pressure-2027-01-01.jsonl) give drain time in milliseconds, both queues' first completions, sampled memory, worker connections and p99 operation timings. Each row below used a new journal for each column, in the order shown.
 
 | Store | Workers | Workflows | Before | One-second lock | Two CPU tasks | Separate writer | After |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -87,11 +87,11 @@ Workers opened their stores before each intervention. The lock case used SQLite 
 
 The CPU tasks each ran a separate host process. The extra writer committed every 10 ms plus transaction time, using a separate SQLite file on the same volume or a separate PostgreSQL table. It made 57, 681 and 111 commits respectively in table order. The PostgreSQL connection count excludes the observer and the fixture writer by PID. Every schedule passed the original limits, audit, timer, signal and attempt checks. A second restart preserved all parked attempts.
 
-Run `BLOOD_NO_VERDICT_CACHE=1 python3 scripts/restart-pressure.py --pg-port "$PGPORT"` with `PGPASSWORD` for a disposable local PostgreSQL 16 server. The recorded server used Colima, synchronous commits, fsync and WAL I/O timing. The [saved evidence checks](../scripts/test-qualification.py) reject missing and duplicate schedules, failed drains and absent pressure controls. These are single observations. Neither an isolated one-second lock nor these bounded loads reproduced the original failures. They establish no safe concurrency ceiling.
+Run `BLOOD_NO_VERDICT_CACHE=1 bun verify/operations/restart-pressure.ts --pg-port "$PGPORT"` with `PGPASSWORD` for a disposable local PostgreSQL 16 server. The recorded server used Colima, synchronous commits, fsync and WAL I/O timing. The [saved evidence checks](../verify/verdicts/qualification.test.ts) reject missing and duplicate schedules, failed drains and absent pressure controls. These are single observations. Neither an isolated one-second lock nor these bounded loads reproduced the original failures. They establish no safe concurrency ceiling.
 
 ### Combined pressure comparison
 
-Append `--combined` to the pressure command to start the two CPU tasks and extra writer before taking the one-second lock. The [three additional schedules](core-tickets/restart-combined-2027-01-01.jsonl) used the same binary, deadlines and workload sizes. Each passed the full journal and second restart checks.
+Append `--combined` to the pressure command to start the two CPU tasks and extra writer before taking the one-second lock. The [three additional schedules](../verify/evidence/restart-combined-2027-01-01.jsonl) used the same binary, deadlines and workload sizes. Each passed the full journal and second restart checks.
 
 | Store and workers | Drain ms | First minority completion ms | Separate commits |
 | --- | ---: | ---: | ---: |
@@ -122,29 +122,29 @@ SQLite used a secondary index range for the claim and equality probes for the he
 
 The 32-worker SQLite run finished promptly but its slowest heartbeat took over 300 ms. On the interrupted eight-worker run the 99th percentile claim took nearly 199 ms. SQLite serialises writers. The initial 64-job trial and the two 128-job runs did not rank worker counts consistently. Competing builds, the small sample, process startup, VM networking and lock waits all limit comparison. Repeat on an idle host before drawing capacity conclusions. The pre-poll disconnect exercise does not measure a network partition during an external effect.
 
-The [result checker](../scripts/check-restart.py) rejects a missing schedule, a stalled minor queue, mismatched claim and review counts, and impossible active or idle sample totals. Each worker alternates queues, starting with the busy queue, and finishes with two empty turns. It checks saved summaries. The supervisor verifies the underlying SQL rows while each private database is still available.
+The [result checker](../verify/verdicts/check-restart.ts) rejects a missing schedule, a stalled minor queue, mismatched claim and review counts, and impossible active or idle sample totals. Each worker alternates queues, starting with the busy queue, and finishes with two empty turns. It checks saved summaries. The supervisor verifies the underlying SQL rows while each private database is still available.
 
 ## Retention and restoration
 
 The supported policy keeps workflow IDs, cancellation decisions, deduplication keys, processed inputs, receipts and audit entries for the entire lifetime of the journal and its restorable copies. There is no supported expiry, deletion or reuse operation. Treat an older backup as a possible live reference. Isolate the old writers and reconcile external work before activation. A dispatch deadline or provider deduplication timeout never releases a key. Retention has no finite retry cutoff within this policy. Each distinct ID can grow the journal. Size storage accordingly. Physical collection, concurrent deletion and restoring after discarding a required receipt are outside this result.
 
-Run the [restore test](../scripts/test-journal-health.py) on disposable stores. The [queue report](../scripts/journal_health.py) requires schema 2. Use an observation time and completion cutoff in UTC nanoseconds. SQLite returns decoded ages. The PostgreSQL option prints a read-only transaction with the raw biased timestamp columns. The Python adapter decodes these and computes ages. A read failure, unknown status or more than 1,024 queue groups blocks the decoded report.
+Run the [restore test](../verify/operations/test-journal-health.ts) on disposable stores. The [queue report](../verify/operations/journal-health.ts) requires schema 2. Use an observation time and completion cutoff in UTC nanoseconds. SQLite returns decoded ages. The PostgreSQL option prints a read-only transaction with the raw biased timestamp columns. The Bun adapter decodes these and computes ages. A read failure, unknown status or more than 1,024 queue groups blocks the decoded report.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 python3 scripts/test-journal-health.py --pg-port "$PGPORT"
-python3 scripts/journal_health.py --sqlite "$COPY" --at-ns "$OBSERVED" --cutoff-ns "$CUTOFF"
-python3 scripts/journal_health.py --postgres-sql --at-ns "$OBSERVED" --cutoff-ns "$CUTOFF"
+BLOOD_NO_VERDICT_CACHE=1 bun verify/operations/test-journal-health.ts --pg-port "$PGPORT"
+bun verify/operations/journal-health.ts --sqlite "$COPY" --at-ns "$OBSERVED" --cutoff-ns "$CUTOFF"
+bun verify/operations/journal-health.ts --postgres-sql --at-ns "$OBSERVED" --cutoff-ns "$CUTOFF"
 ```
 
 | Cases | Fixture | Observation |
 | --- | --- | --- |
-| C078 | [Restored queue report](core-tickets/retention-2027-01-01.jsonl) | Compare queue totals, pending age, expired leases, recoveries, reviews and oldest uncertain age against a separate row count. Only succeeded or failed work updated strictly before the cutoff is old. Check one tick each side and equality. Reversing scheduled order on a detached copy leaves the report unchanged. Advancing observation by one year preserves all parked attempts. |
+| C078 | [Restored queue report](../verify/evidence/retention-2027-01-01.jsonl) | Compare queue totals, pending age, expired leases, recoveries, reviews and oldest uncertain age against a separate row count. Only succeeded or failed work updated strictly before the cutoff is old. Check one tick each side and equality. Reversing scheduled order on a detached copy leaves the report unchanged. Advancing observation by one year preserves all parked attempts. |
 | C086 | [Retained parent and child](../packages/stores/conformance/retention.blood) | A worker with the original inspection result retries after both IDs refuse replacement. The duplicate returns the original barrier. No new parent wake, audit change or reopened parent follows. |
-| C087, C089 | [Reference scan](../scripts/test-journal-health.py) | Inspect 8 and 64 workflows eight at a time, each with a timer, signal and intent. An interruption after the first page reports incomplete. Hiding the timer table after eight reads on each 64-workflow database makes the second page fail. Restore the table and restart from the beginning. With audit unavailable, queue inspection fails. Protect every reference. This measures read-only client enumeration, including subprocess overhead. It gives no deletion rate or database memory bound. |
-| C090 | [Repeated delivery](../scripts/operations.blood.in) | Send the same processed ID 128 times after restoring the database. The complete logical snapshot stays equal, including signal count. This bounds growth from repeated deliveries of an existing ID only. |
-| C091 | [Withdrawal](../packages/stores/conformance/retention.blood) and [older backup](../scripts/fault_submission.py) | A claimed input blocks withdrawal until the same transaction acknowledges it. A separate withdrawal cancels the timer. Check the recorded decision at one second and resubmit at ten seconds minus one tick, exactly ten seconds, one tick later and a day later. Equal input returns the original decision and changed input fails across all four durable reopens. The older writer case retains a separate capture after a lost reply and refuses another send. A separate cancelled workflow is backed up after its signal acknowledgement. After restore, two processes in sequence submit equal then conflicting input and repeat the original signal. Both leave the full journal unchanged. A possibly dispatched charge still requires review. |
+| C087, C089 | [Reference scan](../verify/operations/test-journal-health.ts) | Inspect 8 and 64 workflows eight at a time, each with a timer, signal and intent. An interruption after the first page reports incomplete. Hiding the timer table after eight reads on each 64-workflow database makes the second page fail. Restore the table and restart from the beginning. With audit unavailable, queue inspection fails. Protect every reference. This measures read-only client enumeration, including subprocess overhead. It gives no deletion rate or database memory bound. |
+| C090 | [Repeated delivery](../verify/operations/operations.blood.in) | Send the same processed ID 128 times after restoring the database. The complete logical snapshot stays equal, including signal count. This bounds growth from repeated deliveries of an existing ID only. |
+| C091 | [Withdrawal](../packages/stores/conformance/retention.blood) and [older backup](../verify/faults/fault_submission.ts) | A claimed input blocks withdrawal until the same transaction acknowledges it. A separate withdrawal cancels the timer. Check the recorded decision at one second and resubmit at ten seconds minus one tick, exactly ten seconds, one tick later and a day later. Equal input returns the original decision and changed input fails across all four durable reopens. The older writer case retains a separate capture after a lost reply and refuses another send. A separate cancelled workflow is backed up after its signal acknowledgement. After restore, two processes in sequence submit equal then conflicting input and repeat the original signal. Both leave the full journal unchanged. A possibly dispatched charge still requires review. |
 
-Scratch writer `286c9898de22ae` passed all four schedules. The scan found 24 and 192 references. SQLite took 1.94 and 7.72 ms. PostgreSQL took 77.91 and 455.08 ms. Peak Python allocations were at most 335,851 bytes under the 8 MiB limit. Each scan had a 10-second limit. The restored signal totals of 25 and 193 include the extra cancelled control.
+Scratch writer `286c9898de22ae` passed all four schedules. The scan found 24 and 192 references. SQLite took 1.94 and 7.72 ms. PostgreSQL took 77.91 and 455.08 ms. Peak harness allocations during the historical run were at most 335,851 bytes under the 8 MiB limit. Each scan had a 10-second limit. The restored signal totals of 25 and 193 include the extra cancelled control.
 
 ## Model evidence
 

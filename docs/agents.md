@@ -10,7 +10,7 @@ root. Work in a disposable copy for deliberately broken examples.
 curl -fsSL https://flatline-erp.up.railway.app/install.sh | sh
 ```
 
-On macOS and Linux the installer uses curl, OpenSSL, tar and Python 3 to
+On macOS and Linux the installer uses curl, OpenSSL, tar and Bun to
 verify the signed release and install it in `~/.local/bin`. It leaves existing
 executables alone. Put that directory on PATH or use the full path shown.
 Local recommendations work without an account. To connect the catalogue
@@ -53,7 +53,7 @@ the CLI grant.
 The portal offers [the installation manifest](../apps/web/public/flatline.json)
 and `/llms.txt`. For maintenance of the original offline workspace and
 operator CLI, the separate checkout installer is still available at
-[tools/agents/install.py](../tools/agents/install.py). Use different prefixes
+[tools/agents/install.ts](../tools/agents/install.ts). Use different prefixes
 if both executables are required.
 
 ## Plan a decision or workflow

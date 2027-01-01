@@ -12,7 +12,7 @@ On each candidate, verify toolchain compatibility, frozen checks, lint, native a
 
 [Plan and constraints](../core-reliability.md#every-release)
 
-**Start in** [workflows/ci.yml](../../.github/workflows/ci.yml), [scripts/check-workspace.py](../../scripts/check-workspace.py), [scripts/check-core-verdict.py](../../scripts/check-core-verdict.py).
+**Start in** [workflows/ci.yml](../../.github/workflows/ci.yml), [scripts/check-workspace.ts](../../scripts/check-workspace.ts), [scripts/check-core-verdict.ts](../../scripts/check-core-verdict.ts).
 
 **Reproduce.** Freeze the candidate and execute the documented release selections. Include native, VM, guards, both stores, fault, migration, simulation, WASM and portal results.
 
@@ -26,7 +26,7 @@ Compare historical and candidate behaviour on both databases for each supported 
 
 [Plan and constraints](../core-reliability.md#behavioural-compatibility-on-every-release)
 
-**Start in** [scripts/test-journal-upgrade.py](../../scripts/test-journal-upgrade.py), [scripts/check-core-verdict.py](../../scripts/check-core-verdict.py).
+**Start in** [verify/upgrades/test-journal-upgrade.ts](../../verify/upgrades/test-journal-upgrade.ts), [scripts/check-core-verdict.ts](../../scripts/check-core-verdict.ts).
 
 **Reproduce.** Compare the preceding and all supported historical writers against the candidate. Change a command in a copy of the reference trace as a negative control.
 

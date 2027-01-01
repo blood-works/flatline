@@ -6,9 +6,9 @@ On the isolated 31 December 2026 snapshot, the parent could accept a successful 
 
 ## What changed
 
-The [shared reporting rule](../../packages/workflow/child.blood) now refuses reports from open named children. The [fixed regression](child-order-fixed.patch) ran all six schedules on Memory, file SQLite and live PostgreSQL 16.16. [All three native tests passed](child-order-fixed.json) on the later isolated snapshot `a1b64defa79203` without cache hits, skips or refusals. Orders 1, 3, 4 and 5 left the parent open at revision zero with no release, no change to the barrier and no extra parent audit entry. Both controls still delivered one result. The pending and uncertain activities retained their statuses and attempt counts. Direct PostgreSQL queries confirmed those outcomes.
+The [shared reporting rule](../../packages/workflow/child.blood) now refuses reports from open named children, and the regression is permanently integrated in [join_order.blood](../../packages/stores/conformance/join_order.blood), [sqlite/join_order_tests.blood](../../packages/stores/sqlite/join_order_tests.blood) and [pg/join_order_tests.blood](../../packages/stores/pg/join_order_tests.blood) (the original standalone diagnostic patches were retired once merged). All six schedules passed natively on Memory, file SQLite and live PostgreSQL 16.16 on the isolated snapshot `a1b64defa79203` without cache hits, skips or refusals. Orders 1, 3, 4 and 5 left the parent open at revision zero with no release, no change to the barrier and no extra parent audit entry. Both controls still delivered one result. The pending and uncertain activities retained their statuses and attempt counts. Direct PostgreSQL queries confirmed those outcomes.
 
-These are local development checks on a changing checkout. The fixture hashes identify the test patches. The production file hashes cover the relevant paths. Blood's evaluated hashes also depend on the test files and selection. No full historical checkout is bundled.
+These are local development checks on a changing checkout. Blood's evaluated hashes also depend on the test files and selection. No full historical checkout is bundled.
 
 ## What persisted before the fix
 
@@ -25,7 +25,7 @@ The fixture registers one required child, verifies that closing the parent befor
 
 Orders 0 and 2 are controls. In 1 and 3, both a correction to failure and repetition of success were refused after cancellation. The original successful report remained immutable. Orders 4 and 5 use synthetic intents. They demonstrate premature parent release under a caller-supplied success report. They make no claim that an external provider was called, a charge duplicated or a parked intent retried.
 
-The [results](child-order.json) include compiler verdicts, selected source hashes and PostgreSQL rows. Each test runs all six schedules. The PostgreSQL rows are grouped by order and contain workflow closure, child outcome, signal status and any assay status. The [diagnostic patch](child-order.patch) asserts the observed behaviour before the fix. A passing diagnostic reproduces the problem. A fixed engine should break these expectations at the early report.
+The pre-fix diagnostic probe asserted the unwanted behaviour above so that a fixed engine breaks those expectations at the early report. Those assertions are now permanently inverted and integrated in [join_order.blood](../../packages/stores/conformance/join_order.blood) and its SQLite and PostgreSQL test suites.
 
 ## Regression to retain
 
@@ -36,20 +36,12 @@ The [results](child-order.json) include compiler verdicts, selected source hashe
 
 Items 3 and 4 are further tests. The diagnostic runs serial schedules on a fresh journal.
 
-## Reproduce on an isolated copy
+## Reproduce directly
 
-From the Flatline root, use the recorded source versions for a before-fix comparison. The PostgreSQL helper recreates schemas `join_order_0` through `join_order_5`. Supply an empty disposable PostgreSQL 16 database reserved for this run. Keep the fixture out of the release suite.
+Run the integrated regressions directly from the Flatline repository root. Supply `FLATLINE_PG_URL` pointing to an empty disposable PostgreSQL 16 database reserved for this run.
 
 ```sh
 set -eu
-root="$PWD"
-scratch=$(mktemp -d)
-mkdir -p "$scratch/apps"
-cp -R packages workspace.blood package.lock blood-lint.json "$scratch/"
-cp -R apps/cli apps/bench apps/dev-cli apps/demo apps/sim "$scratch/apps/"
-cd "$scratch"
-# Choose child-order.patch instead on the original snapshot.
-git apply "$root/docs/core-tickets/child-order-fixed.patch"
 export BLOOD_NO_VERDICT_CACHE=1
 blood --frozen --json test --skip-tag pg packages/stores/conformance/join_order.blood packages/stores/sqlite/join_order_tests.blood
 : "${FLATLINE_PG_URL:?set a disposable PostgreSQL 16 URL}"

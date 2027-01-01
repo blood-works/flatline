@@ -10,11 +10,11 @@ curl -fsSL https://flatline-erp.up.railway.app/install.sh | sh
 
 On Apple silicon Macs and glibc Linux (ARM64 or x86-64), this installs the signed CLI in `~/.local/bin` without sudo. Run `flatline setup` when you want to connect Codex and the free catalogue.
 
-The installer uses curl, OpenSSL, tar and Python 3.10 or newer. It leaves existing executables and your shell configuration alone. Add `~/.local/bin` to PATH if needed.
+The installer uses curl, OpenSSL, tar and Bun 1.5 or newer. It leaves existing executables and your shell configuration alone. Add `~/.local/bin` to PATH if needed.
 
 ## Install from a trusted checkout
 
-Run the build and packaging commands from the repository root. Use macOS or Linux with Blood 0.0.28, Clang 16+, Python 3.10+, system curl and OpenSSL. Linux needs Secret Service and secret-tool. macOS uses Keychain. Signed binaries skip the compiler requirement for account, docs, MCP and recommendation commands.
+Run the build and packaging commands from the repository root. Use macOS or Linux with Blood 0.0.28, Clang 16+, Bun 1.5+, system curl and OpenSSL. Linux needs Secret Service and secret-tool. macOS uses Keychain. Signed binaries skip the compiler requirement for account, docs, MCP and recommendation commands.
 
 ```sh
 blood pkg fetch
@@ -38,7 +38,7 @@ Setup checks the local Codex CLI, registers `flatline mcp serve` by absolute pat
 
 The Blood entrypoint uses cli.Command, mcp.Session and mcp.stdio. The offline hook reads a bounded input and emits fixed guidance without including prompt content. The setup machine accepts access, registration and lookup receipts in order. A SQLite workflow journals those checkpoints. After interruption it rechecks the actual registration before attempting a change. Conflicting registrations require review. No grant is stored in the journal or Codex configuration.
 
-Python's standard library handles edits to Codex JSON and Blood manifests in the packaged host adapter. Init uses an isolated staging directory, checks pinned dependencies, runs a Blood smoke test and refuses conflicting sources. The installed kit is self-contained. The [packaging script](scripts/package.py) copies selected libraries from `packages/` and skills from `.agents/skills/` into the kit. Run `npm --prefix apps/web run catalogue:generate` from the repository root to refresh the shared recommendations and examples.
+Bun TypeScript ([`scripts/setup.ts`](scripts/setup.ts)) handles edits to Codex JSON and Blood manifests in the packaged host adapter. Init uses an isolated staging directory, checks pinned dependencies, runs a Blood smoke test and refuses conflicting sources. The installed kit is self-contained. The [packaging script](scripts/package.ts) copies selected libraries from `packages/` and skills from `.agents/skills/` into the kit. Run `npm --prefix apps/web run catalogue:generate` from the repository root to refresh the shared recommendations and examples.
 
 ```sh
 flatline --json recommend "calculate a discount"
@@ -71,7 +71,7 @@ Feed installations check in the background at most daily on docs, catalogue, aut
 
 The [portal build](../../docs/vessel.md#before-publishing-the-developer-cli-installer) mirrors the release from GitHub. Regenerate the installer after changing its source with `sh apps/dev-cli/scripts/bootstrap.sh > apps/web/public/install.sh`.
 
-For a new CLI release, publish each `build/cli-feed/<target>/<sequence>.tar.gz` as `flatline-cli-<target>-<version>.tar.gz` under the GitHub tag `cli-v<version>`. Use the exact platform names `Darwin-arm64`, `Linux-aarch64` and `Linux-x86_64`. Copy only each signed `manifest` and `manifest.sig` into `apps/web/public/cli/<target>/`. The existing public verification key lives at `apps/web/public/cli-release.pub`. Run `sh apps/web/scripts/fetch-cli.sh` and `python3 apps/web/scripts/test-cli.py` before rebuilding the portal. The original sequence 1 expires on 30 June 2027. Publish a new version and sequence before then.
+For a new CLI release, publish each `build/cli-feed/<target>/<sequence>.tar.gz` as `flatline-cli-<target>-<version>.tar.gz` under the GitHub tag `cli-v<version>`. Use the exact platform names `Darwin-arm64`, `Linux-aarch64` and `Linux-x86_64`. Copy only each signed `manifest` and `manifest.sig` into `apps/web/public/cli/<target>/`. The existing public verification key lives at `apps/web/public/cli-release.pub`. Run `sh apps/web/scripts/fetch-cli.sh` and `bun apps/web/scripts/test-cli.ts` before rebuilding the portal. The original sequence 1 expires on 30 June 2027. Publish a new version and sequence before then.
 
 Use FLATLINE_CONFIG_DIR for a private absolute directory, defaulting to ~/.flatline-cli. Only on disposable machines without an OS credential store, opt into plaintext storage with FLATLINE_FILE_STORE=1. The directory must have mode 0700. Setup passes only the profile path and storage choice to Codex. Do not put tokens in environment variables, hook commands or project files.
 
@@ -85,11 +85,11 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/dev-cli
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm apps/dev-cli
 OUT="$(mktemp -d)"
 blood --frozen build flatline.dev.main -o "$OUT/flatline"
-python3 apps/dev-cli/tests/update.py "$OUT/flatline"
-python3 apps/dev-cli/tests/project.py "$OUT/flatline"
+bun apps/dev-cli/tests/update.ts "$OUT/flatline"
+bun apps/dev-cli/tests/project.ts "$OUT/flatline"
 ```
 
-The dead-code check targets the client because the shipped library exposes a broader public API. The acceptance test uses Codex, Node and the portal in this checkout. The portal runner creates its own disposable database, SMTP sink and WebAuthn fixture. It creates a real local account, simulates a lost Codex registration reply, checks MCP through Codex app-server, initializes a new Blood package and revokes access.
+The dead-code check targets the client because the shipped library exposes a broader public API. The acceptance test uses Codex, Node, Bun and the portal in this checkout. The portal runner creates its own disposable database, SMTP sink and WebAuthn fixture. It creates a real local account, simulates a lost Codex registration reply, checks MCP through Codex app-server, initializes a new Blood package and revokes access.
 
 ```sh
 CLI_PROJECT="$PWD/apps/dev-cli"
@@ -97,6 +97,6 @@ bash apps/web/scripts/build-wasm.sh
 cd apps/web
 npm ci
 npm run build
-FLATLINE_ACCEPTANCE_RUNNER="$CLI_PROJECT/tests/acceptance.py" \
+FLATLINE_ACCEPTANCE_RUNNER="$CLI_PROJECT/tests/acceptance.ts" \
 FLATLINE_ACCEPTANCE_CLI="$OUT/flatline" npm run test:access
 ```

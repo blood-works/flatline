@@ -2,11 +2,11 @@
 
 Flatline 0.1.1 · Blood 0.0.28 · 1 January 2027
 
-The [checklist](core-reliability.md#execution-checklist) records sign-off. The [combined test inventory](core-tickets/qualification-2027-01-01.json) includes source hashes, engine counts, excluded work and the forced VM refusal. Evidence here is limited to synthetic workloads. No threshold for production or comparison with other engines follows from these measurements.
+The [checklist](core-reliability.md#execution-checklist) records sign-off. The [combined test inventory](../verify/evidence/qualification-2027-01-01.json) includes source hashes, engine counts, excluded work and the forced VM refusal. Evidence here is limited to synthetic workloads. No threshold for production or comparison with other engines follows from these measurements.
 
 ## FL-29 · Load and replay
 
-The [eight 256-workflow trials](core-tickets/restart-256.jsonl) used the [P1 supervisor and host](p1-coverage.md#restart-and-latency), Apple M5 Pro, 18 logical CPUs, 48 GiB, macOS 26.5.1, pinned bsqlite 0.1.0 and local PostgreSQL 16.16 in Colima. Scratch writer `286c9898de22ae` ran 256 due timers, 64 abandoned claims, 192 retries and 256 waiting inputs including one malformed message in each schedule. The supervisor checked every attempt, audit, output, timer and message, then restarted idle workers. Unknown attempts stayed parked. The busy and minor queues completed 160 and 32 retries respectively. Worker RSS was sampled at start and during execution. Database and supervisor memory are excluded.
+The [eight 256-workflow trials](../verify/evidence/restart-256.jsonl) used the [P1 supervisor and host](p1-coverage.md#restart-and-latency), Apple M5 Pro, 18 logical CPUs, 48 GiB, macOS 26.5.1, pinned bsqlite 0.1.0 and local PostgreSQL 16.16 in Colima. Scratch writer `286c9898de22ae` ran 256 due timers, 64 abandoned claims, 192 retries and 256 waiting inputs including one malformed message in each schedule. The supervisor checked every attempt, audit, output, timer and message, then restarted idle workers. Unknown attempts stayed parked. The busy and minor queues completed 160 and 32 retries respectively. Worker RSS was sampled at start and during execution. Database and supervisor memory are excluded.
 
 | Store | Workers | Drain ms | First minor ms | Completed/s | Ready / peak worker KiB | p99.9 claim / heartbeat / review ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -25,7 +25,7 @@ The [follow-up calibration](p1-coverage.md#controlled-pressure-comparison) separ
 
 ### Simulation
 
-The [paired runs](core-tickets/simfs-calibration.jsonl) used native simulator source `6ecd6d3213dad0`. Repeating each profile gave byte-identical JSON including per-seed results. All seeds drained with zero reported violations or duplicate executions. Counts below refer to one pass. Worker failures and disk crashes were simulated. The 100-seed run reconciled 2,621 uncertain outcomes explicitly.
+The [paired runs](../verify/evidence/simfs-calibration.jsonl) used native simulator source `6ecd6d3213dad0`. Repeating each profile gave byte-identical JSON including per-seed results. All seeds drained with zero reported violations or duplicate executions. Counts below refer to one pass. Worker failures and disk crashes were simulated. The 100-seed run reconciled 2,621 uncertain outcomes explicitly.
 
 | Profile | Seeds | Ticks per seed | Workflows | Transitions | Worker crashes | Disk crashes | Seconds first / repeat |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -34,16 +34,16 @@ The [paired runs](core-tickets/simfs-calibration.jsonl) used native simulator so
 | Combined | 0–9 | 240 | 653 | 2,238 | 242 | 70 | 5.406 / 7.485 |
 | Combined | 0–99 | 120 | 6,624 | 22,971 | 2,621 | 400 | 63.278 / 67.381 |
 
-Use a new temporary directory and a disposable PostgreSQL 16 cluster with PGPORT and PGPASSWORD set. The [calibration checker](../scripts/check-calibration.py) saves per-seed output in the chosen directory. The saved summary check compares counts and digests only.
+Use a new temporary directory and a disposable PostgreSQL 16 cluster with PGPORT and PGPASSWORD set. The [calibration checker](../verify/verdicts/check-calibration.ts) saves per-seed output in the chosen directory. The saved summary check compares counts and digests only.
 
 ```sh
 set -eu
 export BLOOD_NO_VERDICT_CACHE=1
 out=$(mktemp -d)
 blood --frozen build flatline.sim.main -o "$out/sim"
-python3 scripts/check-calibration.py --binary "$out/sim" --artifacts "$out/results" > "$out/sim.jsonl"
-python3 scripts/operations.py --size 256 --pg-port "$PGPORT" > "$out/load.jsonl"
-python3 scripts/check-restart.py "$out/load.jsonl"
+bun verify/verdicts/check-calibration.ts --binary "$out/sim" --artifacts "$out/results" > "$out/sim.jsonl"
+bun verify/operations/operations.ts --size 256 --pg-port "$PGPORT" > "$out/load.jsonl"
+bun verify/verdicts/check-restart.ts "$out/load.jsonl"
 ```
 
 These are short calibration runs. The proposed 72 hours, 10 million historical workflows, 128 workers, 100,000 seeds and 10,000 process kills remain unqualified. No throughput or endurance gate has been adopted.
@@ -56,13 +56,13 @@ The [bounded pair model](../packages/stores/conformance/history_tests.blood) use
 
 The smallest [Memory replay](../packages/sim-core/progress_tests.blood) uses seed 31 and one index request each for busy, minor and review. At tick 1 busy has a receipt, minor is pending at attempt zero and review has an external success with a lost reply. At tick 3 this is still permitted. At tick 4 minor alone misses its deadline. The external ledger shows two executions against three expected. Catching up at tick 5 restores agreement while review remains parked at attempt 1. An injected duplicate then fails the check again. The deadline uses logical ticks. The release selection requires the native test.
 
-The [store comparison](../scripts/check_history.py) also runs the same order against both databases on a candidate journal and an upgraded 0.1.0 journal. A ledger outside the workflow store records one request and one capture of 10, receipt 42 and no returned reply. The [three checkpoints](core-tickets/history-27.jsonl) each have two pending commands at attempt zero. The booking remains uncertain at attempt one through recovery. Only explicit review records one success at the original attempt. These store cases exercise the lost-reply accounting. The deliberate stall is a separate Memory case.
+The [store comparison](../verify/trials/check-history.ts) also runs the same order against both databases on a candidate journal and an upgraded 0.1.0 journal. A ledger outside the workflow store records one request and one capture of 10, receipt 42 and no returned reply. The [three checkpoints](../verify/evidence/history-27.jsonl) each have two pending commands at attempt zero. The booking remains uncertain at attempt one through recovery. Only explicit review records one success at the original attempt. These store cases exercise the lost-reply accounting. The deliberate stall is a separate Memory case.
 
 ## FL-32 · First divergence
 
-The first [comparison](../scripts/check_history.py) used historical commit `4c5a2927b2de9b14029e5c6b6f0c42b783ab9fe4` and candidate fixture `10893342a4e95d22e3c8fdf53580947a041c86f6d782dd5b3eb29a398b427fa9`. The disposable writers have SHA-256 digests `d2f0c387647cfd6bd98accdb8d3bafa3ea4f90431402b4b5741e6013c7533085` and `6c74d4d375dbdfa2b972fd64875f51b2eead8b8aab4ca1c3aa7ad64e504bc996` respectively. The first candidate used the same store implementation as the combined source. The demo entry point is replaced only inside the disposable builds.
+The first [comparison](../verify/trials/check-history.ts) used historical commit `4c5a2927b2de9b14029e5c6b6f0c42b783ab9fe4` and candidate fixture `10893342a4e95d22e3c8fdf53580947a041c86f6d782dd5b3eb29a398b427fa9`. The disposable writers have SHA-256 digests `d2f0c387647cfd6bd98accdb8d3bafa3ea4f90431402b4b5741e6013c7533085` and `6c74d4d375dbdfa2b972fd64875f51b2eead8b8aab4ca1c3aa7ad64e504bc996` respectively. The first candidate used the same store implementation as the combined source. The demo entry point is replaced only inside the disposable builds.
 
-Both databases produced the same projected 27-step history. The [later run](#same-backup-on-two-writers) corrects the clock annotations and adds a seventh change. Each step is checked against the independent batch expectation after two reopens. [Recorded divergences](core-tickets/history-27.jsonl) include the decision index starting at zero, input, fixture clock, earlier receipts and both field values. Clock values are synthetic input times. Physical lease timestamps, server clocks and new schema columns are excluded from the cross-store equality check.
+Both databases produced the same projected 27-step history. The [later run](#same-backup-on-two-writers) corrects the clock annotations and adds a seventh change. Each step is checked against the independent batch expectation after two reopens. [Recorded divergences](../verify/evidence/history-27.jsonl) include the decision index starting at zero, input, fixture clock, earlier receipts and both field values. Clock values are synthetic input times. Physical lease timestamps, server clocks and new schema columns are excluded from the cross-store equality check.
 
 | Input | Index | Change on a detached trace |
 | --- | ---: | --- |
@@ -76,49 +76,49 @@ The checker rejected each changed decision while the final record remained ident
 
 ### Same backup on two writers
 
-The [second run](core-tickets/history-fork.jsonl) used Flatline 0.1.0 and 0.1.1, Blood 0.0.28, file SQLite and disposable PostgreSQL 16.16. The [run inventory](core-tickets/qualification-fork-2027-01-01.json) identifies both rebuilt writers. Their binaries matched the first run. The compiler evaluated a later candidate source snapshot. A subsequent edit to the signal progress test in the shared checkout is outside this run.
+The [second run](../verify/evidence/history-fork.jsonl) used Flatline 0.1.0 and 0.1.1, Blood 0.0.28, file SQLite and disposable PostgreSQL 16.16. The [run inventory](../verify/evidence/qualification-fork-2027-01-01.json) identifies both rebuilt writers. Their binaries matched the first run. The compiler evaluated a later candidate source snapshot. A subsequent edit to the signal progress test in the shared checkout is outside this run.
 
 **Correction to the first report.** The earlier exporter labelled most inputs as tick 1. The historical writer supplied 5 for child reports and 0 for the second signal. Scheduling specifies a deadline without a current tick. Import and migration also have no supplied logical tick. These three inputs now report null. For the earlier six counterexamples, only the partial child report at index 9 changes its displayed time. The original file remains available. The corrected comparison also detects state 2 in place of 1 after payment at index 8, even though the final state agrees. Both adapters detected all seven changes.
 
-The [fork test](../scripts/fork_history.py) takes one backup per store after consuming approval and before dispatch. It continues the original with 0.1.0 and migrates the isolated copy with 0.1.1. At ten decisions, from timer catch-up through dead-letter shipment and barrier completion, it stops each process after the store returns and before the caller receives a reply. It reopens twice, checks a separate transition table and compares the two histories. Each branch has its own synthetic ledger with one request for 12, one capture and one reply with receipt 42. Shipment ends in the dead-letter queue. A separate set of four lost-reply runs leaves booking attempt 1 in `UnknownOutcome` through recovery. Only explicit review records success.
+The [fork test](../verify/trials/fork-history.ts) takes one backup per store after consuming approval and before dispatch. It continues the original with 0.1.0 and migrates the isolated copy with 0.1.1. At ten decisions, from timer catch-up through dead-letter shipment and barrier completion, it stops each process after the store returns and before the caller receives a reply. It reopens twice, checks a separate transition table and compares the two histories. Each branch has its own synthetic ledger with one request for 12, one capture and one reply with receipt 42. Shipment ends in the dead-letter queue. A separate set of four lost-reply runs leaves booking attempt 1 in `UnknownOutcome` through recovery. Only explicit review records success.
 
-The comparison checks the migration audit, revision offset, default policy and membership fields, SQLite Boolean encoding, one-hour leases and receipt times before comparing common fields. The physical clocks can differ. The historical writer uses supplied time 1 and the candidate uses the store clock. The [CI check](../scripts/history_verdict.py) requires both builds and all eight results. It compares the logical results to the saved run and validates each lease interval separately. Review any change to the baseline against the original journals.
+The comparison checks the migration audit, revision offset, default policy and membership fields, SQLite Boolean encoding, one-hour leases and receipt times before comparing common fields. The physical clocks can differ. The historical writer uses supplied time 1 and the candidate uses the store clock. The [CI check](../verify/verdicts/history-verdict.ts) requires both builds and all eight results. It compares the logical results to the saved run and validates each lease interval separately. Review any change to the baseline against the original journals.
 
 ```sh
 set -eo pipefail
 result=$(mktemp)
-BLOOD_NO_VERDICT_CACHE=1 python3 scripts/check_history.py --pg-port "$PGPORT" | tee "$result"
-python3 scripts/history_verdict.py < "$result"
+BLOOD_NO_VERDICT_CACHE=1 bun verify/trials/check-history.ts --pg-port "$PGPORT" | tee "$result"
+bun verify/verdicts/history-verdict.ts < "$result"
 ```
 
-The [streaming comparison](../scripts/trial_history.py) checks an independent expectation against both writers. The older comparison could equate a JSON Boolean with the integer 1 and report truncation ahead of an earlier command change. [Seven tests](../scripts/test-trial-history.py) include both counterexamples, a constructed 4,096-decision timer history and an extra provider effect with an unchanged terminal record. These are synthetic checks. FL-32 still needs the two independent application histories on both adapters.
+The [streaming comparison](../verify/trials/trial-history.ts) checks an independent expectation against both writers. The older comparison could equate a JSON Boolean with the integer 1 and report truncation ahead of an earlier command change. [Seven tests](../verify/trials/trial-history.test.ts) include both counterexamples, a constructed 4,096-decision timer history and an extra provider effect with an unchanged terminal record. These are synthetic checks. FL-32 still needs the two independent application histories on both adapters.
 
 ## FL-33 and FL-34 · Independent use
 
-The [local kit](core-tickets/trial-kit/README.md) records fulfilment and publication in a separate synthetic provider. It requires the matching primary receipt for shipment or notification. The [review tool](core-tickets/trial-kit/review.py) compares a frozen plan, pre-review and final ledgers, ten journal checkpoints per operation, refused reviews and downstream receipts. It rejects a repeated request even when the provider returns the original receipt.
+The [local kit](../verify/trial-kit/README.md) records fulfilment and publication in a separate synthetic provider. It requires the matching primary receipt for shipment or notification. The [review tool](../verify/trial-kit/review.ts) compares a frozen plan, pre-review and final ledgers, ten journal checkpoints per operation, refused reviews and downstream receipts. It rejects a repeated request even when the provider returns the original receipt.
 
 Five local tests passed with real provider processes and constructed journal exports. One negative control exposed an unexpected approval at the duplicate-delivery checkpoint. The checker now rejects review fields outside the three operator checkpoints. All 19 altered exports were refused. A passing report still requires a human reviewer. The tagged kit, independent applications, original operator records, separate reconciliation and clean reruns remain outstanding.
 
 ### Clean installation rehearsal
 
-On 1 January 2027 the [offline builder](../scripts/build-trial-kit.py) produced three byte-identical local archives. Each contained 99 files plus a checksum manifest. The [inventory](core-tickets/trial-kit-2027-01-01.json) records the digest, compiler, lockfiles, consumer source and uncached counts. The verifier rejected a replaced lockfile, manifest or provider and an extra ledger file in separate copies. These checks establish local reproducibility with a shared dependency cache. They do not authenticate a release.
+On 1 January 2027 the [offline builder](../verify/trials/build-trial-kit.ts) produced three byte-identical local archives. Each contained 99 files plus a checksum manifest. The [inventory](../verify/evidence/trial-kit-2027-01-01.json) records the digest, compiler, lockfiles, consumer source and uncached counts. The verifier rejected a replaced lockfile, manifest or provider and an extra ledger file in separate copies. These checks establish local reproducibility with a shared dependency cache. They do not authenticate a release.
 
-The [installation test](../scripts/test-trial-kit.py) extracts two builds into separate directories. The first rehearsal failed at preview because the harness generated an invalid list of test capabilities. The corrected harness reads the fields directly from the [trial instructions](core-tickets/trial-kit/README.md#offline-setup). Both previews left the application unchanged. Both actual installations matched their previews. Both handbook tests passed on each installation. The resulting application lockfiles matched each other and the kit lockfile.
+The [installation test](../verify/trials/test-trial-kit.ts) extracts two builds into separate directories. The first rehearsal failed at preview because the harness generated an invalid list of test capabilities. The corrected harness reads the fields directly from the [trial instructions](../verify/trial-kit/README.md#offline-setup). Both previews left the application unchanged. Both actual installations matched their previews. Both handbook tests passed on each installation. The resulting application lockfiles matched each other and the kit lockfile.
 
-The [public API test](../scripts/trial_consumer.blood.in) stays outside the archive. Each installation passed one native test on file SQLite and one on disposable PostgreSQL 16.16. Both used Flatline 0.1.1 with Blood 0.0.28. Each test starts a synthetic record, marks a lost reply and reopens the database twice. Duplicate submission, attempted reclaim, stale confirmation and an unsupported negative review leave the command and audit intact. Explicit confirmation records receipt 42 on attempt 1. Two more reopens verify one decision and two notifications, one parked and one successful.
+The [public API test](../verify/trials/trial_consumer.blood.in) stays outside the archive. Each installation passed one native test on file SQLite and one on disposable PostgreSQL 16.16. Both used Flatline 0.1.1 with Blood 0.0.28. Each test starts a synthetic record, marks a lost reply and reopens the database twice. Duplicate submission, attempted reclaim, stale confirmation and an unsupported negative review leave the command and audit intact. Explicit confirmation records receipt 42 on attempt 1. Two more reopens verify one decision and two notifications, one parked and one successful.
 
 Run the following with a disposable local PostgreSQL 16 server, its port in `PGPORT` and its test password in `PGPASSWORD`.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 python3 scripts/test-trial-kit.py --pg-port "$PGPORT"
+BLOOD_NO_VERDICT_CACHE=1 bun verify/trials/test-trial-kit.ts --pg-port "$PGPORT"
 ```
 
-The PostgreSQL CI job now requires this check. Altering the two initial standalone consumer reports separately produced 18 negative controls. The checker rejected all of them, including a cached verdict, an empty selection and a change of engine on each store. The local run used the same maintainer fixture twice. It neither contacts an external provider nor implements either independent application. The separate provider tests use constructed exports. Use the [trial record](core-tickets/trial-kit/trial-record.md) to retain actual author, operator and reviewer observations. FL-32 through FL-34 remain open.
+The PostgreSQL CI job now requires this check. Altering the two initial standalone consumer reports separately produced 18 negative controls. The checker rejected all of them, including a cached verdict, an empty selection and a change of engine on each store. The local run used the same maintainer fixture twice. It neither contacts an external provider nor implements either independent application. The separate provider tests use constructed exports. Use the [trial record](../verify/trial-kit/trial-record.md) to retain actual author, operator and reviewer observations. FL-32 through FL-34 remain open.
 
 ### Matching the histories to the provider
 
-The history comparison previously accepted three agreeing traces that recorded no effects. Separately, the journal check accepted two operations with four provider effects. Neither tool compared the two records. The [reviewer command](../scripts/review_trials.py) now joins the [eight trial cases](core-tickets/trial-review.md) to both writers' provider exports. It checks each primary and downstream request against the command key, value, attempt, review and receipt. It also checks clean runs without requiring a review of an unambiguous success.
+The history comparison previously accepted three agreeing traces that recorded no effects. Separately, the journal check accepted two operations with four provider effects. Neither tool compared the two records. The [reviewer command](../verify/trials/review-trials.ts) now joins the [eight trial cases](core-tickets/trial-review.md) to both writers' provider exports. It checks each primary and downstream request against the command key, value, attempt, review and receipt. It also checks clean runs without requiring a review of an unambiguous success.
 
-On 1 January 2027, `python3 scripts/test-review-trials.py` passed [three tests](../scripts/test-review-trials.py) in an isolated copy. Real local provider processes recorded two effects on each of 16 separate ledgers in the complete control. Application histories, store labels, operator records and build identities were constructed. The first checker missed a wrong command and wrong attempt. The corrected version rejected all 15 changes shared by the three histories, 16 ledger changes and five missing, mismatched or divergent capture cases. One timer change first appeared at decision 1 of the publication lost-reply trace despite an identical terminal record.
+On 1 January 2027, `bun test verify/trials/review-trials.test.ts` passed [three tests](../verify/trials/review-trials.test.ts) in an isolated copy. Real local provider processes recorded two effects on each of 16 separate ledgers in the complete control. Application histories, store labels, operator records and build identities were constructed. The first checker missed a wrong command and wrong attempt. The corrected version rejected all 15 changes shared by the three histories, 16 ledger changes and five missing, mismatched or divergent capture cases. One timer change first appeared at decision 1 of the publication lost-reply trace despite an identical terminal record.
 
 The reviewer command runs in the source checkout. The previously measured kit archive is unchanged. The CI fixture does not launch either application or a PostgreSQL server. FL-32 through FL-34 still require independently captured histories, source and operator evidence, clean repeats and an independent human decision.

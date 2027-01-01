@@ -4,19 +4,19 @@ These are focused local measurements for Flatline 0.1.1 with Blood 0.0.28. [The 
 
 ## Reproduce
 
-Use the locked Blood packages, Python 3.11+, a checkout containing commit `4c5a2927b2de9b14029e5c6b6f0c42b783ab9fe4`, PostgreSQL client tools including `pg_dump`, and a **disposable** PostgreSQL 16 server on loopback. Supply `PGPASSWORD` for the test server's `postgres` user and `FLATLINE_PG_URL` for the Blood tests. The Python harness creates and drops its own random database names. Omit both `--release` and `--pg-port` for a focused file SQLite run.
+Use the locked Blood packages, Bun 1.5+, a checkout containing commit `4c5a2927b2de9b14029e5c6b6f0c42b783ab9fe4`, PostgreSQL client tools including `pg_dump`, and a **disposable** PostgreSQL 16 server on loopback. Supply `PGPASSWORD` for the test server's `postgres` user and `FLATLINE_PG_URL` for the Blood tests. The Bun harness creates and drops its own random database names. Omit both `--release` and `--pg-port` for a focused file SQLite run.
 
 ```sh
 export BLOOD_NO_VERDICT_CACHE=1
 blood --frozen test --skip-tag pg packages/runner/fault_provider_tests.blood packages/runner/fault_retry_tests.blood packages/stores/conformance/fault_agreement_tests.blood packages/stores/sqlite/fault_agreement_tests.blood
 blood --frozen test --tag pg packages/stores/pg/fault_agreement_tests.blood
-python3 scripts/fault_verdict_tests.py
-python3 scripts/fault_transactions.py --historical --restore --boundaries --pg-port 5432 --release
+bun test verify/verdicts/fault-verdict.test.ts
+bun verify/faults/fault_transactions.ts --historical --restore --boundaries --pg-port 5432 --release
 ```
 
-[The harness](../scripts/fault_transactions.py) freezes the candidate sources in a temporary directory and builds a [small writer](../scripts/fault_writer.blood.in) in place of the demo entry point. Historical mode builds another writer from the archived release with its own store implementations. Each build reports the compiler evaluation ID and executable SHA-256. The legacy writer exits before the exclusive physical upgrade. The candidate then reopens without the upgrade flag, verifies the old columns, and maps the unversioned workflow explicitly. A real upgrade requires fencing all old writers before opting in.
+[The harness](../verify/faults/fault_transactions.ts) freezes the candidate sources in a temporary directory and builds a [small writer](../verify/faults/fault_writer.blood.in) in place of the demo entry point. Historical mode builds another writer from the archived release with its own store implementations. Each build reports the compiler evaluation ID and executable SHA-256. The legacy writer exits before the exclusive physical upgrade. The candidate then reopens without the upgrade flag, verifies the old columns, and maps the unversioned workflow explicitly. A real upgrade requires fencing all old writers before opting in.
 
-The [fault verdict](../scripts/fault_verdict.py) requires 42 named results per adapter for release. These cover two transaction histories, two occupied public IDs, two restored submissions, a historical retry and leased delivery, a historical lease boundary, two catalogue checks, three interrupted payments, five result boundaries, four child cases, five wait registrations, two active wakes, six payment race orders, five compensation cases and two restores. The checker tests remove each of the 84 results and reject incomplete modes, missing stores, duplicates and unknown results. The inventory check runs separately from the scenarios.
+The [fault verdict](../verify/verdicts/fault-verdict.ts) requires 42 named results per adapter for release. These cover two transaction histories, two occupied public IDs, two restored submissions, a historical retry and leased delivery, a historical lease boundary, two catalogue checks, three interrupted payments, five result boundaries, four child cases, five wait registrations, two active wakes, six payment race orders, five compensation cases and two restores. The checker tests remove each of the 84 results and reject incomplete modes, missing stores, duplicates and unknown results. The inventory check runs separately from the scenarios.
 
 ## What a cut proves
 
@@ -24,11 +24,11 @@ The SQL harness instruments every row mutation on eight domain tables. On a fres
 
 The ordinary SQL error cases stop the writer after failure or commit. Additional cases use separate disposable writers. None simulates a database server crash or physical power loss.
 
-* [Wait registration](../scripts/fault_race.py) stops a process inside the transaction between snapshot update and audit. The ordinary adapter must recover a pending or concurrent cancellation on its own.
-* [Payment interruption](../scripts/fault_commit.py) also stops a writer after command inserts while the transaction remains uncommitted. In one schedule a competing worker is already trying to pay. For a lost PostgreSQL reply, an independent session holds a deferred trigger until the client has sent COMMIT. The supervisor stops the client, releases the trigger, observes all three commands from a second connection, then kills the stopped client. SQLite has no network reply. Its supervisor withholds the committed result from the caller. Compare both stores after two reopens and an identical retry.
-* [Exact expiry](../scripts/fault_expiry.py) uses the 0.1.0 writer, an independent capture and a test clock provided before opening the candidate adapter. Only this temporary PostgreSQL build selects the injectable clock. Recovery one nanosecond before expiry changes no rows. At equality one attempt becomes uncertain. The ordinary adapter must refuse another claim until explicit review.
-* [Restored submissions](../scripts/fault_submission.py) branch a v1 backup before scheduling. A later charge loses its reply on the original. Import the partial start with and without a cancellation receipt. Even after provider lookup expires, neither a repeat nor a changed start may bind the unverified input.
-* [Occupied results](../scripts/fault_collision.py) use real 0.1.0 public approvals, pending and processed. A conflicting result cannot settle. Repair only a restored test copy and compare the original after reconciliation.
+* [Wait registration](../verify/faults/fault_race.ts) stops a process inside the transaction between snapshot update and audit. The ordinary adapter must recover a pending or concurrent cancellation on its own.
+* [Payment interruption](../verify/faults/fault_commit.ts) also stops a writer after command inserts while the transaction remains uncommitted. In one schedule a competing worker is already trying to pay. For a lost PostgreSQL reply, an independent session holds a deferred trigger until the client has sent COMMIT. The supervisor stops the client, releases the trigger, observes all three commands from a second connection, then kills the stopped client. SQLite has no network reply. Its supervisor withholds the committed result from the caller. Compare both stores after two reopens and an identical retry.
+* [Exact expiry](../verify/faults/fault_expiry.ts) uses the 0.1.0 writer, an independent capture and a test clock provided before opening the candidate adapter. Only this temporary PostgreSQL build selects the injectable clock. Recovery one nanosecond before expiry changes no rows. At equality one attempt becomes uncertain. The ordinary adapter must refuse another claim until explicit review.
+* [Restored submissions](../verify/faults/fault_submission.ts) branch a v1 backup before scheduling. A later charge loses its reply on the original. Import the partial start with and without a cancellation receipt. Even after provider lookup expires, neither a repeat nor a changed start may bind the unverified input.
+* [Occupied results](../verify/faults/fault_collision.ts) use real 0.1.0 public approvals, pending and processed. A conflicting result cannot settle. Repair only a restored test copy and compare the original after reconciliation.
 
 | Journal | Successful operations and explicit repeat or conflict checks | Injected SQL failures | Killed writers | Reopens |
 | --- | ---: | ---: | ---: | ---: |
@@ -59,11 +59,11 @@ The finite part covers Ship, Cancel and Refresh in every state. Pay uses nine re
 | Reordered commands | Pay(10) | Exit, Book(10), Enter | Book(10), Exit, Enter | Command 0 |
 | Unauthorized command | Refresh | Accepted self-transition with no commands | Same state with Dispatch | Command 0 |
 
-The thresholds, invalid input and ordered commands cover SMLang #71, #23 and #82. An injected prerequisite read or commit failure preserves the claim for subsequent successful use. Statig #70 distinguishes acceptance at the same state from an ignore and a rejection. [The interrupted order check](../scripts/fault_catalogue.py) races duplicate payments for Statig #67, checks the returned revision and command keys against storage, and resumes a historical in-flight payment with an independent provider record.
+The thresholds, invalid input and ordered commands cover SMLang #71, #23 and #82. An injected prerequisite read or commit failure preserves the claim for subsequent successful use. Statig #70 distinguishes acceptance at the same state from an ignore and a rejection. [The interrupted order check](../verify/faults/fault_catalogue.ts) races duplicate payments for Statig #67, checks the returned revision and command keys against storage, and resumes a historical in-flight payment with an independent provider record.
 
 ## Compensation
 
-[The order machine](../scripts/fault_saga.blood.in) uses `SagaTracker` and a stored rejection policy. The business events exclude storage errors. [The supervisor](../scripts/fault_compensation.py) injects failures around `apply_event` and settlement and checks each forward and reversing operation against the separate provider ledger. The supervisor drives store claims and outcomes directly. The runner's final keepalive is exercised separately.
+[The order machine](../verify/faults/fault_saga.blood.in) uses `SagaTracker` and a stored rejection policy. The business events exclude storage errors. [The supervisor](../verify/faults/fault_compensation.ts) injects failures around `apply_event` and settlement and checks each forward and reversing operation against the separate provider ledger. The supervisor drives store claims and outcomes directly. The runner's final keepalive is exercised separately.
 
 - Effect #12465 and #10200 exercise three failed attempts to save the next activity, including failures during recovery. The recorded reservation survives, one charge follows, and no reversal occurs. Replay after loss of the commit reply leaves the original intent intact.
 - Effect #9843 interrupts rejection twice after a single reservation. An ambiguous release remains parked until review. Redelivery cannot produce a second release.
@@ -72,7 +72,7 @@ The thresholds, invalid input and ordered commands cover SMLang #71, #23 and #82
 
 ## Business operation identity and recovery
 
-[The synthetic gateway](../scripts/fault_operations.py) implements an application contract. Before sending, it atomically inserts a permanent reservation keyed by provider scope and business operation ID, with the exact immutable payload. The reservation and decision log live outside the workflow backup. One winner may send. A repeated reservation with the same input parks the activity. A changed amount conflicts. The gateway records the journal branch, command key and reviewed attempt. The provider independently counts requests, captures and replies and deduplicates for ten logical ticks. An absent reply cannot authorize another send.
+[The synthetic gateway](../verify/faults/fault_operations.ts) implements an application contract. Before sending, it atomically inserts a permanent reservation keyed by provider scope and business operation ID, with the exact immutable payload. The reservation and decision log live outside the workflow backup. One winner may send. A repeated reservation with the same input parks the activity. A changed amount conflicts. The gateway records the journal branch, command key and reviewed attempt. The provider independently counts requests, captures and replies and deduplicates for ten logical ticks. An absent reply cannot authorize another send.
 
 The original worker loses a charge reply and remains alive. A separate journal is restored from a SQLite backup or PostgreSQL logical dump taken before scheduling. A prior notification moves the charge from command 0 to 1. Both at tick 1 and tick 11 the gateway refuses a second send. The worker exits with the operation parked. A reviewer confirms the original capture against a provider settlement record and references it in the restored audit. A second equal-value instalment has its own ID and succeeds. Each case records two intended charges, two requests, two effects and one received reply.
 
@@ -80,7 +80,7 @@ Applications must persist the business ID in their immutable input and keep the 
 
 ## Issue evidence
 
-[Result and child cases](../scripts/fault_boundaries.py) use a separate database per scenario. The synthetic result limit is 256 UTF-8 bytes in a deployment constraint. It is not a library-wide maximum.
+[Result and child cases](../verify/faults/fault_boundaries.ts) use a separate database per scenario. The synthetic result limit is 256 UTF-8 bytes in a deployment constraint. It is not a library-wide maximum.
 
 | Case | Checks |
 | --- | --- |

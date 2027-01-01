@@ -5,6 +5,8 @@
 <p align="center">
   <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="SECURITY.md">Security</a> ·
+  <a href="docs/README.md">Docs</a> ·
+  <a href="docs/direction.md">Direction</a> ·
   <a href="#why-flatline">Why Flatline</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#try-it-in-60-seconds">Try It in 60s</a> ·
@@ -30,10 +32,10 @@ Flatline is a state machine and durable workflow library for [Blood 0.0.28](http
 
 ## Work from source
 
-The [Blood workspace](workspace.blood) contains 11 libraries in [packages/](packages/) and five executable packages in [apps/](apps/). The [web portal](apps/web/) uses its own npm lockfile. Run these commands from the repository root with Blood 0.0.28, Clang 16+ and Python 3.10+.
+The [Blood workspace](workspace.blood) contains 11 libraries in [packages/](packages/) and five executable packages in [apps/](apps/). The [web portal](apps/web/) uses its own npm lockfile. Run these commands from the repository root with Blood 0.0.28, Clang 16+ and Bun 1.5+.
 
 ```sh
-python3 scripts/check-workspace.py
+bun scripts/check-workspace.ts
 blood pkg fetch
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/state/state_tests.blood
 ```
@@ -80,9 +82,9 @@ Flatline separates a decision from a remote write. A lost reply means the applic
 - **Concurrent histories.** The [two-intent test](packages/stores/conformance/history_tests.blood) exhausts 42 states for one queue, two commands and at most one reviewed retry. Blood checks one synthetic 11-call history against that sequential model and rejects three altered histories. The [scope and limits](docs/p2-coverage.md#fl-30--concurrent-histories) exclude fairness, unbounded histories and a general database linearizability claim.
 - **Event coverage.** The verifier explores only the events a machine offers. A separate [order test](packages/stores/conformance/fault_catalogue_tests.blood) checks direct inputs, including ignored and rejected decisions, and the ordered command payloads. Applications need their own independent cases. The typed runner checks declared invariants on input and successor states. An executor must validate restored work in `dispatch_refusal` before calling its provider.
 - **Delivery.** Acknowledge the complete claim record. An invariant failure on a claimed input records `SignalParked` at the unchanged revision. The delivery stays visible for review and out of normal polling. Keep the claim generation and reason when investigating.
-- **Journal upgrades.** Read the [schema 2 upgrade procedure](docs/p0-versions.md) before opening an existing journal. Isolate earlier writers and test on a copy. The [upgrade tests](scripts/test-journal-upgrade.py) reopened 0.1.0 journals on 0.1.1 using SQLite and PostgreSQL 16.16. They cover completed orders, parked charges and a payment interrupted under a live lease. The interrupted payment entered review after expiry and stayed at one attempt through explicit reconciliation and restart. These tests use synthetic receipts.
+- **Journal upgrades.** Read the [schema 2 upgrade procedure](docs/p0-versions.md) before opening an existing journal. Isolate earlier writers and test on a copy. The [upgrade tests](verify/upgrades/test-journal-upgrade.ts) reopened 0.1.0 journals on 0.1.1 using SQLite and PostgreSQL 16.16. They cover completed orders, parked charges and a payment interrupted under a live lease. The interrupted payment entered review after expiry and stayed at one attempt through explicit reconciliation and restart. These tests use synthetic receipts.
 
-See the [core reliability plan](docs/core-reliability.md) for remaining work and release criteria.
+See the [core reliability plan](docs/core-reliability.md) and [architecture & direction](docs/direction.md) for current hardening, remaining work and release criteria.
 
 ### Designed Idiomatically for Blood `0.0.28`
 
@@ -106,7 +108,7 @@ flowchart LR
     end
 
     subgraph kernel["Durable Execution Kernel"]
-        workflow["flatline.workflow — 30-op Store, linear DispatchTicket, OCC"]
+        workflow["flatline.workflow — 34-op Store, linear DispatchTicket, OCC"]
         runner["flatline.runner — Bounded Multi-Queue Worker Runtime"]
     end
 
@@ -296,10 +298,10 @@ The [workspace](workspace.blood) contains 16 packages at version `0.1.1`. The [h
 | Package | Path | Capabilities | Responsibility |
 | --- | --- | --- | --- |
 | `flatline.state` | [`packages/state/`](packages/state/) | `caps: []` | Pure `Machine<S, E, Cmd>` contract, explicit `Transition<S, Cmd>` (`Accepted`/`Ignored`/`Rejected`), `run_events`, `pkg/verify` (`MachineModel<M, S, Cmd>`, `verify_spec`) + `@derive(verify.Statechart)` Mermaid bridge, and `@budget(max_heap_allocs: 0)` guards. Zero I/O, WASM-friendly. |
-| `flatline.workflow` | [`packages/workflow/`](packages/workflow/) | `caps: [.Clock]` | Durable multi-worker kernel: versioned `std.json` envelopes & upcasting, business-key deduping, injective keys (`new_idempotency_key`, `new_intent_signal_id`, `new_intent_outbox_signal`, `new_timer_signal_id`, `new_barrier_signal_id`), priority queues, heartbeats, monotonic `attempt` fencing vs. resettable `retry_attempt`, sealed `linear struct DispatchTicket`, `UnknownOutcome` recovery + reconciliation, `DeadLetter` replay, atomic outbox signals, durable timers/cron (`schedule.CronSchedule`), leased signals (`SignalRequest`, `send_signal`), converging `BatchBarrier`s, `Filter` queries, `pkg/schedule` retries/budgets, and 30-op `Store` `service` + `Store.Memory`. |
+| `flatline.workflow` | [`packages/workflow/`](packages/workflow/) | `caps: [.Clock]` | Durable multi-worker kernel: versioned `std.json` envelopes & upcasting, business-key deduping, injective keys (`new_idempotency_key`, `new_intent_signal_id`, `new_intent_outbox_signal`, `new_timer_signal_id`, `new_barrier_signal_id`), priority queues, heartbeats, monotonic `attempt` fencing vs. resettable `retry_attempt`, sealed `linear struct DispatchTicket`, `UnknownOutcome` recovery + reconciliation, `DeadLetter` replay, atomic outbox signals, durable timers/cron (`schedule.CronSchedule`), leased signals (`SignalRequest`, `send_signal`), converging `BatchBarrier`s, `Filter` queries, `pkg/schedule` retries/budgets, and 34-op `Store` `service` + `Store.Memory`. |
 | `flatline.store.conformance` | [`packages/stores/conformance/`](packages/stores/conformance/) | `caps: [.Clock]` | Bounded intent protocol model and store trace replay (`IntentProtocolModel`, pure `verify.Spec.conform` for `Store.Memory`, and effectful `verify_store_conformance` trace-replay harness for SQLite, Postgres, and external adapters). |
-| `flatline.store.sqlite` | [`packages/stores/sqlite/`](packages/stores/sqlite/) | `caps: [.Fs, .Clock, .Random, .Stdio]` | Zero-ops durable 30-op `Store` handle and `Store.Sqlite` layer on `pkg/bsqlite` with verified WAL mode + `synchronous = FULL`, `transaction_immediate` atomicity, `@budget(max_heap_allocs: 0)` XOR-biased order-preserving `u64 <-> i64` codec, intent protocol replay and integration tests (memory & disk), and close/reopen durability tests. Free of crypto/TLS/HTTP/TUI deps. |
-| `flatline.store.pg` | [`packages/stores/pg/`](packages/stores/pg/) | `caps: [.Clock, .Fs, .Net, .Random]` | Multi-worker durable 30-op `Store` handle and `Store.Postgres` layer on `pkg/pg` + `pkg/sql.pg.Pool`. FFI-free, backend-agnostic library threading `needs { crypto.Crypto, tls.Tls }` with advisory-locked idempotent schema init, `COLLATE "C"` ordering, `@budget(max_heap_allocs: 0)` `u64 <-> i64` `BIGINT` codec, `FOR UPDATE SKIP LOCKED` claiming/recovery, PgBouncer `stmt_cache: .Off` support, intent protocol replay, and multi-worker E2E tests. *(Pre-alpha caution below.)* |
+| `flatline.store.sqlite` | [`packages/stores/sqlite/`](packages/stores/sqlite/) | `caps: [.Fs, .Clock, .Random, .Stdio]` | Zero-ops durable 34-op `Store` handle and `Store.Sqlite` layer on `pkg/bsqlite` with verified WAL mode + `synchronous = FULL`, `transaction_immediate` atomicity, `@budget(max_heap_allocs: 0)` XOR-biased order-preserving `u64 <-> i64` codec, intent protocol replay and integration tests (memory & disk), and close/reopen durability tests. Free of crypto/TLS/HTTP/TUI deps. |
+| `flatline.store.pg` | [`packages/stores/pg/`](packages/stores/pg/) | `caps: [.Clock, .Fs, .Net, .Random]` | Multi-worker durable 34-op `Store` handle and `Store.Postgres` layer on `pkg/pg` + `pkg/sql.pg.Pool`. FFI-free, backend-agnostic library threading `needs { crypto.Crypto, tls.Tls }` with advisory-locked idempotent schema init, `COLLATE "C"` ordering, `@budget(max_heap_allocs: 0)` `u64 <-> i64` `BIGINT` codec, `FOR UPDATE SKIP LOCKED` claiming/recovery, PgBouncer `stmt_cache: .Off` support, intent protocol replay, and multi-worker E2E tests. *(Pre-alpha caution below.)* |
 | `flatline.runner` | [`packages/runner/`](packages/runner/) | `caps: [.Clock, .Scheduler]` | Bounded multi-queue worker runtime (`Config`, `QueueConfig`, `Stats`) over `std.tasks`, `pkg/ratelimit`, and `pkg/schedule`: `ActivityExecutor`/`WorkflowDriver` `shareable service` hooks, linear `ActivityContext`, background lease heartbeating with lease-loss cancellation and `max_execution_ns` capping, pre-claim rate limiting with idle/paused refund, `RetryBudget` support, reaper/timer/signal loops with per-signal isolation, and graceful mid-flight drain in `run_until_cancelled`. |
 | `flatline.patterns` | [`packages/patterns/`](packages/patterns/) | `caps: []` | Pure, JSON-serializable, `pkg/verify`-embeddable patterns: LIFO `SagaTracker<StepId>`, confidence-routed `RouteDecision<Stage>` + `ConfidencePolicy` (`evaluate_confidence_route`), and converging `BatchTracker` (`apply_barrier_report`), with bounded `pkg/verify` checks of the modelled states and actions, `@budget(max_heap_allocs: 0)` guards, and Legal Document Ingestion & Financial Saga reference suites. |
 | `flatline.telemetry` | [`packages/telemetry/`](packages/telemetry/) | `caps: [.Clock, .Env, .Random]` | Composable `Store.Instrumented` layer (`Config`, `Recorder`, `Recorder.export_prometheus`, `Recorder.span_processor`) over `std.Log`, `pkg/metrics` (Prometheus text exposition 0.0.4), and `pkg/otel` (`otel.SpanStatus`), verified against `flatline.store.conformance`. Free of `http`, `tls`, `.Net`, `.Process`, and `.Scheduler` deps. |
@@ -322,7 +324,10 @@ Run from the repository root:
 # First-time setup: prefetch locked packages and pinned AWS-LC native archives before --frozen
 blood pkg fetch
 
-# Standard offline finish gate: typecheck, lexicon lint, dead-code check, and all 3 native binaries
+# Standard offline finish gate: workspace/roadmap/trace validators, typecheck, lexicon lint, dead-code check, and native binaries
+bun scripts/check-workspace.ts
+bun scripts/check-roadmap.ts
+bun scripts/check-p0-trace.ts
 blood --frozen check
 blood --frozen lint
 blood --frozen lint --dead
@@ -378,12 +383,13 @@ Flatline **`v0.1.1`** targets **Blood `0.0.28`**, which is early pre-alpha with 
 
 ## Documentation
 
-- Release changelog: [CHANGELOG.md](CHANGELOG.md)
-- Platform design spec: [docs/superpowers/specs/2026-12-29-flatline-platform-design.md](docs/superpowers/specs/2026-12-29-flatline-platform-design.md)
-- `v0.1.0` release readiness design & plan: [docs/superpowers/specs/2026-12-30-flatline-v010-release-design.md](docs/superpowers/specs/2026-12-30-flatline-v010-release-design.md) · [docs/superpowers/plans/2026-12-30-flatline-v010-release-plan.md](docs/superpowers/plans/2026-12-30-flatline-v010-release-plan.md)
-- VOPR workflow simulation & live TUI design & plan: [docs/superpowers/specs/2026-12-30-flatline-workflow-simulation-design.md](docs/superpowers/specs/2026-12-30-flatline-workflow-simulation-design.md) · [docs/superpowers/plans/2026-12-30-flatline-workflow-simulation-plan.md](docs/superpowers/plans/2026-12-30-flatline-workflow-simulation-plan.md)
-- Milestone 1–4 implementation plans: [M1 Core](docs/superpowers/plans/2026-12-29-flatline-m1-core-plan.md) · [M2 SQLite & Runner](docs/superpowers/plans/2026-12-29-flatline-m2-sqlite-runner-plan.md) · [M3 Patterns](docs/superpowers/plans/2026-12-29-flatline-m3-patterns-plan.md) · [M4a Postgres](docs/superpowers/plans/2026-12-29-flatline-m4a-pg-store-plan.md) · [M4b Ops Suite](docs/superpowers/plans/2026-12-29-flatline-m4b-ops-suite-plan.md)
-- Blood `0.0.28` ecosystem & constraint notes: [docs/blood-ecosystem.md](docs/blood-ecosystem.md)
+- Documentation index & repository layout map: [docs/README.md](docs/README.md)
+- Current state, completed hardening & path to 1.0: [docs/direction.md](docs/direction.md)
+- Developer handbook & coding-agent workflow: [docs/handbook.md](docs/handbook.md) · [docs/agents.md](docs/agents.md)
+- Core reliability plan, ticket register & upstream issue matrix: [docs/core-reliability.md](docs/core-reliability.md) · [docs/core-tickets/README.md](docs/core-tickets/README.md) · [docs/workflow-engine-issues.md](docs/workflow-engine-issues.md)
+- Operator recovery, journal upgrades & fault rehearsals: [docs/p0-operators.md](docs/p0-operators.md) · [docs/p0-versions.md](docs/p0-versions.md) · [docs/p0-faults.md](docs/p0-faults.md)
+- Statechart catalogue & Vessel portal: [docs/catalogue.md](docs/catalogue.md) · [docs/vessel.md](docs/vessel.md) · [docs/portal-architecture.md](docs/portal-architecture.md)
+- Blood `0.0.28` ecosystem notes & release changelog: [docs/blood-ecosystem.md](docs/blood-ecosystem.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## License
 

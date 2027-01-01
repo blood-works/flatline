@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-Changes to the Flatline 0.1.1 development workspace on Blood 0.0.28.
+Changes to the Flatline 0.1.1 development workspace on Blood 0.0.28. See [docs/direction.md](docs/direction.md) for current hardening status and open items toward `1.0.0`.
 
+- **Engine, store, runner, admin, CLI and telemetry hardening.**
+  - `flatline.workflow` `Store` service expanded to **34 operations** (`start_workflow`, `pending_delivery`, `migrate_definition`, `list_unknown_outcomes`, `review_page`, and guarded `append_audit` with `once_for_definition`).
+  - `packages/stores/{sqlite,pg}/store.blood`: `claim_intent_tx` enforces `require_open(closure)` so intents on closed workflows cannot be claimed; `record_child_outcome_tx` uses a PK-first lookup (with `FOR KEY SHARE` on PostgreSQL) to close the count-only child cancellation race while preserving all 8 schema-v2 indexes; SQLite `insert_signal_tx` disambiguates duplicate `signal_id` constraint violations into `StoreError.AlreadyExists` (matching PostgreSQL while preserving `StoreError.Backend` for trigger aborts).
+  - `packages/workflow/{engine,store_rules}.blood` & `packages/stores/pg/store.blood`: `send_signal` drops `std.sys.Clock` from `needs` and delegates authoritative timestamps to the store; `prepare_intent_update` normalizes `updated_at_ns`; PostgreSQL `enqueue_signal` checks duplicate `signal_id` before receiver lookup.
+  - `packages/runner/{maintenance,worker}.blood`: replaced unchecked wall clock cast with monotonic-safe `wall_now_ns()`; narrowed `is_lease_lost_store_error` so protocol errors such as `"blocked journal"` surface as `RunnerError.Workflow` instead of lease loss.
+  - `packages/admin/{types,admin}.blood`: added `definition_version` filtering to `WorkflowListQuery` and capped `list_workflows` `limit` to `1..=1000`.
+  - `apps/cli/commands.blood`: removed duplicated `attempt=` in `format_inspect_text`, added `definition_version` and `closure` fields, and added `--definition-version` to `workflows`.
+  - `packages/telemetry/telemetry.blood`: added structured logs and transition outcome/error counters to `start_workflow` and OpenTelemetry spans + logs to `migrate_definition`.
+- **Blood + Bun tooling migration & repository structure.** Replaced all repository Python scripts with Bun `1.5.0` TypeScript across `scripts/`, `tools/agents/`, `apps/dev-cli/`, `apps/web/scripts/`, and a new top-level `verify/` directory holding all verification harnesses, patches, templates, `p0-assertions.tsv`, trial kit, and saved evidence. Enforced pure-Markdown `docs/` in `scripts/check-workspace.ts` and retired dated `docs/superpowers/` plans.
 - **Store adapter change.** Implement the optional `once_for_definition` parameter on `append_audit`. Guarded appends check the workflow, definition and revision under lock, and preserve a single copy of a repeated diagnostic. Existing two-argument calls still append every entry.
 - The demo now verifies historical order commands against their originating events and receipts. Contradictory orders stay unbound. A changed queued receipt is parked for review before shipment. See the [upgrade contract](docs/p0-versions.md).
 - **Breaking changes for operators.** Reconciliation and dead-letter replay require the reviewed attempt and `OperatorEvidence`. Provide `--actor`, `--evidence` and `--expected-attempt` in the CLI. Reopening a payment as unexecuted requires evidence excluding a late effect. Review [operator procedures](docs/p0-operators.md) before upgrading.

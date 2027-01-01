@@ -8,7 +8,7 @@ See [portal architecture](portal-architecture.md) for feature boundaries, loadin
 
 ## Build from a clean checkout
 
-Use Blood 0.0.28, Clang 16+ with the wasm32 target, `wasm-ld`, a patched Node.js 22.24+ and npm 10+. The WASM script accepts `BLOOD_CC` and `BLOOD_WASM_LD` if it cannot find the tools. Start at the repository root.
+Use Blood 0.0.28, Clang 16+ with the wasm32 target, `wasm-ld`, a patched Node.js 22.24+ and npm 10+ (Bun 1.5+ can also build the portal directly via `bun --bun run build` on `vessel-react@0.2.0-alpha.32`, while Node.js 22.24+ remains the runtime for the `node:test` suites and Docker web image). The WASM script accepts `BLOOD_CC` and `BLOOD_WASM_LD` if it cannot find the tools. Start at the repository root.
 
 ```sh
 blood pkg fetch
@@ -193,16 +193,16 @@ A database restore cannot rewind the eleven independent order journals. The PITR
 
 Run the release checks against isolated temporary databases from the repository root. The first test kills each of the eleven processes once. The second holds Payments offline until the next whole batch cannot fit, then drains all 51,000 orders. The auditor test checks restart, release attribution and detection of a one-cent discrepancy. Add `--previous <pre-auditor-binary>` to that test to exercise an upgrade from existing journals.
 
-The [PostgreSQL migration drill](../scripts/test-rail-pg-auditor.py) needs Python 3 and a running Docker engine with access to `postgres:18`. It creates its own temporary database with TLS, migrates a partially verified run, compares the receipt, kills and restarts PostgreSQL with SQLite unavailable, and checks replay across three releases. Add `--colima` to its command when using Colima’s private loopback. This exercises process recovery. The Railway archive restore is a separate test.
+The [PostgreSQL migration drill](../verify/rail/test-rail-pg-auditor.ts) needs Bun 1.5+ and a running Docker engine with access to `postgres:18`. It creates its own temporary database with TLS, migrates a partially verified run, compares the receipt, kills and restarts PostgreSQL with SQLite unavailable, and checks replay across three releases. Add `--colima` to its command when using Colima’s private loopback. This exercises process recovery. The Railway archive restore is a separate test.
 
 ```sh
 RUN_DIR="$(mktemp -d)"
 blood --frozen build flatline.sim.rail.main --release -o "$RUN_DIR/flatline-rail"
-python3 scripts/test-rail-recovery.py "$RUN_DIR/flatline-rail"
-python3 scripts/test-rail-recovery.py "$RUN_DIR/flatline-rail" --backlog
-python3 scripts/test-rail-auditor.py "$RUN_DIR/flatline-rail"
+bun verify/rail/test-rail-recovery.ts "$RUN_DIR/flatline-rail"
+bun verify/rail/test-rail-recovery.ts "$RUN_DIR/flatline-rail" --backlog
+bun verify/rail/test-rail-auditor.ts "$RUN_DIR/flatline-rail"
 blood --frozen build flatline.sim.pgauditor.main --release -o "$RUN_DIR/flatline-auditor"
-python3 scripts/test-rail-pg-auditor.py "$RUN_DIR/flatline-rail" "$RUN_DIR/flatline-auditor"
+bun verify/rail/test-rail-pg-auditor.ts "$RUN_DIR/flatline-rail" "$RUN_DIR/flatline-auditor"
 node --test apps/web/scripts/test-reliability-ui.mjs apps/web/scripts/test-throughput.mjs apps/web/scripts/test-history.mjs
 ```
 
