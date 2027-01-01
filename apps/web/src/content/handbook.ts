@@ -26,7 +26,7 @@ export const packageIndex: DocSection = {
   bullets: packages.map((p) => "[" + p.title + "](/docs/" + p.slug + ") · " + p.sections.length + " declarations"),
 };
 
-const publisher = "packages/workflow/handbook_tests.blood";
+const publisher = "packages/workflow/tests/handbook_tests.blood";
 const split = handbook.publisher.indexOf("priv fn publish_event");
 
 export const tools: DocPage = {
@@ -71,7 +71,7 @@ export const tools: DocPage = {
     {
       id: "assignment", heading: "Give the agent a negative case",
       paragraphs: ["Review the test against the original business rule. A second worker must still be able to process unrelated reports. Check the [worker limits](/docs/operations#limits) separately."],
-      code: { language: "text", label: "Test-only task", code: `In packages/workflow/handbook_tests.blood add a test for Receipt before Approve.
+      code: { language: "text", label: "Test-only task", code: `In packages/workflow/tests/handbook_tests.blood add a test for Receipt before Approve.
 Assert rejection, unchanged Draft and zero commands.
 Run the whole file. Return the assertion, test counts and diff.
 Use synthetic data only. Do not change the machine or call a provider.` },
@@ -107,7 +107,7 @@ export const cookbook: DocPage = {
       id: "messages", heading: "Recover a missed notification",
       paragraphs: ["Consider an emergency message relay. A worker can reclaim an unacknowledged internal signal after expiry. The test verifies that the old lease excludes competitors, the new owner receives the same signal ID and acknowledgement prevents redelivery. It does not prove receipt by a person. Treat sending an external message as a separate activity."],
       diagram: { caption: "Internal signal delivery in the test", paths: [["Lease at 100", "Blocked at 599", "Reclaim at 600", "Acknowledge"]] },
-      examples: [source.signalLease, test("Check the lease boundary", "packages/workflow/workflow_tests.blood", "claim_pending_signals leases")],
+      examples: [source.signalLease, test("Check the lease boundary", "packages/workflow/tests/memory_intents_tests.blood", "claim_pending_signals leases")],
     },
     {
       id: "dispatch", heading: "Protect a supply dispatch",
@@ -122,7 +122,7 @@ export const cookbook: DocPage = {
     {
       id: "maintenance", heading: "Choose a missed maintenance policy",
       paragraphs: ["After an outage, decide whether to process each missed inspection or wait for the next scheduled window. The timer test compares CatchUp with SkipToNext. Neither choice authorises an agent to restart physical equipment."],
-      examples: [source.missedTicks, test("Compare missed ticks", "packages/workflow/workflow_tests.blood", "SkipToNext vs CatchUp")],
+      examples: [source.missedTicks, test("Compare missed ticks", "packages/workflow/tests/cron_coord_tests.blood", "SkipToNext vs CatchUp")],
     },
     {
       id: "settlement", heading: "Settle a transfer after a delayed webhook",
@@ -133,7 +133,7 @@ export const cookbook: DocPage = {
       id: "parallel", heading: "Collect two agents’ results",
       paragraphs: ["Model each agent task as a child with a stable ID. A barrier reports when both children have outcomes. A report can include a dead letter. If the failed task later succeeds, consume the revised report without repeating the other child’s work. Gate publication on success counts, not completion alone."],
       diagram: { caption: "Two reports for one barrier", paths: [["Child 1 succeeds", "Child 2 dead-lettered", "Revision 1"], ["Child 2 recovered", "Two successes", "Revision 2"]] },
-      examples: [source.report, test("Check both report revisions", "packages/workflow/workflow_tests.blood", "parent-child batch barrier")],
+      examples: [source.report, test("Check both report revisions", "packages/workflow/tests/concurrency_barrier_tests.blood", "parent-child batch barrier")],
     },
     {
       id: "documents", heading: "Keep an AI review across a restart",
@@ -155,7 +155,7 @@ export const storage: DocPage = {
         ["SQLite", "Local file with WAL and full synchronisation", "Volume persistence, backups and free space"],
         ["PostgreSQL", "Multiple workers and independent transactions", "Pool capacity, concurrent claims, restore and failover"],
       ] },
-      code: test("Inject an atomic write failure", "packages/workflow/workflow_tests.blood", "fail_next injects"),
+      code: test("Inject an atomic write failure", "packages/workflow/tests/memory_guards_tests.blood", "fail_next injects"),
     },
     {
       id: "sqlite", heading: "What survives a restart?",
@@ -213,8 +213,8 @@ export const verification: DocPage = {
         excludes: "Other schedules, stores and failure timings.",
       },
       paragraphs: ["Two workers can reach the same job at almost the same time. The agent varies their timing and checks that only one wins. Saving the seed and compiler version lets another agent reproduce a failure. A sample cannot cover every possible schedule."],
-      code: shell("Run 20 seeds per test in the VM", `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:20 packages/workflow/workflow_tests.blood -k 'injective across fuzzed tuples'
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:20 packages/workflow/workflow_tests.blood -k 'racing to claim same'`),
+      code: shell("Run 20 seeds per test in the VM", `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:20 packages/workflow/tests/upcast_codec_tests.blood -k 'injective across fuzzed tuples'
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:20 packages/workflow/tests/concurrency_barrier_tests.blood -k 'racing to claim same'`),
     },
     {
       id: "scope", heading: "Which guarantees apply to this change?",

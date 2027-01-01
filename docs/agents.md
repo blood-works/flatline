@@ -187,8 +187,8 @@ Run the smallest reproducer first. Change the owning code. Preserve the failing
 seed or assertion and the original business identity. For example, from the root
 
 ```sh
-blood --frozen --json check packages/workflow/engine.blood
-blood --frozen --json test packages/workflow/handbook_tests.blood
+blood --frozen --json check packages/workflow/engine/lifecycle.blood
+blood --frozen --json test packages/workflow/tests/handbook_tests.blood
 blood --frozen --json test --skip-tag pg flatline.workflow.reconcile_intent
 ```
 

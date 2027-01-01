@@ -1,0 +1,384 @@
+namespace flatline.workflow
+
+priv fn make_test_audit(
+    workflow_id: str,
+    revision: u64,
+    at_ns: u64,
+    kind: AuditKind,
+    detail: str,
+) -> AuditEntry {
+    AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision
+        at_ns
+        kind
+        detail: detail.clone()
+    }
+}
+
+priv fn make_test_intent(
+    workflow_id: str,
+    revision: u64,
+    cmd_index: u64,
+    queue: str,
+    priority: i32,
+    activity_name: str,
+    next_attempt_at_ns: u64,
+    created_at_ns: u64,
+) -> ActivityIntent fails { KeyError } {
+    let key = new_idempotency_key(workflow_id, revision, cmd_index, activity_name)?
+    ActivityIntent {
+        idempotency_key: key
+        workflow_id: workflow_id.clone()
+        workflow_revision: revision
+        cmd_index
+        queue: queue.clone()
+        priority
+        activity_name: activity_name.clone()
+        payload_json: "{\"step\":1}"
+        status: ActivityStatus.Pending
+        next_attempt_at_ns
+        created_at_ns
+        updated_at_ns: created_at_ns
+    }
+}
+
+test "memory store dedupes create_workflow by dedupe_key" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        let env1 = SnapshotEnvelope {
+            workflow_id: "wf-1"
+            workflow_type: "doc.ingest"
+            parent_workflow_id: "wf-batch"
+            dedupe_key: "doc-sha-1"
+            status_tag: "Running"
+            schema_version: 1
+            revision: 0
+            state_json: "{\"step\":\"start\"}"
+            created_at_ns: 100
+            updated_at_ns: 100
+        }
+        let created = Store.create_workflow(
+            env1,
+            .Some("doc-sha-1"),
+            make_test_audit("wf-1", 0, 100, AuditKind.Initialized, "init"),
+        )?
+        assert created == CreateWorkflowResult.Created(env1.clone())
+        assert Store.load_workflow("wf-1")? == env1
+        assert Store.find_by_dedupe_key("doc-sha-1")? == .Some("wf-1")
+        assert Store.find_by_dedupe_key("missing")? == .None
+
+        let env2 = SnapshotEnvelope {
+            workflow_id: "wf-2"
+            workflow_type: "doc.ingest"
+            dedupe_key: "doc-sha-1"
+            status_tag: "Other"
+            schema_version: 1
+            revision: 0
+            state_json: "{\"step\":\"overwrite\"}"
+            created_at_ns: 200
+            updated_at_ns: 200
+        }
+        assert (try Store.create_workflow(
+            env2, .Some("doc-sha-1"), make_test_audit("wf-2", 0, 200, AuditKind.Initialized, "changed"),
+        )) is .Err(.AlreadyExists { .. })
+        env2.parent_workflow_id = env1.parent_workflow_id.clone()
+        env2.status_tag = env1.status_tag.clone()
+        env2.state_json = env1.state_json.clone()
+        let deduped = Store.create_workflow(
+            env2,
+            .Some("doc-sha-1"),
+            make_test_audit("wf-2", 0, 200, AuditKind.Initialized, "dup"),
+        )?
+        assert deduped == CreateWorkflowResult.Deduplicated {
+            existing_workflow_id: "wf-1"
+            envelope: env1.clone()
+        }
+        assert Store.load_workflow("wf-1")? == env1
+        assert (try Store.load_workflow("wf-2")) == .Err(StoreError.NotFound { key: "wf-2" })
+
+        let env1_no_dedupe = SnapshotEnvelope {
+            workflow_id: "wf-1"
+            workflow_type: "doc.ingest"
+            parent_workflow_id: "wf-batch"
+            status_tag: "Running"
+            schema_version: 1
+            revision: 0
+            state_json: "{\"step\":\"start\"}"
+            created_at_ns: 100
+            updated_at_ns: 100
+        }
+        let dup_id = try Store.create_workflow(
+            env1_no_dedupe,
+            .None,
+            make_test_audit("wf-1", 0, 300, AuditKind.Initialized, "dup-id"),
+        )
+        assert dup_id == .Err(StoreError.AlreadyExists { key: "wf-1" })
+
+        // Non-empty env.dedupe_key with None argument fails InvalidState
+        assert (try Store.create_workflow(
+            env1,
+            .None,
+            make_test_audit("wf-1", 0, 300, AuditKind.Initialized, "none-with-dk"),
+        )) is .Err(.InvalidState { .. })
+
+        // Mismatched env.dedupe_key vs Some(dk) fails InvalidState
+        assert (try Store.create_workflow(
+            env1,
+            .Some("doc-sha-other"),
+            make_test_audit("wf-1", 0, 300, AuditKind.Initialized, "mismatch-dk"),
+        )) is .Err(.InvalidState { .. })
+
+        // Empty env.dedupe_key with Some(dk) normalizes stored and returned envelope
+        let env_norm_in = SnapshotEnvelope {
+            workflow_id: "wf-norm"
+            workflow_type: "ledger.sync"
+            status_tag: "Pending"
+            schema_version: 1
+            revision: 0
+            state_json: "{\"step\":\"norm\"}"
+            created_at_ns: 250
+            updated_at_ns: 250
+        }
+        let norm_created = Store.create_workflow(
+            env_norm_in,
+            .Some("doc-sha-norm"),
+            make_test_audit("wf-norm", 0, 250, AuditKind.Initialized, "norm"),
+        )?
+        match norm_created {
+            .Created(env) => assert env.dedupe_key == "doc-sha-norm"
+            .Deduplicated { .. } => assert false
+        }
+        assert Store.load_workflow("wf-norm")?.dedupe_key == "doc-sha-norm"
+
+        let env3 = SnapshotEnvelope {
+            workflow_id: "wf-3"
+            workflow_type: "ledger.sync"
+            parent_workflow_id: "wf-batch"
+            status_tag: "Done"
+            schema_version: 1
+            revision: 0
+            state_json: "{\"step\":\"done\"}"
+            created_at_ns: 300
+            updated_at_ns: 300
+        }
+        let _ = Store.create_workflow(
+            env3,
+            .None,
+            make_test_audit("wf-3", 0, 300, AuditKind.Initialized, "init"),
+        )?
+
+        let by_type = Store.list_workflows(Filter {
+            workflow_type: .Some("doc.ingest")
+        })?
+        assert by_type == [env1.clone()]
+
+        let by_parent = Store.list_workflows(Filter {
+            parent_workflow_id: .Some("wf-batch")
+            limit: 1
+        })?
+        assert by_parent.len() == 1
+        assert by_parent[0] == env1
+
+        let by_status = Store.list_workflows(Filter {
+            status_tag: .Some("Done")
+        })?
+        assert by_status == [env3]
+    }
+}
+
+test "memory store enforces optimistic concurrency and atomic ack/cancel on commit_transition" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-tx", 1, 0, StateV1 { step: "waiting" }, 100, 100)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-tx", 0, 100, AuditKind.Initialized, "init"),
+        )?
+
+        let sla_timer = TimerRecord {
+            timer_id: "tmr-sla"
+            workflow_id: "wf-tx"
+            event_name: "SlaExpired"
+            kind: TimerKind.OneShot
+            fire_at_ns: 500
+            created_at_ns: 100
+            updated_at_ns: 100
+        }
+        Store.schedule_timer(sla_timer)?
+
+        let enqueued = Store.enqueue_signal(SignalRecord {
+            signal_id: "sig-webhook"
+            workflow_id: "wf-tx"
+            signal_name: "WebhookArrived"
+            payload_json: "{\"ok\":true}"
+            created_at_ns: 150
+        })?
+        assert enqueued
+        let claimed_sigs = Store.claim_pending_signals(.Some("wf-tx"), "w1", 200, 100, 10)?
+        assert claimed_sigs.len() == 1
+
+        let env1 = encode_snapshot("wf-tx", 1, 1, StateV1 { step: "processing" }, 100, 250)
+        let intent = make_test_intent("wf-tx", 1, 0, "default", 0, "enrich", 250, 250)?
+        let next_timer = TimerRecord {
+            timer_id: "tmr-next"
+            workflow_id: "wf-tx"
+            event_name: "NextStep"
+            kind: TimerKind.OneShot
+            fire_at_ns: 900
+            created_at_ns: 250
+            updated_at_ns: 250
+        }
+        let barrier = BatchBarrier {
+            barrier_id: "bar-tx"
+            parent_workflow_id: "wf-tx"
+            completion_event: "ChildrenDone"
+            total: 2
+            created_at_ns: 250
+            updated_at_ns: 250
+        }
+
+        let stale_req = CommitTransitionRequest {
+            expected_revision: 5
+            next: env1.clone()
+            intents: [intent.clone()]
+            timers: [next_timer.clone()]
+            cancel_timer_ids: ["tmr-sla"]
+            barrier: .Some(barrier.clone())
+            ack_signal: .Some(claimed_sigs[0].clone())
+            audit: make_test_audit("wf-tx", 1, 250, AuditKind.TransitionAccepted, "stale")
+        }
+        let stale_res = try Store.commit_transition(stale_req)
+        assert stale_res == .Err(StoreError.Conflict { expected_revision: 5, actual_revision: 0 })
+
+        assert Store.load_workflow("wf-tx")? == env0
+        assert Store.list_intents("wf-tx")?.is_empty()
+        assert (try Store.load_barrier("bar-tx")) == .Err(StoreError.NotFound { key: "bar-tx" })
+        assert Store.audit_log("wf-tx")?.len() == 1
+
+        let valid_req = CommitTransitionRequest {
+            expected_revision: 0
+            next: env1.clone()
+            intents: [intent.clone()]
+            timers: [next_timer.clone()]
+            cancel_timer_ids: ["tmr-sla"]
+            barrier: .Some(barrier.clone())
+            ack_signal: .Some(claimed_sigs[0].clone())
+            audit: make_test_audit("wf-tx", 1, 250, AuditKind.TransitionAccepted, "ok")
+        }
+        Store.commit_transition(valid_req)?
+
+        assert Store.load_workflow("wf-tx")? == env1
+        assert Store.load_intent(intent.idempotency_key)? == intent
+        assert Store.list_intents("wf-tx")? == [intent]
+        assert Store.load_barrier("bar-tx")? == barrier
+
+        assert !Store.cancel_timer("tmr-sla", 300)?
+        let fired_at_600 = Store.claim_due_timers(600, 10)?
+        assert fired_at_600.is_empty()
+        let fired_at_900 = Store.claim_due_timers(900, 10)?
+        assert fired_at_900.len() == 1
+        assert fired_at_900[0].timer_id == "tmr-next"
+
+        let reclaimed_after_ack = Store.claim_pending_signals(.Some("wf-tx"), "w2", 500, 100, 10)?
+        for sig in reclaimed_after_ack {
+            assert sig.signal_id != "sig-webhook"
+        }
+
+        Store.append_audit(
+            "wf-tx",
+            make_test_audit("wf-tx", 1, 300, AuditKind.TransitionIgnored, "extra"),
+        )?
+        let log = Store.audit_log("wf-tx")?
+        assert log.len() == 4
+        assert log[0].seq == 1
+        assert log[1].seq == 2
+        assert log[2].seq == 3
+        assert log[3].seq == 4
+        assert log[0].kind == AuditKind.Initialized
+        assert log[1].kind == AuditKind.TransitionAccepted
+        assert log[2].kind == AuditKind.TimerFired
+        assert log[2].revision == 1
+        assert log[3].kind == AuditKind.TransitionIgnored
+    }
+}
+
+test "memory store claim_next_due respects priority, readiness, and queue pause" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-q", 1, 0, StateV1 { step: "queued" }, 10, 10)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-q", 0, 10, AuditKind.Initialized, "init"),
+        )?
+
+        let i_low = make_test_intent("wf-q", 1, 0, "ocr", 1, "low", 100, 10)?
+        let i_high_first = make_test_intent("wf-q", 1, 1, "ocr", 10, "high_a", 100, 20)?
+        let i_high_second = make_test_intent("wf-q", 1, 2, "ocr", 10, "high_b", 100, 30)?
+        let i_future = make_test_intent("wf-q", 1, 3, "ocr", 50, "future", 500, 5)?
+
+        let env1 = encode_snapshot("wf-q", 1, 1, StateV1 { step: "dispatched" }, 10, 50)
+        Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: env1
+            intents: [i_low.clone(), i_high_first.clone(), i_high_second.clone(), i_future.clone()]
+            audit: make_test_audit("wf-q", 1, 50, AuditKind.TransitionAccepted, "emit")
+        })?
+
+        std.sys.Clock.Test.advance(std.time.nanos(200))
+        let c1 = Store.claim_next_due("ocr", "w1", 200, 1_000)?
+        let .Some(first) = c1 else { assert false; return }
+        assert first.idempotency_key == i_high_first.idempotency_key
+        assert first.status == ActivityStatus.InFlight
+        assert first.attempt == 1
+        assert first.retry_attempt == 0
+        assert first.lease_owner == "w1"
+        assert first.lease_expires_at_ns == 1_200
+
+        let c2 = Store.claim_next_due("ocr", "w2", 200, 1_000)?
+        let .Some(second) = c2 else { assert false; return }
+        assert second.idempotency_key == i_high_second.idempotency_key
+
+        assert !Store.is_queue_paused("ocr")?
+        Store.set_queue_paused("ocr", true, 250)?
+        assert Store.is_queue_paused("ocr")?
+
+        assert Store.claim_next_due("ocr", "w3", 250, 1_000)? == .None
+        assert (try Store.claim_intent(i_low.idempotency_key, "w3", 250, 1_000))
+            == .Err(StoreError.QueuePaused { queue: "ocr" })
+
+        Store.set_queue_paused("ocr", false, 300)?
+        assert !Store.is_queue_paused("ocr")?
+
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        assert (try Store.claim_intent(i_low.idempotency_key, "w3", 300, 0))
+            is .Err(.InvalidState { .. })
+        assert (try Store.claim_next_due("ocr", "w3", 300, 0))
+            is .Err(.InvalidState { .. })
+        assert (try Store.claim_intent(i_future.idempotency_key, "w3", 300, 1_000))
+            == .Err(StoreError.NotReady {
+                idempotency_key: i_future.idempotency_key.clone()
+                next_attempt_at_ns: 500
+            })
+
+        let claimed_low = Store.claim_intent(i_low.idempotency_key, "w3", 300, 1_000)?
+        assert claimed_low.attempt == 1
+        assert (try Store.claim_intent(i_low.idempotency_key, "w4", 300, 1_000))
+            == .Err(StoreError.NotClaimable {
+                idempotency_key: i_low.idempotency_key.clone()
+                status: ActivityStatus.InFlight
+            })
+
+        assert Store.claim_next_due("ocr", "w4", 300, 1_000)? == .None
+        std.sys.Clock.Test.advance(std.time.nanos(200))
+        let c_future = Store.claim_next_due("ocr", "w4", 500, 1_000)?
+        let .Some(future_claimed) = c_future else { assert false; return }
+        assert future_claimed.idempotency_key == i_future.idempotency_key
+    }
+}

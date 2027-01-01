@@ -1,0 +1,192 @@
+namespace flatline.workflow
+
+/// Deterministic `std.BTreeMap`-backed in-memory state for `Store.Memory`.
+pub struct MemoryState {
+    priv workflows: std.BTreeMap<str, SnapshotEnvelope>
+    priv start_inputs: std.BTreeMap<str, str>
+    priv dedupe_index: std.BTreeMap<str, str>
+    priv intents: std.BTreeMap<str, ActivityIntent>
+    priv timers: std.BTreeMap<str, TimerRecord>
+    priv signals: std.BTreeMap<str, SignalRecord>
+    priv barriers: std.BTreeMap<str, BatchBarrier>
+    priv barrier_children: std.BTreeMap<str, ChildOutcome>
+    priv paused_queues: std.BTreeMap<str, bool>
+    priv audits: std.BTreeMap<str, Vec<AuditEntry>>
+    priv fault_next: std.BTreeMap<str, u64>
+}
+
+/// Owned linear handle to a fault-injectable in-memory `Store`.
+pub linear struct MemoryStore {
+    priv state: std.sync.Shared<std.sync.Mutex<MemoryState>>
+}
+
+priv struct PlannedTimerFire {
+    updated: TimerRecord
+    signal: SignalRecord
+    fired_at_ns: u64
+}
+
+priv fn empty_memory_state() -> MemoryState {
+    MemoryState {
+        workflows: std.BTreeMap.new()
+        start_inputs: std.BTreeMap.new()
+        dedupe_index: std.BTreeMap.new()
+        intents: std.BTreeMap.new()
+        timers: std.BTreeMap.new()
+        signals: std.BTreeMap.new()
+        barriers: std.BTreeMap.new()
+        barrier_children: std.BTreeMap.new()
+        paused_queues: std.BTreeMap.new()
+        audits: std.BTreeMap.new()
+        fault_next: std.BTreeMap.new()
+    }
+}
+
+/// Create an empty `MemoryState` for constructing or swapping into a `MemoryStore`.
+pub fn MemoryState.new() -> MemoryState {
+    empty_memory_state()
+}
+
+/// Create a new empty fault-injectable in-memory store.
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore {
+        state: std.sync.Shared.new_mutex(empty_memory_state())
+    }
+}
+
+/// Wrap an owned `MemoryState` in a `MemoryStore` handle.
+pub fn MemoryStore.from_state(move state: MemoryState) -> MemoryStore {
+    MemoryStore {
+        state: std.sync.Shared.new_mutex(move state)
+    }
+}
+
+/// Unwrap the owned `MemoryState` from a `MemoryStore`, returning a non-destructive cloned snapshot if another handle still shares it.
+pub fn MemoryStore.into_state(move s: MemoryStore) -> MemoryState {
+    let MemoryStore { state } = move s
+    match std.sync.Shared.try_unwrap_mutex(move state) {
+        .Ok(st) => st
+        .Err(shared) => {
+            let snapshot = std.sync.Shared.with_mutex(shared) { mut st =>
+                st.clone()
+            }
+            std.sync.Shared.release_mutex(move shared)
+            snapshot
+        }
+    }
+}
+
+/// Reset all in-memory workflow, intent, coordination, audit, and fault state to empty.
+pub fn MemoryStore.clear(s: MemoryStore) {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        st = empty_memory_state()
+    }
+}
+
+/// Share the underlying mutex handle for wiring `Store.Memory`.
+pub fn MemoryStore.handle(s: MemoryStore) -> std.sync.Shared<std.sync.Mutex<MemoryState>> {
+    s.state.share()
+}
+
+/// Arm a one-shot fault causing the next call to `op` to fail with `StoreError.FaultInjected`.
+pub fn MemoryStore.fail_next(s: MemoryStore, op: str) {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        let current: u64 = match st.fault_next.get_view(op) {
+            .Some(n) => n
+            .None => 0
+        }
+        st.fault_next.insert(op.clone(), std.u64.saturating_add(current, 1))
+    }
+}
+
+/// Release the underlying shared handle owned by `MemoryStore`.
+pub fn MemoryStore.close(move s: MemoryStore) {
+    let MemoryStore { state } = move s
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn consume_fault(mut st: MemoryState, op: str) fails { StoreError } {
+    let remaining: u64 = match st.fault_next.get_view(op) {
+        .Some(n) => n
+        .None => 0
+    }
+    if remaining == 0 {
+        return
+    }
+    if remaining == 1 {
+        let _ = st.fault_next.remove(op)
+    } else {
+        st.fault_next.insert(op.clone(), remaining - 1)
+    }
+    fail StoreError.FaultInjected { op: op.clone() }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn barrier_child_key(barrier_id: str, child_workflow_id: str) -> str {
+    "${barrier_id.len()}:$barrier_id/${child_workflow_id.len()}:$child_workflow_id"
+}
+
+priv fn is_queue_paused_state(st: MemoryState, queue: str) -> bool {
+    match st.paused_queues.get_view(queue) {
+        .Some(v) => v
+        .None => false
+    }
+}
+
+priv fn workflow_revision_or_zero(st: MemoryState, workflow_id: str) -> u64 {
+    match st.workflows.get_view(workflow_id) {
+        .Some(env) => env.revision
+        .None => 0
+    }
+}
+
+priv fn push_audit(mut st: MemoryState, workflow_id: str, move entry: AuditEntry) {
+    let log = st.audits.remove(workflow_id) ?? []
+    entry.seq = std.u64.saturating_add(log.len(), 1)
+    entry.workflow_id = workflow_id.clone()
+    log.push(move entry)
+    st.audits.insert(workflow_id.clone(), move log)
+}
+
+// Historical reserved IDs may have come from public callers. A pre-existing
+// row cannot prove this operation delivered its notification. Preflight the
+// entire batch before any state change. Generated IDs are unique within it.
+priv fn require_outbox_slot(st: MemoryState, signal: SignalRecord) fails { StoreError } {
+    if st.signals.contains(signal.signal_id) {
+        fail StoreError.AlreadyExists { key: signal.signal_id.clone() }
+    }
+}
+
+priv fn insert_signal_state(mut st: MemoryState, move signal: SignalRecord) {
+    let key = signal.signal_id.clone()
+    st.signals.insert(move key, move signal)
+}
+
+priv fn require_receiver(st: MemoryState, id: str) fails { StoreError } {
+    let .Some(env) = st.workflows.get_view(id) else { fail StoreError.NotFound { key: id.clone() } }
+    require_open(env.closure)?
+}
+
+priv fn accepts_definition(st: MemoryState, workflow_id: str, version: u32) -> bool {
+    let .Some(env) = st.workflows.get_view(workflow_id) else { return false }
+    version > 0 && env.definition_version == version && env.closure == .Open
+}
+
+priv fn sort_outcomes(mut out: Vec<ActivityIntent>, limit: u64) {
+    out.sort_by { a, b =>
+        cmp_u64(a.updated_at_ns, b.updated_at_ns)
+            .then(std.text.cmp(a.idempotency_key, b.idempotency_key))
+    }
+    if out.len() > limit {
+        out.truncate(limit)
+    }
+}

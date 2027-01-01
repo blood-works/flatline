@@ -29,7 +29,7 @@ The earlier diagnostic assertions deliberately confirm the unwanted behaviour. A
 
 ## Repeat the integrated checks
 
-The original temporary side-probe patches (`before.patch`, `after.patch`, `payment-bands.patch`) and standalone JSON captures were retired once the safety assertions and 23-amount band tests were permanently integrated into [`packages/stores/conformance/sut/invariants.blood`](../../packages/stores/conformance/sut/invariants.blood), [`packages/stores/conformance/tests/fault_catalogue_tests.blood`](../../packages/stores/conformance/tests/fault_catalogue_tests.blood), [`packages/stores/sqlite/tests/faults/invariant_tests.blood`](../../packages/stores/sqlite/tests/faults/invariant_tests.blood), [`packages/stores/pg/tests/faults/invariant_tests.blood`](../../packages/stores/pg/tests/faults/invariant_tests.blood), and [`packages/runner/invariant_tests.blood`](../../packages/runner/invariant_tests.blood).
+The original temporary side-probe patches (`before.patch`, `after.patch`, `payment-bands.patch`) and standalone JSON captures were retired once the safety assertions and 23-amount band tests were permanently integrated into [`packages/stores/conformance/sut/invariants.blood`](../../packages/stores/conformance/sut/invariants.blood), [`packages/stores/conformance/tests/fault_catalogue_tests.blood`](../../packages/stores/conformance/tests/fault_catalogue_tests.blood), [`packages/stores/sqlite/tests/faults/invariant_tests.blood`](../../packages/stores/sqlite/tests/faults/invariant_tests.blood), [`packages/stores/pg/tests/faults/invariant_tests.blood`](../../packages/stores/pg/tests/faults/invariant_tests.blood), and [`packages/runner/tests/invariant_tests.blood`](../../packages/runner/tests/invariant_tests.blood).
 
 From the checkout root with locked packages available, run the integrated regressions directly. Supply `FLATLINE_PG_URL` only for a **dedicated disposable PostgreSQL 16 database**.
 
@@ -40,7 +40,7 @@ blood --frozen --json test --skip-tag pg \
   packages/stores/conformance/tests/fault_catalogue_tests.blood \
   packages/stores/conformance/sut/invariants.blood \
   packages/stores/sqlite/tests/faults/invariant_tests.blood \
-  packages/runner/invariant_tests.blood
+  packages/runner/tests/invariant_tests.blood
 : "${FLATLINE_PG_URL:?Set a disposable PostgreSQL 16 URL}"
 blood --frozen --json test --tag pg packages/stores/pg/tests/faults/invariant_tests.blood
 ```
@@ -55,4 +55,4 @@ For wider testing, make [the reference table](../../packages/stores/conformance/
 
 ## Still to verify
 
-The observed refusal covers this typed transition and two reopens. Confirm the runner’s handling after lease expiry and the diagnostic available to an operator. Check that an existing invalid snapshot with an already pending intent cannot reach an executor. Verify each machine’s event catalogue independently, especially a legal state carrying a wrong command. The [current catalogue tests](../../packages/stores/conformance/tests/fault_catalogue_tests.blood) and [runner checks](../../packages/runner/invariant_tests.blood) are separate from these probes. This report does not certify their results, the complete release jobs or every historical definition.
+The observed refusal covers this typed transition and two reopens. Confirm the runner’s handling after lease expiry and the diagnostic available to an operator. Check that an existing invalid snapshot with an already pending intent cannot reach an executor. Verify each machine’s event catalogue independently, especially a legal state carrying a wrong command. The [current catalogue tests](../../packages/stores/conformance/tests/fault_catalogue_tests.blood) and [runner checks](../../packages/runner/tests/invariant_tests.blood) are separate from these probes. This report does not certify their results, the complete release jobs or every historical definition.

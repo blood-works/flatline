@@ -1,0 +1,251 @@
+namespace flatline.workflow
+
+priv fn check_children(st: MemoryState, b: BatchBarrier) fails { StoreError } {
+    if b.required_children.is_empty() { return }
+    let .Some(parent) = st.workflows.get_view(b.parent_workflow_id) else {
+        fail StoreError.NotFound { key: b.parent_workflow_id.clone() }
+    }
+    if !parent.parent_workflow_id.is_empty() {
+        fail StoreError.InvalidState { detail: "nested named waits are unsupported" }
+    }
+    for id in b.required_children {
+        let .Some(child) = st.workflows.get_view(id) else {
+            fail StoreError.InvalidState { detail: "missing required child" }
+        }
+        validate_membership(ChildMembership {
+            required: true, matches: child.parent_workflow_id == b.parent_workflow_id && child.barrier_id == b.barrier_id
+        })?
+    }
+}
+
+priv fn claim_due_timers_in_state(
+    mut st: MemoryState,
+    now_ns: u64,
+    limit: u64,
+    definition_version: u32,
+) -> Vec<TimerRecord> fails { StoreError } {
+    consume_fault(mut st, "claim_due_timers")?
+    if limit == 0 {
+        return []
+    }
+    let due: Vec<TimerRecord> = []
+    st.timers.for_each { _k, timer =>
+        if timer.status != TimerStatus.Scheduled || timer.fire_at_ns > now_ns {
+            return
+        }
+        if !accepts_definition(st, timer.workflow_id, definition_version) {
+            return
+        }
+        due.push(timer.clone())
+    }
+    due.sort_by { a, b =>
+        cmp_u64(a.fire_at_ns, b.fire_at_ns)
+            .then(std.text.cmp(a.timer_id, b.timer_id))
+    }
+    if due.len() > limit {
+        due.truncate(limit)
+    }
+
+    let plans: Vec<PlannedTimerFire> = Vec.with_capacity(due.len())
+    for timer in due {
+        let fired_at_ns = timer.fire_at_ns
+        let signal_id = new_timer_signal_id(timer.timer_id, fired_at_ns) catch {
+            err => fail StoreError.InvalidState { detail: std.text.show(err) }
+        }
+        let sig = SignalRecord {
+            signal_id
+            workflow_id: timer.workflow_id.clone()
+            signal_name: timer.event_name.clone()
+            payload_json: timer.payload_json.clone()
+            status: SignalStatus.Pending
+            created_at_ns: now_ns
+        }
+        let updated = timer.clone()
+        match timer.kind {
+            .OneShot => {
+                updated.status = TimerStatus.Fired
+                updated.updated_at_ns = now_ns
+            }
+            .Cron { expr, missed } => {
+                let next_fire = next_cron_fire_ns(expr, fired_at_ns, now_ns, missed) catch {
+                    err => fail StoreError.InvalidState { detail: std.text.show(err) }
+                }
+                match next_fire {
+                    .Some(next_ns) => {
+                        updated.status = TimerStatus.Scheduled
+                        updated.fire_at_ns = next_ns
+                        updated.updated_at_ns = now_ns
+                    }
+                    .None => {
+                        updated.status = TimerStatus.Fired
+                        updated.updated_at_ns = now_ns
+                    }
+                }
+            }
+        }
+        require_outbox_slot(st, sig)?
+        plans.push(PlannedTimerFire { updated: move updated, signal: move sig, fired_at_ns })
+    }
+
+    let out: Vec<TimerRecord> = Vec.with_capacity(plans.len())
+    for plan in move plans {
+        let PlannedTimerFire { updated, signal, fired_at_ns } = move plan
+        let wf_id = updated.workflow_id.clone()
+        let wf_rev = workflow_revision_or_zero(st, wf_id)
+        let detail = "${updated.timer_id}@${fired_at_ns}"
+        let out_timer = updated.clone()
+        st.timers.insert(updated.timer_id.clone(), move updated)
+        insert_signal_state(mut st, move signal)
+        push_audit(
+            mut st,
+            wf_id,
+            AuditEntry {
+                seq: 0
+                workflow_id: out_timer.workflow_id.clone()
+                revision: wf_rev
+                at_ns: now_ns
+                kind: AuditKind.TimerFired
+                event_name: out_timer.event_name.clone()
+                detail
+            },
+        )
+        out.push(move out_timer)
+    }
+    out
+}
+
+priv fn claim_pending_signals_in_state(
+    mut st: MemoryState,
+    workflow_id: Option<str>,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    limit: u64,
+    definition_version: u32,
+) -> Vec<SignalRecord> fails { StoreError } {
+    consume_fault(mut st, "claim_pending_signals")?
+    validate_lease_args(owner, lease_ttl_ns)?
+    if limit == 0 {
+        return []
+    }
+    let claimable: Vec<SignalRecord> = []
+    st.signals.for_each { _k, sig =>
+        if workflow_id is .Some(wf) && sig.workflow_id != wf {
+            return
+        }
+        if !accepts_definition(st, sig.workflow_id, definition_version) {
+            return
+        }
+        let eligible = match sig.status {
+            .Pending => true
+            .InFlight => sig.lease_expires_at_ns <= now_ns
+            .Processed | .Parked => false
+        }
+        if eligible && sig.claim_generation != std.u64.MAX {
+            claimable.push(sig.clone())
+        }
+    }
+    if workflow_id.is_none() && claimable.len() > limit {
+        claimable.sort_by { a, b =>
+            let left = if a.status == .InFlight { a.lease_expires_at_ns } else { a.created_at_ns }
+            let right = if b.status == .InFlight { b.lease_expires_at_ns } else { b.created_at_ns }
+            cmp_u64(left, right)
+                .then(cmp_u64(a.created_at_ns, b.created_at_ns))
+                .then(std.text.cmp(a.signal_id, b.signal_id))
+        }
+        claimable.truncate(limit)
+    }
+    claimable.sort_by { a, b =>
+        cmp_u64(a.created_at_ns, b.created_at_ns)
+            .then(std.text.cmp(a.signal_id, b.signal_id))
+    }
+    if claimable.len() > limit {
+        claimable.truncate(limit)
+    }
+
+    let out: Vec<SignalRecord> = Vec.with_capacity(claimable.len())
+    let lease_exp = std.u64.saturating_add(now_ns, lease_ttl_ns)
+    for sig in claimable {
+        let updated = sig.clone()
+        updated.claim_generation += 1
+        updated.claimed_at_ns = now_ns
+        updated.status = SignalStatus.InFlight
+        updated.lease_owner = owner.clone()
+        updated.lease_expires_at_ns = lease_exp
+        st.signals.insert(updated.signal_id.clone(), updated.clone())
+        out.push(move updated)
+    }
+    out
+}
+
+priv fn record_child_outcome_in_state(
+    mut st: MemoryState,
+    barrier_id: str,
+    child_workflow_id: str,
+    outcome: ChildOutcome,
+    now_ns: u64,
+) -> BatchBarrier fails { StoreError } {
+    consume_fault(mut st, "record_child_outcome")?
+    if child_workflow_id.is_empty() {
+        fail StoreError.InvalidState { detail: "child_workflow_id must not be empty" }
+    }
+    let .Some(cur_barrier) = st.barriers.get_view(barrier_id) else {
+        fail StoreError.NotFound { key: barrier_id.clone() }
+    }
+    let child_key = barrier_child_key(barrier_id, child_workflow_id)
+    let next = cur_barrier.to_owned()
+    let closure = Closure.Open
+    let registered = false
+    let matched = false
+    st.workflows.for_each { id, child =>
+        let member = child.barrier_id == barrier_id && child.parent_workflow_id == next.parent_workflow_id
+        if member || id == child_workflow_id {
+            registered = true
+        }
+        if member && id == child_workflow_id {
+            matched = true
+            closure = child.closure
+        }
+    }
+    validate_membership(ChildMembership {
+        required: registered || !next.required_children.is_empty(), matches: matched
+    })?
+    validate_reporter(next, child_workflow_id, outcome, closure)?
+    let previous: Option<ChildOutcome> = match st.barrier_children.get_view(child_key) {
+        .Some(value) => .Some(value.to_owned())
+        .None => .None
+    }
+    let .Some((planned, became_completed, maybe_signal)) = plan_child_report(next, previous, outcome, now_ns)? else {
+        return next
+    }
+    next = move planned
+    if maybe_signal is .Some(candidate) { require_outbox_slot(st, candidate)? }
+    let result = next.clone()
+    st.barrier_children.insert(move child_key, outcome)
+    st.barriers.insert(next.barrier_id.clone(), move next)
+
+    if maybe_signal is .Some(sig) {
+        insert_signal_state(mut st, move sig)
+        let audit_kind = if became_completed {
+            AuditKind.BarrierCompleted
+        } else {
+            AuditKind.BarrierUpdated
+        }
+        let wf_rev = workflow_revision_or_zero(st, result.parent_workflow_id)
+        push_audit(
+            mut st,
+            result.parent_workflow_id,
+            AuditEntry {
+                seq: 0
+                workflow_id: result.parent_workflow_id.clone()
+                revision: wf_rev
+                at_ns: now_ns
+                kind: audit_kind
+                event_name: result.completion_event.clone()
+                detail: "${result.barrier_id}@rev:${result.revision}"
+            },
+        )
+    }
+
+    result
+}

@@ -1,0 +1,335 @@
+namespace flatline.workflow
+
+priv fn list_intents_in_state(
+    mut st: MemoryState,
+    workflow_id: str,
+) -> Vec<ActivityIntent> fails { StoreError } {
+    consume_fault(mut st, "list_intents")?
+    let out: Vec<ActivityIntent> = []
+    st.intents.for_each { _k, intent =>
+        if intent.workflow_id == workflow_id {
+            out.push(intent.clone())
+        }
+    }
+    out.sort_by { a, b =>
+        cmp_u64(a.workflow_revision, b.workflow_revision)
+            .then(cmp_u64(a.cmd_index, b.cmd_index))
+            .then(std.text.cmp(a.idempotency_key, b.idempotency_key))
+    }
+    out
+}
+
+priv fn list_outcomes_in_state(
+    st: MemoryState,
+    status: ActivityStatus,
+    workflow_id: Option<str>,
+    queue: Option<str>,
+    after: Option<ReviewCursor>,
+    limit: u64,
+) -> Vec<ActivityIntent> {
+    let out: Vec<ActivityIntent> = []
+    if limit == 0 {
+        return out
+    }
+    st.intents.for_each { _k, intent =>
+        if intent.status != status {
+            return
+        }
+        if workflow_id is .Some(wf) && intent.workflow_id != wf {
+            return
+        }
+        if after is .Some(c) {
+            if intent.updated_at_ns < c.updated_at_ns || (intent.updated_at_ns == c.updated_at_ns
+                && std.text.cmp(intent.idempotency_key, c.idempotency_key) != Ordering.Greater)
+            {
+                return
+            }
+        }
+        if queue is .Some(q) && intent.queue != q {
+            return
+        }
+        out.push(intent.clone())
+    }
+    sort_outcomes(mut out, limit)
+    out
+}
+
+priv fn claim_intent_in_state(
+    mut st: MemoryState,
+    idempotency_key: str,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    definition_version: u32,
+) -> ActivityIntent fails { StoreError } {
+    consume_fault(mut st, "claim_intent")?
+    validate_lease_args(owner, lease_ttl_ns)?
+    let .Some(cur) = st.intents.get_view(idempotency_key) else {
+        fail StoreError.NotFound { key: idempotency_key.clone() }
+    }
+    if cur.status != ActivityStatus.Pending {
+        fail StoreError.NotClaimable {
+            idempotency_key: idempotency_key.clone()
+            status: cur.status
+        }
+    }
+    if !accepts_definition(st, cur.workflow_id, definition_version) {
+        fail StoreError.InvalidState { detail: "activity requires a different workflow definition" }
+    }
+    if is_queue_paused_state(st, cur.queue) {
+        fail StoreError.QueuePaused { queue: cur.queue.clone() }
+    }
+    let intent = next_claim(cur, owner, now_ns, lease_ttl_ns)?
+    let result = intent.clone()
+    st.intents.insert(intent.idempotency_key.clone(), move intent)
+    result
+}
+
+priv fn claim_next_due_in_state(
+    mut st: MemoryState,
+    queue: str,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    definition_version: u32,
+) -> Option<ActivityIntent> fails { StoreError } {
+    consume_fault(mut st, "claim_next_due")?
+    validate_lease_args(owner, lease_ttl_ns)?
+    if is_queue_paused_state(st, queue) {
+        return .None
+    }
+    let best_key: Option<str> = .None
+    let best_priority: i32 = 0
+    let best_next_at: u64 = 0
+    let best_created_at: u64 = 0
+
+    st.intents.for_each { key, intent =>
+        if intent.queue != queue || intent.status != ActivityStatus.Pending {
+            return
+        }
+        if intent.attempt == std.u64.MAX || intent.next_attempt_at_ns > now_ns {
+            return
+        }
+        if !accepts_definition(st, intent.workflow_id, definition_version) {
+            return
+        }
+        let is_better = match best_key {
+            .None => true
+            .Some(bk) => {
+                if intent.priority != best_priority {
+                    intent.priority > best_priority
+                } else if intent.next_attempt_at_ns != best_next_at {
+                    intent.next_attempt_at_ns < best_next_at
+                } else if intent.created_at_ns != best_created_at {
+                    intent.created_at_ns < best_created_at
+                } else {
+                    std.text.cmp(key, bk) == Ordering.Less
+                }
+            }
+        }
+        if is_better {
+            best_key = .Some(key.clone())
+            best_priority = intent.priority
+            best_next_at = intent.next_attempt_at_ns
+            best_created_at = intent.created_at_ns
+        }
+    }
+
+    let .Some(chosen_key) = best_key else {
+        return .None
+    }
+    let .Some(cur) = st.intents.get_view(chosen_key) else {
+        return .None
+    }
+    let intent = next_claim(cur, owner, now_ns, lease_ttl_ns)?
+    let result = intent.clone()
+    st.intents.insert(intent.idempotency_key.clone(), move intent)
+    .Some(result)
+}
+
+priv fn heartbeat_intent_in_state(
+    mut st: MemoryState,
+    idempotency_key: str,
+    expected_attempt: u64,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    progress_json: Option<str>,
+) -> ActivityIntent fails { StoreError } {
+    consume_fault(mut st, "heartbeat_intent")?
+    validate_lease_args(owner, lease_ttl_ns)?
+    let .Some(cur) = st.intents.get_view(idempotency_key) else {
+        fail StoreError.NotFound { key: idempotency_key.clone() }
+    }
+    validate_active_lease(cur, expected_attempt, owner, now_ns)?
+    let .Some(intent) = st.intents.remove(idempotency_key) else {
+        fail StoreError.NotFound { key: idempotency_key.clone() }
+    }
+    intent.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
+    let updated_progress = progress_json is .Some(_)
+    if progress_json is .Some(p) {
+        intent.progress_json = p.clone()
+    }
+    intent.updated_at_ns = now_ns
+    let result = intent.clone()
+    let wf_id = intent.workflow_id.clone()
+    let wf_rev = intent.workflow_revision
+    let key_copy = intent.idempotency_key.clone()
+    st.intents.insert(intent.idempotency_key.clone(), move intent)
+    if updated_progress {
+        push_audit(
+            mut st,
+            wf_id,
+            AuditEntry {
+                seq: 0
+                workflow_id: result.workflow_id.clone()
+                revision: wf_rev
+                at_ns: now_ns
+                kind: AuditKind.ActivityHeartbeated
+                idempotency_key: key_copy
+            },
+        )
+    }
+    result
+}
+
+priv fn update_intent_in_state(
+    mut st: MemoryState,
+    expected_attempt: u64,
+    expected_owner: str,
+    intent: ActivityIntent,
+    audit: AuditEntry,
+) needs { std.sys.Clock } fails { StoreError } {
+    consume_fault(mut st, "update_intent")?
+    let .Some(cur) = st.intents.get_view(intent.idempotency_key) else {
+        fail StoreError.NotFound { key: intent.idempotency_key.clone() }
+    }
+    let next = prepare_intent_update(cur, expected_attempt, expected_owner, intent, lease_clock_ns()?)?
+    let sig_ts = if next.updated_at_ns > 0 { next.updated_at_ns } else { audit.at_ns }
+    let maybe_signal = intent_outbox_signal(next, sig_ts)?
+    if maybe_signal is .Some(candidate) { require_outbox_slot(st, candidate)? }
+
+    let wf_id = next.workflow_id.clone()
+    st.intents.insert(next.idempotency_key.clone(), move next)
+    if maybe_signal is .Some(sig) {
+        insert_signal_state(mut st, move sig)
+    }
+    push_audit(mut st, wf_id, audit.clone())
+}
+
+priv fn reconcile_intent_in_state(
+    mut st: MemoryState,
+    idempotency_key: str,
+    expected_attempt: u64,
+    outcome: ReconciliationOutcome,
+    now_ns: u64,
+    evidence: OperatorEvidence,
+) -> ActivityIntent fails { StoreError } {
+    consume_fault(mut st, "reconcile_intent_record")?
+    let .Some(cur) = st.intents.get_view(idempotency_key) else {
+        fail StoreError.NotFound { key: idempotency_key.clone() }
+    }
+    let next = cur.to_owned()
+    let detail = apply_reconciliation(mut next, expected_attempt, outcome, now_ns, evidence)?
+    let maybe_signal = intent_outbox_signal(next, now_ns)?
+    if maybe_signal is .Some(candidate) { require_outbox_slot(st, candidate)? }
+
+    let result = next.clone()
+    st.intents.insert(next.idempotency_key.clone(), move next)
+    if maybe_signal is .Some(sig) {
+        insert_signal_state(mut st, move sig)
+    }
+    push_audit(
+        mut st,
+        result.workflow_id,
+        AuditEntry {
+            seq: 0
+            workflow_id: result.workflow_id.clone()
+            revision: result.workflow_revision
+            at_ns: now_ns
+            kind: AuditKind.ActivityReconciled
+            detail
+            idempotency_key: result.idempotency_key.clone()
+        },
+    )
+    result
+}
+
+priv fn replay_dead_letter_in_state(
+    mut st: MemoryState,
+    idempotency_key: str,
+    expected_attempt: u64,
+    now_ns: u64,
+    reason: str,
+    evidence: OperatorEvidence,
+) -> ActivityIntent fails { StoreError } {
+    consume_fault(mut st, "replay_dead_letter")?
+    let .Some(cur) = st.intents.get_view(idempotency_key) else {
+        fail StoreError.NotFound { key: idempotency_key.clone() }
+    }
+    let next = cur.to_owned()
+    let detail = apply_dead_letter_replay(mut next, expected_attempt, now_ns, reason, evidence)?
+    let result = next.clone()
+    st.intents.insert(next.idempotency_key.clone(), move next)
+    push_audit(
+        mut st,
+        result.workflow_id,
+        AuditEntry {
+            seq: 0
+            workflow_id: result.workflow_id.clone()
+            revision: result.workflow_revision
+            at_ns: now_ns
+            kind: AuditKind.DeadLetterReplayed
+            detail
+            idempotency_key: result.idempotency_key.clone()
+        },
+    )
+    result
+}
+
+priv fn recover_expired_in_state(
+    mut st: MemoryState,
+    workflow_id: Option<str>,
+    now_ns: u64,
+    limit: u64,
+) -> Vec<ActivityIntent> fails { StoreError } {
+    consume_fault(mut st, "recover_expired")?
+    if limit == 0 {
+        return []
+    }
+    let expired: Vec<ActivityIntent> = []
+    st.intents.for_each { _k, intent =>
+        if intent.status != ActivityStatus.InFlight {
+            return
+        }
+        if intent.lease_expires_at_ns > now_ns {
+            return
+        }
+        if workflow_id is .Some(wf) && intent.workflow_id != wf {
+            return
+        }
+        expired.push(intent.clone())
+    }
+    expired.sort_by { a, b =>
+        cmp_u64(a.lease_expires_at_ns, b.lease_expires_at_ns)
+            .then(std.text.cmp(a.idempotency_key, b.idempotency_key))
+    }
+    if expired.len() > limit {
+        expired.truncate(limit)
+    }
+
+    let plans: Vec<(ActivityIntent, SignalRecord)> = Vec.with_capacity(expired.len())
+    for item in expired {
+        let .Some((intent, signal)) = plan_recovery(item, now_ns)? else { continue }
+        require_outbox_slot(st, signal)?
+        plans.push((intent, signal))
+    }
+    let out: Vec<ActivityIntent> = Vec.with_capacity(plans.len())
+    for (intent, signal) in move plans {
+        st.intents.insert(intent.idempotency_key.clone(), intent.clone())
+        insert_signal_state(mut st, move signal)
+        push_audit(mut st, intent.workflow_id, recovery_audit(intent))
+        out.push(move intent)
+    }
+    out
+}

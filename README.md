@@ -54,7 +54,7 @@ The [operator CLI](apps/cli/) built here provides the local catalogue and workfl
 
 **Working with a coding agent?** [Set up discovery](docs/agents.md) and review the three user hooks with `/hooks` in Codex. Agents can then run `flatline --json recommend "task"`, inspect examples and preview the smallest package set without editing `AGENTS.md`. The [repair benchmark](docs/agent-benchmark.md) covers five failures including a lost payment reply and a worker crash.
 
-**Start with the [developer handbook](docs/handbook.md).** Ask a coding agent to trace an approval, reproduce a lost reply and show the assertion that prevents a second publication. The [complete test](packages/workflow/handbook_tests.blood) runs locally without provider credentials.
+**Start with the [developer handbook](docs/handbook.md).** Ask a coding agent to trace an approval, reproduce a lost reply and show the assertion that prevents a second publication. The [complete test](packages/workflow/tests/handbook_tests.blood) runs locally without provider credentials.
 
 The measurements below describe specific release runs. Simulated power cuts exercise the storage model. Availability and recovery targets need independent measurements on your deployment.
 

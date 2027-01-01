@@ -1,0 +1,282 @@
+namespace flatline.workflow
+
+priv fn persist_retry_decision(
+    move parts: TicketParts,
+    current: ActivityIntent,
+    now_ns: u64,
+    decision: RetryDecision,
+    on_exhausted: FailureAction,
+    error_detail: str,
+) -> ActivityIntent needs { Store } fails { WorkflowError } {
+    let updated = current.clone()
+    updated.attempt = parts.attempt
+    updated.lease_owner = ""
+    updated.lease_expires_at_ns = 0
+    if updated.progress_json.is_empty() && !parts.progress_json.is_empty() {
+        updated.progress_json = parts.progress_json
+    }
+    updated.error_detail = error_detail.clone()
+    updated.updated_at_ns = now_ns
+
+    let audit_kind = match decision {
+        .RetryAt { next_at_ns, next_retry_attempt, .. } => {
+            updated.status = ActivityStatus.Pending
+            updated.retry_attempt = next_retry_attempt
+            updated.next_attempt_at_ns = next_at_ns
+            AuditKind.ActivityRetryScheduled
+        }
+        .Exhausted { .. } => match on_exhausted {
+            .MarkFailed => {
+                updated.status = ActivityStatus.Failed
+                AuditKind.ActivityFailed
+            }
+            .SendToDeadLetter => {
+                updated.status = ActivityStatus.DeadLetter
+                AuditKind.ActivityDeadLettered
+            }
+        }
+    }
+
+    let audit_detail = match decision {
+        .RetryAt { .. } => error_detail.clone()
+        .Exhausted { reason } => {
+            if error_detail.is_empty() {
+                std.text.show(reason)
+            } else {
+                "${std.text.show(reason)}: $error_detail"
+            }
+        }
+    }
+
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: parts.workflow_id
+        revision: updated.workflow_revision
+        at_ns: now_ns
+        kind: audit_kind
+        detail: audit_detail
+        idempotency_key: parts.idempotency_key
+    }
+
+    Store.update_intent(parts.attempt, parts.lease_owner, updated, audit) catch {
+        err => fail map_store_error(err)
+    }
+    updated
+}
+
+/// Claim a specific ready pending activity intent by idempotency key and return its linear `DispatchTicket`.
+pub fn begin_activity(
+    idempotency_key: str,
+    owner: str,
+    lease_ttl_ns: u64,
+    definition_version: u32 = 1,
+) -> DispatchTicket needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    let claimed = Store.claim_intent(idempotency_key, owner, now_ns, lease_ttl_ns, definition_version) catch {
+        err => fail map_store_error(err)
+    }
+    make_ticket(move claimed, definition_version)
+}
+
+/// Claim the highest-priority due pending activity intent from `queue`, returning a linear `DispatchTicket` if any is available.
+pub fn claim_next_activity(
+    queue: str,
+    owner: str,
+    lease_ttl_ns: u64,
+    definition_version: u32 = 1,
+) -> Option<DispatchTicket> needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    let maybe_claimed = Store.claim_next_due(queue, owner, now_ns, lease_ttl_ns, definition_version) catch {
+        err => fail map_store_error(err)
+    }
+    match move maybe_claimed {
+        .Some(intent) => .Some(make_ticket(move intent, definition_version))
+        .None => .None
+    }
+}
+
+/// Extend the active lease for `ticket` and optionally checkpoint `progress_json` without consuming the ticket.
+pub fn heartbeat_activity(
+    mut ticket: DispatchTicket,
+    lease_ttl_ns: u64,
+    progress_json: Option<str>,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    let updated = Store.heartbeat_intent(
+        ticket.idempotency_key(),
+        ticket.attempt(),
+        ticket.lease_owner(),
+        now_ns,
+        lease_ttl_ns,
+        progress_json,
+    ) catch {
+        err => fail map_store_error(err)
+    }
+    update_ticket_lease(mut ticket, updated.lease_expires_at_ns, updated.progress_json)
+    updated
+}
+
+/// Consume `ticket` and mark the activity `Succeeded` with `output_json`, atomically emitting its outbox signal.
+pub fn complete_activity(
+    move ticket: DispatchTicket,
+    output_json: str,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    let now_ns = wall_now_ns()
+    let updated = current.clone()
+    updated.attempt = parts.attempt
+    updated.status = ActivityStatus.Succeeded
+    updated.lease_owner = ""
+    updated.lease_expires_at_ns = 0
+    if updated.progress_json.is_empty() && !parts.progress_json.is_empty() {
+        updated.progress_json = parts.progress_json
+    }
+    updated.output_json = output_json.clone()
+    updated.error_detail = ""
+    updated.updated_at_ns = now_ns
+
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: parts.workflow_id
+        revision: updated.workflow_revision
+        at_ns: now_ns
+        kind: AuditKind.ActivityCompleted
+        idempotency_key: parts.idempotency_key
+    }
+    Store.update_intent(parts.attempt, parts.lease_owner, updated, audit) catch {
+        err => fail map_store_error(err)
+    }
+    updated
+}
+
+/// Consume `ticket` and either schedule a backoff retry per `policy` or transition to `Failed`/`DeadLetter`.
+pub fn fail_activity(
+    move ticket: DispatchTicket,
+    policy: RetryPolicy,
+    retryable: bool,
+    on_exhausted: FailureAction,
+    error_detail: str,
+    entropy: u64,
+    delay_hint_ns: Option<u64>,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    let (effective, action) = resolve_retry_profile(current, policy, on_exhausted, retryable)?
+    let now_ns = wall_now_ns()
+    let decision = if !retryable {
+        RetryDecision.Exhausted { reason: ExhaustedReason.NonRetryable }
+    } else {
+        effective.next_delay(parts.retry_attempt, now_ns, entropy, delay_hint_ns)
+    }
+    persist_retry_decision(move parts, current, now_ns, decision, action, error_detail)?
+}
+
+/// Consume `ticket` and evaluate retry backoff against both `policy` and `budget` before persisting the next state.
+pub fn fail_activity_with_budget(
+    move ticket: DispatchTicket,
+    policy: RetryPolicy,
+    budget: schedule.RetryBudget,
+    cost: u64,
+    retryable: bool,
+    on_exhausted: FailureAction,
+    error_detail: str,
+    entropy: u64,
+    delay_hint_ns: Option<u64>,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    let (effective, action) = resolve_retry_profile(current, policy, on_exhausted, retryable)?
+    let now_ns = wall_now_ns()
+    let can_spend = retryable
+        && current.attempt == parts.attempt
+        && current.status == ActivityStatus.InFlight
+        && current.lease_owner == parts.lease_owner
+        && now_ns < current.lease_expires_at_ns
+    let decision = if !retryable {
+        RetryDecision.Exhausted { reason: ExhaustedReason.NonRetryable }
+    } else if !can_spend {
+        effective.next_delay(parts.retry_attempt, now_ns, entropy, delay_hint_ns)
+    } else {
+        effective.next_delay_with_budget(budget, cost, parts.retry_attempt, now_ns, entropy, delay_hint_ns)
+    }
+    persist_retry_decision(move parts, current, now_ns, decision, action, error_detail)?
+}
+
+/// Consume `ticket` and move the activity directly to `DeadLetter` with `reason`.
+pub fn dead_letter_activity(
+    move ticket: DispatchTicket,
+    reason: str,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    let now_ns = wall_now_ns()
+    let updated = current.clone()
+    updated.attempt = parts.attempt
+    updated.status = ActivityStatus.DeadLetter
+    updated.lease_owner = ""
+    updated.lease_expires_at_ns = 0
+    if updated.progress_json.is_empty() && !parts.progress_json.is_empty() {
+        updated.progress_json = parts.progress_json
+    }
+    updated.error_detail = reason.clone()
+    updated.updated_at_ns = now_ns
+
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: parts.workflow_id
+        revision: updated.workflow_revision
+        at_ns: now_ns
+        kind: AuditKind.ActivityDeadLettered
+        detail: reason.clone()
+        idempotency_key: parts.idempotency_key
+    }
+    Store.update_intent(parts.attempt, parts.lease_owner, updated, audit) catch {
+        err => fail map_store_error(err)
+    }
+    updated
+}
+
+/// Consume `ticket` and mark the activity `UnknownOutcome` so explicit reconciliation is required before any retry.
+pub fn mark_unknown_outcome(
+    move ticket: DispatchTicket,
+    reason: str,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    let now_ns = wall_now_ns()
+    let updated = current.clone()
+    updated.attempt = parts.attempt
+    updated.status = ActivityStatus.UnknownOutcome
+    updated.lease_owner = ""
+    updated.lease_expires_at_ns = 0
+    if updated.progress_json.is_empty() && !parts.progress_json.is_empty() {
+        updated.progress_json = parts.progress_json
+    }
+    updated.error_detail = reason.clone()
+    updated.updated_at_ns = now_ns
+
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: parts.workflow_id
+        revision: updated.workflow_revision
+        at_ns: now_ns
+        kind: AuditKind.ActivityUnknownOutcome
+        detail: reason.clone()
+        idempotency_key: parts.idempotency_key
+    }
+    Store.update_intent(parts.attempt, parts.lease_owner, updated, audit) catch {
+        err => fail map_store_error(err)
+    }
+    updated
+}

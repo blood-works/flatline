@@ -1,0 +1,304 @@
+namespace flatline.workflow
+
+test "memory store fail_next injects one-shot fault without mutating state" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-fault", 1, 0, StateV1 { step: "start" }, 10, 10)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-fault", 0, 10, AuditKind.Initialized, "init"),
+        )?
+
+        let intent = make_test_intent("wf-fault", 1, 0, "default", 0, "call_api", 20, 20)?
+        let req = CommitTransitionRequest {
+            expected_revision: 0
+            next: encode_snapshot("wf-fault", 1, 1, StateV1 { step: "running" }, 10, 20)
+            intents: [intent.clone()]
+            audit: make_test_audit("wf-fault", 1, 20, AuditKind.TransitionAccepted, "go")
+        }
+
+        store.fail_next("commit_transition")
+        let injected = try Store.commit_transition(req)
+        assert injected == .Err(StoreError.FaultInjected { op: "commit_transition" })
+
+        assert Store.load_workflow("wf-fault")? == env0
+        assert Store.list_intents("wf-fault")?.is_empty()
+        assert Store.audit_log("wf-fault")?.len() == 1
+
+        Store.commit_transition(req)?
+        assert Store.load_workflow("wf-fault")?.revision == 1
+        assert Store.load_intent(intent.idempotency_key)? == intent
+        assert Store.audit_log("wf-fault")?.len() == 2
+    }
+}
+
+test "memory store rejects cross-workflow ack_signal and cancel_timer_ids on commit_transition" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        let env_a = encode_snapshot("wf-a", 1, 0, StateV1 { step: "a0" }, 10, 10)
+        let env_b = encode_snapshot("wf-b", 1, 0, StateV1 { step: "b0" }, 10, 10)
+        let _ = Store.create_workflow(
+            env_a,
+            .None,
+            make_test_audit("wf-a", 0, 10, AuditKind.Initialized, "init a"),
+        )?
+        let _ = Store.create_workflow(
+            env_b,
+            .None,
+            make_test_audit("wf-b", 0, 10, AuditKind.Initialized, "init b"),
+        )?
+
+        assert Store.enqueue_signal(SignalRecord {
+            signal_id: "sig-for-b"
+            workflow_id: "wf-b"
+            signal_name: "WakeB"
+            created_at_ns: 20
+        })?
+        Store.schedule_timer(TimerRecord {
+            timer_id: "tmr-for-b"
+            workflow_id: "wf-b"
+            event_name: "TimeoutB"
+            kind: TimerKind.OneShot
+            fire_at_ns: 500
+            created_at_ns: 20
+            updated_at_ns: 20
+        })?
+
+        let next_a = encode_snapshot("wf-a", 1, 1, StateV1 { step: "a1" }, 10, 50)
+        let bad_ack = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: next_a.clone()
+            ack_signal: .Some(SignalRecord { signal_id: "sig-for-b", workflow_id: "wf-b", signal_name: "other" })
+            audit: make_test_audit("wf-a", 1, 50, AuditKind.TransitionAccepted, "cross-ack")
+        })
+        assert bad_ack is .Err(.InvalidState { .. })
+        assert Store.load_workflow("wf-a")? == env_a
+        assert Store.audit_log("wf-a")?.len() == 1
+
+        let bad_cancel = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: next_a
+            cancel_timer_ids: ["tmr-for-b"]
+            audit: make_test_audit("wf-a", 1, 60, AuditKind.TransitionAccepted, "cross-cancel")
+        })
+        assert bad_cancel is .Err(.InvalidState { .. })
+        assert Store.load_workflow("wf-a")? == env_a
+        assert Store.audit_log("wf-a")?.len() == 1
+
+        let sigs_b = Store.claim_pending_signals(.Some("wf-b"), "w1", 100, 500, 10)?
+        assert sigs_b.len() == 1
+        assert sigs_b[0].signal_id == "sig-for-b"
+
+        let fired_b = Store.claim_due_timers(500, 10)?
+        assert fired_b.len() == 1
+        assert fired_b[0].timer_id == "tmr-for-b"
+    }
+}
+
+test "memory store rejects invalid barrier creation with zero total or pre-populated counters" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        let env0 = encode_snapshot("wf-bar", 1, 0, StateV1 { step: "init" }, 10, 10)
+        let _ = Store.create_workflow(
+            env0,
+            .None,
+            make_test_audit("wf-bar", 0, 10, AuditKind.Initialized, "init"),
+        )?
+
+        let zero_total = BatchBarrier {
+            barrier_id: "bar-zero"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 0
+        }
+        assert (try Store.create_barrier(zero_total)) is .Err(.InvalidState { .. })
+        assert (try Store.load_barrier("bar-zero")) == .Err(StoreError.NotFound { key: "bar-zero" })
+
+        let pre_succeeded = BatchBarrier {
+            barrier_id: "bar-succ"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 2
+            succeeded: 1
+        }
+        assert (try Store.create_barrier(pre_succeeded)) is .Err(.InvalidState { .. })
+
+        let pre_failed = BatchBarrier {
+            barrier_id: "bar-fail"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 2
+            failed: 1
+        }
+        assert (try Store.create_barrier(pre_failed)) is .Err(.InvalidState { .. })
+
+        let pre_dlq = BatchBarrier {
+            barrier_id: "bar-dlq"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 2
+            dead_lettered: 1
+        }
+        assert (try Store.create_barrier(pre_dlq)) is .Err(.InvalidState { .. })
+
+        let pre_rev = BatchBarrier {
+            barrier_id: "bar-rev"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 2
+            revision: 1
+        }
+        assert (try Store.create_barrier(pre_rev)) is .Err(.InvalidState { .. })
+
+        let pre_completed = BatchBarrier {
+            barrier_id: "bar-done"
+            parent_workflow_id: "wf-bar"
+            completion_event: "Done"
+            total: 2
+            completed: true
+        }
+        assert (try Store.create_barrier(pre_completed)) is .Err(.InvalidState { .. })
+
+        let bad_commit = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 0
+            next: encode_snapshot("wf-bar", 1, 1, StateV1 { step: "fanout" }, 10, 20)
+            barrier: .Some(zero_total)
+            audit: make_test_audit("wf-bar", 1, 20, AuditKind.TransitionAccepted, "bad barrier")
+        })
+        assert bad_commit is .Err(.InvalidState { .. })
+        assert Store.load_workflow("wf-bar")? == env0
+        assert Store.audit_log("wf-bar")?.len() == 1
+    }
+}
+
+test "memory store enforces strict revision advance and initial intent invariants on commit_transition" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        let env1 = encode_snapshot("wf-strict", 1, 1, StateV1 { step: "v1" }, 10, 10)
+        let _ = Store.create_workflow(
+            env1,
+            .None,
+            make_test_audit("wf-strict", 1, 10, AuditKind.Initialized, "init"),
+        )?
+
+        let same_rev = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: encode_snapshot("wf-strict", 1, 1, StateV1 { step: "mutated" }, 10, 20)
+            audit: make_test_audit("wf-strict", 1, 20, AuditKind.TransitionAccepted, "same-rev")
+        })
+        assert same_rev is .Err(.InvalidState { .. })
+
+        let lower_rev = try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: encode_snapshot("wf-strict", 1, 0, StateV1 { step: "backwards" }, 10, 20)
+            audit: make_test_audit("wf-strict", 0, 20, AuditKind.TransitionAccepted, "lower-rev")
+        })
+        assert lower_rev is .Err(.InvalidState { .. })
+
+        let next2 = encode_snapshot("wf-strict", 1, 2, StateV1 { step: "v2" }, 10, 30)
+
+        let empty_queue_intent = make_test_intent("wf-strict", 2, 0, "", 0, "work", 30, 30)?
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [empty_queue_intent]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "empty-q")
+        })) is .Err(.InvalidState { .. })
+
+        let inflight_intent = make_test_intent("wf-strict", 2, 1, "default", 0, "work", 30, 30)?
+        inflight_intent.status = ActivityStatus.InFlight
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [inflight_intent]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "inflight")
+        })) is .Err(.InvalidState { .. })
+
+        let nonzero_attempt = make_test_intent("wf-strict", 2, 2, "default", 0, "work", 30, 30)?
+        nonzero_attempt.attempt = 1
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [nonzero_attempt]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "attempt")
+        })) is .Err(.InvalidState { .. })
+
+        let nonzero_retry = make_test_intent("wf-strict", 2, 3, "default", 0, "work", 30, 30)?
+        nonzero_retry.retry_attempt = 1
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [nonzero_retry]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "retry")
+        })) is .Err(.InvalidState { .. })
+
+        let pre_leased_owner = make_test_intent("wf-strict", 2, 4, "default", 0, "work", 30, 30)?
+        pre_leased_owner.lease_owner = "w1"
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [pre_leased_owner]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "owner")
+        })) is .Err(.InvalidState { .. })
+
+        let pre_leased_exp = make_test_intent("wf-strict", 2, 5, "default", 0, "work", 30, 30)?
+        pre_leased_exp.lease_expires_at_ns = 999
+        assert (try Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2.clone()
+            intents: [pre_leased_exp]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "exp")
+        })) is .Err(.InvalidState { .. })
+
+        assert Store.load_workflow("wf-strict")? == env1
+        assert Store.list_intents("wf-strict")?.is_empty()
+        assert Store.audit_log("wf-strict")?.len() == 1
+
+        let valid_intent = make_test_intent("wf-strict", 2, 6, "default", 0, "work", 30, 30)?
+        Store.commit_transition(CommitTransitionRequest {
+            expected_revision: 1
+            next: next2
+            intents: [valid_intent.clone()]
+            audit: make_test_audit("wf-strict", 2, 30, AuditKind.TransitionAccepted, "ok")
+        })?
+
+        std.sys.Clock.Test.advance(std.time.nanos(40))
+        let claimed = Store.claim_intent(valid_intent.idempotency_key, "w1", 40, 500)?
+        let bad_update = claimed.clone()
+        bad_update.queue = ""
+        bad_update.status = ActivityStatus.Succeeded
+        assert (try Store.update_intent(
+            1,
+            "w1",
+            bad_update,
+            make_test_audit("wf-strict", 2, 50, AuditKind.ActivityCompleted, "bad-q"),
+        )) is .Err(.InvalidState { .. })
+        assert Store.load_intent(valid_intent.idempotency_key)?.status == ActivityStatus.InFlight
+    }
+}
+
+test "memory store into_state snapshots non-destructively when another handle is live" {
+    let store = MemoryStore.new()
+    let env = encode_snapshot("wf-shared-snap", 1, 0, StateV1 { step: "init" }, 10, 10)
+    let audit = make_test_audit("wf-shared-snap", 0, 10, AuditKind.Initialized, "init")
+    let shared_handle = store.handle()
+    provide { std.sys.Clock.Test, Store.Memory(move shared_handle) } {
+        let created = try Store.create_workflow(env, .None, audit)
+        let snap = MemoryStore.into_state(move store)
+        assert created.is_ok()
+        // Live handle inside `provide` must still observe the workflow intact.
+        assert Store.load_workflow("wf-shared-snap")? == env
+
+        // Returned snapshot must also contain the persisted workflow.
+        let cloned_store = MemoryStore.from_state(move snap)
+        defer MemoryStore.close(move cloned_store)
+        provide { Store.Memory(cloned_store.handle()) } {
+            assert Store.load_workflow("wf-shared-snap")? == env
+        }
+    }
+}

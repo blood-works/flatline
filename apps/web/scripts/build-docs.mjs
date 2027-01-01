@@ -53,7 +53,7 @@ const api = packages.map((folder) => {
   return { name, folder, caps, entries };
 });
 
-const publisher = read("packages/workflow/handbook_tests.blood").trimEnd();
+const publisher = read("packages/workflow/tests/handbook_tests.blood").trimEnd();
 assert.ok(publisher.indexOf("priv fn publish_event") > 0, "Missing agent tool tutorial split");
 // The simulator catalogue shows one handler. The walkthrough follows the
 // entire step function. Keep these extracts separate from CLI catalogue packs.
@@ -68,7 +68,7 @@ for (const symbol of ["PaymentSagaMachine", "OrderFulfillmentMachine", "DocPipel
 }
 // Design-only adaptations cite these related tests without a reducer of their own.
 for (const [symbol, file, label] of [
-  ["reconcile_intent", "packages/workflow/workflow_tests.blood", "reconcile ConfirmedNotExecuted"],
+  ["reconcile_intent", "packages/workflow/tests/intent_recovery_tests.blood", "reconcile ConfirmedNotExecuted"],
   ["SagaTracker", "packages/patterns/saga_tests.blood", "SagaTracker executes exact LIFO"],
 ]) {
   const code = read(file);

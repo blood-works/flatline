@@ -30,7 +30,7 @@ unzip -q "$archive" -d "$work/kit" || exit 1
 cd "$work/kit" || exit 1
 blood --version
 blood --frozen check
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/workflow/handbook_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/workflow/tests/handbook_tests.blood
 bun test verify/trials/trial-history.test.ts
 ```
 

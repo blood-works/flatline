@@ -1,0 +1,544 @@
+namespace flatline.workflow
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum DocWfState {
+    Queued
+    Reading
+    Review
+    Completed
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+priv enum DocWfEvent {
+    Start
+    Extracted
+    Approve
+    Cancel
+}
+
+@derive(Copy, Eq, Show)
+priv enum DocWfCmd {
+    RunOcr
+    NotifyReview
+}
+
+@derive(Copy, Eq, Show)
+priv struct DocWfMachine {}
+
+impl flatline.state.Machine<DocWfState, DocWfEvent, DocWfCmd> for DocWfMachine {
+    fn initial(_m: DocWfMachine) -> DocWfState {
+        DocWfState.Queued
+    }
+
+    fn step(_m: DocWfMachine, s: DocWfState, e: DocWfEvent) -> flatline.state.Transition<DocWfState, DocWfCmd> {
+        match s {
+            .Queued => match e {
+                .Start => flatline.state.accept(DocWfState.Reading, [DocWfCmd.RunOcr])
+                .Cancel => flatline.state.accept_quiet(DocWfState.Cancelled)
+                .Extracted => flatline.state.reject(DocWfState.Queued, "cannot extract while queued")
+                .Approve => flatline.state.reject(DocWfState.Queued, "cannot approve while queued")
+            }
+            .Reading => match e {
+                .Extracted => flatline.state.accept(DocWfState.Review, [DocWfCmd.NotifyReview])
+                .Cancel => flatline.state.accept_quiet(DocWfState.Cancelled)
+                .Start => flatline.state.reject(DocWfState.Reading, "already reading")
+                .Approve => flatline.state.reject(DocWfState.Reading, "cannot approve while reading")
+            }
+            .Review => match e {
+                .Approve => flatline.state.accept_quiet(DocWfState.Completed)
+                .Cancel => flatline.state.accept_quiet(DocWfState.Cancelled)
+                .Extracted => flatline.state.ignore(DocWfState.Review, "duplicate extraction")
+                .Start => flatline.state.reject(DocWfState.Review, "already extracted")
+            }
+            .Completed => match e {
+                .Start | .Extracted | .Approve | .Cancel => {
+                    flatline.state.reject(DocWfState.Completed, "workflow already completed")
+                }
+            }
+            .Cancelled => match e {
+                .Extracted => flatline.state.ignore(DocWfState.Cancelled, "late extraction after cancel")
+                .Cancel => flatline.state.ignore(DocWfState.Cancelled, "already cancelled")
+                .Start | .Approve => flatline.state.reject(DocWfState.Cancelled, "workflow cancelled")
+            }
+        }
+    }
+
+    fn events(_m: DocWfMachine, s: DocWfState, mut out: Vec<DocWfEvent>) {
+        match s {
+            .Queued => {
+                out.push(DocWfEvent.Start)
+                out.push(DocWfEvent.Cancel)
+            }
+            .Reading => {
+                out.push(DocWfEvent.Extracted)
+                out.push(DocWfEvent.Cancel)
+            }
+            .Review => {
+                out.push(DocWfEvent.Approve)
+                out.push(DocWfEvent.Cancel)
+            }
+            .Completed | .Cancelled => {}
+        }
+    }
+
+    fn event_name(_m: DocWfMachine, e: DocWfEvent) -> str {
+        match e {
+            .Start => "Start"
+            .Extracted => "Extracted"
+            .Approve => "Approve"
+            .Cancel => "Cancel"
+        }
+    }
+}
+
+priv fn encode_doc_cmd(cmd: DocWfCmd) -> CommandSpec {
+    match cmd {
+        .RunOcr => CommandSpec {
+            queue: "ocr"
+            priority: 10
+            activity_name: "extract_ocr"
+            payload_json: "{\"doc\":\"a.pdf\"}"
+        }
+        .NotifyReview => CommandSpec {
+            queue: "notify"
+            priority: 5
+            activity_name: "notify_review"
+            payload_json: "{\"channel\":\"legal\"}"
+        }
+    }
+}
+
+test "happy path applies event, claims from queue, heartbeats, and completes with outbox signal" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+
+        let created = init_workflow_deduped(
+            DocWfMachine {},
+            "wf-1",
+            1,
+            InitWorkflowOptions {
+                workflow_type: "doc.pipeline"
+                parent_workflow_id: "wf-batch"
+                barrier_id: "bar-doc"
+                dedupe_key: .Some("doc-hash-1")
+                status_tag: "Queued"
+            },
+        )?
+        match created {
+            .Created(env) => {
+                assert env.workflow_id == "wf-1"
+                assert env.workflow_type == "doc.pipeline"
+                assert env.parent_workflow_id == "wf-batch"
+                assert env.barrier_id == "bar-doc"
+                assert env.dedupe_key == "doc-hash-1"
+                assert env.status_tag == "Queued"
+                assert env.revision == 0
+                assert env.schema_version == 1
+            }
+            .Deduplicated { .. } => assert false
+        }
+
+        let dup = init_workflow_deduped(
+            DocWfMachine {},
+            "wf-1-dup",
+            1,
+            InitWorkflowOptions {
+                workflow_type: "doc.pipeline"
+                parent_workflow_id: "wf-batch"
+                barrier_id: "bar-doc"
+                dedupe_key: .Some("doc-hash-1")
+                status_tag: "Queued"
+            },
+        )?
+        match dup {
+            .Deduplicated { existing_workflow_id, envelope } => {
+                assert existing_workflow_id == "wf-1"
+                assert envelope.workflow_id == "wf-1"
+            }
+            .Created(_) => assert false
+        }
+
+        let (rev0, st0) = load_state<DocWfState>("wf-1", 1, { _v, raw => raw.clone() })?
+        assert rev0 == 0
+        assert st0 == DocWfState.Queued
+
+        let sla_timer = TimerRecord {
+            timer_id: "tmr-sla-1"
+            workflow_id: "wf-1"
+            event_name: "SlaTimeout"
+            kind: TimerKind.OneShot
+            fire_at_ns: wall_now_ns() + 60_000_000_000
+        }
+        let applied1 = apply_event(
+            DocWfMachine {},
+            "wf-1",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {
+                status_tag: "Reading"
+                timers: [sla_timer]
+            },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert applied1.revision == 1
+        assert applied1.transition.is_accepted()
+        assert applied1.scheduled_keys.len() == 1
+        let ocr_key = applied1.scheduled_keys[0].clone()
+        assert Store.load_workflow("wf-1")?.status_tag == "Reading"
+
+        Store.set_queue_paused("ocr", true, wall_now_ns())?
+        let paused_claim = claim_next_activity("ocr", "worker-1", 5_000_000_000)?
+        match move paused_claim {
+            .None => {}
+            .Some(t) => {
+                drop_ticket_for_crash_sim(move t)
+                assert false
+            }
+        }
+        let paused_res = try begin_activity(ocr_key, "worker-1", 5_000_000_000)
+        match move paused_res {
+            .Ok(t) => {
+                drop_ticket_for_crash_sim(move t)
+                assert false
+            }
+            .Err(err) => assert err == WorkflowError.QueuePaused { queue: "ocr" }
+        }
+        Store.set_queue_paused("ocr", false, wall_now_ns())?
+
+        let maybe_ticket = claim_next_activity("ocr", "worker-1", 5_000_000_000)?
+        let .Some(ticket) = move maybe_ticket else {
+            assert false
+            return
+        }
+        assert ticket.idempotency_key() == ocr_key
+        assert ticket.queue() == "ocr"
+        assert ticket.attempt() == 1
+        assert ticket.retry_attempt() == 0
+
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let hb_res = try heartbeat_activity(mut ticket, 5_000_000_000, .Some("{\"page\":2}"))
+        match move hb_res {
+            .Ok(hb) => {
+                assert hb.progress_json == "{\"page\":2}"
+                assert hb.lease_expires_at_ns == wall_now_ns() + 5_000_000_000
+                assert ticket.progress_json() == "{\"page\":2}"
+                assert ticket.lease_expires_at_ns() == hb.lease_expires_at_ns
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move ticket)
+                fail err
+            }
+        }
+
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let hb2_res = try heartbeat_activity(mut ticket, 5_000_000_000, .None)
+        match move hb2_res {
+            .Ok(hb2) => {
+                assert hb2.progress_json == "{\"page\":2}"
+                assert hb2.lease_expires_at_ns == wall_now_ns() + 5_000_000_000
+                assert ticket.progress_json() == "{\"page\":2}"
+                assert ticket.lease_expires_at_ns() == hb2.lease_expires_at_ns
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move ticket)
+                fail err
+            }
+        }
+
+        // Only progress-checkpoint heartbeats append ActivityHeartbeated (keepalive .None does not bloat audit_log)
+        let hb_log_res = try Store.audit_log("wf-1")
+        match move hb_log_res {
+            .Ok(entries) => {
+                let hb_audits: u64 = 0
+                for e in entries {
+                    if e.kind == AuditKind.ActivityHeartbeated {
+                        hb_audits += 1
+                    }
+                }
+                assert hb_audits == 1
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move ticket)
+                fail err
+            }
+        }
+
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let completed = complete_activity(move ticket, "{\"pages\":4}")?
+        assert completed.status == ActivityStatus.Succeeded
+        assert completed.output_json == "{\"pages\":4}"
+        assert completed.progress_json == "{\"page\":2}"
+
+        let sigs = claim_signals(.Some("wf-1"), "pump-1", 5_000_000_000, 10)?
+        assert sigs.len() == 1
+        assert sigs[0].signal_id == new_intent_signal_id(ocr_key, 1, "succeeded")?
+        assert sigs[0].signal_name == "activity.succeeded"
+
+        let applied2 = apply_event(
+            DocWfMachine {},
+            "wf-1",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions {
+                status_tag: "Review"
+                ack_signal: .Some(sigs[0].clone())
+                cancel_timer_ids: ["tmr-sla-1"]
+            },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert applied2.revision == 2
+        assert applied2.transition.state_cloned() == DocWfState.Review
+        assert applied2.scheduled_keys.len() == 1
+        assert !cancel_timer("tmr-sla-1")?
+
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        assert claim_signals(.Some("wf-1"), "pump-2", 5_000_000_000, 10)?.is_empty()
+
+        let standalone_timer = TimerRecord {
+            timer_id: "tmr-manual"
+            workflow_id: "wf-1"
+            event_name: "ManualWake"
+            kind: TimerKind.OneShot
+            fire_at_ns: wall_now_ns() + 2_000_000_000
+        }
+        schedule_timer(standalone_timer)?
+        let cancelled_timer = TimerRecord {
+            timer_id: "tmr-cancel-me"
+            workflow_id: "wf-1"
+            event_name: "NeverFire"
+            kind: TimerKind.OneShot
+            fire_at_ns: wall_now_ns() + 2_000_000_000
+        }
+        schedule_timer(cancelled_timer)?
+        assert cancel_timer("tmr-cancel-me")?
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        let fired = poll_due_timers(10)?
+        assert fired.len() == 1
+        assert fired[0].timer_id == "tmr-manual"
+
+        assert send_signal(SignalRequest {
+            workflow_id: "wf-1"
+            signal_id: "sig-manual"
+            signal_name: "Ping"
+            payload_json: "{\"ok\":true}"
+        })?
+        assert !send_signal(SignalRequest {
+            workflow_id: "wf-1"
+            signal_id: "sig-manual"
+            signal_name: "Ping"
+            payload_json: "{\"ok\":true}"
+        })?
+        let manual_sigs = claim_signals(.Some("wf-1"), "pump-3", 5_000_000_000, 10)?
+        assert manual_sigs.len() == 2
+        for s in manual_sigs {
+            ack_signal(s)?
+        }
+
+        assert send_signal(SignalRequest {
+            workflow_id: "wf-1"
+            signal_id: "sig-manual-default"
+            signal_name: "PingDefault"
+        })?
+        let default_sigs = claim_signals(.Some("wf-1"), "pump-3", 5_000_000_000, 10)?
+        assert default_sigs.len() == 1
+        assert default_sigs[0].signal_id == "sig-manual-default"
+        assert default_sigs[0].workflow_id == "wf-1"
+        assert default_sigs[0].signal_name == "PingDefault"
+        assert default_sigs[0].payload_json == ""
+        ack_signal(default_sigs[0])?
+
+        let (rev_v2, st_v2) = load_state<DocWfState>("wf-1", 2, { ver, raw =>
+            if ver != 1 {
+                fail EnvelopeError.UpcastFailed {
+                    from: ver
+                    to: 2
+                    detail: "unexpected version"
+                }
+            }
+            raw.clone()
+        })?
+        assert rev_v2 == 2
+        assert st_v2 == DocWfState.Review
+
+        let env_future_err = try load_state<DocWfState>("wf-1", 0, { _v, raw => raw.clone() })
+        assert env_future_err == .Err(WorkflowError.Envelope(EnvelopeError.UnsupportedVersion {
+            found: 1
+            expected: 0
+        }))
+
+        let decode_bad_err = try load_state<DocWfState>("wf-1", 2, { _v, _raw => "{bad json" })
+        assert decode_bad_err is .Err(WorkflowError.Envelope(EnvelopeError.DecodeFailed { .. }))
+
+        let upcast_err = try load_state<DocWfState>("wf-1", 2, { ver, _raw =>
+            fail WorkflowError.Envelope(EnvelopeError.UpcastFailed {
+                from: ver
+                to: 2
+                detail: "simulated migration error"
+            })
+        })
+        assert upcast_err == .Err(WorkflowError.Envelope(EnvelopeError.UpcastFailed {
+            from: 1
+            to: 2
+            detail: "simulated migration error"
+        }))
+
+        let caught_raw_env: Option<EnvelopeError> = .None
+        let _ = load_state<DocWfState>("wf-1", 2, { ver, _raw =>
+            fail EnvelopeError.UpcastFailed {
+                from: ver
+                to: 2
+                detail: "raw envelope upcast error"
+            }
+        }) catch {
+            EnvelopeError.UpcastFailed { from, to, detail } => {
+                caught_raw_env = .Some(EnvelopeError.UpcastFailed { from, to, detail })
+                (0u64, DocWfState.Queued)
+            }
+            EnvelopeError.UnsupportedVersion { .. } | EnvelopeError.DecodeFailed { .. } => {
+                assert false
+                (0u64, DocWfState.Queued)
+            }
+            WorkflowError.Store(_)
+            | WorkflowError.Envelope(_)
+            | WorkflowError.Key(_)
+            | WorkflowError.Coordination(_)
+            | WorkflowError.IntentNotReady { .. }
+            | WorkflowError.IntentNotClaimable { .. }
+            | WorkflowError.QueuePaused { .. } => {
+                assert false
+                (0u64, DocWfState.Queued)
+            }
+        }
+        assert caught_raw_env == .Some(EnvelopeError.UpcastFailed {
+            from: 1
+            to: 2
+            detail: "raw envelope upcast error"
+        })
+
+        let applied_v2 = apply_event(
+            DocWfMachine {},
+            "wf-1",
+            2,
+            DocWfEvent.Approve,
+            ApplyEventOptions { status_tag: "Completed" },
+            { _ver, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert applied_v2.revision == 3
+        assert applied_v2.transition.state_cloned() == DocWfState.Completed
+        let saved_v2 = Store.load_workflow("wf-1")?
+        assert saved_v2.schema_version == 2
+        assert saved_v2.status_tag == "Completed"
+    }
+}
+
+test "rejected and ignored events audit without bumping revision or scheduling intents" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let init_env = init_workflow(DocWfMachine {}, "wf-rej", 1)?
+        assert init_env.revision == 0
+
+        assert send_signal(SignalRequest {
+            workflow_id: "wf-rej"
+            signal_id: "sig-bad-extract"
+            signal_name: "Extracted"
+            payload_json: "{}"
+        })?
+        let claimed1 = claim_signals(.Some("wf-rej"), "pump", 2_000_000_000, 10)?
+        assert claimed1.len() == 1
+
+        let rejected = apply_event(
+            DocWfMachine {},
+            "wf-rej",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions {
+                ack_signal: .Some(claimed1[0].clone())
+            },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert rejected.revision == 0
+        assert rejected.transition.is_rejected()
+        assert rejected.scheduled_keys.is_empty()
+        assert Store.load_workflow("wf-rej")?.revision == 0
+        assert Store.list_intents("wf-rej")?.is_empty()
+
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        assert claim_signals(.Some("wf-rej"), "pump-2", 2_000_000_000, 10)?.is_empty()
+
+        let cancelled = apply_event(
+            DocWfMachine {},
+            "wf-rej",
+            1,
+            DocWfEvent.Cancel,
+            ApplyEventOptions { status_tag: "Cancelled" },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert cancelled.revision == 1
+        assert Store.list_intents("wf-rej")?.is_empty()
+
+        assert send_signal(SignalRequest {
+            workflow_id: "wf-rej"
+            signal_id: "sig-late-extract"
+            signal_name: "Extracted"
+            payload_json: "{}"
+        })?
+        let claimed2 = claim_signals(.Some("wf-rej"), "pump", 2_000_000_000, 10)?
+        assert claimed2.len() == 1
+
+        let ignored = apply_event(
+            DocWfMachine {},
+            "wf-rej",
+            1,
+            DocWfEvent.Extracted,
+            ApplyEventOptions {
+                ack_signal: .Some(claimed2[0].clone())
+            },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        assert ignored.revision == 1
+        assert ignored.transition.is_ignored()
+        assert ignored.scheduled_keys.is_empty()
+        assert Store.load_workflow("wf-rej")?.revision == 1
+        assert Store.list_intents("wf-rej")?.is_empty()
+
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        assert claim_signals(.Some("wf-rej"), "pump-3", 2_000_000_000, 10)?.is_empty()
+
+        let log = Store.audit_log("wf-rej")?
+        assert log.len() == 4
+        assert log[0].kind == AuditKind.Initialized
+        assert log[1].kind == AuditKind.TransitionRejected
+        assert log[1].revision == 0
+        assert log[1].event_name == "Extracted"
+        assert !log[1].detail.is_empty()
+        assert log[2].kind == AuditKind.TransitionAccepted
+        assert log[2].revision == 1
+        assert log[3].kind == AuditKind.TransitionIgnored
+        assert log[3].revision == 1
+        assert log[3].event_name == "Extracted"
+        assert !log[3].detail.is_empty()
+
+        let _ = init_workflow(DocWfMachine {}, "wf-bad-cmd", 1)?
+        let key_err = try apply_event(
+            DocWfMachine {},
+            "wf-bad-cmd",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { _cmd => CommandSpec { activity_name: "", payload_json: "{}" } },
+        )
+        assert key_err == .Err(WorkflowError.Key(KeyError.EmptyActivityName))
+    }
+}

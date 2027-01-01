@@ -105,7 +105,7 @@ export const verify = excerpt("packages/state/state_tests.blood", "Check the ver
     assert diagram.starts_with("stateDiagram-v2\\n")
     assert diagram.contains("[*] --> Queued")`);
 
-export const create = excerpt("packages/workflow/workflow_tests.blood", "Create one workflow per document",
+export const create = excerpt("packages/workflow/tests/doc_machine_tests.blood", "Create one workflow per document",
 `let created = init_workflow_deduped(
     DocWfMachine {},
     "wf-1",
@@ -119,7 +119,7 @@ export const create = excerpt("packages/workflow/workflow_tests.blood", "Create 
     },
 )?`);
 
-export const apply = excerpt("packages/workflow/workflow_tests.blood", "Commit the timer and the extraction request",
+export const apply = excerpt("packages/workflow/tests/doc_machine_tests.blood", "Commit the timer and the extraction request",
 `let sla_timer = TimerRecord {
     timer_id: "tmr-sla-1"
     workflow_id: "wf-1"
@@ -145,13 +145,13 @@ assert applied1.scheduled_keys.len() == 1
 let ocr_key = applied1.scheduled_keys[0].clone()
 assert Store.load_workflow("wf-1")?.status_tag == "Reading"`);
 
-export const lost = excerpt("packages/workflow/workflow_tests.blood", "Consume the ticket after a lost reply",
+export const lost = excerpt("packages/workflow/tests/intent_recovery_tests.blood", "Consume the ticket after a lost reply",
 `let ticket2 = begin_activity(key2, "worker-u", 5_000_000_000)?
 let marked = mark_unknown_outcome(move ticket2, "socket reset after POST")?
 assert marked.status == ActivityStatus.UnknownOutcome
 assert marked.error_detail == "socket reset after POST"`);
 
-export const receipt = excerpt("packages/workflow/workflow_tests.blood", "Attach the verified extraction result",
+export const receipt = excerpt("packages/workflow/tests/intent_recovery_tests.blood", "Attach the verified extraction result",
 `let reconciled = reconcile_intent(
     key,
     recovered[0].attempt,
@@ -161,7 +161,7 @@ export const receipt = excerpt("packages/workflow/workflow_tests.blood", "Attach
 assert reconciled.status == ActivityStatus.Succeeded
 assert reconciled.output_json == "{\\"pages\\":4}"`);
 
-export const fence = excerpt("packages/workflow/workflow_tests.blood", "Allow a fresh claim only after verification",
+export const fence = excerpt("packages/workflow/tests/intent_recovery_tests.blood", "Allow a fresh claim only after verification",
 `let reconciled = reconcile_intent(key, recovered[0].attempt, ReconciliationOutcome.ConfirmedNotExecuted, OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true })?
 assert reconciled.status == ActivityStatus.Pending
 assert reconciled.attempt == 1
@@ -171,7 +171,7 @@ let ticket_b = begin_activity(key, "worker-b", 5_000_000_000)?
 assert ticket_b.attempt() == 2
 assert ticket_b.retry_attempt() == 0`);
 
-export const fault = excerpt("packages/workflow/workflow_tests.blood", "Lose the receipt write and expire the lease",
+export const fault = excerpt("packages/workflow/tests/intent_recovery_tests.blood", "Lose the receipt write and expire the lease",
 `let ticket = begin_activity(key, "worker-1", 5_000_000_000)?
 store.fail_next("update_intent")
 let res = try complete_activity(move ticket, "{\\"pages\\":3}")
@@ -186,7 +186,7 @@ let recovered = recover_expired_intents(.Some("wf-fault-e2e"), 16)?
 assert recovered.len() == 1
 assert recovered[0].status == ActivityStatus.UnknownOutcome`);
 
-export const claimed = excerpt("packages/workflow/workflow_tests.blood", "Refuse a second worker after expiry",
+export const claimed = excerpt("packages/workflow/tests/intent_recovery_tests.blood", "Refuse a second worker after expiry",
 `let recovered = recover_expired_intents(.Some("wf-1"), 16)?
 assert recovered.len() == 1
 assert recovered[0].idempotency_key == key
@@ -239,7 +239,7 @@ assert esc_edge is .EscalateHuman { .. }
 assert esc_edge.requires_human()
 assert !esc_edge.is_terminal()`);
 
-export const signalLease = excerpt("packages/workflow/workflow_tests.blood", "Reclaim the same signal at expiry",
+export const signalLease = excerpt("packages/workflow/tests/memory_intents_tests.blood", "Reclaim the same signal at expiry",
 `std.sys.Clock.Test.advance(std.time.nanos(100))
 let claimed1 = Store.claim_pending_signals(.Some("wf-sig"), "w1", 100, 500, 10)?
 assert claimed1.len() == 1
@@ -262,14 +262,14 @@ assert reclaimed[0].signal_id == "sig-1"
 assert reclaimed[0].status == SignalStatus.InFlight
 assert reclaimed[0].lease_owner == "w2"`);
 
-export const missedTicks = excerpt("packages/workflow/workflow_tests.blood", "Compare the two next deadlines in nanoseconds",
+export const missedTicks = excerpt("packages/workflow/tests/cron_coord_tests.blood", "Compare the two next deadlines in nanoseconds",
 `let skip = next_cron_fire_ns("*/5 * * * *", 0, 1_000_000_000_000, CronMissedPolicy.SkipToNext)?
 assert skip == .Some(1_200_000_000_000)
 
 let catch_up = next_cron_fire_ns("*/5 * * * *", 0, 1_000_000_000_000, CronMissedPolicy.CatchUp)?
 assert catch_up == .Some(300_000_000_000)`);
 
-export const report = excerpt("packages/workflow/workflow_tests.blood", "Read both barrier revisions",
+export const report = excerpt("packages/workflow/tests/concurrency_barrier_tests.blood", "Read both barrier revisions",
 `let b2 = complete_child_workflow("bar-e2e", "child-2", ChildOutcome.DeadLettered)?
 assert b2.succeeded == 1
 assert b2.failed == 0
@@ -290,7 +290,7 @@ assert b3.dead_lettered == 0
 assert b3.completed
 assert b3.revision == 2`);
 
-export const upcast = excerpt("packages/workflow/workflow_tests.blood", "Read an old snapshot and supply the new field",
+export const upcast = excerpt("packages/workflow/tests/upcast_codec_tests.blood", "Read an old snapshot and supply the new field",
 `let env = encode_snapshot("wf-upcast", 1, 3, StateV1 { step: "queued" }, 10, 20)
 let upgraded = decode_snapshot_with_upcast<StateV2>(env, 2, { ver, raw =>
     if ver != 1 {

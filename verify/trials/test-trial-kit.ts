@@ -233,7 +233,7 @@ export async function consumer(
   const result: Record<string, any> = {
     handbook: runBloodTest(
       kit,
-      "packages/workflow/handbook_tests.blood",
+      "packages/workflow/tests/handbook_tests.blood",
       new Set([
         "flatline.workflow.one tool call for two approvals",
         "flatline.workflow.lost tool reply requires a verified receipt",

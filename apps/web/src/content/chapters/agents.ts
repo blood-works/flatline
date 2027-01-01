@@ -64,12 +64,12 @@ blood --frozen --json show --callers flatline.workflow.reconcile_intent`,
       heading: "Why a second worker has to wait",
       examples: [source.claimed],
       paragraphs: [
-        "The coding agent reproduces the interruption in `packages/workflow/workflow_tests.blood`. The same recovery rule applies to payments. Once the first worker’s lease expires, its replacement must still wait for the provider’s answer.",
+        "The coding agent reproduces the interruption in `packages/workflow/tests/intent_recovery_tests.blood`. The same recovery rule applies to payments. Once the first worker’s lease expires, its replacement must still wait for the provider’s answer.",
       ],
       code: {
         label: "Run the focused recovery test",
         language: "sh",
-        code: `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm packages/workflow/workflow_tests.blood -k 'mid-flight crash recovers'`,
+        code: `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm packages/workflow/tests/intent_recovery_tests.blood -k 'mid-flight crash recovers'`,
       },
       callout: {
         tone: "info",
@@ -84,15 +84,15 @@ blood --frozen --json show --callers flatline.workflow.reconcile_intent`,
         "The worker received a result, but the store failed to save it. A proposed fix that repeats the extraction could bill the customer again. The agent needs a test that fails if the second worker can claim the same request.",
       ],
       examples: [
-        { label: "A test-only change request", language: "text", code: `In packages/workflow/workflow_tests.blood inspect the receipt write fault test.
+        { label: "A test-only change request", language: "text", code: `In packages/workflow/tests/intent_recovery_tests.blood inspect the receipt write fault test.
 Check for an existing assertion before editing. If missing, extend
 that test to try a second claim after recovery. Require
 IntentNotClaimable with status UnknownOutcome for the same key.
 Account for the linear ticket even on unexpected success.
 Change no production code. Run both focused tests and show the diff.
 Report executed case counts and any untested storage backends.` },
-        test("Reproduce the receipt failure", "packages/workflow/workflow_tests.blood", "receipt write fault"),
-        shell("Review the scope", "git diff -- packages/workflow/workflow_tests.blood"),
+        test("Reproduce the receipt failure", "packages/workflow/tests/intent_recovery_tests.blood", "receipt write fault"),
+        shell("Review the scope", "git diff -- packages/workflow/tests/intent_recovery_tests.blood"),
       ],
       callout: { tone: "info", title: "A check on the agent’s test.", body: "A reviewing agent can remove the guard in an isolated copy and check that the test catches a second claim. A filter that selects zero tests leaves the rule unverified." },
     },

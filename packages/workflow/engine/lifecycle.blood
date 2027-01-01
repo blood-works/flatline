@@ -1,0 +1,264 @@
+namespace flatline.workflow
+
+/// Typed execution boundary. Low-level Store operations see only opaque snapshots.
+pub fn validate_machine_state<M: flatline.state.Machine<S, Ev, Cmd>, S, Ev, Cmd>(
+    m: M, state: S, workflow_id: str, definition: u32, revision: u64, event: str,
+) fails { StoreError } {
+    if flatline.state.first_violation<M, S, Ev, Cmd>(m, state) is .Some(issue) {
+        let name = issue.name.clone()
+        fail StoreError.InvalidState {
+            detail: "workflow $workflow_id definition $definition revision $revision event $event failed $name"
+        }
+    }
+}
+
+/// Decode a run before resuming external activity. Hosts select the definition
+/// explicitly and return a diagnostic without logging the raw state.
+pub fn dispatch_refusal<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd>(
+    m: M, env: SnapshotEnvelope, schema_version: u32,
+) -> Option<str> {
+    let .Ok(state) = (try decode_snapshot<S>(env, schema_version)) else {
+        return .Some("cannot decode workflow ${env.workflow_id} for dispatch")
+    }
+    let result = try validate_machine_state<M, S, Ev, Cmd>(
+        m, state, env.workflow_id, env.definition_version, env.revision, "dispatch",
+    )
+    match result {
+        .Ok(_) => .None
+        .Err(err) => .Some(std.text.show(err))
+    }
+}
+
+/// Initialize and persist a new workflow at revision 0 using `m.initial()`.
+pub fn init_workflow<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd>(
+    m: M,
+    workflow_id: str,
+    schema_version: u32,
+) -> SnapshotEnvelope needs { Store, std.sys.Clock } fails { WorkflowError } {
+    match init_workflow_deduped<M, S, Ev, Cmd>(m, workflow_id, schema_version, InitWorkflowOptions {})? {
+        .Created(env) => env
+        .Deduplicated { envelope, .. } => envelope
+    }
+}
+
+priv fn initial_records<S: std.Json>(
+    workflow_id: str,
+    schema_version: u32,
+    initial_state: S,
+    options: InitWorkflowOptions,
+    now_ns: u64,
+) -> (SnapshotEnvelope, AuditEntry) {
+    let base = encode_snapshot(workflow_id, schema_version, 0, initial_state, now_ns, now_ns)
+    let dedupe_str = match options.dedupe_key {
+        .Some(dk) => dk.clone()
+        .None => ""
+    }
+    let env = SnapshotEnvelope {
+        workflow_id: base.workflow_id
+        workflow_type: options.workflow_type.clone()
+        definition_version: options.definition_version
+        parent_workflow_id: options.parent_workflow_id.clone()
+        barrier_id: options.barrier_id.clone()
+        dedupe_key: dedupe_str
+        status_tag: options.status_tag.clone()
+        schema_version: base.schema_version
+        revision: base.revision
+        state_json: base.state_json
+        created_at_ns: base.created_at_ns
+        updated_at_ns: base.updated_at_ns
+    }
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision: 0
+        at_ns: now_ns
+        kind: AuditKind.Initialized
+    }
+    (env, audit)
+}
+
+priv fn prepare_decision<S: std.Json, Cmd>(
+    env: SnapshotEnvelope,
+    schema_version: u32,
+    event_name: str,
+    decision: flatline.state.Decision<S, Cmd>,
+    options: ApplyEventOptions,
+    encode_cmd: Cmd -> CommandSpec,
+    now_ns: u64,
+) -> (CommitTransitionRequest, Vec<str>) fails { WorkflowError } {
+    let workflow_id = env.workflow_id.clone()
+    let next_revision = std.u64.saturating_add(env.revision, 1)
+    let next_status_tag = if options.status_tag.is_empty() {
+        env.status_tag.clone()
+    } else {
+        options.status_tag.clone()
+    }
+    let next_env = SnapshotEnvelope {
+        workflow_id: env.workflow_id.clone()
+        workflow_type: env.workflow_type.clone()
+        definition_version: env.definition_version
+        parent_workflow_id: env.parent_workflow_id.clone()
+        barrier_id: env.barrier_id.clone()
+        dedupe_key: env.dedupe_key.clone()
+        status_tag: next_status_tag
+        closure: options.closure
+        schema_version
+        revision: next_revision
+        state_json: std.json.encode(decision.next)
+        created_at_ns: env.created_at_ns
+        updated_at_ns: now_ns
+    }
+
+    let intents: Vec<ActivityIntent> = Vec.with_capacity(decision.commands.len())
+    let scheduled_keys: Vec<str> = Vec.with_capacity(decision.commands.len())
+    for cmd_index in 0u64..decision.commands.len() {
+        let spec = encode_cmd(decision.commands[cmd_index])
+        let key = new_idempotency_key(
+            workflow_id,
+            next_revision,
+            cmd_index,
+            spec.activity_name,
+        ) catch {
+            err => fail WorkflowError.Key(err)
+        }
+        scheduled_keys.push(key.clone())
+        intents.push(ActivityIntent {
+            idempotency_key: key
+            workflow_id: workflow_id.clone()
+            workflow_revision: next_revision
+            cmd_index
+            queue: spec.queue
+            priority: spec.priority
+            activity_name: spec.activity_name
+            payload_json: spec.payload_json
+            retry_profile: spec.retry_profile
+            status: ActivityStatus.Pending
+            next_attempt_at_ns: now_ns
+            created_at_ns: now_ns
+            updated_at_ns: now_ns
+        })
+    }
+
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: workflow_id.clone()
+        revision: next_revision
+        at_ns: now_ns
+        kind: AuditKind.TransitionAccepted
+        event_name: event_name.clone()
+    }
+
+    let req = CommitTransitionRequest {
+        expected_revision: env.revision
+        next: next_env
+        intents
+        timers: options.timers.clone()
+        cancel_timer_ids: options.cancel_timer_ids.clone()
+        barrier: options.barrier.clone()
+        ack_signal: options.ack_signal.clone()
+        audit
+    }
+    (req, scheduled_keys)
+}
+
+/// Initialize a new workflow with optional metadata and idempotent business-key deduplication.
+pub fn init_workflow_deduped<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd>(
+    m: M,
+    workflow_id: str,
+    schema_version: u32,
+    options: InitWorkflowOptions,
+) -> CreateWorkflowResult needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let initial = m.initial()
+    validate_machine_state<M, S, Ev, Cmd>(m, initial, workflow_id, options.definition_version, 0, "initial") catch {
+        err => fail map_store_error(err)
+    }
+    let (env, audit) = initial_records(workflow_id, schema_version, initial, options, wall_now_ns())
+    Store.create_workflow(env, options.dedupe_key, audit) catch {
+        err => fail map_store_error(err)
+    }
+}
+
+/// Load and decode a workflow's latest durable state, running `upcast` for older schema versions.
+pub fn load_state<S: std.Json>(
+    workflow_id: str,
+    target_version: u32,
+    upcast: (u32, str) -> str fails E,
+) -> (u64, S) needs { Store } fails { WorkflowError, E } {
+    let env = Store.load_workflow(workflow_id) catch {
+        err => fail map_store_error(err)
+    }
+    let revision = env.revision
+    let state = decode_workflow_state<S>(env, target_version, upcast)?
+    (revision, state)
+}
+
+/// Apply one domain event to a durable workflow, committing accepted transitions atomically with intents and coordination updates.
+pub fn apply_event<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json + std.Clone, Ev, Cmd>(
+    m: M,
+    workflow_id: str,
+    schema_version: u32,
+    event: Ev,
+    options: ApplyEventOptions,
+    upcast: (u32, str) -> str fails E,
+    encode_cmd: Cmd -> CommandSpec,
+) -> AppliedTransition<S, Cmd> needs { Store, std.sys.Clock } fails { WorkflowError, E } {
+    let env = Store.load_workflow(workflow_id) catch {
+        err => fail map_store_error(err)
+    }
+    require_definition(env.definition_version, options.definition_version) catch {
+        err => fail map_store_error(err)
+    }
+    let current_state = decode_workflow_state<S>(env, schema_version, upcast)?
+    let now_ns = wall_now_ns()
+    let event_name = m.event_name(event)
+    validate_machine_state<M, S, Ev, Cmd>(m, current_state, workflow_id, env.definition_version, env.revision, event_name) catch {
+        err => fail refuse_step(env, options, err, now_ns)
+    }
+    let transition = flatline.state.normalized_step<M, S, Ev, Cmd>(m, current_state, event)
+
+    match transition {
+        .Accepted(decision) => {
+            validate_machine_state<M, S, Ev, Cmd>(
+                m, decision.next, workflow_id, env.definition_version, std.u64.saturating_add(env.revision, 1), event_name,
+            ) catch { err => fail refuse_step(env, options, err, now_ns) }
+            let (req, scheduled_keys) = prepare_decision(
+                env, schema_version, event_name, decision, options, encode_cmd, now_ns,
+            )?
+            let next_revision = req.next.revision
+            Store.commit_transition(req) catch {
+                err => fail map_store_error(err)
+            }
+            AppliedTransition {
+                revision: next_revision
+                transition
+                scheduled_keys
+            }
+        }
+        .Ignored { reason, .. } => {
+            let detail = reason.clone()
+            commit_noop_event(
+                workflow_id,
+                env.revision,
+                now_ns,
+                AuditKind.TransitionIgnored,
+                event_name,
+                detail,
+                options.ack_signal,
+                move transition,
+            )?
+        }
+        .Rejected { reason, .. } => {
+            let detail = reason.clone()
+            commit_noop_event(
+                workflow_id,
+                env.revision,
+                now_ns,
+                AuditKind.TransitionRejected,
+                event_name,
+                detail,
+                options.ack_signal,
+                move transition,
+            )?
+        }
+    }
+}

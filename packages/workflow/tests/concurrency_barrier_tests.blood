@@ -1,0 +1,385 @@
+namespace flatline.workflow
+
+test "parent-child batch barrier converges after DLQ child replay" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = init_workflow(DocWfMachine {}, "wf-parent", 1)?
+
+        let barrier = BatchBarrier {
+            barrier_id: "bar-e2e"
+            parent_workflow_id: "wf-parent"
+            completion_event: "BatchDone"
+            total: 2
+        }
+        create_batch_barrier(barrier)?
+
+        let b1 = complete_child_workflow("bar-e2e", "child-1", ChildOutcome.Succeeded)?
+        assert b1.succeeded == 1
+        assert b1.dead_lettered == 0
+        assert !b1.completed
+        assert b1.revision == 0
+
+        let b2 = complete_child_workflow("bar-e2e", "child-2", ChildOutcome.DeadLettered)?
+        assert b2.succeeded == 1
+        assert b2.failed == 0
+        assert b2.dead_lettered == 1
+        assert b2.completed
+        assert b2.revision == 1
+
+        let sigs1 = claim_signals(.Some("wf-parent"), "pump", 5_000_000_000, 10)?
+        assert sigs1.len() == 1
+        assert sigs1[0].signal_id == new_barrier_signal_id("bar-e2e", 1)?
+        assert sigs1[0].signal_name == "BatchDone"
+        ack_signal(sigs1[0])?
+
+        let b3 = complete_child_workflow("bar-e2e", "child-2", ChildOutcome.Succeeded)?
+        assert b3.succeeded == 2
+        assert b3.failed == 0
+        assert b3.dead_lettered == 0
+        assert b3.completed
+        assert b3.revision == 2
+
+        let sigs2 = claim_signals(.Some("wf-parent"), "pump", 5_000_000_000, 10)?
+        assert sigs2.len() == 1
+        assert sigs2[0].signal_id == new_barrier_signal_id("bar-e2e", 2)?
+        assert sigs2[0].signal_name == "BatchDone"
+        ack_signal(sigs2[0])?
+
+        let coord_err = WorkflowError.Coordination(CoordinationError.InvalidTimestamp {
+            value_ns: std.u64.MAX
+        })
+        assert coord_err == WorkflowError.Coordination(CoordinationError.InvalidTimestamp {
+            value_ns: std.u64.MAX
+        })
+        assert !std.text.show(coord_err).is_empty()
+    }
+}
+
+@tag("vm_only")
+test "concurrent workers racing to claim same queued intent produce single winner" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Store.Memory(store.handle()) } {
+        let _ = init_workflow(DocWfMachine {}, "wf-race-q", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-race-q",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+
+        let w1_won = false
+        let w2_won = false
+        scope {
+            let t1 = fork {
+                let claimed = claim_next_activity("ocr", "worker-1", 5_000_000_000)?
+                match move claimed {
+                    .Some(ticket) => {
+                        let sleep_res = try std.tasks.sleep(std.time.millis(1))
+                        let _ = complete_activity(move ticket, "{\"by\":\"w1\"}")?
+                        assert sleep_res.is_ok()
+                        true
+                    }
+                    .None => false
+                }
+            }
+            let t2 = fork {
+                let claimed = claim_next_activity("ocr", "worker-2", 5_000_000_000)?
+                match move claimed {
+                    .Some(ticket) => {
+                        let sleep_res = try std.tasks.sleep(std.time.millis(1))
+                        let _ = complete_activity(move ticket, "{\"by\":\"w2\"}")?
+                        assert sleep_res.is_ok()
+                        true
+                    }
+                    .None => false
+                }
+            }
+            let r1 = std.tasks.Task.join(move t1)
+            let r2 = std.tasks.Task.join(move t2)
+            w1_won = r1?
+            w2_won = r2?
+        }
+
+        assert w1_won != w2_won
+        let final_intent = Store.load_intent(key)?
+        assert final_intent.status == ActivityStatus.Succeeded
+        assert final_intent.attempt == 1
+    }
+}
+
+@tag("vm_only")
+test "concurrent workers racing on begin_activity produce single winner" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Store.Memory(store.handle()) } {
+        let _ = init_workflow(DocWfMachine {}, "wf-race-k", 1)?
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-race-k",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+        let key1 = key.clone()
+        let key2 = key.clone()
+
+        let w1_won = false
+        let w2_won = false
+        scope {
+            let t1 = fork {
+                let res = try begin_activity(key1, "worker-1", 5_000_000_000)
+                match move res {
+                    .Ok(ticket) => {
+                        let sleep_res = try std.tasks.sleep(std.time.millis(1))
+                        let _ = complete_activity(move ticket, "{\"by\":\"w1\"}")?
+                        assert sleep_res.is_ok()
+                        true
+                    }
+                    .Err(.IntentNotClaimable { idempotency_key, status }) => {
+                        assert idempotency_key == key1
+                        assert status == ActivityStatus.InFlight
+                        false
+                    }
+                    .Err(other) => fail other
+                }
+            }
+            let t2 = fork {
+                let res = try begin_activity(key2, "worker-2", 5_000_000_000)
+                match move res {
+                    .Ok(ticket) => {
+                        let sleep_res = try std.tasks.sleep(std.time.millis(1))
+                        let _ = complete_activity(move ticket, "{\"by\":\"w2\"}")?
+                        assert sleep_res.is_ok()
+                        true
+                    }
+                    .Err(.IntentNotClaimable { idempotency_key, status }) => {
+                        assert idempotency_key == key2
+                        assert status == ActivityStatus.InFlight
+                        false
+                    }
+                    .Err(other) => fail other
+                }
+            }
+            let r1 = std.tasks.Task.join(move t1)
+            let r2 = std.tasks.Task.join(move t2)
+            w1_won = r1?
+            w2_won = r2?
+        }
+
+        assert w1_won != w2_won
+        let final_intent = Store.load_intent(key)?
+        assert final_intent.status == ActivityStatus.Succeeded
+        assert final_intent.attempt == 1
+    }
+}
+
+test "new_intent_outbox_signal builds canonical wire-format signals for terminal and unknown statuses" {
+    assert SIGNAL_ACTIVITY_SUCCEEDED == "activity.succeeded"
+    assert SIGNAL_ACTIVITY_FAILED == "activity.failed"
+    assert SIGNAL_ACTIVITY_DEAD_LETTER == "activity.dead_letter"
+    assert SIGNAL_ACTIVITY_UNKNOWN_OUTCOME == "activity.unknown_outcome"
+
+    let base = ActivityIntent {
+        idempotency_key: "4:wf-1/1/0/3:ocr"
+        workflow_id: "wf-1"
+        workflow_revision: 1
+        cmd_index: 0
+        queue: "ocr"
+        activity_name: "ocr"
+        payload_json: r#"{"doc":"a"}"#
+        status: ActivityStatus.Pending
+        attempt: 2
+    }
+    assert new_intent_outbox_signal(base, 500)? == .None
+
+    let inflight = base.clone()
+    inflight.status = ActivityStatus.InFlight
+    assert new_intent_outbox_signal(inflight, 500)? == .None
+
+    let succeeded = base.clone()
+    succeeded.status = ActivityStatus.Succeeded
+    succeeded.output_json = r#"{"pages":3}"#
+    let .Some(sig_ok) = new_intent_outbox_signal(succeeded, 501)? else {
+        assert false
+        return
+    }
+    assert sig_ok.signal_id == new_intent_signal_id(base.idempotency_key, 2, "succeeded")?
+    assert sig_ok.workflow_id == "wf-1"
+    assert sig_ok.signal_name == SIGNAL_ACTIVITY_SUCCEEDED
+    assert sig_ok.status == SignalStatus.Pending
+    assert sig_ok.created_at_ns == 501
+    assert std.json.decode<ActivityIntent>(sig_ok.payload_json)? == succeeded
+
+    let failed = base.clone()
+    failed.status = ActivityStatus.Failed
+    failed.error_detail = "bad input"
+    let .Some(sig_fail) = new_intent_outbox_signal(failed, 502)? else {
+        assert false
+        return
+    }
+    assert sig_fail.signal_id == new_intent_signal_id(base.idempotency_key, 2, "failed")?
+    assert sig_fail.signal_name == SIGNAL_ACTIVITY_FAILED
+    assert std.json.decode<ActivityIntent>(sig_fail.payload_json)? == failed
+
+    let dlq = base.clone()
+    dlq.status = ActivityStatus.DeadLetter
+    dlq.error_detail = "exhausted"
+    let .Some(sig_dlq) = new_intent_outbox_signal(dlq, 503)? else {
+        assert false
+        return
+    }
+    assert sig_dlq.signal_id == new_intent_signal_id(base.idempotency_key, 2, "dead_letter")?
+    assert sig_dlq.signal_name == SIGNAL_ACTIVITY_DEAD_LETTER
+    assert std.json.decode<ActivityIntent>(sig_dlq.payload_json)? == dlq
+
+    let unk = base.clone()
+    unk.status = ActivityStatus.UnknownOutcome
+    unk.error_detail = "lease expired"
+    let .Some(sig_unk) = new_intent_outbox_signal(unk, 504)? else {
+        assert false
+        return
+    }
+    assert sig_unk.signal_id == new_intent_signal_id(base.idempotency_key, 2, "unknown_outcome")?
+    assert sig_unk.signal_name == SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+    assert std.json.decode<ActivityIntent>(sig_unk.payload_json)? == unk
+
+    let empty_key = succeeded.clone()
+    empty_key.idempotency_key = ""
+    assert (try new_intent_outbox_signal(empty_key, 505))
+        == .Err(KeyError.EmptySegment { field: "idempotency_key" })
+
+    let empty_wf = succeeded.clone()
+    empty_wf.workflow_id = ""
+    assert (try new_intent_outbox_signal(empty_wf, 505))
+        == .Err(KeyError.EmptyWorkflowId)
+}
+
+priv layer DivergentClock(mono_ns: u64, wall_ns: i64): std.sys.Clock {
+    fn now() -> u64 {
+        mono_ns
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: wall_ns }
+    }
+
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0
+    }
+
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "engine uses UTC wall clock instead of monotonic clock for durable timestamps, leases, and timers" {
+    let mono_ns: u64 = 1_000
+    let wall_ns: i64 = 1_767_000_000_000_000_000
+    let wall_u64: u64 = 1_767_000_000_000_000_000
+    let lease_ttl: u64 = 5_000_000_000
+
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+    provide { DivergentClock(mono_ns, wall_ns), Store.Memory(store.handle()) } {
+        assert std.sys.Clock.now() == mono_ns
+        assert std.sys.Clock.wall().ns == wall_ns
+
+        let init_env = init_workflow(DocWfMachine {}, "wf-wall", 1)?
+        assert init_env.created_at_ns == wall_u64
+        assert init_env.updated_at_ns == wall_u64
+
+        let applied = apply_event(
+            DocWfMachine {},
+            "wf-wall",
+            1,
+            DocWfEvent.Start,
+            ApplyEventOptions { status_tag: "Reading" },
+            { _v, raw => raw.clone() },
+            { cmd => encode_doc_cmd(cmd) },
+        )?
+        let key = applied.scheduled_keys[0].clone()
+        let saved_wf = Store.load_workflow("wf-wall")?
+        assert saved_wf.updated_at_ns == wall_u64
+        let saved_intent = Store.load_intent(key)?
+        assert saved_intent.created_at_ns == wall_u64
+        assert saved_intent.next_attempt_at_ns == wall_u64
+
+        let ticket = begin_activity(key, "w-wall", lease_ttl)?
+        assert ticket.lease_expires_at_ns() == wall_u64 + lease_ttl
+
+        let hb_res = try heartbeat_activity(mut ticket, 10_000_000_000, .Some(r#"{"pct":50}"#))
+        match move hb_res {
+            .Ok(hb) => {
+                assert hb.updated_at_ns == wall_u64
+                assert hb.lease_expires_at_ns == wall_u64 + 10_000_000_000
+            }
+            .Err(err) => {
+                drop_ticket_for_crash_sim(move ticket)
+                fail err
+            }
+        }
+
+        let completed = complete_activity(move ticket, r#"{"ok":true}"#)?
+        assert completed.updated_at_ns == wall_u64
+
+        // Timer due at wall_u64 (way past mono_ns = 1_000) must fire under poll_due_timers
+        schedule_timer(TimerRecord {
+            timer_id: "tmr-due-wall"
+            workflow_id: "wf-wall"
+            event_name: "WallDue"
+            kind: TimerKind.OneShot
+            fire_at_ns: wall_u64
+            created_at_ns: wall_u64
+            updated_at_ns: wall_u64
+        })?
+        schedule_timer(TimerRecord {
+            timer_id: "tmr-future-wall"
+            workflow_id: "wf-wall"
+            event_name: "WallFuture"
+            kind: TimerKind.OneShot
+            fire_at_ns: wall_u64 + 60_000_000_000
+            created_at_ns: wall_u64
+            updated_at_ns: wall_u64
+        })?
+        // Cron timer (SkipToNext) due at wall_u64 - 600s must advance relative to wall_u64, not mono_ns
+        schedule_timer(TimerRecord {
+            timer_id: "tmr-cron-wall"
+            workflow_id: "wf-wall"
+            event_name: "WallCronTick"
+            kind: TimerKind.Cron { expr: "*/5 * * * *", missed: CronMissedPolicy.SkipToNext }
+            fire_at_ns: wall_u64 - 600_000_000_000
+            created_at_ns: wall_u64 - 600_000_000_000
+            updated_at_ns: wall_u64 - 600_000_000_000
+        })?
+        let fired = poll_due_timers(10)?
+        assert fired.len() == 2
+        assert fired[0].timer_id == "tmr-cron-wall"
+        assert fired[0].status == TimerStatus.Scheduled
+        assert fired[0].fire_at_ns > wall_u64
+        assert fired[0].updated_at_ns == wall_u64
+        assert fired[1].timer_id == "tmr-due-wall"
+        assert fired[1].updated_at_ns == wall_u64
+
+        let log = Store.audit_log("wf-wall")?
+        for entry in log {
+            assert entry.at_ns == wall_u64
+        }
+    }
+
+    // Negative pre-epoch wall clock clamps safely to 0 without wrapping
+    provide { DivergentClock(999, -500), Store.Memory(store.handle()) } {
+        let neg_env = init_workflow(DocWfMachine {}, "wf-neg-wall", 1)?
+        assert neg_env.created_at_ns == 0
+        assert neg_env.updated_at_ns == 0
+    }
+}

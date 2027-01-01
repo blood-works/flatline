@@ -1,0 +1,299 @@
+namespace flatline.workflow
+
+test "retry policy delegates exponential backoff and cap to schedule" {
+    let policy = RetryPolicy.exponential_capped(
+        schedule.ms(100),
+        schedule.ms(250),
+        3,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let now: u64 = 1_000
+
+    let d0 = policy.next_delay(0, now, 42, .None)
+    assert d0 == RetryDecision.RetryAt {
+        delay_ns: schedule.ms(100)
+        next_at_ns: now + schedule.ms(100)
+        next_retry_attempt: 1
+    }
+
+    let d1 = policy.next_delay(1, now, 42, .None)
+    assert d1 == RetryDecision.RetryAt {
+        delay_ns: schedule.ms(200)
+        next_at_ns: now + schedule.ms(200)
+        next_retry_attempt: 2
+    }
+
+    let d2 = policy.next_delay(2, now, 42, .None)
+    assert d2 == RetryDecision.RetryAt {
+        delay_ns: schedule.ms(250)
+        next_at_ns: now + schedule.ms(250)
+        next_retry_attempt: 3
+    }
+
+    let d3 = policy.next_delay(3, now, 42, .None)
+    assert d3 == RetryDecision.Exhausted { reason: ExhaustedReason.ScheduleDone }
+
+    let once_policy = RetryPolicy.from_schedule(schedule.once())
+    assert once_policy.next_delay(0, now, 1, .None) == RetryDecision.RetryAt {
+        delay_ns: 0
+        next_at_ns: now
+        next_retry_attempt: 1
+    }
+    assert once_policy.next_delay(1, now, 1, .None) == RetryDecision.Exhausted {
+        reason: ExhaustedReason.ScheduleDone
+    }
+
+    let bad = try RetryPolicy.exponential_capped(
+        schedule.ms(100),
+        schedule.ms(250),
+        3,
+        .Range { min_bps: 12000, max_bps: 10000 },
+    )
+    assert bad.is_err()
+}
+
+test "retry policy honors delay_hint_ns and saturates timestamp" {
+    let policy = RetryPolicy.exponential_capped(
+        schedule.ms(100),
+        schedule.ms(250),
+        3,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+
+    let hinted = policy.next_delay(0, 500, 7, .Some(schedule.secs(5)))
+    match hinted {
+        .RetryAt { delay_ns, next_at_ns, next_retry_attempt } => {
+            assert delay_ns >= schedule.secs(5)
+            assert next_at_ns == 500 + delay_ns
+            assert next_retry_attempt == 1
+        }
+        .Exhausted { .. } => assert false
+    }
+
+    let near_max = std.u64.MAX - 10
+    let saturated = policy.next_delay(1, near_max, 7, .Some(schedule.secs(5)))
+    match saturated {
+        .RetryAt { delay_ns, next_at_ns, next_retry_attempt } => {
+            assert delay_ns >= schedule.secs(5)
+            assert next_at_ns == std.u64.MAX
+            assert next_retry_attempt == 2
+        }
+        .Exhausted { .. } => assert false
+    }
+
+    assert FailureAction.MarkFailed != FailureAction.SendToDeadLetter
+    assert ExhaustedReason.NonRetryable != ExhaustedReason.ScheduleDone
+    assert !std.text.show(FailureAction.SendToDeadLetter).is_empty()
+    assert !std.text.show(saturated).is_empty()
+}
+
+test "retry policy with RetryBudget returns BudgetEmpty when depleted" {
+    let policy = RetryPolicy.exponential_capped(
+        schedule.ms(100),
+        schedule.ms(250),
+        3,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+    let budget = schedule.RetryBudget.with_initial(2, 1, 1)
+    defer schedule.RetryBudget.close(move budget)
+
+    let first = policy.next_delay_with_budget(budget, 1, 0, 1_000, 99, .None)
+    assert first == RetryDecision.RetryAt {
+        delay_ns: schedule.ms(100)
+        next_at_ns: 1_000 + schedule.ms(100)
+        next_retry_attempt: 1
+    }
+    assert budget.available() == 0
+
+    let second = policy.next_delay_with_budget(budget, 1, 1, 1_000, 99, .None)
+    assert second == RetryDecision.Exhausted { reason: ExhaustedReason.BudgetEmpty }
+
+    let _ = budget.record_success()
+    assert budget.available() == 1
+    let done = policy.next_delay_with_budget(budget, 1, 3, 1_000, 99, .None)
+    assert done == RetryDecision.Exhausted { reason: ExhaustedReason.ScheduleDone }
+    assert budget.available() == 1
+}
+
+test "dispatch ticket helpers manage lease updates, consumption, and crash drop" {
+    let key = new_idempotency_key("wf-42", 3, 0, "ocr")?
+    let intent = ActivityIntent {
+        idempotency_key: key.clone()
+        workflow_id: "wf-42"
+        workflow_revision: 3
+        cmd_index: 0
+        activity_name: "ocr"
+        payload_json: "{\"doc\":\"a.pdf\"}"
+        status: ActivityStatus.InFlight
+        attempt: 2
+        retry_attempt: 1
+        lease_owner: "worker-a"
+        lease_expires_at_ns: 5_000
+        progress_json: "{\"page\":1}"
+    }
+    assert intent.queue == "default"
+    assert intent.priority == 0
+    assert intent.next_attempt_at_ns == 0
+    assert intent.output_json == ""
+    assert intent.error_detail == ""
+    assert intent.created_at_ns == 0
+    assert intent.updated_at_ns == 0
+
+    let intent_rt = std.json.decode<ActivityIntent>(std.json.encode(intent))?
+    assert intent_rt == intent
+    assert !std.text.show(intent_rt).is_empty()
+
+    let ticket = make_ticket(intent.clone())
+    assert ticket.idempotency_key() == key
+    assert ticket.workflow_id() == "wf-42"
+    assert ticket.queue() == "default"
+    assert ticket.activity_name() == "ocr"
+    assert ticket.payload_json() == "{\"doc\":\"a.pdf\"}"
+    assert ticket.progress_json() == "{\"page\":1}"
+    assert ticket.attempt() == 2
+    assert ticket.retry_attempt() == 1
+    assert ticket.lease_owner() == "worker-a"
+    assert ticket.lease_expires_at_ns() == 5_000
+
+    update_ticket_lease(mut ticket, 9_000, "{\"page\":2}")
+    assert ticket.lease_expires_at_ns() == 9_000
+    assert ticket.progress_json() == "{\"page\":2}"
+
+    let parts = consume_ticket(move ticket)
+    assert parts.idempotency_key == key
+    assert parts.workflow_id == "wf-42"
+    assert parts.queue == "default"
+    assert parts.activity_name == "ocr"
+    assert parts.payload_json == "{\"doc\":\"a.pdf\"}"
+    assert parts.progress_json == "{\"page\":2}"
+    assert parts.attempt == 2
+    assert parts.retry_attempt == 1
+    assert parts.lease_owner == "worker-a"
+    assert parts.lease_expires_at_ns == 9_000
+
+    let crash_ticket = make_ticket(move intent)
+    drop_ticket_for_crash_sim(move crash_ticket)
+
+    let r1 = ReconciliationOutcome.ConfirmedSucceeded { output_json: "{\"ok\":true}" }
+    let r2 = ReconciliationOutcome.ConfirmedNotExecuted
+    let r3 = ReconciliationOutcome.ConfirmedFailed { detail: "rejected" }
+    assert r1 != r2
+    assert r2 != r3
+    assert !std.text.show(r1).is_empty()
+
+    let statuses = [
+        ActivityStatus.Pending,
+        ActivityStatus.InFlight,
+        ActivityStatus.Succeeded,
+        ActivityStatus.Failed,
+        ActivityStatus.DeadLetter,
+        ActivityStatus.UnknownOutcome,
+    ]
+    for st in statuses {
+        assert std.json.decode<ActivityStatus>(std.json.encode(st))? == st
+    }
+}
+
+test "outbox signal ID constructors are injective and reject empty segments" {
+    let i_exact = new_intent_signal_id("wf:1/0", 2, "succeeded")?
+    assert i_exact == "intent:6:wf:1/0/2/9:succeeded"
+
+    let i1 = new_intent_signal_id("a/1", 2, "b")?
+    let i2 = new_intent_signal_id("a", 1, "2/b")?
+    assert i1 != i2
+
+    let i3 = new_intent_signal_id("a:1", 0, "b")?
+    let i4 = new_intent_signal_id("a", 0, "1:b")?
+    assert i3 != i4
+
+    let i5 = new_intent_signal_id("a/0/1:b", 2, "c")?
+    let i6 = new_intent_signal_id("a", 0, "1:b/2/1:c")?
+    assert i5 != i6
+
+    assert new_intent_signal_id("k", 1, "ok")? != new_intent_signal_id("k", 2, "ok")?
+    assert new_intent_signal_id("k", 1, "ok")? != new_intent_signal_id("k", 1, "err")?
+
+    assert (try new_intent_signal_id("", 1, "succeeded"))
+        == .Err(KeyError.EmptySegment { field: "idempotency_key" })
+    assert (try new_intent_signal_id("k", 1, ""))
+        == .Err(KeyError.EmptySegment { field: "outcome_tag" })
+    assert (try new_intent_signal_id("", 0, ""))
+        == .Err(KeyError.EmptySegment { field: "idempotency_key" })
+
+    let t_exact = new_timer_signal_id("t:1", 500)?
+    assert t_exact == "timer:3:t:1/500"
+
+    assert new_timer_signal_id("t/1", 20)? != new_timer_signal_id("t", 120)?
+    assert new_timer_signal_id("t/1", 2)? != new_timer_signal_id("t/1", 3)?
+    assert new_timer_signal_id("1:a", 0)? != new_timer_signal_id("a", 0)?
+    assert (try new_timer_signal_id("", 100))
+        == .Err(KeyError.EmptySegment { field: "timer_id" })
+
+    let b_exact = new_barrier_signal_id("b:1", 4)?
+    assert b_exact == "barrier:3:b:1/rev/4"
+
+    assert new_barrier_signal_id("b/rev/1", 2)? != new_barrier_signal_id("b", 12)?
+    assert new_barrier_signal_id("b/rev", 1)? != new_barrier_signal_id("b", 1)?
+    assert new_barrier_signal_id("b", 1)? != new_barrier_signal_id("b", 2)?
+    assert (try new_barrier_signal_id("", 0))
+        == .Err(KeyError.EmptySegment { field: "barrier_id" })
+
+    let intent_x = new_intent_signal_id("x", 1, "y")?
+    let timer_x = new_timer_signal_id("x", 1)?
+    let barrier_x = new_barrier_signal_id("x", 1)?
+    assert intent_x != timer_x
+    assert timer_x != barrier_x
+    assert intent_x != barrier_x
+}
+
+@tag("vm_only")
+test "outbox signal ID constructors are injective across fuzzed tuples" (seed: u64, mut t: std.Tape) {
+    let k1 = draw_key_segment(mut t)
+    let a1 = draw_key_num(mut t)
+    let tag1 = draw_key_segment(mut t)
+
+    let k2 = draw_key_segment(mut t)
+    let a2 = draw_key_num(mut t)
+    let tag2 = draw_key_segment(mut t)
+    if k1 == k2 && a1 == a2 && tag1 == tag2 {
+        a2 = std.u64.wrapping_add(a2, 1)
+    }
+    t.show("intent_1", "$k1|$a1|$tag1")
+    t.show("intent_2", "$k2|$a2|$tag2")
+
+    let intent_id_1 = new_intent_signal_id(k1, a1, tag1)?
+    let intent_id_2 = new_intent_signal_id(k2, a2, tag2)?
+    assert intent_id_1 != intent_id_2
+
+    let tid1 = draw_key_segment(mut t)
+    let fire1 = draw_key_num(mut t)
+    let tid2 = draw_key_segment(mut t)
+    let fire2 = draw_key_num(mut t)
+    if tid1 == tid2 && fire1 == fire2 {
+        fire2 = std.u64.wrapping_add(fire2, 1)
+    }
+    t.show("timer_1", "$tid1|$fire1")
+    t.show("timer_2", "$tid2|$fire2")
+
+    let timer_id_1 = new_timer_signal_id(tid1, fire1)?
+    let timer_id_2 = new_timer_signal_id(tid2, fire2)?
+    assert timer_id_1 != timer_id_2
+
+    let bid1 = draw_key_segment(mut t)
+    let rev1 = draw_key_num(mut t)
+    let bid2 = draw_key_segment(mut t)
+    let rev2 = draw_key_num(mut t)
+    if bid1 == bid2 && rev1 == rev2 {
+        rev2 = std.u64.wrapping_add(rev2, 1)
+    }
+    t.show("barrier_1", "$bid1|$rev1")
+    t.show("barrier_2", "$bid2|$rev2")
+
+    let barrier_id_1 = new_barrier_signal_id(bid1, rev1)?
+    let barrier_id_2 = new_barrier_signal_id(bid2, rev2)?
+    assert barrier_id_1 != barrier_id_2
+
+    assert intent_id_1 != timer_id_1
+    assert timer_id_1 != barrier_id_1
+    assert intent_id_1 != barrier_id_1
+}

@@ -45,7 +45,7 @@ Follow the [consumer skill](../flatline/SKILL.md) for compiler discovery, impact
 - Outside the layer, close handles explicitly: `defer Store.close(move store)` or `defer Shared.release_mutex(move h)`.
 - Only roots (`main`, `test`, local-`ffi` `@export`/`@c_fn`) wire host/FFI layers; helpers declare the minimal `needs { ... }` set (`service_wiring`). Outside authorized roots, raw non-bridge `extern service`s in a layer's `needs` must be threaded through the enclosing body's own `needs`. In `0.0.28` (#12323), `std.Unsafe` may be listed beside sibling providers in the same `provide { ... }` block.
 
-Opening of [the memory layer](../../../packages/workflow/store.blood). Wire it outside the task scope.
+Opening of [the memory layer](../../../packages/workflow/memory/layer.blood). Wire it outside the task scope.
 
 ```blood
 pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store needs { std.sys.Clock } {
@@ -69,7 +69,7 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
 2. **Branch-dependent consumption inside the home namespace (`DispatchTicket`):** destructure/consume `move ticket` (`let DispatchTicket { .. } = move ticket` or a home helper) into discardable parts **before** any `?` call.
 3. **Branch-dependent consumption outside the home namespace:** never use bare `?` while holding a live `linear` value. Run fallible work inside `try` (borrowing only read accessors), then `match move res` so every arm consumes `move ticket`:
 
-For a lost reply, use the [executable publication example](../../../packages/workflow/handbook_tests.blood).
+For a lost reply, use the [executable publication example](../../../packages/workflow/tests/handbook_tests.blood).
 
 ```blood
         let ticket = begin_activity(key, "worker-a", 5_000_000_000)?
@@ -99,7 +99,7 @@ blood --frozen --json show --sig flatline.workflow.mark_unknown_outcome
   - **Rule:** If a test relies on `SimClock` advancing via `std.tasks.sleep`, either give it `(seed: u64, mut _t: std.Tape)` so plain `blood test` auto-routes it to the VM (note: this also opts the test into `--seeds` sweeps, and `--engine native` refuses it with `test_engine_unavailable`), **or** use `std.sys.Clock.Test` + `std.sys.Clock.Test.advance(std.time.seconds(6))` when the test must pass on both native and VM engines.
 - **Deterministic fault & crash simulation (`std.sim`):** Pair `std.sim.SimHost` (`SimClock`, `SimRandom`, `std.sys.SimFs`, `SimNet`, `SimPoll`, `SimSysEnv`, `Stdio.Null`, `Process.Test`) with `{ SimTapeStore(), SimClockStore(), SimNetStore(), SimDisk(), SimEnvStore() }` for deterministic disk faults (`Env.disk_faults`, `Env.disk_crash`), network partitions (`Env.partition_both`/`heal_all`), and exhaustive crash-cut sweeps (`CutSweepTarget` + `sim_fs_cut_sweep()`).
 
-From the seed-driven [mid-flight crash test](../../../packages/workflow/workflow_tests.blood) with a five-second lease.
+From the seed-driven [mid-flight crash test](../../../packages/workflow/tests/intent_recovery_tests.blood) with a five-second lease.
 
 ```blood
         scope {

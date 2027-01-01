@@ -1,0 +1,270 @@
+namespace flatline.workflow
+
+@derive(Eq, Show, std.Json)
+priv struct StateV1 {
+    step: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct StateV2 {
+    step: str
+    attempt: u64
+}
+
+test "snapshot envelope round-trips through json" {
+    let encoded = encode_snapshot("wf-1", 1, 7, StateV1 { step: "reading" }, 100, 250)
+    assert encoded.workflow_id == "wf-1"
+    assert encoded.workflow_type == ""
+    assert encoded.parent_workflow_id == ""
+    assert encoded.barrier_id == ""
+    assert encoded.dedupe_key == ""
+    assert encoded.status_tag == ""
+    assert encoded.schema_version == 1
+    assert encoded.revision == 7
+    assert encoded.created_at_ns == 100
+    assert encoded.updated_at_ns == 250
+
+    let full = SnapshotEnvelope {
+        workflow_id: encoded.workflow_id
+        workflow_type: "doc.pipeline"
+        parent_workflow_id: "wf-parent"
+        barrier_id: "bar-1"
+        dedupe_key: "dedupe-doc-1"
+        status_tag: "Reading"
+        schema_version: encoded.schema_version
+        revision: encoded.revision
+        state_json: encoded.state_json
+        created_at_ns: encoded.created_at_ns
+        updated_at_ns: encoded.updated_at_ns
+    }
+
+    let wire = std.json.encode(full)
+    let round_tripped = std.json.decode<SnapshotEnvelope>(wire)?
+    assert round_tripped == full
+    assert !std.text.show(round_tripped).is_empty()
+
+    let minimal_json = r#"{"workflow_id":"wf-min","schema_version":1,"revision":2,"state_json":"{\"step\":\"init\"}"}"#
+    let minimal_env = std.json.decode<SnapshotEnvelope>(minimal_json)?
+    assert minimal_env == SnapshotEnvelope {
+        workflow_id: "wf-min"
+        schema_version: 1
+        revision: 2
+        state_json: r#"{"step":"init"}"#
+    }
+
+    let decoded = decode_snapshot<StateV1>(round_tripped, 1)?
+    assert decoded == StateV1 { step: "reading" }
+
+    let wrong_version = try decode_snapshot<StateV1>(round_tripped, 2)
+    assert wrong_version == .Err(EnvelopeError.UnsupportedVersion { found: 1, expected: 2 })
+
+    let audit_default = AuditEntry {
+        seq: 1
+        workflow_id: "wf-1"
+        revision: 7
+        at_ns: 250
+        kind: AuditKind.TransitionAccepted
+    }
+    assert audit_default.event_name == ""
+    assert audit_default.detail == ""
+    assert audit_default.idempotency_key == ""
+    let audit_round_tripped = std.json.decode<AuditEntry>(std.json.encode(audit_default))?
+    assert audit_round_tripped == audit_default
+
+    let audit_full = AuditEntry {
+        seq: 2
+        workflow_id: "wf-1"
+        revision: 8
+        at_ns: 300
+        kind: AuditKind.ActivityReconciled
+        event_name: "Reconcile"
+        detail: "confirmed succeeded"
+        idempotency_key: "4:wf-1/7/0/7:extract"
+    }
+    let audit_full_round_tripped = std.json.decode<AuditEntry>(std.json.encode(audit_full))?
+    assert audit_full_round_tripped == audit_full
+    assert !std.text.show(audit_full_round_tripped).is_empty()
+}
+
+test "decode_snapshot_with_upcast upgrades v1 payload to v2" {
+    let env = encode_snapshot("wf-upcast", 1, 3, StateV1 { step: "queued" }, 10, 20)
+    let upgraded = decode_snapshot_with_upcast<StateV2>(env, 2, { ver, raw =>
+        if ver != 1 {
+            fail EnvelopeError.UpcastFailed {
+                from: ver
+                to: 2
+                detail: "unexpected source version"
+            }
+        }
+        let v1 = std.json.decode<StateV1>(raw) catch {
+            b => fail EnvelopeError.UpcastFailed {
+                from: ver
+                to: 2
+                detail: b.format()
+            }
+        }
+        std.json.encode(StateV2 { step: v1.step, attempt: 1 })
+    })?
+    assert upgraded == StateV2 { step: "queued", attempt: 1 }
+
+    let env_v2 = encode_snapshot("wf-current", 2, 4, StateV2 { step: "done", attempt: 3 }, 10, 30)
+    let direct = decode_snapshot_with_upcast<StateV2>(env_v2, 2, { ver, _raw =>
+        fail EnvelopeError.UpcastFailed {
+            from: ver
+            to: 2
+            detail: "upcaster should not run when version matches"
+        }
+    })?
+    assert direct == StateV2 { step: "done", attempt: 3 }
+}
+
+test "decode_snapshot_with_upcast rejects future schema version" {
+    let env = encode_snapshot("wf-future", 3, 1, StateV2 { step: "done", attempt: 2 }, 10, 20)
+    let res = try decode_snapshot_with_upcast<StateV2>(env, 2, { ver, _raw =>
+        fail EnvelopeError.UpcastFailed {
+            from: ver
+            to: 2
+            detail: "upcaster should not run on future version"
+        }
+    })
+    assert res == .Err(EnvelopeError.UnsupportedVersion { found: 3, expected: 2 })
+}
+
+test "decode_snapshot maps malformed json to DecodeFailed" {
+    let env = SnapshotEnvelope {
+        workflow_id: "wf-bad"
+        schema_version: 1
+        revision: 1
+        state_json: "{not valid json"
+    }
+    let res = try decode_snapshot<StateV1>(env, 1)
+    match res {
+        .Err(.DecodeFailed { detail }) => assert !detail.is_empty()
+        .Ok(_) | .Err(.UnsupportedVersion { .. }) | .Err(.UpcastFailed { .. }) => assert false
+    }
+
+    let upcast_bad = try decode_snapshot_with_upcast<StateV2>(env, 2, { _ver, _raw => "{still bad" })
+    match upcast_bad {
+        .Err(.DecodeFailed { detail }) => assert !detail.is_empty()
+        .Ok(_) | .Err(.UnsupportedVersion { .. }) | .Err(.UpcastFailed { .. }) => assert false
+    }
+}
+
+test "decode_snapshot_with_upcast propagates UpcastFailed" {
+    let env = encode_snapshot("wf-upcast-err", 1, 2, StateV1 { step: "stuck" }, 10, 20)
+    let res = try decode_snapshot_with_upcast<StateV2>(env, 2, { ver, _raw =>
+        fail EnvelopeError.UpcastFailed {
+            from: ver
+            to: 2
+            detail: "missing migration"
+        }
+    })
+    assert res == .Err(EnvelopeError.UpcastFailed {
+        from: 1
+        to: 2
+        detail: "missing migration"
+    })
+}
+
+@derive(Eq, Show)
+priv struct KeyTuple {
+    wf: str
+    rev: u64
+    idx: u64
+    act: str
+}
+
+priv fn draw_key_segment(mut t: std.Tape) -> str {
+    let mode = t.pick(3)
+    if mode == 0 {
+        let raw = t.ascii(16)
+        if !raw.is_empty() {
+            return raw
+        }
+    }
+    let len = t.pick(12) + 1
+    let out = ""
+    for _ in 0..len {
+        let ch = match t.pick(12) {
+            0 => ":"
+            1 => "/"
+            2 => "0"
+            3 => "1"
+            4 => "2"
+            5 => "9"
+            6 => "a"
+            7 => "b"
+            8 => "-"
+            9 => "_"
+            10 => "10"
+            _ => ":"
+        }
+        out.push(ch)
+    }
+    out
+}
+
+priv fn draw_key_num(mut t: std.Tape) -> u64 {
+    if t.bool() {
+        t.pick(16)
+    } else {
+        t.draw<u64>()
+    }
+}
+
+priv fn draw_key_tuple(mut t: std.Tape) -> KeyTuple {
+    KeyTuple {
+        wf: draw_key_segment(mut t)
+        rev: draw_key_num(mut t)
+        idx: draw_key_num(mut t)
+        act: draw_key_segment(mut t)
+    }
+}
+
+test "new_idempotency_key prevents delimiter collisions" {
+    let k1 = new_idempotency_key("a:1", 2, 0, "b")?
+    let k2 = new_idempotency_key("a", 2, 0, "1:b")?
+    assert k1 != k2
+    assert k1 == "3:a:1/2/0/1:b"
+    assert k2 == "1:a/2/0/3:1:b"
+
+    let k3 = new_idempotency_key("doc/1", 1, 0, "ai")?
+    let k4 = new_idempotency_key("doc", 1, 0, "1/ai")?
+    assert k3 != k4
+    assert k3 == "5:doc/1/1/0/2:ai"
+    assert k4 == "3:doc/1/0/4:1/ai"
+
+    let k5 = new_idempotency_key("a/0", 0, 1, "b")?
+    let k6 = new_idempotency_key("a", 0, 0, "1/b")?
+    assert k5 != k6
+}
+
+test "new_idempotency_key rejects empty workflow_id or activity_name" {
+    let empty_wf = try new_idempotency_key("", 1, 0, "ocr")
+    assert empty_wf == .Err(KeyError.EmptyWorkflowId)
+
+    let empty_act = try new_idempotency_key("wf-1", 1, 0, "")
+    assert empty_act == .Err(KeyError.EmptyActivityName)
+
+    let both_empty = try new_idempotency_key("", 0, 0, "")
+    assert both_empty == .Err(KeyError.EmptyWorkflowId)
+
+    let seg_err = KeyError.EmptySegment { field: "signal_id" }
+    assert seg_err == KeyError.EmptySegment { field: "signal_id" }
+    assert !std.text.show(seg_err).is_empty()
+}
+
+@tag("vm_only")
+test "new_idempotency_key is injective across fuzzed tuples" (seed: u64, mut t: std.Tape) {
+    let a = draw_key_tuple(mut t)
+    let b = draw_key_tuple(mut t)
+    if a == b {
+        b.idx = std.u64.wrapping_add(b.idx, 1)
+    }
+    t.show("a", a)
+    t.show("b", b)
+
+    let k1 = new_idempotency_key(a.wf, a.rev, a.idx, a.act)?
+    let k2 = new_idempotency_key(b.wf, b.rev, b.idx, b.act)?
+    assert k1 != k2
+}

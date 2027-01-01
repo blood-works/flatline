@@ -47,7 +47,7 @@ const consumer = read(".agents/skills/flatline/SKILL.md");
 const engineering = read(".agents/skills/blood-engineering/SKILL.md");
 assert.ok(consumer.includes("Flatline " + version.flatline) && consumer.includes("Blood " + version.blood));
 assert.ok(engineering.includes("Blood " + version.blood));
-const sources = ["packages/workflow/store.blood", "packages/workflow/handbook_tests.blood", "packages/workflow/workflow_tests.blood"];
+const sources = ["packages/workflow/memory/layer.blood", "packages/workflow/tests/handbook_tests.blood", "packages/workflow/tests/intent_recovery_tests.blood"];
 const snippets = [...(engineering + "\n" + consumer).matchAll(/^ *```blood\n([\s\S]*?)\n *```/gm)];
 assert.equal(snippets.length, sources.length);
 snippets.forEach(([, excerpt], i) => assert.ok(read(sources[i]).includes(excerpt), "Stale skill example in " + sources[i]));
@@ -87,11 +87,11 @@ for (const line of commands) {
   const data = query(args);
   if (args.includes("--list")) assert.ok(data.listed > 0 && !data.refused && data.choices.some(x => x.name.includes("mid-flight crash")));
   else if (args.includes("map")) assert.ok(data.sigs.length && !data.skipped);
-  else if (args.includes("--callers")) assert.ok(data.callers.some(x => x.file === "packages/workflow/handbook_tests.blood"));
+  else if (args.includes("--callers")) assert.ok(data.callers.some(x => x.file === "packages/workflow/tests/handbook_tests.blood"));
   else if (args.includes("check")) assert.equal(data.ok, true);
   else assert.ok(data.text, line);
 }
-test(["--frozen", "--json", "test", "--engine", "vm", "packages/workflow/workflow_tests.blood", "-k", "mid-flight crash"]);
+test(["--frozen", "--json", "test", "--engine", "vm", "packages/workflow/tests/intent_recovery_tests.blood", "-k", "mid-flight crash"]);
 
 const manifests = new Map();
 const symbols = new Map();

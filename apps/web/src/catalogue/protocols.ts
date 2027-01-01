@@ -12,8 +12,8 @@ export function chart(initial: string, terminals: string[], edges: Edge[], trace
   return { initial, terminals, edges, scenarios };
 }
 
-export function example(symbol: string, scope: string, file = "packages/workflow/engine.blood",
-  test = "packages/workflow/workflow_tests.blood", filter = "optimistic concurrency"): Workflow["reference"] {
+export function example(symbol: string, scope: string, file = "packages/workflow/engine/coordination.blood",
+  test = "packages/workflow/tests/intent_recovery_tests.blood", filter = "reconcile ConfirmedNotExecuted"): Workflow["reference"] {
   return { symbol, file, test, scope,
     command: `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test ${test} -k '${filter}'` };
 }
