@@ -176,8 +176,8 @@ console.log(result.passed);
 ```
 
 Use the CLI built from the same trusted checkout. Rebuild the offline pack
-with `node apps/web/scripts/build-catalogue-cli.mjs` when references change.
-Run `npm --prefix apps/web run test:agents` to check symbols, capabilities, skill
+with `bun apps/web/scripts/build-catalogue-cli.mjs` when references change.
+Run `bun --cwd apps/web run test:agents` to check symbols, capabilities, skill
 examples, command selection and a real catalogue-to-compiler handoff.
 See the [fresh-agent trials](agent-benchmark.md) for the separate repair tests.
 

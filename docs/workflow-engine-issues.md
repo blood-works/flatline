@@ -1,6 +1,6 @@
 # Open issues in workflow engines
 
-<!-- Generated from apps/web/src/content/workflowIssues.ts by npm run docs:generate in apps/web. -->
+<!-- Generated from apps/web/src/content/workflowIssues.ts by bun run docs:generate in apps/web. -->
 
 On 31 December 2026 we checked 100 GitHub entries across workflow engines, state machines, job queues and verification tools. The register includes 60 open entries and 40 closed examples. Each report or proposal has a case for Flatline developers to test.
 

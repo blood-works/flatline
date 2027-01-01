@@ -19,7 +19,7 @@ await once(portProbe, "listening");
 const {port} = portProbe.address();
 await new Promise(resolve => portProbe.close(resolve));
 const base = "http://127.0.0.1:" + port;
-const app = spawn("./node_modules/.bin/vessel", ["start", "--host", "127.0.0.1", "--port", String(port)], {
+const app = spawn(process.execPath, ["./node_modules/.bin/vessel", "start", "--host", "127.0.0.1", "--port", String(port)], {
   env: {...process.env, FLATLINE_PUBLIC_ORIGIN:base, FLATLINE_ACCOUNTS_DB:join(tmp,"accounts.sqlite"), FLATLINE_CALLBACKS:"", FLATLINE_SMTP_HOST:"", FLATLINE_TEST_SMTP_PORT:String(mail.address().port)},
   stdio:"inherit"
 });

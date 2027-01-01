@@ -55,12 +55,12 @@ For a review, open **Agent brief** and copy the checkpoint. A [step-specific JSO
 
 Open [the retry editor](http://127.0.0.1:3000/lab/resilience.backoff?scenario=Unknown%20outcome). Choose **What if a timer fires?**. The machine stays in `Investigating`. Select **The bank’s reply gets lost** again and choose **Edit & test**. Change the target of `Uncertain` to `Waiting`. Choose **Run & verify**, return to the diagram and try the timer again. The timer now brings the machine back to `Attempt` without a receipt. The first mismatch identifies the rule that allowed it. Restore the source, rerun and check that the extra path disappears.
 
-From the repository root, reproduce that check with the same Blood 0.0.28 toolchain, wasm32 Clang, wasm-ld and Node 22.24+ as the web build. Save edits in the temporary file.
+From the repository root, reproduce that check with the same Blood 0.0.28 toolchain, wasm32 Clang, wasm-ld and Bun 1.5+ as the web build. Save edits in the temporary file.
 
 ```sh
 draft="$(mktemp -d)/policy.blood"
-node apps/web/scripts/lab.mjs resilience.backoff --source > "$draft"
-node apps/web/scripts/lab.mjs resilience.backoff "$draft" Uncertain Wake
+bun apps/web/scripts/lab.mjs resilience.backoff --source > "$draft"
+bun apps/web/scripts/lab.mjs resilience.backoff "$draft" Uncertain Wake
 ```
 
 The [local runner](../apps/web/scripts/lab.mjs) emits JSON. Exit 0 means every state/event pair and named trace matched. Exit 1 means at least one difference, including a newly accepted event. Exit 2 means the check could not run. The browser's agent brief includes the source, current trace and result. A new edit clears the previous result.
@@ -74,12 +74,12 @@ Edit [the shared content](../apps/web/src/content/) once for HTML, Markdown, sea
 To connect a section to the [statechart catalogue](catalogue.md), add its section key, catalogue ID, scenario name and reader question to [the lesson list](../apps/web/src/catalogue/brief.ts). Both directions of the link and the section’s `cases` in `/docs.json` use this list. The [worked guide](../apps/web/src/content/catalogue.ts) reads transitions and extracts Blood assertions from the same records. If a catalogue name changes, update the link and review the actual guard before changing the prose.
 
 - For Blood, add or extend an executable test in the owning package. Use a source excerpt and a focused test command. Keep declarations, excerpts and natural-language assignments distinct. A partial block needs its surrounding file.
-- Run `npm run docs:generate` in `apps/web/` after changing public declarations, simulator handlers, related design tests or the publication example. Review the [generated output](../apps/web/src/content/generated.ts) with the source diff. The runtime image also packages the named source files for the full-file viewer.
-- Run `npm run test:docs` in `apps/web/`. It checks the compiler version, regenerates the public reference in memory and executes distinct focused Blood tests and queries from the guides and catalogue. Empty selections, failures, skips and refusals fail the check.
-- After building the WASM, run `npm run test:flows`. The [walkthrough checks](../apps/web/scripts/test-replay.mjs) compare source extracts, scenario branches, agent checkpoints and observed effects for all four worker crashes.
-- In `apps/web/`, run `npm run test:lab` for editor input checks, mutations and compiled handbook models. Run `node scripts/check-lab.mjs --all` for the complete catalogue. Each distinct Blood module is built once and tested against all charts that use it.
-- After the WASM and Vessel builds, run `npm run test:portal`. It checks direct navigation, internal handbook links, rendered code, source excerpts, machine-readable editions, WASM exports and the proxy allowlist.
-- For a new shell example, add a corresponding check in [the runtime suite](../apps/web/scripts/test-docs-runtime.mjs). From `apps/web/` run `npm run test:docs-runtime -- "$BIN_DIR"` with the absolute directory containing the `flatline`, `flatline-demo`, `flatline-sim` and `flatline-erp` binaries built as in [CI](../.github/workflows/ci.yml). It uses disposable loopback services. CI handles dependency installation, compilation and the complete native and VM suites separately.
+- Run `bun run docs:generate` in `apps/web/` after changing public declarations, simulator handlers, related design tests or the publication example. Review the [generated output](../apps/web/src/content/generated.ts) with the source diff. The runtime image also packages the named source files for the full-file viewer.
+- Run `bun run test:docs` in `apps/web/`. It checks the compiler version, regenerates the public reference in memory and executes distinct focused Blood tests and queries from the guides and catalogue. Empty selections, failures, skips and refusals fail the check.
+- After building the WASM, run `bun run test:flows`. The [walkthrough checks](../apps/web/scripts/replay.test.mjs) compare source extracts, scenario branches, agent checkpoints and observed effects for all four worker crashes.
+- In `apps/web/`, run `bun run test:lab` for editor input checks, mutations and compiled handbook models. Run `bun scripts/check-lab.mjs --all` for the complete catalogue. Each distinct Blood module is built once and tested against all charts that use it.
+- After the WASM and Vessel builds, run `bun run test:portal`. It checks direct navigation, internal handbook links, rendered code, source excerpts, machine-readable editions, WASM exports and the proxy allowlist.
+- For a new shell example, add a corresponding check in [the runtime suite](../apps/web/scripts/test-docs-runtime.mjs). From `apps/web/` run `bun run test:docs-runtime -- "$BIN_DIR"` with the absolute directory containing the `flatline`, `flatline-demo`, `flatline-sim` and `flatline-erp` binaries built as in [CI](../.github/workflows/ci.yml). It uses disposable loopback services. CI handles dependency installation, compilation and the complete native and VM suites separately.
 
 The runtime suite also executes the [CLI and API examples](../apps/web/src/content/consoleExamples.ts) against the local hub. It substitutes ephemeral ports, submits a synthetic payment, reads the resulting workflow and runs the TypeScript lookup with the portal as its base URL. The performance page’s benchmark runs in CI without comparing timings across machines.
 

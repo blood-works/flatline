@@ -109,10 +109,10 @@ if (process.argv.includes("--check")) {
       assert.equal(state, scenario.end, `${id} ${scenario.name}`);
     }
   }
-  // Different Node releases may compress identically sourced blocks differently.
+  // Different runtime releases may compress identically sourced blocks differently.
   const current = readFileSync(target, "utf8");
   const blobs = [...current.matchAll(/=> "(.+)"/g)].map((match) => match[1]);
-  const stale = "Stale offline catalogue. Run node apps/web/scripts/build-catalogue-cli.mjs";
+  const stale = "Stale offline catalogue. Run bun apps/web/scripts/build-catalogue-cli.mjs";
   assert.ok(render(blobs) === current, stale);
   const count = pack(index, entry, markdown, (i, plain) => {
     const blob = blobs[i];

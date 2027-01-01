@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 // matching filtered responses and invalid-filter status on a running server.
 function explain(path) {
   const vessel = fileURLToPath(new URL("../node_modules/.bin/vessel", import.meta.url));
-  const report = execFileSync(vessel, ["explain", path, "--json"], {
+  const report = execFileSync(process.execPath, [vessel, "explain", path, "--json"], {
     cwd: new URL("../", import.meta.url),
     encoding: "utf8",
   });

@@ -5,6 +5,7 @@ import { createHash, verify as verifySignature } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { markdownPath, portal } from "../src/content/portal.ts";
 import { fullHandbook, markdownFor } from "../src/content/markdown.ts";
 import { experiment } from "../src/content/experiments.ts";
@@ -41,9 +42,10 @@ for (const [method, path, target] of rows("http-proxy")) {
   assert.equal(result.upstreamPath, example, path);
 }
 
-// npm puts the locked Vessel CLI on PATH. Check the public CLI report, not private build files.
+// Invoke the locked Vessel CLI directly through the current Bun runtime.
+const vesselBin = fileURLToPath(new URL("../node_modules/.bin/vessel", import.meta.url));
 function explain(path) {
-  const output = execFileSync("vessel", ["explain", path, "--json"], { encoding: "utf8" });
+  const output = execFileSync(process.execPath, [vesselBin, "explain", path, "--json"], { encoding: "utf8" });
   return JSON.parse(output).build;
 }
 
@@ -87,7 +89,7 @@ const hub = createServer((req, res) => {
 hub.listen(0, "127.0.0.1");
 await once(hub, "listening");
 const backend = `http://127.0.0.1:${hub.address().port}`;
-const server = spawn("vessel", ["start", "--host", "127.0.0.1", "--port", "0"], {
+const server = spawn(process.execPath, [vesselBin, "start", "--host", "127.0.0.1", "--port", "0"], {
   env: { ...process.env, FLATLINE_BACKEND_URL: backend, FLATLINE_ERP_URL: "" },
   stdio: ["ignore", "pipe", "inherit"],
 });

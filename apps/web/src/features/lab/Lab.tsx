@@ -37,7 +37,7 @@ export function Lab({chart:m, index, cursor, academy}:Props) {
     id:m.id, scope:m.scope, invariant:m.invariant, recovery:m.recovery, blood:m.blood, source,
     scenario:path.name, events:history, trace:report ? trace : null, result:report, error:error || null,
     display:{mode,heading,detail,state:current},
-    verify:"Save source as policy.blood and run node apps/web/scripts/lab.mjs " + m.id + " policy.blood",
+    verify:"Save source as policy.blood and run bun apps/web/scripts/lab.mjs " + m.id + " policy.blood",
     api:m.endpoint, originalTest:m.reference,
   },null,2);
 

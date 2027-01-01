@@ -82,11 +82,11 @@ done`),
         id: "prerequisites",
         heading: "What the agent needs in its workspace",
         paragraphs: [
-          "The [Blood 0.0.28 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 16 or newer and the locked packages let a coding agent reproduce the decision locally. Bun is optional for the HTTP client. The portal uses Node.js and npm.",
+          "The [Blood 0.0.28 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 16 or newer and the locked packages let a coding agent reproduce the decision locally. Bun 1.5+ runs the HTTP client, repo verification scripts, and the Vessel React web portal.",
         ],
         bullets: [
           "A wasm32-capable Clang and wasm-ld for WebAssembly.",
-          "Node.js 22.24+ and npm 10+ for the Vessel React web portal and ABI smoke tests.",
+          "Bun 1.5+ for the Vessel React web portal, catalogue scripts, and ABI smoke tests.",
           "Optional PostgreSQL 16 for multi-worker concurrency and @tag(\"pg\") verification.",
         ],
         code: {
@@ -110,7 +110,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/state/state_tests.blood -k
           label: "Compile flatline_sim.wasm and run ABI smoke suite",
           language: "sh",
           code: `bash apps/web/scripts/build-wasm.sh
-node apps/web/scripts/test-wasm-abi.mjs`,
+bun apps/web/scripts/test-wasm-abi.mjs`,
         },
       },
       {
@@ -127,9 +127,9 @@ blood --frozen run flatline.sim.main -- serve --host 127.0.0.1 --sqlite :memory:
 
 # Terminal 2 connects the site to the cluster
 cd apps/web
-npm ci
-npm run build
-FLATLINE_BACKEND_URL="http://127.0.0.1:8081" npm start -- --host 127.0.0.1 --port 3000`,
+bun install --frozen-lockfile
+bun run build
+FLATLINE_BACKEND_URL="http://127.0.0.1:8081" bun run start -- --host 127.0.0.1 --port 3000`,
         },
         callout: {
           tone: "warn",
@@ -264,19 +264,19 @@ blood --frozen lint
 blood --frozen lint --dead
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
-(cd apps/web && npm run check && npm run build && npm run test:wasm && npm run test:flows && npm run test:portal && npm run test:proxy)`,
+(cd apps/web && bun run check && bun run build && bun run test:wasm && bun run test:flows && bun run test:portal && bun run test:proxy)`,
         },
       },
       {
         id: "llms-txt",
         heading: "How another agent checks the same change",
-        code: shell("Read one guide locally from the repository root", `node --input-type=module -e '
+        code: shell("Read one guide locally from the repository root", `bun -e '
   import { markdownFor } from "./apps/web/src/content/markdown.ts"
   console.log(markdownFor("/docs/agents"))
 '`),
         paragraphs: [
           "In the [payment model](/lab/resilience.backoff?scenario=Unknown%20outcome), a change from `Investigating` to `Waiting` could let a timer authorise another attempt. A reviewing agent can deliberately introduce this defect in a private draft. If the checks stay green, the rule needs a better test.",
-          "The agent can compare the [decision model](/api/lab/resilience.backoff) with a local draft using `node apps/web/scripts/lab.mjs resilience.backoff policy.blood Uncertain Wake`. Exit 0 means all pairs and named paths match, 1 indicates differences and 2 indicates verification could not finish. Separate native tests check commands and durable effects.",
+          "The agent can compare the [decision model](/api/lab/resilience.backoff) with a local draft using `bun apps/web/scripts/lab.mjs resilience.backoff policy.blood Uncertain Wake`. Exit 0 means all pairs and named paths match, 1 indicates differences and 2 indicates verification could not finish. Separate native tests check commands and durable effects.",
           "The [agent index](/llms.txt) and [JSON guide index](/docs.json) identify relevant guarantees and examples. [Markdown](/markdown/docs/agents) carries the exact instructions. The [full handbook](/llms-full.txt) supports offline use.",
         ],
       },
@@ -363,8 +363,8 @@ blood --frozen --json show --sig flatline.workflow.complete_activity`),
           ["Local API client", "/api/live", "Simulation hub"],
         ] },
         code: shell("Check the HTML delivery budget after building", `cd apps/web
-npm run --silent explain -- /docs --json
-npm run --silent explain -- /docs/api-reference --json`),
+bun run --silent explain -- /docs --json
+bun run --silent explain -- /docs/api-reference --json`),
         paragraphs: [
           "The [statecharts](/statecharts) run local examples. The browser loads WebAssembly when a seeded example approaches the viewport. [Live simulations](/reliability) shows measured order traffic from the separate ERP simulation. The developer guides render as HTML and CSS.",
           "Browser requests to /api/live/* pass through apps/web/src/server/liveProxy.server.ts, which enforces strict GET/POST route allowlists, path-traversal rejection, 64 KiB body caps, a 20 writes/min per-IP sliding-window limiter, 5-second upstream abort timeouts, and automatic queue resume timers after public pause calls.",
@@ -499,10 +499,10 @@ blood --frozen --json show --sig flatline.workflow.replay_dead_letter`),
         id: "session",
         heading: "Step a private simulation",
         paragraphs: [
-          "An agent with Node 22.24+ can exercise the [local WASM build](/docs/quickstart#build-wasm) without a server. The expected first frame has a cursor and no background missions.",
+          "An agent with Bun 1.5+ can exercise the [local WASM build](/docs/quickstart#build-wasm) without a server. The expected first frame has a cursor and no background missions.",
         ],
         diagram: { caption: "Session and buffer ownership", paths: [["Create handle", "Step and copy", "Destroy session", "Dispose bridge"]] },
-        code: shell("Run one tick without a server", `node --input-type=module <<'JS'
+        code: shell("Run one tick without a server", `bun - <<'JS'
 import { readFile } from "node:fs/promises"
 import { loadWasmBridge } from "./apps/web/src/engine/wasmBridge.ts"
 const bridge = await loadWasmBridge({
@@ -680,7 +680,7 @@ export function buildLlmsTxt() {
     "## Statechart catalogue",
     "- [Pagination profiles](/statecharts/catalogue?evidence=Pagination) bind a shared PageRule reducer to published request and result fields. Inspect [a two-provider inventory](/catalogue/v1/mirror.analytics-inventory.bundle.json) for receipt checks, restart and publication policy.",
     "- [Follow parcel 64 from a missing scan to a test](/markdown/docs/catalogue). For a new case, search by the failed action and record the catalogue ID, evidence type and scenario name.",
-    "- [Edit a chart in Blood](/lab/resilience.backoff?scenario=Unknown%20outcome). GET /api/lab/{id} for the starter function, states, events and expected paths. POST only {source} as JSON for Blood 0.0.28 WebAssembly. Run node apps/web/scripts/lab.mjs {id} policy.blood locally for a JSON comparison. This verifies state transitions only.",
+    "- [Edit a chart in Blood](/lab/resilience.backoff?scenario=Unknown%20outcome). GET /api/lab/{id} for the starter function, states, events and expected paths. POST only {source} as JSON for Blood 0.0.28 WebAssembly. Run bun apps/web/scripts/lab.mjs {id} policy.blood locally for a JSON comparison. This verifies state transitions only.",
     "- Append &step=N to a named scenario brief to get checkpoint.state and checkpoint.lastTransition after N events. Open checkpoint.replay to inspect the same step in a browser. The catalogue path is a synthetic example. A separate browser crash run has its own seed, workflow ID and evidence.",
     "- Fetch /catalogue/v1/{id}.brief.json?scenario={URL-encoded name} for one trace with guards, commands, expected effects, owners and test scope. [Missing scan example](/catalogue/v1/retail.parcel-dispatch.brief.json?scenario=Missing%20scan). Omitting the scenario selects the first example. Use resources.scenarios to choose a different one.",
     "- Treat catalogue examples as synthetic. A cited test may cover only a related mechanism. Identify the exact assertion, report test counts and describe missing adapter evidence. Stop if a real side effect or live evidence is required.",

@@ -45,10 +45,10 @@ BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_VM=1 blood --frozen test --skip-tag pg
 ```
 
 For portal or catalogue work, follow the [Vessel build](docs/vessel.md)
-and [catalogue guide](docs/catalogue.md). Run `npm --prefix apps/web ci`
-first. Regenerate changed fixtures and the offline CLI catalogue with
-`npm --prefix apps/web run catalogue:generate`, then refresh the public API
-with `npm --prefix apps/web run docs:generate`. Review the generated files
+and [catalogue guide](docs/catalogue.md). Run `bun install --frozen-lockfile`
+in `apps/web/` first. Regenerate changed fixtures and the offline CLI catalogue with
+`bun --cwd apps/web run catalogue:generate`, then refresh the public API
+with `bun --cwd apps/web run docs:generate`. Review the generated files
 and include them with their source changes.
 
 [CI](.github/workflows/ci.yml) also covers release guards, live disposable

@@ -35,7 +35,8 @@ const fixture = createServer((request, response) => {
 fixture.listen(0, "127.0.0.1");
 await once(fixture, "listening");
 
-const server = spawn("vessel", ["start", "--host", "127.0.0.1", "--port", "0"], {
+const vesselBin = fileURLToPath(new URL("../node_modules/.bin/vessel", import.meta.url));
+const server = spawn(process.execPath, [vesselBin, "start", "--host", "127.0.0.1", "--port", "0"], {
   stdio: ["ignore", "pipe", "inherit"],
   env: {
     ...process.env, FLATLINE_ERP_URL: "http://127.0.0.1:" + fixture.address().port,

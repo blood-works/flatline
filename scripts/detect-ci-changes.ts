@@ -236,21 +236,21 @@ export function classifyChanges(eventName: string, rawFiles: readonly string[]):
         file.startsWith("apps/web/src/features/lab/") ||
         file === "apps/web/src/server/compiler.server.ts" ||
         file === "apps/web/scripts/check-lab.mjs" ||
-        file === "apps/web/scripts/test-lab.mjs" ||
+        file === "apps/web/scripts/lab.test.mjs" ||
         file === "apps/web/package.json" ||
-        file === "apps/web/package-lock.json"
+        file === "apps/web/bun.lock"
       ) {
         flags.web_lab = true;
       }
       if (
         file.startsWith("apps/web/src/catalogue/") ||
-        file.startsWith("apps/web/scripts/test-database-engines") ||
+        file.startsWith("apps/web/scripts/test-database-") ||
         file === "apps/web/package.json" ||
-        file === "apps/web/package-lock.json"
+        file === "apps/web/bun.lock"
       ) {
         flags.database_catalogue = true;
       }
-      if (file.startsWith("apps/web/scripts/test-erp-")) {
+      if (file === "apps/web/scripts/erp-stream.test.mjs" || file === "apps/web/scripts/erp-stream.mjs") {
         flags.rail_and_erp = true;
       }
       if (

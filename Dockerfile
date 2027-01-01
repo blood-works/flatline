@@ -45,32 +45,32 @@ COPY apps/web/public/cli-release.pub public/
 COPY apps/web/public/cli/ public/cli/
 RUN sh scripts/fetch-cli.sh
 
-FROM node:22-bookworm-slim AS web-builder
+FROM oven/bun:1.5.0-slim AS web-builder
 
 WORKDIR /app
-COPY apps/web/package.json apps/web/package-lock.json ./
-RUN npm ci
+COPY apps/web/package.json apps/web/bun.lock ./
+RUN bun install --frozen-lockfile
 
 COPY apps/web/ ./
 COPY --from=cli-feed /feed/public/cli/ ./public/cli/
 COPY --from=wasm-builder /out/flatline_sim.wasm ./public/flatline_sim.wasm
 
-RUN npm run check \
-    && npm run build \
-    && npm run --silent explain -- /docs --json >/dev/null
+RUN bun run check \
+    && bun run build \
+    && bun run --silent explain -- /docs --json >/dev/null
 
-FROM node:22-bookworm-slim AS portal-tools
+FROM oven/bun:1.5.0-slim AS portal-tools
 
 # The editor builds only whitelisted, capability-free transition tables.
 # Use the exact compiler verified in the WASM stage, under the non-root user.
 COPY --from=wasm-builder /opt/blood /opt/blood
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clang-16 lld-16 \
+    && apt-get install -y --no-install-recommends clang lld \
     && rm -rf /var/lib/apt/lists/*
 ENV PATH="/opt/blood:${PATH}"
-ENV BLOOD_CC="/usr/bin/clang-16"
-ENV BLOOD_WASM_LD="/usr/bin/wasm-ld-16"
-ENV FLATLINE_LAB_CACHE="/home/node/.cache/flatline-lab"
+ENV BLOOD_CC="/usr/bin/clang"
+ENV BLOOD_WASM_LD="/usr/bin/wasm-ld"
+ENV FLATLINE_LAB_CACHE="/home/bun/.cache/flatline-lab"
 
 # Railway accepts a separate build stage without special RUN flags. Only
 # the prebuilt cache crosses into the portal, never the checkout or store.
@@ -78,26 +78,26 @@ FROM portal-tools AS lab-warmup
 WORKDIR /app
 COPY apps/web/package.json ./
 COPY apps/web/src/ ./src/
-COPY apps/web/scripts/lab.mjs apps/web/scripts/test-lab.mjs ./scripts/
+COPY apps/web/scripts/lab.mjs apps/web/scripts/lab.test.mjs ./scripts/
 COPY packages/state/machine.blood /packages/state/machine.blood
-USER node
-RUN node --experimental-strip-types scripts/lab.mjs resilience.backoff >/dev/null \
-    && node --experimental-strip-types --test scripts/test-lab.mjs \
+USER bun
+RUN bun scripts/lab.mjs resilience.backoff >/dev/null \
+    && bun test --timeout 120000 scripts/lab.test.mjs \
     && rm -f "$FLATLINE_LAB_CACHE/plan.key"
 
 FROM portal-tools AS runtime
-COPY --from=lab-warmup --chown=node:node /home/node/.cache/flatline-lab/ /home/node/.cache/flatline-lab/
+COPY --from=lab-warmup --chown=bun:bun /home/bun/.cache/flatline-lab/ /home/bun/.cache/flatline-lab/
 
 ENV NODE_ENV=production
 ENV PORT=3000
 
 WORKDIR /app
 
-COPY --from=web-builder --chown=node:node /app/package.json /app/package-lock.json ./
-COPY --from=web-builder --chown=node:node /app/node_modules ./node_modules
-COPY --from=web-builder --chown=node:node /app/.vessel ./.vessel
-COPY --from=web-builder --chown=node:node /app/public ./public
-COPY --from=web-builder --chown=node:node /app/vessel.config.json ./vessel.config.json
+COPY --from=web-builder --chown=bun:bun /app/package.json /app/bun.lock ./
+COPY --from=web-builder --chown=bun:bun /app/node_modules ./node_modules
+COPY --from=web-builder --chown=bun:bun /app/.vessel ./.vessel
+COPY --from=web-builder --chown=bun:bun /app/public ./public
+COPY --from=web-builder --chown=bun:bun /app/vessel.config.json ./vessel.config.json
 
 # Full-source view. The route selects only catalogue references by ID.
 COPY apps/demo/*_tests.blood /apps/demo/
@@ -105,7 +105,7 @@ COPY packages/patterns/waiter.blood packages/patterns/page.blood packages/patter
 COPY packages/workflow/workflow_tests.blood /packages/workflow/
 COPY packages/sim-core/session.blood packages/sim-core/flows.blood /packages/sim-core/
 
-USER node
+USER bun
 EXPOSE 3000
 
-CMD ["sh", "-c", "exec ./node_modules/.bin/vessel start --host 0.0.0.0 --port \"${PORT:-3000}\""]
+CMD ["sh", "-c", "exec bun ./node_modules/.bin/vessel start --host 0.0.0.0 --port \"${PORT:-3000}\""]
