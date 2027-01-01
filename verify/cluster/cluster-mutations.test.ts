@@ -34,6 +34,9 @@ describe("FL-40 mutation controls", () => {
         for (const rel of [
           "verify/cluster/review-cluster.ts",
           "verify/cluster/review-cluster.test.ts",
+          "verify/cluster/review/validators.ts",
+          "verify/cluster/review/matrix.ts",
+          "verify/cluster/review/test-fixtures.ts",
           "verify/verdicts/history-verdict.ts",
           "docs/core-tickets/p3.md",
           "docs/core-reliability.md",
