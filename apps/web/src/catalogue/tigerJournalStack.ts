@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Edge, Workflow } from "./types.ts";
 
-const file = "apps/demo/tiger_journal_entry_tests.blood";
+const file = "apps/demo/tests/domains/tiger_journal_entry_tests.blood";
 const base = {
   industry: "Banking",
   keywords: "TigerBeetle Tiger Beetle general ledger double entry bookkeeping accounting journal nostro cash liability fee income interbank settlement reconciliation",

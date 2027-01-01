@@ -3,7 +3,7 @@ import type { Authority, Workflow } from "./types.ts";
 
 const industry = "Healthcare administration";
 function reducer(symbol:string, scope:string) {
-  const file = "apps/demo/healthcare_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/healthcare_stack_tests.blood";
   return example(symbol, "Pure administrative decisions with synthetic handles. " + scope, file, file, symbol);
 }
 function fhir(title:string, path:string, section:string, rule:string, boundary:string): Authority {

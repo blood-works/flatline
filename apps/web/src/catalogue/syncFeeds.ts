@@ -1,7 +1,7 @@
 import type { Workflow } from "./types.ts";
 
 function example(symbol: string, scope: string): Workflow["reference"] {
-  const file = "apps/demo/sync_feeds_tests.blood";
+  const file = "apps/demo/tests/domains/sync_feeds_tests.blood";
   return { file, symbol, test: file, command: "blood --frozen test " + file + " -k " + symbol,
     scope: "Pure Blood decisions on synthetic inputs. Opaque provider values use local handles. " + scope };
 }

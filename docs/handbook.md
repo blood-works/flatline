@@ -28,7 +28,7 @@ The tool, approval and receipt are synthetic. Leave an uncertain effect parked u
 
 Follow the [Vessel guide](vessel.md) to serve the site locally. These links assume port 3000.
 
-**Start with [the missing parcel](http://127.0.0.1:3000/docs/catalogue).** Follow [the order system](http://127.0.0.1:3000/statecharts/catalogue/retail.order-system) into dispatch. Ask the agent why a valid scan of parcel 63 cannot close parcel 64. The [scenario brief](http://127.0.0.1:3000/catalogue/v1/retail.parcel-dispatch.brief.json?scenario=Missing%20scan) includes the guard and expected effect. Look for the two rejected scans in [the Blood fixture](../apps/demo/fulfilment_stack_tests.blood).
+**Start with [the missing parcel](http://127.0.0.1:3000/docs/catalogue).** Follow [the order system](http://127.0.0.1:3000/statecharts/catalogue/retail.order-system) into dispatch. Ask the agent why a valid scan of parcel 63 cannot close parcel 64. The [scenario brief](http://127.0.0.1:3000/catalogue/v1/retail.parcel-dispatch.brief.json?scenario=Missing%20scan) includes the guard and expected effect. Look for the two rejected scans in [the Blood fixture](../apps/demo/tests/stacks/fulfilment_stack_tests.blood).
 
 | Task | Start here |
 | --- | --- |

@@ -13,8 +13,14 @@ function source(path: string, lines: string, section: string, rule: string, boun
     url: origin + path + ".java#" + lines, section, rule, boundary,
   };
 }
+const reviewSymbols = new Set([
+  "LosLifecycle", "LosScoreCache", "LosOfficer", "LosDecision",
+  "LosIntake", "LosPanel", "LosReviewDesk",
+]);
 function ref(symbol: string, scope: string) {
-  const file = "apps/demo/lending_stack_tests.blood";
+  const file = reviewSymbols.has(symbol)
+    ? "apps/demo/tests/stacks/lending_review_stack_tests.blood"
+    : "apps/demo/tests/stacks/lending_recovery_stack_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 function part(slug: string, role: string, contract: string) {

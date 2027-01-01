@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Workflow } from "./types.ts";
 
-const file = "apps/demo/requisition_stack_tests.blood";
+const file = "apps/demo/tests/stacks/requisition_stack_tests.blood";
 function reducer(symbol: string, scope: string) {
   return example(symbol, scope, file, file, symbol);
 }

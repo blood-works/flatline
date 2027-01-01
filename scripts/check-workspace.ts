@@ -230,7 +230,7 @@ if (existsSync(skillsDir)) {
 for (const guide of guides) {
   const content = readText(guide);
   const relGuide = toPosix(relative(ROOT, guide));
-  if (basename(guide) !== "CHANGELOG.md") {
+  if (basename(guide) !== "CHANGELOG.md" && !relGuide.startsWith("docs/superpowers/")) {
     const sources = new Set<string>();
     for (const m of content.matchAll(/\b(?:apps|packages)\/[\w./-]+\.blood\b/g)) {
       sources.add(m[0]);

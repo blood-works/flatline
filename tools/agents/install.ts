@@ -193,27 +193,21 @@ function members(text: string): string[] {
 
 export function transferSources(src: string, dest: string, tests = true): void {
   mkdirSync(dest, { recursive: true });
-  for (const name of readdirSync(src)) {
+  for (const entry of readdirSync(src, { withFileTypes: true })) {
+    const name = entry.name;
     const file = join(src, name);
+    if (entry.isDirectory()) {
+      if ((!tests && name === "tests") || name === ".git" || name === ".blood" || name === "build") continue;
+      transferSources(file, join(dest, name), tests);
+      continue;
+    }
     const ext = extname(name);
-    if ((ext !== ".blood" && ext !== ".c" && ext !== ".h") || !isFile(file)) {
-      continue;
-    }
-    if (
-      !tests &&
-      (name.endsWith("_tests.blood") || name.endsWith("_spec.blood") || name === "tests.blood")
-    ) {
-      continue;
-    }
+    if ((ext !== ".blood" && ext !== ".c" && ext !== ".h") || !entry.isFile()) continue;
+    if (!tests && (name.endsWith("_tests.blood") || name.endsWith("_spec.blood") || name === "tests.blood")) continue;
     if (!tests && name === "package.blood") {
-      const text = readFileSync(file, "utf8").replace(
-        /^    test_(?:deps|caps): \[[\s\S]*?\]\s*?\n(?=    deps:|\})/gm,
-        "",
-      );
+      const text = readFileSync(file, "utf8").replace(/^    test_(?:deps|caps): \[[\s\S]*?\]\s*?\n(?=    deps:|\})/gm, "");
       writeFileSync(join(dest, name), text, "utf8");
-    } else {
-      copyFileSync(file, join(dest, name));
-    }
+    } else copyFileSync(file, join(dest, name));
   }
 }
 
@@ -898,15 +892,15 @@ export function initialise(args: InitArgs): Record<string, unknown> {
       const rel = join(vendor, source);
       const out = join(stage, rel);
       transferSources(join(ROOT, "packages", source), out, false);
-      for (const fileName of readdirSync(out)) {
-        const stagedPath = join(out, fileName);
+      for (const stagedPath of walkFiles(out)) {
+        const relFile = relative(out, stagedPath);
         const stagedBytes = readFileSync(stagedPath);
-        const old = safePath(root, join(rel, fileName));
+        const old = safePath(root, join(rel, relFile));
         require(
           !existsSync(old) || Buffer.compare(readFileSync(old), stagedBytes) === 0,
           `Different vendored source at ${old}`,
         );
-        plan(join(rel, fileName), stagedBytes);
+        plan(join(rel, relFile), stagedBytes);
       }
       if (!original.includes(rel)) {
         extra.push(JSON.stringify(rel));

@@ -12,7 +12,7 @@ function bank(section:string,rule:string,boundary:string):Authority {
     url:"https://docs.truelayer.com/docs/account-and-card-data",section,rule,boundary};
 }
 function ref(symbol:string, scope:string) {
-  const file = symbol === "BatchBridge" ? "apps/demo/batch_bridge_tests.blood" : "apps/demo/batch_debit_tests.blood";
+  const file = symbol === "BatchBridge" ? "apps/demo/tests/domains/batch_bridge_tests.blood" : "apps/demo/tests/domains/batch_debit_tests.blood";
   return example(symbol,scope+" Uses synthetic records. The adapter verifies attribution, currency scales and source freshness before producing typed observations.",file,file,symbol+" ");
 }
 

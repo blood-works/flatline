@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
-const file = "apps/demo/fedwire_tests.blood";
+const file = "apps/demo/tests/domains/fedwire_tests.blood";
 const base = {
   industry:"Banking",
   keywords:"Fedwire Funds Service Federal Reserve USD ISO 20022 interbank wire settlement customer pacs.008 CTRC pacs.002 ACSC RJCT PDNG IMAD UETR advice of credit",

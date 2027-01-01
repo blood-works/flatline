@@ -2,7 +2,7 @@ import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
 const industry = "Accounting";
-const file = "apps/demo/accounting_tests.blood";
+const file = "apps/demo/tests/domains/accounting_tests.blood";
 const spec = "https://github.com/XeroAPI/Xero-OpenAPI/blob/154bf85f474d233d4d65d224690774e5e2504b95/xero_accounting.yaml";
 function source(lines:string, section:string, rule:string, boundary:string):Authority {
   return {publisher:"Xero",title:"Xero Accounting API · OpenAPI 21.0.0",url:spec+"#"+lines,section,rule,boundary};

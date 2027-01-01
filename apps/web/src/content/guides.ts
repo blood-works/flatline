@@ -97,7 +97,7 @@ curl -fsS "$base/workflows/order%3Ademo-crash-1"`),
       examples: [
         shell("Read the ordered audit entries before shutdown", "curl -fsS http://127.0.0.1:8080/admin/v1/workflows/order%3Ademo-crash-1/audit"),
         source.paymentReceipt, source.paymentResult,
-        test("Run the complete order test", "apps/demo/demo_tests.blood", "parks crashed charge"),
+        test("Run the complete order test", "apps/demo/tests/app/recovery_tests.blood", "parks crashed charge"),
       ],
       callout: { tone: "warn", title: "Scope of the example.", body: "Blood 0.0.28 is pre-alpha and its cryptography and TLS bindings remain unaudited. The [operations guide](/docs/operations) covers storage failures and service availability separately." },
     },

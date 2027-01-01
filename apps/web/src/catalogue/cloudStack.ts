@@ -2,8 +2,14 @@ import { chart, example } from "./protocols.ts";
 import type { Workflow } from "./types.ts";
 
 const industry = "Cloud infrastructure";
+const capacitySymbols = new Set([
+  "IronicEnrol", "IronicInspect", "IronicClean", "IronicDeploy",
+  "IronicHardwareIntake", "IronicPoolProvision", "IronicCapacityRegister",
+]);
 function reference(symbol:string,scope:string) {
-  const file = "apps/demo/cloud_stack_tests.blood";
+  const file = capacitySymbols.has(symbol)
+    ? "apps/demo/tests/stacks/cloud_capacity_stack_tests.blood"
+    : "apps/demo/tests/stacks/cloud_continuity_stack_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 

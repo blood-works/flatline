@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Edge, Workflow } from "./types.ts";
 
-const file = "apps/demo/airwallex_batch_tests.blood";
+const file = "apps/demo/tests/domains/airwallex_batch_tests.blood";
 const create = "https://www.airwallex.com/docs/payouts/batch-transfers/create-a-batch-transfer";
 const status = create + "/batch-transfer-statuses";
 const transfer = "https://www.airwallex.com/docs/global-treasury/process-payouts/create-a-transfer/transfer-statuses";

@@ -1,7 +1,7 @@
 import type { Workflow } from "./types.ts";
 
 function example(symbol: string, scope: string): Workflow["reference"] {
-  const file = "apps/demo/connectivity_tests.blood";
+  const file = "apps/demo/tests/domains/connectivity_tests.blood";
   return {
     file, symbol, test: file,
     command: "blood --frozen test " + file + " -k " + symbol,

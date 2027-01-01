@@ -2,8 +2,14 @@ import { chart, example } from "./protocols.ts";
 import type { Workflow } from "./types.ts";
 
 const industry = "Maritime";
+const registerSymbols = new Set([
+  "FreightSubmission", "FreightCorrection", "FreightProposal", "FreightDraft",
+  "FreightIssue", "FreightRevision", "FreightPublication", "FreightRegister",
+]);
 function reference(symbol:string,scope:string) {
-  const file = "apps/demo/freight_stack_tests.blood";
+  const file = registerSymbols.has(symbol)
+    ? "apps/demo/tests/stacks/freight_register_stack_tests.blood"
+    : "apps/demo/tests/stacks/freight_archive_stack_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 

@@ -173,7 +173,7 @@ test("published lifecycle index accounts for every definition, guard and open-en
   const model = await get(manifest.lifecycles);
   assert.deepEqual(model.edgeFields,["from","action","to","permission"]);
   assert.deepEqual(model.releases,releases);
-  const file = "apps/demo/published_lifecycles_tests.blood";
+  const file = "apps/demo/tests/lifecycles/published_lifecycles_tests.blood";
   assert.equal(model.test,"BLOOD_NO_VERDICT_CACHE=1 blood --frozen test "+file);
   const source = readFileSync(new URL("../../../"+file,import.meta.url),"utf8");
   const expected = {
@@ -268,7 +268,7 @@ test("published lifecycle index accounts for every definition, guard and open-en
 test("Plone publication includes the SQLite reopen test for conflicting actions", () => {
   const row = entry("plone.publication");
   const recovery = row.durability;
-  assert.equal(recovery.file,"apps/demo/publication_recovery_tests.blood");
+  assert.equal(recovery.file,"apps/demo/tests/domains/publication_recovery_tests.blood");
   assert.ok(recovery.command.endsWith(recovery.file+" -k EditionNotice"));
   assert.equal(recovery.excerpt.trim(),readFileSync(new URL("../../../"+recovery.file,import.meta.url),"utf8").trim());
   assert.equal(recovery.excerpt.match(/sqlite\.Store\.open\(path\)/g)?.length,2);
@@ -309,7 +309,7 @@ test("OFBiz lifecycles preserve published moves and differ even without status n
   assert.equal(shapes.size,29);
   assert.equal(transitions,269);
   const recovery = entry("ofbiz.sales-close").durability;
-  assert.equal(recovery.file,"apps/demo/ofbiz_recovery_tests.blood");
+  assert.equal(recovery.file,"apps/demo/tests/domains/ofbiz_recovery_tests.blood");
   assert.match(recovery.excerpt,/test "SalesCut recovers/);
 });
 
@@ -630,7 +630,7 @@ test("database index links each published observation to a tested gated path", a
   assert.equal(search({q:"", industry:db.industry, level:"Machine"}).total,machines);
   const registered = new Set();
   const predicates = new Set();
-  const journal = readFileSync(new URL("../../../apps/demo/database_journal_tests.blood",import.meta.url),"utf8").trimEnd();
+  const journal = readFileSync(new URL("../../../apps/demo/tests/domains/database_journal_tests.blood",import.meta.url),"utf8").trimEnd();
   function inspect(row,level) {
     assert.ok(!registered.has(row.id),row.id);
     registered.add(row.id);

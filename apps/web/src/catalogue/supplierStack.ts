@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Edge, Scenario, Workflow } from "./types.ts";
 
-const file = "apps/demo/supplier_tests.blood";
+const file = "apps/demo/tests/domains/supplier_tests.blood";
 const ref = (symbol:string, scope:string) => example(symbol,scope,file,file,symbol+" ");
 const payout = {
   industry:"FX settlement",

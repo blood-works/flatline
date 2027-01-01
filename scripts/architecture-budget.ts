@@ -47,8 +47,6 @@ const DEFAULT_GENERATED_GLOBS = [
   "apps/web/src/catalogue/generated/**",
   "apps/web/src/catalogue/{excerpts,operations,pagination,ofbizTables,ofbizEntities,ofbizServices,lifecycleTables,waiters}.ts",
   "apps/web/src/content/generated.ts",
-  "apps/demo/db_*_tests.blood",
-  "apps/demo/{published_lifecycles,ofbiz_lifecycles,ofbiz_status,ofbiz_rule_cases}_tests.blood",
   "apps/demo/tests/{db,lifecycles}/**",
   "packages/patterns/*_cases_tests.blood",
   "packages/patterns/tests/cases/**",
@@ -62,8 +60,9 @@ const DEFAULT_FLAT_REGISTRY_DIRS = [
   "apps/demo/tests/domains",
 ];
 const DEFAULT_SINGLE_SYSTEM_SPECIMENS = [
-  "apps/demo/erp_receipt_tests.blood",
-  "apps/demo/fx_settlement_tests.blood",
+  "apps/demo/tests/domains/erp_receipt_tests.blood",
+  "apps/demo/tests/domains/fx_settlement_tests.blood",
+  "apps/demo/tests/stacks/imaging_ups_stack_tests.blood",
 ];
 
 function toPosix(p: string): string {
@@ -173,7 +172,13 @@ function parseRootLinks(root: string, content: string): Set<string> {
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(label)) continue;
     const rawPath = label.split("#", 1)[0].split("?", 1)[0];
     if (!rawPath || rawPath.startsWith("/")) continue;
-    linked.add(toPosix(relative(root, resolve(root, decodeURIComponent(rawPath)))));
+    let decodedPath = rawPath;
+    try {
+      decodedPath = decodeURIComponent(rawPath);
+    } catch {
+      // Keep rawPath when markdown link contains literal percent characters.
+    }
+    linked.add(toPosix(relative(root, resolve(root, decodedPath))));
   }
   return linked;
 }
@@ -280,7 +285,7 @@ export function checkArchitectureBudgets(root: string, budget: ArchitectureBudge
   const { handAuthoredLines, dirCounts, depthErrors } = scanRepository(root, allFiles, budget);
   errors.push(...depthErrors);
 
-  const specimenSet = new Set(budget.singleSystemSpecimens.map(toPosix));
+  const specimenSet = new Set(budget.singleSystemSpecimens.map((s) => toPosix(s).replace(/^\.\//, "")));
   for (const specimen of [...specimenSet].sort()) {
     const full = join(root, specimen);
     if (!existsSync(full) || !statSync(full).isFile()) {
@@ -332,7 +337,10 @@ export function checkArchitectureBudgets(root: string, budget: ArchitectureBudge
     errors,
   );
 
-  const agentsFiles = allFiles.filter((rel) => rel === "AGENTS.md" || rel.endsWith("/AGENTS.md"));
+  const excluded = compileGlobs(budget.excludedGlobs);
+  const agentsFiles = allFiles.filter(
+    (rel) => (rel === "AGENTS.md" || rel.endsWith("/AGENTS.md")) && !matchesAny(rel, excluded),
+  );
   let rootLinks = new Set<string>();
   if (agentsFiles.includes("AGENTS.md")) {
     const rootContent = readFileSync(join(root, "AGENTS.md"), "utf8");

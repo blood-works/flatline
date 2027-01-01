@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
-const file = "apps/demo/xero_sync_tests.blood";
+const file = "apps/demo/tests/domains/xero_sync_tests.blood";
 const api = "https://github.com/XeroAPI/Xero-OpenAPI/blob/154bf85f474d233d4d65d224690774e5e2504b95/xero_accounting.yaml";
 const common = {
   industry:"ERP",

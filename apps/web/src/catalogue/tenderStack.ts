@@ -3,7 +3,7 @@ import type { Authority, Workflow } from "./types.ts";
 
 const industry = "Public administration";
 function reducer(symbol:string, scope:string) {
-  const file = "apps/demo/tender_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/tender_stack_tests.blood";
   return example(symbol, "Read-only projection of synthetic public releases. " + scope, file, file, symbol);
 }
 function ocds(path:string, section:string, rule:string, boundary:string):Authority {

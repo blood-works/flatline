@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Workflow } from "./types.ts";
 
-const file = "apps/demo/parcel_label_tests.blood";
+const file = "apps/demo/tests/domains/parcel_label_tests.blood";
 
 export const parcelLabel: Workflow = {
   id: "logistics.parcel-label-purchase", title: "Parcel label purchase",

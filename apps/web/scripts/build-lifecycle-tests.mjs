@@ -7,7 +7,7 @@ import { lifecycleMachines, lifecycleStack, lifecycleBindings } from "../src/cat
 import { compileJoin } from "./compile-join.mjs";
 
 const parts = new Map([...lifecycleMachines,...lifecycleStack].map(row=>[row.id,row]));
-const file = new URL("../../../apps/demo/published_lifecycles_tests.blood",import.meta.url);
+const file = new URL("../../../apps/demo/tests/lifecycles/published_lifecycles_tests.blood",import.meta.url);
 const list = a => JSON.stringify(a);
 const fixture = role => role === "one leader" || role === "one completion" ? "1u64" :
   role === "the candidate count" ? "m.candidates" : "m.replicas";

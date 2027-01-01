@@ -26,7 +26,7 @@ export const ofbizReference = {
   },
   statuses, services, entities,
 };
-const file = "apps/demo/ofbiz_status_tests.blood";
+const file = "apps/demo/tests/lifecycles/ofbiz_status_tests.blood";
 export const statusChange:Workflow = {
   id:"ofbiz.status-change", title:"OFBiz status change audit", industry:"ERP", pattern:"Published change lookup",
   summary:"Check an observed change against all 360 distinct seed pairs in Apache OFBiz 24.09.09, with separate switches for Project Manager and Scrum.",
@@ -58,7 +58,7 @@ export const statusChange:Workflow = {
   ]),
 };
 
-const policyFile = "apps/demo/ofbiz_routing_tests.blood";
+const policyFile = "apps/demo/tests/domains/ofbiz_routing_tests.blood";
 export const ruleMatch:Workflow = {
   id:"ofbiz.rule-match",title:"OFBiz event rule eligibility",industry:"ERP",pattern:"Ordered predicate audit",
   summary:"Decide whether a registered service or entity rule qualifies for consideration. Distinguish errors from failures and stop at the first false predicate.",
@@ -71,7 +71,7 @@ export const ruleMatch:Workflow = {
     url:ofbizReference.ruleSources[0],section:"Service and entity ECA schemas and eligibility checks. See ruleSources in the OFBiz index.",
     rule:"Match the subject, event and operation. Apply the declared failure and error flags. Evaluate conditions in order until a false result. This projection emits the ID of the eligible rule.",
     boundary:"The adapter evaluates field comparisons, supplies old values, resolves plugin configuration and binds predicate results to their XML lines. No execution of conditions, services or assignments. Multiple rules can target one action."},
-  reference:example("ObRuleMatch","One reducer with all 337 service and 50 entity fixtures in apps/demo/ofbiz_rule_cases_tests.blood. Tests supply Boolean condition results, opt into enabled plugins and exclude examples and disabled components. Flag service failures separately from errors.",policyFile,policyFile,"ObRuleMatch"),
+  reference:example("ObRuleMatch","One reducer with all 337 service and 50 entity fixtures in apps/demo/tests/lifecycles/ofbiz_rule_cases_tests.blood. Tests supply Boolean condition results, opt into enabled plugins and exclude examples and disabled components. Flag service failures separately from errors.",policyFile,policyFile,"ObRuleMatch"),
   ...chart("Inspect",["Eligible","Excluded"],[
     ["Inspect","TriggerMismatch","A different occurrence, rule, subject, event or operation","Inspect","Reject the mismatched receipt."],
     ["Inspect","Inactive","Disabled component or example in this fixture","Excluded","Record exclusion without evaluating conditions."],

@@ -1,7 +1,7 @@
 import {chart,example} from "./protocols.ts";
 import type {Workflow} from "./types.ts";
 
-const file = "apps/demo/sync_stack_tests.blood";
+const file = "apps/demo/tests/stacks/sync_stack_tests.blood";
 export const backoff: Workflow = {
   id: "resilience.backoff", title: "Bounded retry after a pre-send failure",
   industry: "API synchronisation", pattern: "Capped exponential backoff",

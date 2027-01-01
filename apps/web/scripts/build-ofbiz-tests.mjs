@@ -9,7 +9,7 @@ import { compileJoin } from "./compile-join.mjs";
 import { tables } from "../src/catalogue/ofbizTables.ts";
 
 const all = new Map([...ofbizMachines,...ofbizStack].map(r=>[r.id,r]));
-const file = new URL("../../../apps/demo/ofbiz_lifecycles_tests.blood",import.meta.url);
+const file = new URL("../../../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood",import.meta.url);
 const quote = JSON.stringify;
 const list = values => "[" + values.map(s=>quote(s)).join(", ") + "]";
 const fact = "(u64, str, str, u64)";

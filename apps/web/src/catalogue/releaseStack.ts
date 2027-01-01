@@ -2,7 +2,7 @@ import { chart, example } from "./protocols.ts";
 import type { Authority, Workflow } from "./types.ts";
 
 const industry = "Software delivery";
-const file = "apps/demo/release_stack_tests.blood";
+const file = "apps/demo/tests/stacks/release_stack_tests.blood";
 function ref(symbol: string, scope: string) {
   return example(symbol, scope, file, file, symbol);
 }

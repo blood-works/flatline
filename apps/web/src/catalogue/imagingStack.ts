@@ -14,7 +14,9 @@ function dicom(section: string, rule: string, boundary: string): Authority {
 }
 
 function reference(symbol: string, scope: string) {
-  const file = "apps/demo/imaging_stack_tests.blood";
+  const file = symbol.startsWith("Ups")
+    ? "apps/demo/tests/stacks/imaging_ups_stack_tests.blood"
+    : "apps/demo/tests/stacks/imaging_mpps_stack_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 

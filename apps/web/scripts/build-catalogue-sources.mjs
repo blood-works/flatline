@@ -7,22 +7,22 @@ import { specified, compositions } from "../src/catalogue/specified.ts";
 
 const read = file => readFileSync(new URL("../../../" + file, import.meta.url), "utf8");
 const excerpts = {OperationRule: read("packages/patterns/operation.blood").trimEnd(),
-  BatchRecovery: read("apps/demo/batch_bridge_recovery_tests.blood").trimEnd(),
-  ReceiptRecovery: read("apps/demo/erp_receipt_recovery_tests.blood").trimEnd(),
-  InterbankRestart: read("apps/demo/interbank_restart_tests.blood").trimEnd(),
-  TigerRecovery: read("apps/demo/tiger_journal_tests.blood").trimEnd(),
-  SupplierRecovery: read("apps/demo/supplier_recovery_tests.blood").trimEnd(),
-  DbCommitRecovery: read("apps/demo/database_recovery_tests.blood").trimEnd(),
-  DatabaseJournal: read("apps/demo/database_journal_tests.blood").trimEnd(),
+  BatchRecovery: read("apps/demo/tests/domains/batch_bridge_recovery_tests.blood").trimEnd(),
+  ReceiptRecovery: read("apps/demo/tests/domains/erp_receipt_recovery_tests.blood").trimEnd(),
+  InterbankRestart: read("apps/demo/tests/domains/interbank_restart_tests.blood").trimEnd(),
+  TigerRecovery: read("apps/demo/tests/domains/tiger_journal_tests.blood").trimEnd(),
+  SupplierRecovery: read("apps/demo/tests/domains/supplier_recovery_tests.blood").trimEnd(),
+  DbCommitRecovery: read("apps/demo/tests/domains/database_recovery_tests.blood").trimEnd(),
+  DatabaseJournal: read("apps/demo/tests/domains/database_journal_tests.blood").trimEnd(),
   PageRule: read("packages/patterns/page.blood").trimEnd(),
-  SalesCut: read("apps/demo/ofbiz_recovery_tests.blood").trimEnd(),
-  EditionNotice: read("apps/demo/publication_recovery_tests.blood").trimEnd(),
+  SalesCut: read("apps/demo/tests/domains/ofbiz_recovery_tests.blood").trimEnd(),
+  EditionNotice: read("apps/demo/tests/domains/publication_recovery_tests.blood").trimEnd(),
   WaitRule: read("packages/patterns/waiter.blood").trimEnd(),
-  DriveChangeMachine: read("apps/demo/drive_sync_tests.blood").trimEnd()};
+  DriveChangeMachine: read("apps/demo/tests/domains/drive_sync_tests.blood").trimEnd()};
 const coordination = ["ExpiringMachine","GateMachine","OutboxMachine"].map(symbol =>
-  ({reference: {file: "apps/demo/coordination_tests.blood",symbol}}));
+  ({reference: {file: "apps/demo/tests/domains/coordination_tests.blood",symbol}}));
 const replication = ["RevisionFenceMachine","InboxMachine","ReviewMachine"].map(symbol =>
-  ({reference: {file: "apps/demo/replication_tests.blood",symbol}}));
+  ({reference: {file: "apps/demo/tests/domains/replication_tests.blood",symbol}}));
 for (const { reference: { file, symbol } } of [...machines,...specified,...compositions,...coordination,...replication]) {
   const code = read(file);
   const start = code.search(new RegExp("^priv (enum|struct) " + symbol + " ", "m"));

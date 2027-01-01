@@ -1,7 +1,7 @@
 import type { Workflow } from "./types.ts";
 
 function reducer(symbol: string, scope: string): Workflow["reference"] {
-  const file = "apps/demo/checkout_tests.blood";
+  const file = "apps/demo/tests/domains/checkout_tests.blood";
   return { file, test: file, symbol, command: `blood --frozen test ${file} -k ${symbol}`,
     scope: "Pure transitions with synthetic evidence. " + scope };
 }

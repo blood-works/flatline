@@ -37,5 +37,5 @@ for dir in apps/web/public/cli/*; do
     test "${actual%% *}" = "$digest"
 done
 get /api/source/retail.order-fulfilment | cmp - packages/sim-core/flows.blood
-get /api/source/resilience.backoff | cmp - apps/demo/sync_stack_tests.blood
+get /api/source/resilience.backoff | cmp - apps/demo/tests/stacks/sync_stack_tests.blood
 echo "Verified packaged WASM, installer, signed archives and catalogue source routes"

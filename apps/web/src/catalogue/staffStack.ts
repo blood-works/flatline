@@ -4,7 +4,8 @@ import type { Workflow } from "./types.ts";
 const industry = "Defence communications";
 const xsf = "XMPP Standards Foundation";
 function ref(symbol: string, scope: string, group: "machines" | "stack" = "machines") {
-  const file = "apps/demo/staff_" + group + "_tests.blood";
+  const dir = group === "stack" ? "stacks" : "domains";
+  const file = "apps/demo/tests/" + dir + "/staff_" + group + "_tests.blood";
   return example(symbol, scope, file, file, symbol);
 }
 

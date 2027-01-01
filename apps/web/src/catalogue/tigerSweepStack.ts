@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Edge, Workflow } from "./types.ts";
 
-const file = "apps/demo/tiger_sweep_tests.blood";
+const file = "apps/demo/tests/domains/tiger_sweep_tests.blood";
 const base = {
   industry:"Banking",
   keywords:"TigerBeetle tiger beetle banking treasury liquidity sweep deposit loan repayment balance constraints balancing_debit balancing_credit",

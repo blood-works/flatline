@@ -4,7 +4,7 @@ import type { Authority, Workflow } from "./types.ts";
 const industry = "Aviation";
 const guide = "guides/holding-orders-and-paying-later";
 function reducer(symbol:string, scope:string) {
-  const file = "apps/demo/airline_stack_tests.blood";
+  const file = "apps/demo/tests/stacks/airline_stack_tests.blood";
   return example(symbol, "Pure read-side checks with synthetic local handles. " + scope, file, file, symbol);
 }
 function duffel(path:string, section:string, rule:string, boundary:string):Authority {

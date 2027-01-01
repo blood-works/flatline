@@ -46,7 +46,7 @@ export const queue = excerpt("apps/demo/server.blood", "Configure the payments q
     poll_interval_ns
 }`);
 
-export const paymentReceipt = excerpt("apps/demo/demo_tests.blood", "Record the simulated receipt in the test",
+export const paymentReceipt = excerpt("apps/demo/tests/app/recovery_tests.blood", "Record the simulated receipt in the test",
 `let reconciled = admin_client.reconcile_intent(flatline.admin.ReconcileRequest {
     evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
     idempotency_key: unknown_intent.idempotency_key.clone()
@@ -57,7 +57,7 @@ export const paymentReceipt = excerpt("apps/demo/demo_tests.blood", "Record the 
 })?
 assert reconciled.status == flatline.workflow.ActivityStatus.Succeeded`);
 
-export const paymentResult = excerpt("apps/demo/demo_tests.blood", "Check the recovered order",
+export const paymentResult = excerpt("apps/demo/tests/app/recovery_tests.blood", "Check the recovered order",
 `let (_, crash_state) = flatline.workflow.load_state<OrderState>(
     "order:ord-crash-1",
     1,

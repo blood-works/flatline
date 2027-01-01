@@ -34,11 +34,11 @@ Start with the engineering drawing register. A reviewer approves edition 7. The 
 | Machine | `resilience.backoff` | A confirmed pre-send failure can arm one bounded timer. A stale wake cannot issue a new claim. A possible write requires investigation. |
 | Machine | `sync.microsoft-graph-delta` | The reader distinguishes page continuations from completed delta rounds and rejects obsolete results. |
 
-Follow `components[].id` down and `usedBy[].id` up. Each component states its role and handoff contract. Inspect `composition.storage` and `composition.failure` before choosing transaction boundaries. The [integrated test](../apps/demo/sync_stack_tests.blood) drives the timer, intake, transfer and register with synthetic events. Use the [SQLite restart example](../apps/demo/drive_sync_tests.blood) to test checkpoint persistence separately.
+Follow `components[].id` down and `usedBy[].id` up. Each component states its role and handoff contract. Inspect `composition.storage` and `composition.failure` before choosing transaction boundaries. The [integrated test](../apps/demo/tests/stacks/sync_stack_tests.blood) drives the timer, intake, transfer and register with synthetic events. Use the [SQLite restart example](../apps/demo/tests/domains/drive_sync_tests.blood) to test checkpoint persistence separately.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/sync_stack_tests.blood -k "DrawingRelease integration"
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/drive_sync_tests.blood -k DriveChangeMachine
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/tests/stacks/sync_stack_tests.blood -k "DrawingRelease integration"
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/tests/domains/drive_sync_tests.blood -k DriveChangeMachine
 ```
 
 The integration guide at `/statecharts/catalogue/sync` covers snapshots, incremental feeds, webhook recovery, conditional writes, conflicts and retry ownership. Browse `--level Contract` for individual provider operations. Read the receipt rules before mapping any provider response to a workflow event.
@@ -66,8 +66,8 @@ Two different cases may follow a successful close.
 flatline --json catalogue search "" --industry Banking --level System
 flatline catalogue show banking.interbank-close --format bundle
 flatline catalogue show fedwire.return-case --format architecture
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/fedwire*_tests.blood apps/demo/interbank_*_tests.blood apps/demo/statement_control_tests.blood apps/demo/tiger_*_tests.blood
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/interbank_restart_tests.blood -k InterbankRestart
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tests/domains/fedwire*_tests.blood apps/demo/interbank_*_tests.blood apps/demo/tests/domains/statement_control_tests.blood apps/demo/tests/domains/tiger_*_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tests/domains/interbank_restart_tests.blood -k InterbankRestart
 ```
 
 The [late reversal trace](/catalogue/v1/banking.interbank-close.brief.json?scenario=Late%20statement%20reversal) and [full system bundle](/catalogue/v1/banking.interbank-close.bundle.json) include the decision path and test references. Use the machine-level source sections to distinguish provider rules from application policy.
@@ -87,8 +87,8 @@ Search [the ledger systems](/statecharts/catalogue?q=TigerBeetle&level=System) o
 flatline --json catalogue search "TigerBeetle" --level System
 flatline catalogue show tigerbeetle.transfer-recovery --format bundle
 flatline catalogue show tigerbeetle.fx-settlement --format architecture
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tiger_*_tests.blood
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tiger_journal_tests.blood -k TigerRecovery
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tests/domains/tiger_*_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tests/domains/tiger_journal_tests.blood -k TigerRecovery
 ```
 
 The Blood fixtures use synthetic ledger observations. The recovery test uses a real SQLite file. It stops after the claim, after an inconclusive read and after reconciliation but before projecting the receipt. A replacement worker must never claim the debit. The fixture exercises one payment. Enforce uniqueness of both the business key and the cluster-scoped transfer ID across payments in the application store.
@@ -116,13 +116,13 @@ Start with [the combined reconciliation](/statecharts/catalogue/finance.batch-re
 
 The [Xero BatchPayments API](https://developer.xero.com/documentation/api/accounting/batchpayments/) can create batches only in the organisation's base currency. Foreign batches in this example already exist and are read by ID. [Statement reconciliation happens inside Xero](https://developer.xero.com/documentation/api/accounting/bankstatements). The model uses an independently assigned bank line and never attempts to reconcile it through the Accounting API.
 
-Compare the [three-stream integration test](../apps/demo/batch_bridge_tests.blood) with the [SQLite restart histories](../apps/demo/batch_bridge_recovery_tests.blood). The test uses a synthetic fee allocation and a single aggregate debit. Confirm the actual funding model, available reports, fee treatment and permitted operations before adapting it.
+Compare the [three-stream integration test](../apps/demo/tests/domains/batch_bridge_tests.blood) with the [SQLite restart histories](../apps/demo/tests/domains/batch_bridge_recovery_tests.blood). The test uses a synthetic fee allocation and a single aggregate debit. Confirm the actual funding model, available reports, fee treatment and permitted operations before adapting it.
 
 ```sh
 flatline --json catalogue search "multi currency batch payments" --level System
 flatline catalogue show finance.batch-reconciliation --format bundle
 flatline --json catalogue search "bidirectional ERP sync" --level System
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/batch_bridge_recovery_tests.blood -k BatchRecovery
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tests/domains/batch_bridge_recovery_tests.blood -k BatchRecovery
 ```
 
 ### Compare providers before choosing a workflow
@@ -135,7 +135,7 @@ The [post-funded FX example](/statecharts/catalogue/fx.postfunded-settlement) wa
 
 Start with [the supplier payment](/statecharts/catalogue/finance.supplier-settlement). A buyer uses £80 to pay a €95 supplier bill. An approved allocation links one Plaid bank debit, one Airwallex conversion, one Airwallex payout and one Xero payment. The example assumes no deductions. Equal amounts alone cannot establish the link.
 
-The [Blood integration test](../apps/demo/supplier_tests.blood) checks all 24 orders of arrival. A late payout failure keeps the original match on file and opens a review. The [SQLite restart test](../apps/demo/supplier_recovery_tests.blood) delivers the old match notice after the failure and checks that the hold survives. The examples use synthetic observations and issue no transfers or accounting entries.
+The [Blood integration test](../apps/demo/tests/domains/supplier_tests.blood) checks all 24 orders of arrival. A late payout failure keeps the original match on file and opens a review. The [SQLite restart test](../apps/demo/tests/domains/supplier_recovery_tests.blood) delivers the old match notice after the failure and checks that the hold survives. The examples use synthetic observations and issue no transfers or accounting entries.
 
 For a trade settled through correspondent banks, use [the separate FX register](/statecharts/catalogue/fx.correspondent-settlement). It tracks exposure from loss of recall until final credit is allocated to the correct trade. The [finance index](/catalogue/v1/finance.json) links each system to its workflow bundles, published rules and Blood test commands.
 
@@ -146,14 +146,14 @@ For a trade settled through correspondent banks, use [the separate FX register](
 | [Dynamics 365 Business Central](/statecharts/catalogue/erp.business-central-sync) | Bind the conditional edit to its invoice line and quantity. Verify the posted record mapping, follow partial and full payments and retain later cancellations. |
 | [ERPNext receipts](/statecharts/catalogue/erpnext.receivable-sync) | Allocate €100 to invoices of €70 and €50. Check the remaining €20 independently of the USD bank deposit. |
 
-In the [ERPNext integration test](../apps/demo/erp_receipt_tests.blood), the allocated items carry a combined value of $110. The converted gross is $112. The $1.50 fee reduces the bank deposit to $110.50 and the realised exchange gain remains $2. The [restart test](../apps/demo/erp_receipt_recovery_tests.blood) preserves the allocation and blocks a delayed reconciliation notice after a cancellation.
+In the [ERPNext integration test](../apps/demo/tests/domains/erp_receipt_tests.blood), the allocated items carry a combined value of $110. The converted gross is $112. The $1.50 fee reduces the bank deposit to $110.50 and the realised exchange gain remains $2. The [restart test](../apps/demo/tests/domains/erp_receipt_recovery_tests.blood) preserves the allocation and blocks a delayed reconciliation notice after a cancellation.
 
 ```sh
 flatline --json catalogue search "treasury" --level System
 flatline catalogue show finance.supplier-settlement --format bundle
 flatline catalogue show erpnext.receivable-sync --format bundle
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/erp_receipt_recovery_tests.blood -k ReceiptRecovery
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/supplier_recovery_tests.blood -k SupplierRecovery
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tests/domains/erp_receipt_recovery_tests.blood -k ReceiptRecovery
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tests/domains/supplier_recovery_tests.blood -k SupplierRecovery
 ```
 
 ## Database operations
@@ -177,11 +177,11 @@ A worker has saved a request key, immutable request digest, result and mutation 
 3. [Hold publication](/statecharts/catalogue/db.pg-write-service). The system cannot advance to result release. Recover the durable activity as `UnknownOutcome` under exclusive ownership. Read the authoritative primary using a fresh snapshot. Check timeline, tenant, key and digest. A missing row alone cannot rule out a late commit.
 4. With conclusive evidence, reconcile the original intent. The closed journal remains evidence of the uncertainty at the time. A definitive [serialization failure](https://www.postgresql.org/docs/17/mvcc-serialization-failure-handling.html) instead requires a fresh transaction and a bounded retry of the complete decision, including application reads and calculations.
 
-Run the [SQLite recovery fixture](../apps/demo/database_recovery_tests.blood) to see the application intent survive two reopens. PostgreSQL replies are synthetic in this fixture. The separate PostgreSQL probe drops the reply at the client boundary and checks the committed result by key.
+Run the [SQLite recovery fixture](../apps/demo/tests/domains/database_recovery_tests.blood) to see the application intent survive two reopens. PostgreSQL replies are synthetic in this fixture. The separate PostgreSQL probe drops the reply at the client boundary and checks the committed result by key.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/db_pg_write_service_tests.blood
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/database_recovery_tests.blood -k DbCommitRecovery
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/tests/db/db_pg_write_service_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/tests/domains/database_recovery_tests.blood -k DbCommitRecovery
 ```
 
 ### Choose a database boundary
@@ -195,7 +195,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native apps/demo/database_
 
 ### Reuse the tests safely
 
-Read `support.code` for the [shared receipt journal](../apps/demo/database_journal_tests.blood) and `sources[record.sourceIndex].code` for each reducer and test. Parent tests pass actual child outputs through the journal. The reducers check the case key, generation, source, code and order. They cannot authenticate engine responses or detect a changed payload with an identical classification. Store immutable evidence beside each receipt. Commit each journal and its outbound notice together. Keep each child journal so a parent stop can be traced to its cause.
+Read `support.code` for the [shared receipt journal](../apps/demo/tests/domains/database_journal_tests.blood) and `sources[record.sourceIndex].code` for each reducer and test. Parent tests pass actual child outputs through the journal. The reducers check the case key, generation, source, code and order. They cannot authenticate engine responses or detect a changed payload with an identical classification. Store immutable evidence beside each receipt. Commit each journal and its outbound notice together. Keep each child journal so a parent stop can be traced to its cause.
 
 A stop ends one assessment. A pending poll, lock conflict or stale snapshot needs an explicit next observation under the applicable recovery policy. Never infer dispatch permission from a passing audit. Test the adapter with the engine, driver and isolation settings used by your deployment.
 
@@ -217,79 +217,79 @@ Use these examples when a decision depends on more than one workflow. Each syste
 
 | System ID | Integration test | Evidence the system needs |
 | --- | --- | --- |
-| `sync-stack.drawing-release` | [Retry a read, reconcile a lost upload and reject a stale edition](../apps/demo/sync_stack_tests.blood) | The release mandate still identifies the uploaded bytes at publication time |
-| `retail.order-system` | [Recover a missing custody receipt or reverse an unshipped order](../apps/demo/fulfilment_stack_tests.blood) | Which party has the parcel, whether reimbursement settled and whether stock may be restored |
-| `aerospace.archive-publication` | [Recover a registration reply and recheck the collection version](../apps/demo/service_stack_tests.blood) | The original membership role, verified product and unchanged base edition |
-| `defence-logistics.requisition-desk` | [Join a cancellation decision to the receiving record](../apps/demo/requisition_stack_tests.blood) | Matched line, official status and independent receiving documentation for routine supplies |
-| `security.directory-exit` | [Carry the approved subject through a lost directory reply](../apps/demo/directory_stack_tests.blood) | Prior suspension of access, roster replacement and verified absence of the retired subject |
-| `procurement.trade-case` | [Reconcile the dispatched quantity with the invoice response](../apps/demo/procurement_stack_tests.blood) | A buyer's payment report permits cash reconciliation. Actual cash settlement still requires ledger evidence |
-| `banking.transfer-desk` | [Resolve a lost transfer creation reply](../apps/demo/banking_transfer_tests.blood) | Current consent, attributable payment ID, signatory outcome and independent creditor settlement status |
-| `banking.statement-desk` | [Reconcile a booked debit with a payment](../apps/demo/banking_statement_tests.blood) | Current account access, transaction permissions, booking window and a matching immutable entry |
-| `mirror.analytics-inventory` | [Join DynamoDB and BigQuery traversals, then switch readers](../apps/demo/mirror_stack_tests.blood) | Two independently sealed manifests, the original pointer revision and proof of the committed local generation |
-| `collection.mirror` | [Stage a WebDAV change report](../apps/demo/collection_stack_tests.blood) | A complete sync report and conditional resource reads. A missing property alone cannot authorise deletion |
-| `settlement.payment-notices` | [Merge Stripe delivery and repair before publishing SQS notices](../apps/demo/settlement_stack_tests.blood) | The same payment and event identity across both inputs and a separate receipt for each batch member |
-| `erp.stock-audit` | [Follow a physical stock count to a posted order](../apps/demo/factory_erp_tests.blood) | Unique count line, finished recording, reviewed variance and a matching posting receipt |
-| `manufacturing.job-evidence` | [Archive execution and production yield](../apps/demo/factory_mes_tests.blood) | The same execution and output lot. A job ending alone cannot establish good quantity |
-| `logistics.trace-report` | [Trace a serialised case through a corrected history](../apps/demo/visibility_stack_tests.blood) | Pallet, order, location and condition evidence at a common history revision |
-| `circular.register` | [Reconcile a lost mail relay reply and pair two reports](../apps/demo/circular_stack_tests.blood) | Transfer acceptance, delivery status and a client display report for one recipient copy |
-| `staff.notice-service` | [Follow an XMPP office notice after a lost acknowledgement](../apps/demo/staff_stack_tests.blood) | Separate server handling and client receipt evidence. Neither proves a person read the notice |
-| `healthcare.referral-register` | [Reconcile a scheduling assignment and appointment](../apps/demo/healthcare_stack_tests.blood) | An accepted referral, the correct appointment occurrence and a verified administrative result |
-| `healthcare.claim-dossier` | [Assemble a claim response file](../apps/demo/healthcare_stack_tests.blood) | Eligibility evidence for the relevant date and the audited response for the submitted claim |
-| `benefits.remittance-desk` | [Match a payment notice to a remittance](../apps/demo/benefits_stack_tests.blood) | Two distinct allocations for one currency and revision. The file alone cannot prove bank settlement |
-| `transport.departure-board` | [Prepare GTFS Realtime departure rows](../apps/demo/transit_stack_tests.blood) | A valid entity, trip relationship and schedule context for each displayed departure |
-| `roaming.evidence-archive` | [Join an EV charging session and billing history](../apps/demo/roaming_stack_tests.blood) | Matching period history, original charge detail record and attributed credit or replacement |
-| `fix.cancel-register` | [Reconstruct a trade during a pending cancellation](../apps/demo/fix_stack_tests.blood) | Matching request and execution identities, status precedence, filled and remaining quantities |
-| `billing.invoice-audit` | [Check five Peppol totals including a rounding adjustment](../apps/demo/billing_stack_tests.blood) | One nonnegative supplier invoice, consistent currency and the sign of the payable adjustment |
-| `subscriptions.access-service` | [Revoke one subscription’s contribution to a feature](../apps/demo/subscriptions_stack_tests.blood) | The paid period, effective cancellation time and complete entitlement list for the customer |
-| `aviation.hold-register` | [Reject an old fare and verify the issued ticket](../apps/demo/airline_stack_tests.blood) | An accepted fare revision and a payment and ticket for the same booking |
-| `lodging.channel-register` | [Amend both rooms before acknowledging the channel](../apps/demo/lodging_stack_tests.blood) | One reservation revision, the affected room IDs and the original message token |
-| `maritime.booking-register` | [Follow changed booking terms through cancellation review](../apps/demo/maritime_stack_tests.blood) | A replacement booking revision and an explicit response to its cancellation request |
-| `industrial.telemetry-journal` | [Journal a redelivered MQTT sample before PUBACK](../apps/demo/industrial_stack_tests.blood) | The granted subscription, current session and a durable receipt for the application sample |
-| `telecoms.fault-case` | [Join alarm clearance to a replayed ticket update](../apps/demo/telecom_stack_tests.blood) | A verified correlation, clearance by the alarm owner and closure by the ticket owner |
-| `environment.river-register` | [Decode reordered SensorThings columns](../apps/demo/environment_stack_tests.blood) | A complete window, explicit column mapping and separate handling of absent times and zero values |
-| `imagery.scene-release` | [Continue after a short page of STAC results](../apps/demo/imagery_stack_tests.blood) | The collection identity, next link and final local commit for the staged search |
-| `education.grade-exchange` | [Recover a lost grade reply without clipping extra credit](../apps/demo/education_stack_tests.blood) | The assignment, learner, line item and exact revision of the reported score |
-| `library.circulation-desk` | [Clear an expired hold and preserve the next pickup](../apps/demo/library_stack_tests.blood) | The winning request, current item barcode and verified pickup or clearance scan |
-| `preservation.deposit` | [Reconcile repository accession after a lost reply](../apps/demo/preservation_stack_tests.blood) | An immutable BagIt package, validation of both manifests and the original accession request |
-| `release.evidence-service` | [Invalidate the report on a retired deployment](../apps/demo/release_stack_tests.blood) | Two rechecked snapshots for the same commit and deployment target |
-| `tender.publication-archive` | [Compare a public contract across two releases](../apps/demo/tender_stack_tests.blood) | An award linked to the contract and an amendment identifying the compared releases |
-| `alerts.exercise-console` | [Clear a superseded CAP exercise preview](../apps/demo/alerts_stack_tests.blood) | The isolated drill, designated audience, reference chain and effective window. No alert delivery |
-| `ofbiz.receivables-file` | [Reconcile a paid invoice on a frozen account](../apps/demo/ofbiz_lifecycles_tests.blood) | Independent inbound payment evidence and a cancelled movement on the same account |
-| `ofbiz.sales-close` | [Compare a completed sale to its delivery](../apps/demo/ofbiz_lifecycles_tests.blood) | A completed header and item and a delivery against the matching slot |
-| `ofbiz.production-costs` | [Join a closed run to its service and materials records](../apps/demo/ofbiz_lifecycles_tests.blood) | Matching asset, accounting period, current budget and completed allocation |
-| `ofbiz.reverse-desk` | [Separate refunded value from returned inventory](../apps/demo/ofbiz_lifecycles_tests.blood) | A processor credit tied to the original payment and a separate serial disposition |
-| `ofbiz.outbound-audit` | [Check outbound staging before handover](../apps/demo/ofbiz_lifecycles_tests.blood) | Matching pick, pack, route and slot evidence for a single consignment |
-| `ofbiz.audience-archive` | [Preserve a withdrawal across a publication change](../apps/demo/ofbiz_lifecycles_tests.blood) | The list membership, invitation and referenced content edition. This file cannot grant consent |
-| `ofbiz.engagement-desk` | [Reconcile project handover with a converted quote](../apps/demo/ofbiz_lifecycles_tests.blood) | The actual order, project mandate and attributed client communication |
-| `calendar.meeting-register` | [Resolve a meeting exception and order the attendee replies](../apps/demo/calendar_stack_tests.blood) | A current invitation, the exact recurrence instance and a direct reply for the invited attendee |
-| `absence.mailbox-planner` | [Filter automatic messages and compare the last vacation response](../apps/demo/absence_stack_tests.blood) | A personal address, eligible message, configured interval and recipient history. No mail is sent |
-| `ofbiz.quoted-sale` | [Trace an accepted quotation through order completion and collection](../apps/demo/ofbiz_lifecycles_tests.blood) | A single converted order, an applied invoice and an independently verified receipt |
-| `ofbiz.visit-file` | [Check a delegated service visit against the asset ticket](../apps/demo/ofbiz_lifecycles_tests.blood) | A resolved successor contact, completed request and matching maintenance record |
-| `ofbiz.project-hours` | [Attribute approved project hours to a reconciled period](../apps/demo/ofbiz_lifecycles_tests.blood) | Active assignment, approved time, current budget and reconciled ledger account |
-| `eca.requirement-report` | [Compare six published OFBiz requirement rules at commit](../apps/demo/eca_stack_tests.blood) | A frozen create or update context and the same requirement revision across both rule groups |
-| `sylius.checkout-register` | [Check a prepaid sale after checkout](../apps/demo/published_lifecycles_tests.blood) | The converted order and independent capture evidence for the same payment attempt |
-| `sylius.dispatch-ledger` | [Reconcile a parcel discrepancy with its order](../apps/demo/published_lifecycles_tests.blood) | Matching allocation and consignment records. Dispatch alone cannot prove delivery |
-| `sylius.migration-audit` | [Compare an imported order with its original payment](../apps/demo/published_lifecycles_tests.blood) | The standalone gateway history and imported allocation. An unknown void still needs reconciliation |
-| `sylius.offer-page` | [Check a reviewed campaign page](../apps/demo/published_lifecycles_tests.blood) | The approved copy, active promotion and published price for the same product revision |
-| `plone.release-register` | [Check a public extract and its directory listing](../apps/demo/published_lifecycles_tests.blood) | Separate publication evidence for the extract and its directory entry |
-| `plone.restricted-index` | [Check withdrawal of a staff item’s public listing](../apps/demo/published_lifecycles_tests.blood) | Effective staff access and explicit withdrawal of the public entry. A hidden parent alone is insufficient |
-| `helix.read-inventory` | [Check an endpoint against the partition inventory](../apps/demo/published_lifecycles_tests.blood) | Placement and schema membership from the same assignment generation |
-| `helix.rebuild-journal` | [Compare a rebuild task with its successor](../apps/demo/published_lifecycles_tests.blood) | The task result and completed replica bootstrap. Replica readiness cannot resolve a timed-out task |
-| `helix.retirement-file` | [Reconcile assignment removal with archive export](../apps/demo/published_lifecycles_tests.blood) | Separate removal and export receipts for the retiring generation |
-| `ros.cancel-register` | [Reconcile goal cancellation with cleanup](../apps/demo/published_lifecycles_tests.blood) | A terminal cancellation result for the original goal and a separate cleanup result |
-| `ros.result-library` | [File a simulation result](../apps/demo/published_lifecycles_tests.blood) | A verified export and finalised simulation session with matching identities |
-| `lending.review-desk` | [Resume a referred application at the original review stage](../apps/demo/lending_stack_tests.blood) | The resubmitted revision, current reviewer role and committee decision for this review cycle |
-| `lending.recovery-desk` | [Reconcile a historical approval with a disbursement](../apps/demo/lending_stack_tests.blood) | Separate approval, durable intent and verified transaction receipts for the same application |
-| `cloud.capacity-register` | [Compare hardware intake with an observed deployment](../apps/demo/cloud_stack_tests.blood) | Matching inventory and installation receipts at the revision used to record capacity |
-| `cloud.workload-continuity` | [Trace a workload through a maintenance incident](../apps/demo/cloud_stack_tests.blood) | Workload confirmation after node recovery, bound to the same incident and node generation |
-| `imaging.ups-archive` | [Audit a late cancellation request and a protected snapshot](../apps/demo/imaging_stack_tests.blood) | The performer’s final decision and evidence that the observer captured the record before lock removal |
-| `imaging.mpps-journal` | [Separate missing references from confirmed discontinuation](../apps/demo/imaging_stack_tests.blood) | The original creation, ordered updates, complete reference sets and final status for one performed step |
-| `freight.register` | [Check a corrected transport document after a denied cancellation](../apps/demo/freight_stack_tests.blood) | The carrier’s correction, explicit approval and issuance of the same document edition |
-| `freight.archive` | [Trace an amended document through surrender for delivery](../apps/demo/freight_stack_tests.blood) | A surrender receipt identifying the successor version even when a document reference is reused |
-| `repository.release-register` | [Check a major dataset release after a file addition](../apps/demo/repository_stack_tests.blood) | The selected draft, permitted increment, complete file checks and version-specific publication evidence |
-| `repository.withdrawal-register` | [Compare partial and full dataset withdrawals](../apps/demo/repository_stack_tests.blood) | The affected versions and reason, plus a surviving source or public citation tombstone where applicable |
-| `printing.queue-desk` | [Check a held job across a printer interruption](../apps/demo/printing_stack_tests.blood) | The job hold, output drain, resumed printer and release for the same queue cycle |
-| `printing.delivery-desk` | [Follow a subscription across sequence rollover](../apps/demo/printing_stack_tests.blood) | The active lease, expected sequence and final job result. Queued output alone cannot establish delivery |
+| `sync-stack.drawing-release` | [Retry a read, reconcile a lost upload and reject a stale edition](../apps/demo/tests/stacks/sync_stack_tests.blood) | The release mandate still identifies the uploaded bytes at publication time |
+| `retail.order-system` | [Recover a missing custody receipt or reverse an unshipped order](../apps/demo/tests/stacks/fulfilment_stack_tests.blood) | Which party has the parcel, whether reimbursement settled and whether stock may be restored |
+| `aerospace.archive-publication` | [Recover a registration reply and recheck the collection version](../apps/demo/tests/stacks/service_stack_tests.blood) | The original membership role, verified product and unchanged base edition |
+| `defence-logistics.requisition-desk` | [Join a cancellation decision to the receiving record](../apps/demo/tests/stacks/requisition_stack_tests.blood) | Matched line, official status and independent receiving documentation for routine supplies |
+| `security.directory-exit` | [Carry the approved subject through a lost directory reply](../apps/demo/tests/stacks/directory_stack_tests.blood) | Prior suspension of access, roster replacement and verified absence of the retired subject |
+| `procurement.trade-case` | [Reconcile the dispatched quantity with the invoice response](../apps/demo/tests/stacks/procurement_stack_tests.blood) | A buyer's payment report permits cash reconciliation. Actual cash settlement still requires ledger evidence |
+| `banking.transfer-desk` | [Resolve a lost transfer creation reply](../apps/demo/tests/domains/banking_transfer_tests.blood) | Current consent, attributable payment ID, signatory outcome and independent creditor settlement status |
+| `banking.statement-desk` | [Reconcile a booked debit with a payment](../apps/demo/tests/domains/banking_statement_tests.blood) | Current account access, transaction permissions, booking window and a matching immutable entry |
+| `mirror.analytics-inventory` | [Join DynamoDB and BigQuery traversals, then switch readers](../apps/demo/tests/stacks/mirror_stack_tests.blood) | Two independently sealed manifests, the original pointer revision and proof of the committed local generation |
+| `collection.mirror` | [Stage a WebDAV change report](../apps/demo/tests/stacks/collection_stack_tests.blood) | A complete sync report and conditional resource reads. A missing property alone cannot authorise deletion |
+| `settlement.payment-notices` | [Merge Stripe delivery and repair before publishing SQS notices](../apps/demo/tests/stacks/settlement_stack_tests.blood) | The same payment and event identity across both inputs and a separate receipt for each batch member |
+| `erp.stock-audit` | [Follow a physical stock count to a posted order](../apps/demo/tests/domains/factory_erp_tests.blood) | Unique count line, finished recording, reviewed variance and a matching posting receipt |
+| `manufacturing.job-evidence` | [Archive execution and production yield](../apps/demo/tests/domains/factory_mes_tests.blood) | The same execution and output lot. A job ending alone cannot establish good quantity |
+| `logistics.trace-report` | [Trace a serialised case through a corrected history](../apps/demo/tests/stacks/visibility_stack_tests.blood) | Pallet, order, location and condition evidence at a common history revision |
+| `circular.register` | [Reconcile a lost mail relay reply and pair two reports](../apps/demo/tests/stacks/circular_stack_tests.blood) | Transfer acceptance, delivery status and a client display report for one recipient copy |
+| `staff.notice-service` | [Follow an XMPP office notice after a lost acknowledgement](../apps/demo/tests/stacks/staff_stack_tests.blood) | Separate server handling and client receipt evidence. Neither proves a person read the notice |
+| `healthcare.referral-register` | [Reconcile a scheduling assignment and appointment](../apps/demo/tests/stacks/healthcare_stack_tests.blood) | An accepted referral, the correct appointment occurrence and a verified administrative result |
+| `healthcare.claim-dossier` | [Assemble a claim response file](../apps/demo/tests/stacks/healthcare_stack_tests.blood) | Eligibility evidence for the relevant date and the audited response for the submitted claim |
+| `benefits.remittance-desk` | [Match a payment notice to a remittance](../apps/demo/tests/stacks/benefits_stack_tests.blood) | Two distinct allocations for one currency and revision. The file alone cannot prove bank settlement |
+| `transport.departure-board` | [Prepare GTFS Realtime departure rows](../apps/demo/tests/stacks/transit_stack_tests.blood) | A valid entity, trip relationship and schedule context for each displayed departure |
+| `roaming.evidence-archive` | [Join an EV charging session and billing history](../apps/demo/tests/stacks/roaming_stack_tests.blood) | Matching period history, original charge detail record and attributed credit or replacement |
+| `fix.cancel-register` | [Reconstruct a trade during a pending cancellation](../apps/demo/tests/stacks/fix_stack_tests.blood) | Matching request and execution identities, status precedence, filled and remaining quantities |
+| `billing.invoice-audit` | [Check five Peppol totals including a rounding adjustment](../apps/demo/tests/stacks/billing_stack_tests.blood) | One nonnegative supplier invoice, consistent currency and the sign of the payable adjustment |
+| `subscriptions.access-service` | [Revoke one subscription’s contribution to a feature](../apps/demo/tests/stacks/subscriptions_stack_tests.blood) | The paid period, effective cancellation time and complete entitlement list for the customer |
+| `aviation.hold-register` | [Reject an old fare and verify the issued ticket](../apps/demo/tests/stacks/airline_stack_tests.blood) | An accepted fare revision and a payment and ticket for the same booking |
+| `lodging.channel-register` | [Amend both rooms before acknowledging the channel](../apps/demo/tests/stacks/lodging_stack_tests.blood) | One reservation revision, the affected room IDs and the original message token |
+| `maritime.booking-register` | [Follow changed booking terms through cancellation review](../apps/demo/tests/stacks/maritime_stack_tests.blood) | A replacement booking revision and an explicit response to its cancellation request |
+| `industrial.telemetry-journal` | [Journal a redelivered MQTT sample before PUBACK](../apps/demo/tests/stacks/industrial_stack_tests.blood) | The granted subscription, current session and a durable receipt for the application sample |
+| `telecoms.fault-case` | [Join alarm clearance to a replayed ticket update](../apps/demo/tests/stacks/telecom_stack_tests.blood) | A verified correlation, clearance by the alarm owner and closure by the ticket owner |
+| `environment.river-register` | [Decode reordered SensorThings columns](../apps/demo/tests/stacks/environment_stack_tests.blood) | A complete window, explicit column mapping and separate handling of absent times and zero values |
+| `imagery.scene-release` | [Continue after a short page of STAC results](../apps/demo/tests/stacks/imagery_stack_tests.blood) | The collection identity, next link and final local commit for the staged search |
+| `education.grade-exchange` | [Recover a lost grade reply without clipping extra credit](../apps/demo/tests/stacks/education_stack_tests.blood) | The assignment, learner, line item and exact revision of the reported score |
+| `library.circulation-desk` | [Clear an expired hold and preserve the next pickup](../apps/demo/tests/stacks/library_stack_tests.blood) | The winning request, current item barcode and verified pickup or clearance scan |
+| `preservation.deposit` | [Reconcile repository accession after a lost reply](../apps/demo/tests/stacks/preservation_stack_tests.blood) | An immutable BagIt package, validation of both manifests and the original accession request |
+| `release.evidence-service` | [Invalidate the report on a retired deployment](../apps/demo/tests/stacks/release_stack_tests.blood) | Two rechecked snapshots for the same commit and deployment target |
+| `tender.publication-archive` | [Compare a public contract across two releases](../apps/demo/tests/stacks/tender_stack_tests.blood) | An award linked to the contract and an amendment identifying the compared releases |
+| `alerts.exercise-console` | [Clear a superseded CAP exercise preview](../apps/demo/tests/stacks/alerts_stack_tests.blood) | The isolated drill, designated audience, reference chain and effective window. No alert delivery |
+| `ofbiz.receivables-file` | [Reconcile a paid invoice on a frozen account](../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood) | Independent inbound payment evidence and a cancelled movement on the same account |
+| `ofbiz.sales-close` | [Compare a completed sale to its delivery](../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood) | A completed header and item and a delivery against the matching slot |
+| `ofbiz.production-costs` | [Join a closed run to its service and materials records](../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood) | Matching asset, accounting period, current budget and completed allocation |
+| `ofbiz.reverse-desk` | [Separate refunded value from returned inventory](../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood) | A processor credit tied to the original payment and a separate serial disposition |
+| `ofbiz.outbound-audit` | [Check outbound staging before handover](../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood) | Matching pick, pack, route and slot evidence for a single consignment |
+| `ofbiz.audience-archive` | [Preserve a withdrawal across a publication change](../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood) | The list membership, invitation and referenced content edition. This file cannot grant consent |
+| `ofbiz.engagement-desk` | [Reconcile project handover with a converted quote](../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood) | The actual order, project mandate and attributed client communication |
+| `calendar.meeting-register` | [Resolve a meeting exception and order the attendee replies](../apps/demo/tests/stacks/calendar_stack_tests.blood) | A current invitation, the exact recurrence instance and a direct reply for the invited attendee |
+| `absence.mailbox-planner` | [Filter automatic messages and compare the last vacation response](../apps/demo/tests/stacks/absence_stack_tests.blood) | A personal address, eligible message, configured interval and recipient history. No mail is sent |
+| `ofbiz.quoted-sale` | [Trace an accepted quotation through order completion and collection](../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood) | A single converted order, an applied invoice and an independently verified receipt |
+| `ofbiz.visit-file` | [Check a delegated service visit against the asset ticket](../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood) | A resolved successor contact, completed request and matching maintenance record |
+| `ofbiz.project-hours` | [Attribute approved project hours to a reconciled period](../apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood) | Active assignment, approved time, current budget and reconciled ledger account |
+| `eca.requirement-report` | [Compare six published OFBiz requirement rules at commit](../apps/demo/tests/stacks/eca_stack_tests.blood) | A frozen create or update context and the same requirement revision across both rule groups |
+| `sylius.checkout-register` | [Check a prepaid sale after checkout](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | The converted order and independent capture evidence for the same payment attempt |
+| `sylius.dispatch-ledger` | [Reconcile a parcel discrepancy with its order](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | Matching allocation and consignment records. Dispatch alone cannot prove delivery |
+| `sylius.migration-audit` | [Compare an imported order with its original payment](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | The standalone gateway history and imported allocation. An unknown void still needs reconciliation |
+| `sylius.offer-page` | [Check a reviewed campaign page](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | The approved copy, active promotion and published price for the same product revision |
+| `plone.release-register` | [Check a public extract and its directory listing](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | Separate publication evidence for the extract and its directory entry |
+| `plone.restricted-index` | [Check withdrawal of a staff item’s public listing](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | Effective staff access and explicit withdrawal of the public entry. A hidden parent alone is insufficient |
+| `helix.read-inventory` | [Check an endpoint against the partition inventory](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | Placement and schema membership from the same assignment generation |
+| `helix.rebuild-journal` | [Compare a rebuild task with its successor](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | The task result and completed replica bootstrap. Replica readiness cannot resolve a timed-out task |
+| `helix.retirement-file` | [Reconcile assignment removal with archive export](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | Separate removal and export receipts for the retiring generation |
+| `ros.cancel-register` | [Reconcile goal cancellation with cleanup](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | A terminal cancellation result for the original goal and a separate cleanup result |
+| `ros.result-library` | [File a simulation result](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) | A verified export and finalised simulation session with matching identities |
+| `lending.review-desk` | [Resume a referred application at the original review stage](../apps/demo/tests/stacks/lending_review_stack_tests.blood) | The resubmitted revision, current reviewer role and committee decision for this review cycle |
+| `lending.recovery-desk` | [Reconcile a historical approval with a disbursement](../apps/demo/tests/stacks/lending_recovery_stack_tests.blood) | Separate approval, durable intent and verified transaction receipts for the same application |
+| `cloud.capacity-register` | [Compare hardware intake with an observed deployment](../apps/demo/tests/stacks/cloud_capacity_stack_tests.blood) | Matching inventory and installation receipts at the revision used to record capacity |
+| `cloud.workload-continuity` | [Trace a workload through a maintenance incident](../apps/demo/tests/stacks/cloud_continuity_stack_tests.blood) | Workload confirmation after node recovery, bound to the same incident and node generation |
+| `imaging.ups-archive` | [Audit a late cancellation request and a protected snapshot](../apps/demo/tests/stacks/imaging_ups_stack_tests.blood) | The performer’s final decision and evidence that the observer captured the record before lock removal |
+| `imaging.mpps-journal` | [Separate missing references from confirmed discontinuation](../apps/demo/tests/stacks/imaging_mpps_stack_tests.blood) | The original creation, ordered updates, complete reference sets and final status for one performed step |
+| `freight.register` | [Check a corrected transport document after a denied cancellation](../apps/demo/tests/stacks/freight_register_stack_tests.blood) | The carrier’s correction, explicit approval and issuance of the same document edition |
+| `freight.archive` | [Trace an amended document through surrender for delivery](../apps/demo/tests/stacks/freight_archive_stack_tests.blood) | A surrender receipt identifying the successor version even when a document reference is reused |
+| `repository.release-register` | [Check a major dataset release after a file addition](../apps/demo/tests/stacks/repository_release_stack_tests.blood) | The selected draft, permitted increment, complete file checks and version-specific publication evidence |
+| `repository.withdrawal-register` | [Compare partial and full dataset withdrawals](../apps/demo/tests/stacks/repository_withdrawal_stack_tests.blood) | The affected versions and reason, plus a surviving source or public citation tombstone where applicable |
+| `printing.queue-desk` | [Check a held job across a printer interruption](../apps/demo/tests/stacks/printing_stack_tests.blood) | The job hold, output drain, resumed printer and release for the same queue cycle |
+| `printing.delivery-desk` | [Follow a subscription across sequence rollover](../apps/demo/tests/stacks/printing_stack_tests.blood) | The active lease, expected sequence and final job result. Queued output alone cannot establish delivery |
 
 These examples use synthetic inputs. The banking machines model a historical UK Open Banking v3.1.9 profile. The defence examples cover unclassified office correspondence and routine supplies. Healthcare examples handle administration. Use each record’s source edition and scope to decide what to verify against your own provider.
 
@@ -310,7 +310,7 @@ Use [lifecycles.json](/catalogue/v1/lifecycles.json) to compare a catalogue deci
 | [Apache Helix 2.0.1](https://github.com/apache/helix/tree/300ca8435f3c958585f07fe64f21b3f9ad209ab4) | 7 | 43 | Direct transitions in built-in model builders. Controller routing, scheduling and implicit recovery are outside the projection. |
 | [ROS 2 RCL 10.6.3](https://github.com/ros2/rcl/tree/35df16672b5c529bf75fc2fd243c995f987e1547) | 2 | 33 | Default node lifecycle and action goal event tables. The examples audit recorded callbacks without controlling equipment. |
 
-Three Sylius component definitions match the core order, payment request and shipment graphs. Their source links appear in `lifecycle.aliases`. The two payment attempt graphs differ, so compare `sylius.payment` with `sylius.standalone-payment` before mapping a void. The [Blood tests](../apps/demo/published_lifecycles_tests.blood) also check Helix’s equivalent `MasterSlave` vocabulary and the fixed Plone `one_state_workflow`, which declares no transitions.
+Three Sylius component definitions match the core order, payment request and shipment graphs. Their source links appear in `lifecycle.aliases`. The two payment attempt graphs differ, so compare `sylius.payment` with `sylius.standalone-payment` before mapping a void. The [Blood tests](../apps/demo/tests/lifecycles/published_lifecycles_tests.blood) also check Helix’s equivalent `MasterSlave` vocabulary and the fixed Plone `one_state_workflow`, which declares no transitions.
 
 For `sylius.promotion` and the five Plone machines, every state has an outgoing action. When `lifecycle.openEnded` is true, `terminals` is empty. Stop replay at the requested revision and keep the cursor for later changes. The `Gap` and `WrongCase` checks belong to Flatline’s importer and are excluded from the source counts.
 
@@ -329,31 +329,31 @@ Search [the source index](/statecharts/catalogue/ofbiz) by status, service, enti
 | Source | Coverage | How to interpret it |
 | --- | --- | --- |
 | Production seed XML | 86 types and 318 distinct status IDs | 82 IDs participate in no listed pair. Do not invent paths from sequence numbers or status names. |
-| Framework and optional plugins | 330 distinct framework changes, seven Project Manager changes and 23 Scrum changes | [The Blood test](../apps/demo/ofbiz_status_tests.blood) checks all 360 directed pairs and counts every accepted pair across the 318 × 318 vocabulary. Both optional plugins default to off. Web POS adds IDs only. |
+| Framework and optional plugins | 330 distinct framework changes, seven Project Manager changes and 23 Scrum changes | [The Blood test](../apps/demo/tests/lifecycles/ofbiz_status_tests.blood) checks all 360 directed pairs and counts every accepted pair across the 318 × 318 vocabulary. Both optional plugins default to off. Web POS adds IDs only. |
 | Service event-condition-action rules | 337 declarations in 20 registered files | Three example declarations and four declarations on a disabled component carry explicit flags. Check the target component configuration. |
 | Entity event-condition-action rules | 50 declarations in seven registered files | Inspect event, operation, reader, explicit attributes and ordered steps at the linked source lines. |
 
 Look up each `statuses.changes[].file` in `statuses.files` using a zero-based index. The model retains 19 cross-type moves. One repeated invoice pair is counted once. The extraction excludes demo status moves. A pair lets an adapter validate a reported change against published data. Custom seed rows, service code, permissions and transaction boundaries can change what a running installation permits.
 
-For example, search [the requirement update declarations](/statecharts/catalogue/ofbiz?kind=services&q=updateRequirement) and compare their conditions with [the requirement report](/statecharts/catalogue/eca.requirement-report). The Blood example checks the selection of six order and manufacturing rules. It does not invoke the selected services. For the full rule inventory, [the eligibility machine](/statecharts/catalogue/ofbiz.rule-match) checks every registered service and entity trigger against [generated fixtures](../apps/demo/ofbiz_rule_cases_tests.blood). One reducer handles all 387 rule bindings. It checks XML line order, short-circuiting, error and failure flags, mismatches and replay. Its output is a rule ID. The adapter supplies the actual comparison results, old entity values, active plugin set and event identity. An eligible rule alone cannot establish that a service ran.
+For example, search [the requirement update declarations](/statecharts/catalogue/ofbiz?kind=services&q=updateRequirement) and compare their conditions with [the requirement report](/statecharts/catalogue/eca.requirement-report). The Blood example checks the selection of six order and manufacturing rules. It does not invoke the selected services. For the full rule inventory, [the eligibility machine](/statecharts/catalogue/ofbiz.rule-match) checks every registered service and entity trigger against [generated fixtures](../apps/demo/tests/lifecycles/ofbiz_rule_cases_tests.blood). One reducer handles all 387 rule bindings. It checks XML line order, short-circuiting, error and failure flags, mismatches and replay. Its output is a rule ID. The adapter supplies the actual comparison results, old entity values, active plugin set and event identity. An eligible rule alone cannot establish that a service ran.
 
 The release's [service checks](https://github.com/apache/ofbiz-framework/blob/71067f24d15fb567b00af4dedba5b6a626d2051b/framework/service/src/main/java/org/apache/ofbiz/service/eca/ServiceEcaRule.java#L123-L151) and [entity checks](https://github.com/apache/ofbiz-framework/blob/71067f24d15fb567b00af4dedba5b6a626d2051b/framework/entityext/src/main/java/org/apache/ofbiz/entityext/eca/EntityEcaRule.java#L128-L162) define the underlying gates. XML rule selection is one part of OFBiz behaviour. Imperative service logic, customised registrations, command execution and runtime ordering across multiple rules remain outside this projection.
 
 ```sh
 flatline --json catalogue show ofbiz.status-change > ofbiz-status.json
 flatline catalogue show eca.requirement-report --format bundle > requirements.json
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/ofbiz_status_tests.blood -k ObStatusChange
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/ofbiz_routing_tests.blood -k ObRuleMatch
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/tests/lifecycles/ofbiz_status_tests.blood -k ObStatusChange
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/tests/domains/ofbiz_routing_tests.blood -k ObRuleMatch
 ```
 
 ## Recover an out-of-order delivery
 
-A delivery receipt arrives before the order audit. Acknowledging it immediately would lose the only proof of delivery if the process stopped. The [SQLite example](../apps/demo/ofbiz_recovery_tests.blood) keeps that signal unacknowledged, records the order result and reopens the database. The next owner must wait for the lease to expire. It then commits the matching delivery and acknowledges the signal in one transaction. A changed order version is rejected and replay schedules no further closing intent.
+A delivery receipt arrives before the order audit. Acknowledging it immediately would lose the only proof of delivery if the process stopped. The [SQLite example](../apps/demo/tests/domains/ofbiz_recovery_tests.blood) keeps that signal unacknowledged, records the order result and reopens the database. The next owner must wait for the lease to expire. It then commits the matching delivery and acknowledges the signal in one transaction. A changed order version is rejected and replay schedules no further closing intent.
 
 ```sh
 flatline catalogue show ofbiz.sales-close --format bundle > sales-close.json
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/ofbiz_lifecycles_tests.blood -k "ObSalesClose integration"
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/ofbiz_recovery_tests.blood -k SalesCut
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/tests/lifecycles/ofbiz_lifecycles_tests.blood -k "ObSalesClose integration"
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/tests/domains/ofbiz_recovery_tests.blood -k SalesCut
 ```
 
 The 29 dedicated OFBiz lifecycle machines use reachable same-type `StatusValidChange` pairs from [Apache OFBiz 24.09.09](https://github.com/apache/ofbiz-framework/tree/71067f24d15fb567b00af4dedba5b6a626d2051b/applications/datamodel/data/seed). Each record links to its exact source file. Flatline chooses a starting snapshot and adds ordering and replay checks. The workflows and systems apply local reconciliation policies to authenticated records. Before sending receipts, bind the tenant, both record IDs and their revisions to an immutable case key. Check service permissions and any custom status tables in the target installation. These examples issue no ERP writes.
@@ -425,7 +425,7 @@ The [Smithy pagination trait](https://smithy.io/2.0/spec/behavior-traits.html#pa
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/patterns/page_tests.blood -k PageRule
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/mirror_stack_tests.blood -k "InventoryMirror integration"
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/tests/stacks/mirror_stack_tests.blood -k "InventoryMirror integration"
 ```
 
 The second command exercises the two-provider join and a separate SQLite close and reopen. The restart test uses real Flatline intents and outbox signals with synthetic provider responses and staging receipts.

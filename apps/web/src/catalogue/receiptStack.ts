@@ -1,7 +1,7 @@
 import { chart, example } from "./protocols.ts";
 import type { Authority, Edge, Workflow } from "./types.ts";
 
-const file = "apps/demo/erp_receipt_tests.blood";
+const file = "apps/demo/tests/domains/erp_receipt_tests.blood";
 const common = {
   industry: "ERP",
   identity: "Use the Frappe site, company, Receive Payment Entry and immutable allocation generation. Scope source IDs to that site and company.",
