@@ -411,24 +411,27 @@ export async function active_wake(
 
 export function install_wait_cut(sourcePath: string): void {
   /** Pause only a disposable writer after snapshot UPDATE and before audit INSERT. */
-  let body = readFileSync(sourcePath, "utf8");
+  const storeDir = dirname(sourcePath);
+  const workflowPath = join(storeDir, "tx/workflow.blood");
+  let body = readFileSync(workflowPath, "utf8");
   const anchor = "    push_audit_tx(mut tx, wf_id, req.audit)?";
   const txPos = body.indexOf("priv fn commit_transition_tx(");
   const updatePos = body.indexOf("UPDATE workflows SET", txPos);
   const anchorPos = body.indexOf(anchor);
   assert(body.split(anchor).length - 1 === 1 && updatePos !== -1 && updatePos < anchorPos);
-  if (basename(dirname(sourcePath)) === "pg") {
+  if (basename(storeDir) === "pg") {
     // The fixture's main already provides Fs. Thread it only through the
     // disposable writer, without adding capabilities to the real layer.
-    for (const symbol of [
-      "priv fn start_workflow_tx(",
-      "priv fn commit_transition_tx(",
-      "pub layer Store.Postgres(",
-    ]) {
+    for (const symbol of ["priv fn start_workflow_tx(", "priv fn commit_transition_tx("]) {
       const symPos = body.indexOf(symbol);
       const at = body.indexOf("needs {", symPos) + "needs {".length;
       body = `${body.slice(0, at)} std.sys.Fs,${body.slice(at)}`;
     }
+    const layerPath = join(storeDir, "layer.blood");
+    const layerBody = readFileSync(layerPath, "utf8");
+    const symPos = layerBody.indexOf("pub layer Store.Postgres(");
+    const at = layerBody.indexOf("needs {", symPos) + "needs {".length;
+    writeFileSync(layerPath, `${layerBody.slice(0, at)} std.sys.Fs,${layerBody.slice(at)}`);
   }
   const pause = `
     if req.intents.len() == 3 {
@@ -446,7 +449,7 @@ export function install_wait_cut(sourcePath: string): void {
         fail flatline.workflow.StoreError.Backend { detail: "supervisor missed wait cut" }
     }
 `;
-  writeFileSync(sourcePath, body.replace(anchor, pause + anchor));
+  writeFileSync(workflowPath, body.replace(anchor, pause + anchor));
 }
 
 export async function interrupt_save(
