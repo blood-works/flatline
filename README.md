@@ -32,7 +32,7 @@ Flatline is a state machine and durable workflow library for [Blood 0.0.28](http
 
 ## Work from source
 
-The [Blood workspace](workspace.blood) contains 11 libraries in [packages/](packages/) and five executable packages in [apps/](apps/). The [web portal](apps/web/) uses its own npm lockfile. Run these commands from the repository root with Blood 0.0.28, Clang 16+ and Bun 1.5+.
+The [Blood workspace](workspace.blood) contains 11 libraries in [packages/](packages/) and five executable packages in [apps/](apps/). The [web portal](apps/web/) uses its own Bun lockfile (`apps/web/bun.lock`). Run these commands from the repository root with Blood 0.0.28, Clang 16+ and Bun 1.5+.
 
 ```sh
 bun scripts/check-workspace.ts
@@ -60,7 +60,7 @@ The measurements below describe specific release runs. Simulated power cuts exer
 
 | Metric | Current workspace and measured results from `v0.1.0` |
 | --- | --- |
-| **Workspace** | **16 Blood packages** (`v0.1.1`) and a separate npm application |
+| **Workspace** | **16 Blood packages** (`v0.1.1`) and a Bun-powered Vessel web portal |
 | **VOPR Chaos Simulation (`flatline-sim`)** | **578 seeds** · **41,597** workflows · **144,482** transitions · **0** double executions · **0** violations |
 | **Power-Cut Durability (`SimFs` SQLite WAL+FULL)** | **300 simulated power cuts survived** (`220` primary soak + `80` heavy chaos) · **0** observed losses |
 | **Native `-O3` Hot Paths (Blood `0.0.28`)** | **0.82 ns–1.53 µs/iter** (`1.9–2.1 MiB` RSS) · `@budget(max_heap_allocs: 0)` regression guards |

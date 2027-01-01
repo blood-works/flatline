@@ -135,7 +135,7 @@ export const catalogue: DocPage = {
       examples: [
         shell("Fetch one scenario from the local portal", `curl -fsSG http://127.0.0.1:3000/catalogue/v1/retail.parcel-dispatch.brief.json \\
   --data-urlencode 'scenario=Missing scan'`),
-        shell("Read the same trace offline from the checkout root", `node --input-type=module <<'JS'
+        shell("Read the same trace offline from the checkout root", `bun - <<'JS'
 import { entry } from "./apps/web/src/catalogue/library.ts"
 import { agentBrief } from "./apps/web/src/catalogue/brief.ts"
 const item = entry("retail.parcel-dispatch")

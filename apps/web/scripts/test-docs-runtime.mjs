@@ -1,4 +1,4 @@
-// Usage: node apps/web/scripts/test-docs-runtime.mjs DIR_WITH_BUILT_BINARIES
+// Usage: bun apps/web/scripts/test-docs-runtime.mjs DIR_WITH_BUILT_BINARIES
 // Use synthetic data, ephemeral ports and local processes only.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -132,13 +132,13 @@ blood --version
 clang --version
 blood pkg fetch
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/state/state_tests.blood -k 'prevents duplicate start'`);
-assert.equal(take("Compile flatline_sim.wasm and run ABI smoke suite"), "bash apps/web/scripts/build-wasm.sh\nnode apps/web/scripts/test-wasm-abi.mjs");
+assert.equal(take("Compile flatline_sim.wasm and run ABI smoke suite"), "bash apps/web/scripts/build-wasm.sh\nbun apps/web/scripts/test-wasm-abi.mjs");
 assert.equal(take("Agent verification checklist"), `blood --frozen check
 blood --frozen lint
 blood --frozen lint --dead
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
-(cd apps/web && npm run check && npm run build && npm run test:wasm && npm run test:flows && npm run test:portal && npm run test:proxy)`);
+(cd apps/web && bun run check && bun run build && bun run test:wasm && bun run test:flows && bun run test:portal && bun run test:proxy)`);
 assert.equal(take("Start the demo on loopback"), `unset FLATLINE_PG_URL FLATLINE_SQLITE_PATH
 blood pkg fetch
 blood --frozen run flatline.example.demo.main -- --port 8080 --seed-demo`);
@@ -147,9 +147,9 @@ blood --frozen run flatline.sim.main -- serve --host 127.0.0.1 --sqlite :memory:
 
 # Terminal 2 connects the site to the cluster
 cd apps/web
-npm ci
-npm run build
-FLATLINE_BACKEND_URL="http://127.0.0.1:8081" npm start -- --host 127.0.0.1 --port 3000`);
+bun install --frozen-lockfile
+bun run build
+FLATLINE_BACKEND_URL="http://127.0.0.1:8081" bun run start -- --host 127.0.0.1 --port 3000`);
 
 try {
   const origin = await listen(demo, ["--port", "0", "--seed-demo"]);
@@ -159,19 +159,16 @@ try {
   await waitFor(admin + "/workflows/order%3Ademo-ok-1", (w) => w.envelope.status_tag === "Completed");
   assert.match(local("Read the parked intent and its workflow", origin), /UnknownOutcome/);
   assert.match(local("Inspect the local worker and queues", origin), /charge_payment/);
-  // Exercise the exact portable JS on CI and on Bun when available.
-  // Use a separate order from the curl example and only the ephemeral demo.
+  // Exercise the exact portable JS on Bun against the ephemeral demo.
   const checkout = guides.find(g => g.slug === "quickstart").sections.find(s => s.id === "bun");
   assert.equal(checkout.code.language, "js");
   const script = checkout.code.code.replace("http://127.0.0.1:8080", origin);
-  const bun = spawnSync("bun", ["--version"], { encoding: "utf8", timeout: 5000 });
-  const useNode = bun.error?.code === "ENOENT";
-  const submittedOrders = JSON.parse(useNode
-    ? run(process.execPath, ["--input-type=module", "--eval", script])
-    : run("bun", ["--eval", script]));
+  const bun = spawnSync(process.execPath, ["--version"], { encoding: "utf8", timeout: 5000 });
+  assert.equal(bun.status, 0, "Bun runtime required");
+  const submittedOrders = JSON.parse(run(process.execPath, ["--eval", script]));
   assert.deepEqual(submittedOrders.map(o => [o.workflow_id, o.deduplicated]),
     [["order:bun-42", false], ["order:bun-42", true]]);
-  console.log("PASS checkout client", useNode ? process.version : "Bun " + bun.stdout.trim());
+  console.log("PASS checkout client Bun " + bun.stdout.trim());
   const orders = local("Send two identical local requests", origin).trim().split("\n").map((s) => JSON.parse(s));
   assert.deepEqual(orders.map((o) => o.deduplicated), [false, true]);
   assert.ok(orders.every((o) => o.workflow_id === "order:agent-42"));
@@ -202,8 +199,8 @@ try {
   const { port } = probe.address();
   await new Promise(resolve => probe.close(resolve));
   const portal = "http://127.0.0.1:" + port;
-  const server = spawn(resolve(web, "node_modules/.bin/vessel"),
-    ["start", "--host", "127.0.0.1", "--port", String(port)], {
+  const server = spawn(process.execPath,
+    [resolve(web, "node_modules/.bin/vessel"), "start", "--host", "127.0.0.1", "--port", String(port)], {
       cwd: web, stdio: "inherit",
       env: { ...env, PORT: String(port), FLATLINE_BACKEND_URL: hub, FLATLINE_ERP_URL: relay },
     });
@@ -249,8 +246,8 @@ try {
     assert.equal(item.status, "UnknownOutcome");
     assert.ok(item.idempotency_key && item.attempt > 0);
   }
-  // Resolve browser-relative URLs against the same local portal under Node.
-  run(process.execPath, ["--input-type=module-typescript", "-e",
+  // Resolve browser-relative URLs against the same local portal under Bun.
+  run(process.execPath, ["-e",
     `const fetch = (path: string) => globalThis.fetch(new URL(path, "${portal}"));\n` + tsSnippet]);
   assert.deepEqual([...commands.keys()], []);
   console.log("PASS handbook shell examples, demo, WASM, native simulation, ERP and portal");

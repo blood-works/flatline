@@ -38,6 +38,6 @@ export function crashCheckpoint(run: Run, tick: number) {
   return {
     mode: "Local Blood WASM sandbox", workflow, target, activity, seed, crashTick: proof.faultTick,
     frame: frames[tick],
-    reproduce: "Run npm run test:flows in apps/web/ after building the WASM. Compare the seed, worker, key, claims, matching probe and effect count. The native test is a separate fixture.",
+    reproduce: "Run bun run test:flows in apps/web/ after building the WASM. Compare the seed, worker, key, claims, matching probe and effect count. The native test is a separate fixture.",
   };
 }

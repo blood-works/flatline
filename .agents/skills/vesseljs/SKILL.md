@@ -11,7 +11,7 @@ Start with the [build and verification guide](../../../docs/vessel.md). Resolve 
 
 - Use [Vessel file routing](https://vesseljs.com/routing) under `apps/web/app/`. Put page data in a named `load` export beside the default component, typed with `PageProps<typeof load>`. Use HTTP method exports in `route.ts` for responses. Keep private helpers in `*.server.ts` and import them only from server code. The browser can receive every field returned by a loader.
 - For documentation, edit `apps/web/src/content/docs.ts` and check the generated `/llms.txt` response. Preserve `prerender = true` on the docs pages. The catch-all uses `LoadContext<never, "slug">` and `generateStaticParams()` with arrays of path segments. Keep unknown slugs returning 404.
-- Keep the root layout, docs layouts and their imports HTML-compatible. The [initial JS budgets](../../../apps/web/vessel.config.json) apply to direct production visits. Trace new imports with `npm run explain -- /docs/api-reference` from `apps/web/` before changing rendering behavior.
+- Keep the root layout, docs layouts and their imports HTML-compatible. The [initial JS budgets](../../../apps/web/vessel.config.json) apply to direct production visits. Trace new imports with `bun run explain -- /docs/api-reference` from `apps/web/` before changing rendering behavior.
 - See [portal architecture](../../../docs/portal-architecture.md) for the live feed at `/reliability`, the deferred statechart engine and offline reading copies. Keep data subscriptions scoped to their feature. Release timers, listeners and WASM sessions on unmount or source changes. Keep the live API and workflow actions out of the offline cache.
 
 ## Preserve the integration contracts

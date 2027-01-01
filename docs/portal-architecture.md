@@ -35,13 +35,13 @@ There is no browser database connection. The ERP owns order data and the indepen
 After following the build guide to prepare the WASM and dependencies, run these commands from `apps/web/`.
 
 ```sh
-npm run check
-npm run build
-npm run test:architecture
-npm run test:flows
-npm run test:portal
-npm run test:proxy
-npm run --silent explain -- /reliability --json
+bun run check
+bun run build
+bun run test:architecture
+bun run test:flows
+bun run test:portal
+bun run test:proxy
+bun run --silent explain -- /reliability --json
 ```
 
 The build enforces [compressed initial JavaScript budgets](../apps/web/vessel.config.json). Integration tests check route contributors, prerendering, redirects, HTTP boundaries and offline documents. Look at the browser waterfall too. Initial JavaScript excludes deferred chunks, evidence and WASM.
@@ -49,8 +49,8 @@ The build enforces [compressed initial JavaScript budgets](../apps/web/vessel.co
 For a local production audit, install Chrome and put the Lighthouse CLI on `PATH` or set `LIGHTHOUSE_BIN` to its executable. The runner uses synthetic orders on loopback. It writes both device profiles and a summary to `.vessel/lighthouse/`. The default run covers Home, Statecharts, Live simulations, Docs, Why and Performance.
 
 ```sh
-npm run audit:portal
-npm run audit:portal -- /statecharts /reliability
+bun run audit:portal
+bun run audit:portal -- /statecharts /reliability
 ```
 
 Use the same Lighthouse version and device profile for comparisons. Check the dashboard after scrolling, changing tabs and disconnecting. A navigation audit alone cannot verify a running feed or the state transitions that happen below the fold.

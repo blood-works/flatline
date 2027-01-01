@@ -104,10 +104,17 @@ for (const dockerfile of listMatchingFiles(ROOT, (n) => n.startsWith("Dockerfile
 }
 
 const portal = JSON.parse(readText("apps/web/package.json"));
-requireCondition(portal.private === true, "Expected a private npm application in apps/web");
-const locked = JSON.parse(readText("apps/web/package-lock.json")).packages[""];
-for (const key of ["name", "version", "dependencies", "devDependencies"] as const) {
-  requireCondition(deepEqual(portal[key], locked[key]), `Portal lockfile differs on ${key}`);
+requireCondition(portal.private === true, "Expected a private web application in apps/web");
+requireCondition(
+  !existsSync(join(ROOT, "apps/web/package-lock.json")),
+  "Node package-lock.json not permitted in apps/web; use bun.lock",
+);
+const lockfile = Bun.JSONC.parse(readText("apps/web/bun.lock")) as {
+  workspaces?: Record<string, Record<string, unknown>>;
+};
+const locked = lockfile.workspaces?.[""] ?? {};
+for (const key of ["name", "dependencies", "devDependencies"] as const) {
+  requireCondition(deepEqual(portal[key], locked[key]), `Portal bun.lock differs on ${key}`);
 }
 
 // Do not descend into installed dependencies or generated builds.

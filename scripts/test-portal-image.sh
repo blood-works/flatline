@@ -4,10 +4,10 @@ set -eu
 container=$(docker run --detach --network none "$1")
 trap 'docker rm --force "$container" >/dev/null' EXIT
 
-# The portal image already includes Node. Request through HTTP so a misplaced
+# The portal image runs on Bun 1.5. Request through HTTP so a misplaced
 # file, missing route or HTML fallback fails the same way it would for a user.
 get() {
-    docker exec "$container" node --input-type=module -e '
+    docker exec "$container" bun -e '
         const response = await fetch("http://127.0.0.1:3000" + process.argv[1], {
             redirect: "error", signal: AbortSignal.timeout(10000)
         });
@@ -25,7 +25,7 @@ until get /api/health >/dev/null 2>&1; do
     fi
     sleep 1
 done
-get /flatline_sim.wasm | node -e 'new WebAssembly.Module(require("node:fs").readFileSync(0))'
+get /flatline_sim.wasm | bun -e 'new WebAssembly.Module(await Bun.stdin.bytes())'
 get /install.sh | cmp - apps/web/public/install.sh
 get /cli-release.pub | cmp - apps/web/public/cli-release.pub
 for dir in apps/web/public/cli/*; do

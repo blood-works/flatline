@@ -204,12 +204,12 @@ bun apps/web/scripts/test-database-sqlite.ts
 bun apps/web/scripts/test-database-postgres.ts
 bun apps/web/scripts/test-database-document.ts
 # Run all three with the same prerequisites
-npm --prefix apps/web run test:database-engines
+bun --cwd apps/web run test:database-engines
 ```
 
-The probes use Bun 1.5+ and Node 22.24+. SQLite uses temporary database files. PostgreSQL and Redis use cached Docker images `postgres:17-alpine` and `redis:7-alpine` with external networking disabled. These probes check selected event mappings. They cover neither every branch nor every engine. The offline Blood and catalogue tests require no database servers.
+The probes use Bun 1.5+. SQLite uses temporary database files. PostgreSQL and Redis use cached Docker images `postgres:17-alpine` and `redis:7-alpine` with external networking disabled. These probes check selected event mappings. They cover neither every branch nor every engine. The offline Blood and catalogue tests require no database servers.
 
-When adding a decision, update the engine declarations in [dbPostgres.ts](../apps/web/src/catalogue/dbPostgres.ts), [dbRelational.ts](../apps/web/src/catalogue/dbRelational.ts), [dbDocument.ts](../apps/web/src/catalogue/dbDocument.ts) or [dbDistributed.ts](../apps/web/src/catalogue/dbDistributed.ts). Cite the publication and edition. The first terminal is the passing result. Other observations can share that result only when they prove the same precondition. Run `npm --prefix apps/web run catalogue:generate`, then the relevant Blood tests, engine probe and `npm --prefix apps/web run test:catalogue`. Edit the declarations and generator to correct drift.
+When adding a decision, update the engine declarations in [dbPostgres.ts](../apps/web/src/catalogue/dbPostgres.ts), [dbRelational.ts](../apps/web/src/catalogue/dbRelational.ts), [dbDocument.ts](../apps/web/src/catalogue/dbDocument.ts) or [dbDistributed.ts](../apps/web/src/catalogue/dbDistributed.ts). Cite the publication and edition. The first terminal is the passing result. Other observations can share that result only when they prove the same precondition. Run `bun --cwd apps/web run catalogue:generate`, then the relevant Blood tests, engine probe and `bun --cwd apps/web run test:catalogue`. Edit the declarations and generator to correct drift.
 
 ## Choose an integration test
 
@@ -457,14 +457,14 @@ bun apps/web/scripts/extract-lifecycles.ts "$cache" --download --check
 Omit `--download` to reuse the cache offline. Omit `--check` to regenerate the projected records when updating publications. Review the differences and notices. Run these commands from the checkout after [setting up Blood and Vessel](vessel.md).
 
 ```sh
-npm --prefix apps/web run catalogue:generate
-npm --prefix apps/web run test:catalogue
+bun --cwd apps/web run catalogue:generate
+bun --cwd apps/web run test:catalogue
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_VM=1 blood --frozen test --skip-tag pg
-node apps/web/scripts/test-catalogue-references.mjs
+bun apps/web/scripts/test-catalogue-references.mjs
 out="$(mktemp -d)"
 blood --frozen build flatline.cli.main -o "$out/flatline"
-node apps/web/scripts/test-catalogue-cli.mjs "$out/flatline"
+bun apps/web/scripts/test-catalogue-cli.mjs "$out/flatline"
 bun apps/web/scripts/export-systems.ts "$out/flatline" "$out/flatline-systems.zip"
 ```
 

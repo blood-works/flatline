@@ -1,6 +1,6 @@
 # Flatline Documentation
 
-Flatline `0.1.1` development workspace targeting **Blood `0.0.28`** (Clang 16+) and **Bun `1.5.0`** (with Node.js `22.24+` for the Vessel web portal tests and runtime image).
+Flatline `0.1.1` development workspace targeting **Blood `0.0.28`** (Clang 16+) and **Bun `1.5.0`** across the entire workspace, CI, and Vessel web portal (zero Python, zero Node.js).
 
 This directory contains **100% pure Markdown documentation** (enforced by [`scripts/check-workspace.ts`](../scripts/check-workspace.ts)). Executable verification harnesses, test fixtures, patches, and saved machine evidence live in [`verify/`](../verify/), core repository validators live in [`scripts/`](../scripts/), and the agent kit lives in [`tools/agents/`](../tools/agents/).
 
@@ -31,7 +31,7 @@ This directory contains **100% pure Markdown documentation** (enforced by [`scri
 | Document | Purpose |
 | --- | --- |
 | [Core Reliability Plan](core-reliability.md) | Master P0–P3 execution checklist, workstream acceptance criteria, local integration logs, behavioural compatibility requirements, and the 95-row upstream regression matrix (`C001–C095`). |
-| [Workflow Engine Issues Register](workflow-engine-issues.md) | Machine-generated register of 100 upstream state-machine/workflow engine issues (60 open + 40 closed across Restate, Temporal, Camunda, Azure, Airflow, XState, Effect, Statig, SMLang, Apalis, Stateright). Generated from [`apps/web/src/content/workflowIssues.ts`](../apps/web/src/content/workflowIssues.ts) via `node apps/web/scripts/build-docs.mjs`. |
+| [Workflow Engine Issues Register](workflow-engine-issues.md) | Machine-generated register of 100 upstream state-machine/workflow engine issues (60 open + 40 closed across Restate, Temporal, Camunda, Azure, Airflow, XState, Effect, Statig, SMLang, Apalis, Stateright). Generated from [`apps/web/src/content/workflowIssues.ts`](../apps/web/src/content/workflowIssues.ts) via `bun apps/web/scripts/build-docs.mjs`. |
 | [Starting and Recovering a Workflow](p0-operators.md) | Atomic `start_workflow` identity rules, paginated review of `UnknownOutcome` and `DeadLetter` intents, `OperatorEvidence`, and `quarantine_workflow`. |
 | [Journal Upgrades and Compatibility](p0-versions.md) | Schema version 2 upgrade boundary, 5-marker metadata enforcement, SQLite startup locking, historical order importer rules, definition versioning, and `RetryProfile` freezing. |
 | [Core Fault Rehearsals](p0-faults.md) | Transaction-cut SQL fault matrix, verifier agreement, independent order catalogue, compensation authority, business operation identity, and snapshot ledger. |

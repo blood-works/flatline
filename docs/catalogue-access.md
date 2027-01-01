@@ -20,7 +20,7 @@ The read tools are `search_docs`, `search_catalogue`, `get_pattern`, `get_scenar
 
 ## Service configuration
 
-Run the existing Vessel production build with Node 22.24+ on a single instance and a persistent private local volume for SQLite and its WAL. Terminate HTTPS at a trusted reverse proxy. Restrict the origin, enforce request sizes and rate limits, exclude private routes from caches, and redact cookies, authorization headers, request bodies and OAuth query strings from logs. Use a fresh database for the first deployment. The service refuses development schemas without verified emails.
+Run the existing Vessel production build with Bun 1.5+ on a single instance and a persistent private local volume for SQLite and its WAL. Terminate HTTPS at a trusted reverse proxy. Restrict the origin, enforce request sizes and rate limits, exclude private routes from caches, and redact cookies, authorization headers, request bodies and OAuth query strings from logs. Use a fresh database for the first deployment. The service refuses development schemas without verified emails.
 
 | Environment setting | Purpose |
 | --- | --- |
@@ -36,6 +36,6 @@ The accounts database holds email, verification time, optional company, passkey 
 
 ## Test without external email
 
-From `apps/web/`, run `npm run check`, `npm run build` and `npm run test:access`. The suite launches an ephemeral HTTP server, SQLite database and loopback SMTP sink. Only synthetic addresses under example.invalid reach the test sink. The test uses generated credentials and actual registration and assertion verification. It also exercises the browser script with a simulated authenticator. Neither verifies a physical biometric prompt.
+From `apps/web/`, run `bun run check`, `bun run build` and `bun run test:access`. The suite launches an ephemeral HTTP server, SQLite database and loopback SMTP sink. Only synthetic addresses under example.invalid reach the test sink. The test uses generated credentials and actual registration and assertion verification. It also exercises the browser script with a simulated authenticator. Neither verifies a physical biometric prompt.
 
-To include Codex acceptance, build `flatline.dev.main` from the repository root, then pass the absolute paths to `apps/dev-cli/tests/acceptance.ts` and the binary through FLATLINE_ACCEPTANCE_RUNNER and FLATLINE_ACCEPTANCE_CLI when invoking `npm run test:access`. See the [developer CLI guide](../apps/dev-cli/README.md) for packaging, trust, offline use and update signing. No server deployment, release signing or publication occurs during testing.
+To include Codex acceptance, build `flatline.dev.main` from the repository root, then pass the absolute paths to `apps/dev-cli/tests/acceptance.ts` and the binary through FLATLINE_ACCEPTANCE_RUNNER and FLATLINE_ACCEPTANCE_CLI when invoking `bun run test:access`. See the [developer CLI guide](../apps/dev-cli/README.md) for packaging, trust, offline use and update signing. No server deployment, release signing or publication occurs during testing.

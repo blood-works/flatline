@@ -16,7 +16,7 @@ Use the skills in this checkout’s `.agents/skills/` directory. Codex may list 
 
 - **Lint config:** `blood-lint.json` (`{"lexicon": true, "allow": ["lex_stutter_error"]}`) enforces Blood's naming lexicon (including `0.0.28` `banned_knob_name` across public and non-public types/services/traits) across the workspace.
 - **Agent configs:** `.opencode/opencode.jsonc`, `.opencode/opencode-swarm.json`, `.gemini/settings.json`, `GEMINI.md`, and `.geminiignore`.
-- **Release & pinned toolchain:** **Flatline `v0.1.1`** (`version: "0.1.1"` across all workspace `package.blood` manifests; see `CHANGELOG.md`) targeting **Blood 0.0.28** (`workspace.blood`, `package.lock`, Clang 16+) with **Bun 1.5+** TypeScript for all repo validators, verification harnesses, and agent tooling (Node.js 22.24+ for `apps/web` Vessel portal tests and Docker web image; zero Python in the repo).
+- **Release & pinned toolchain:** **Flatline `v0.1.1`** (`version: "0.1.1"` across all workspace `package.blood` manifests; see `CHANGELOG.md`) targeting **Blood 0.0.28** (`workspace.blood`, `package.lock`, Clang 16+) and **Bun 1.5+** across the entire repository (repo validators, verification harnesses, agent tooling, `apps/web` Vessel portal, and Docker web image; zero Python and zero Node.js in the repo).
 - **Ecosystem first:** Lean directly into Blood's standard library (`std.json`, `std.sync`, `std.sys.Clock`, `std.tasks`, `std.sim`, `std.time`, `std.Log`, `cli`, `linear` types, `service`/`layer`) and first-party packages (`pkg/verify` including `verify.Model` and `@derive(verify.Statechart)`, `pkg/schedule` including `Schedule`, `Driver`, and `RetryBudget`, `pkg/bsqlite`, `pkg/pg`, `pkg/sql`/`pkg/sql.pg`, `pkg/crypto`/`pkg/crypto.awslc`, `pkg/tls`/`pkg/tls.awslc`, `pkg/ratelimit`, `pkg/metrics`, `pkg/otel`, `pkg/http`, `pkg/tui`, and `pkg/terminal`). Do not reimplement primitives that `std` or `pkg/*` already provide.
 
 ## Compiler-first development
@@ -104,7 +104,7 @@ blood pkg fetch
 bun scripts/check-workspace.ts
 bun scripts/check-roadmap.ts
 bun scripts/check-p0-trace.ts
-bun test scripts/ verify/ tools/agents/
+bun test ./scripts/ ./verify/ ./tools/agents/
 blood --frozen check
 blood --frozen lint
 blood --frozen lint --dead
@@ -113,10 +113,10 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 
 # Browser simulation and portal checks from .github/workflows/ci.yml
-# Requires wasm32-capable Clang, wasm-ld, Node.js 22.24+ and npm 10+. Run npm ci in apps/web/ on first setup.
+# Requires wasm32-capable Clang, wasm-ld, and Bun 1.5+. Run `bun install --frozen-lockfile` in apps/web/ on first setup.
 bash apps/web/scripts/build-wasm.sh
-node apps/web/scripts/test-wasm-abi.mjs
-(cd apps/web && npm run check && npm run build && npm run test:flows && npm run test:portal && npm run test:proxy && npm run test:architecture)
+bun apps/web/scripts/test-wasm-abi.mjs
+(cd apps/web && bun run check && bun run build && bun run test:flows && bun run test:portal && bun run test:proxy && bun run test:architecture)
 
 # VOPR multi-seed stress simulation & interactive live TUI
 blood --frozen run flatline.sim.main -- run --profile combined --seeds 0:5 --store simfs --json

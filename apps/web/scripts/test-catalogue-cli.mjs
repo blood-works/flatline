@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { search } from "../src/catalogue/search.ts";
 import { bundle, entry, index, markdown } from "../src/catalogue/library.ts";
 
-assert.ok(process.argv[2], "Usage: node apps/web/scripts/test-catalogue-cli.mjs PATH_TO_FLATLINE");
+assert.ok(process.argv[2], "Usage: bun apps/web/scripts/test-catalogue-cli.mjs PATH_TO_FLATLINE");
 const binary = resolve(process.argv[2]);
 const cwd = mkdtempSync(join(tmpdir(), "flatline-catalogue-"));
 function invoke(args, json = true, expected = 0) {
