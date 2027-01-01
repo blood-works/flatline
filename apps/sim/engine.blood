@@ -445,37 +445,56 @@ priv fn build_soak_runner_config(
     }
 }
 
+priv struct SoakDrainDiag {
+    exit_reason: str = "unknown"
+    drain_ms: u64 = 0
+    drain_rounds: u64 = 0
+    last_clean: bool = false
+    last_wh: u64 = 0
+    last_rec: u64 = 0
+}
+
 priv fn drive_concurrent_soak_producer(
     mut s: flatline.sim.core.Session,
     shutdown: std.tasks.CancelSource,
-) needs { flatline.workflow.Store, std.sys.Clock, std.tasks.Tasks } fails { flatline.sim.core.Error } {
+) -> SoakDrainDiag needs { flatline.workflow.Store, std.sys.Clock, std.tasks.Tasks } fails { flatline.sim.core.Error } {
     let stop_tok = shutdown.token()
+    let diag = SoakDrainDiag {}
 
     while !stop_tok.is_cancelled() && s.step_soak_tick(SOAK_HARD_CRASH_LEASE_NS)? {
         let _ = stop_tok.wait_timeout(SOAK_TICK_WAIT_NS)
     }
 
     if stop_tok.is_cancelled() {
-        return
+        diag.exit_reason = "cancelled_during_ticks"
+        return diag
     }
 
     if !s.prepare_soak_drain()? {
-        return
+        diag.exit_reason = "prepare_drain_failed"
+        return diag
     }
 
     let drain_start_ns = flatline.sim.core.wall_now_ns()
     let quiet_since_ns: Option<u64> = .None
     loop {
         if stop_tok.is_cancelled() {
+            diag.exit_reason = "cancelled_during_drain"
             break
         }
+        diag.drain_rounds = std.u64.saturating_add(diag.drain_rounds, 1)
         let (clean, webhook_actions, rec_actions) = s.step_soak_drain_round()?
+        diag.last_clean = clean
+        diag.last_wh = webhook_actions
+        diag.last_rec = rec_actions
         let now_ns = flatline.sim.core.wall_now_ns()
+        diag.drain_ms = std.u64.saturating_sub(now_ns, drain_start_ns) / 1_000_000
 
         if clean && webhook_actions == 0 && rec_actions == 0 {
             match quiet_since_ns {
                 .Some(since) => {
                     if now_ns >= since && now_ns - since >= SOAK_DRAIN_QUIET_NS {
+                        diag.exit_reason = "quiet_converged"
                         break
                     }
                 }
@@ -488,10 +507,68 @@ priv fn drive_concurrent_soak_producer(
         }
 
         if now_ns >= drain_start_ns && now_ns - drain_start_ns >= SOAK_MAX_DRAIN_NS {
+            diag.exit_reason = "max_drain_timeout"
             break
         }
         let _ = stop_tok.wait_timeout(SOAK_DRAIN_POLL_NS)
     }
+    diag
+}
+
+priv fn collect_soak_failure_diag(
+    diag: SoakDrainDiag,
+    stats: flatline.runner.Stats,
+) -> str needs { flatline.workflow.Store, std.sys.Clock } {
+    let now_ns = flatline.sim.core.wall_now_ns()
+    let paused_parts: Vec<str> = []
+    for q in flatline.sim.core.all_sim_queues() {
+        if (try flatline.workflow.Store.is_queue_paused(q)) is .Ok(true) {
+            paused_parts.push(q.clone())
+        }
+    }
+    let paused_str = std.text.join(paused_parts, ",")
+    let pending_str = match try flatline.workflow.Store.pending_delivery(now_ns) {
+        .Ok(.Some(wf)) => wf
+        .Ok(.None) => "none"
+        .Err(e) => "err:${std.text.show(e)}"
+    }
+    let first_sig = match stats.first_signal_failure {
+        .Some(f) => "${f.workflow_id}/${f.signal_id}:${f.kind}"
+        .None => "none"
+    }
+    let stuck_parts: Vec<str> = []
+    if (try flatline.workflow.Store.list_workflows(flatline.workflow.Filter { limit: 1000 })) is .Ok(wfs) {
+        for env in wfs {
+            if flatline.sim.core.is_terminal_status(env.workflow_type, env.status_tag) {
+                continue
+            }
+            if stuck_parts.len() >= 3 {
+                break
+            }
+            let last_aud = match try flatline.workflow.Store.audit_log(env.workflow_id) {
+                .Ok(auds) if !auds.is_empty() => {
+                    let a = auds[auds.len() - 1]
+                    "seq=${a.seq}:${a.kind}:${a.event_name}"
+                }
+                _ => "none"
+            }
+            let intent_info: Vec<str> = []
+            if (try flatline.workflow.Store.list_intents(env.workflow_id)) is .Ok(ints) {
+                for it in ints {
+                    if it.status != .Succeeded && it.status != .Failed {
+                        let wait_ms: i64 = if it.next_attempt_at_ns >= now_ns {
+                            ((it.next_attempt_at_ns - now_ns) / 1_000_000).to_i64()
+                        } else {
+                            0
+                        }
+                        intent_info.push("${it.activity_name}(${it.status},att=${it.attempt},wait=${wait_ms}ms)")
+                    }
+                }
+            }
+            stuck_parts.push("${env.workflow_id}[${env.status_tag},r=${env.revision},aud=$last_aud,ints=${std.text.join(intent_info, ";")}]")
+        }
+    }
+    "exit=${diag.exit_reason} drain_ms=${diag.drain_ms} rounds=${diag.drain_rounds} clean=${diag.last_clean} wh=${diag.last_wh} rec=${diag.last_rec} | stats(claimed=${stats.claimed} ok=${stats.succeeded} retry=${stats.retried} fail=${stats.failed} dlq=${stats.dead_lettered} unk=${stats.unknown_outcomes} rl=${stats.rate_limited} reap=${stats.reaped} tmr=${stats.timers_fired} sig_ok=${stats.signals_delivered} sig_err=${stats.signal_errors} first_sig=$first_sig) | paused=[$paused_str] pending=$pending_str | stuck=[${std.text.join(stuck_parts, " ; ")}]"
 }
 
 /// Run a real wall-clock concurrent multi-worker soak launching `worker_pools` independent
@@ -538,6 +615,7 @@ pub fn run_concurrent_soak(
     } {
         let runner_results: Vec<Result<flatline.runner.Stats, flatline.runner.RunnerError>> = []
         let producer_err: Option<flatline.sim.core.Error> = .None
+        let drain_diag = SoakDrainDiag {}
 
         scope {
             let pool_tasks = Vec.new_linear()
@@ -552,8 +630,9 @@ pub fn run_concurrent_soak(
             }
 
             let prod_res = try drive_concurrent_soak_producer(mut session, shutdown)
-            if prod_res is .Err(err) {
-                producer_err = .Some(err)
+            match prod_res {
+                .Ok(d) => drain_diag = d
+                .Err(err) => producer_err = .Some(err)
             }
 
             shutdown.cancel()
@@ -574,7 +653,16 @@ pub fn run_concurrent_soak(
                 .Err(err) => fail flatline.sim.core.Error.Runner(err)
             }
         }
-        session.finalize_soak_report(total_stats.rate_limited)?
+        let report = session.finalize_soak_report(total_stats.rate_limited)?
+        if !report.violations.is_empty() {
+            report.violations.push(flatline.sim.core.InvariantViolation {
+                invariant_name: "soak_diag"
+                workflow_id: ""
+                tick: report.ticks_executed
+                detail: collect_soak_failure_diag(drain_diag, total_stats)
+            })
+        }
+        report
     }
 }
 
