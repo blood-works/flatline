@@ -16,7 +16,7 @@ Both `flatline.sim.core` and `flatline.sim.wasm` stay free of crypto, TLS, HTTP,
   4. `unknown_outcome_soundness` — crashed or expired `InFlight` intents park in `UnknownOutcome` until explicit reconciliation.
   5. `store_invariants` — durable store state, audit, and outbox rules hold at every step.
   6. `liveness_drained` — once faults clear, runnable work drains cleanly.
-- **Frame & session contract:** When changing session frames, crash/reconcile/replay behavior (`packages/sim-core/session/chaos.blood`), or oracle checks (`packages/sim-core/oracle/verify.blood`), verify compatibility with both `apps/web/src/engine/contracts.ts` and `apps/sim/live_http.blood`.
+- **Frame & session contract:** When changing session frames, crash/reconcile/replay behavior (`packages/sim-core/session/chaos.blood`), or oracle checks (`packages/sim-core/oracle/verify.blood`), verify compatibility with both `apps/web/src/engine/contracts.ts` and `apps/sim/live/http_routes.blood`.
 
 ## WASM ABI boundary
 

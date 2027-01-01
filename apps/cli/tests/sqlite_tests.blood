@@ -1,0 +1,218 @@
+namespace flatline.cli
+
+test "cli subcommands execute against SQLite store with text and json output" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let tmp = std.r#test.TempDir.with_prefix("flatline-cli-test-")?
+        defer {
+            let _ = try std.r#test.TempDir.close(move tmp)
+        }
+        let db_path = std.path.join(tmp.path(), "ops.db")
+
+        let store = flatline.store.sqlite.Store.open(db_path)?
+        defer flatline.store.sqlite.Store.close(move store)
+
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            let now_ns = test_now_ns()
+            seed_cli_store_fixture(now_ns)?
+            let dlq_key = flatline.workflow.new_idempotency_key("wf-cli-1", 2, 0, "extract_text")?
+            let unk_key = flatline.workflow.new_idempotency_key("wf-cli-1", 2, 1, "call_llm")?
+
+            // 1. Workflows (--json decodes Vec<SnapshotEnvelope>)
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_wf = execute_command(
+                Subcommand.Workflows { workflow_type: .Some("ingestion"), limit: 50 },
+                true,
+            )
+            assert rc_wf == 0
+            let wf_out = std.sys.Stdio.Capture.stdout_text()?
+            let decoded_wfs = std.json.decode<Vec<flatline.workflow.SnapshotEnvelope>>(wf_out)?
+            assert decoded_wfs.len() == 1
+            assert decoded_wfs[0].workflow_id == "wf-cli-1"
+
+            // 2. Inspect (text shows snapshot, definition_version, closure, intents without duplicate attempt=, audit entries)
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_ins = execute_command(Subcommand.Inspect { workflow_id: "wf-cli-1" }, false)
+            assert rc_ins == 0
+            let ins_out = std.sys.Stdio.Capture.stdout_text()?
+            assert ins_out.contains("wf-cli-1")
+            assert ins_out.contains("definition_version: 1")
+            assert ins_out.contains("closure: Open")
+            assert ins_out.contains("extract_text")
+            assert ins_out.contains("call_llm")
+            assert ins_out.contains("attempt=1 retry=3")
+            assert !ins_out.contains("attempt=1 attempt=1")
+            assert ins_out.contains("Audit")
+
+            // 3. Barrier (shows succeeded/failed/dead_lettered/total progress)
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_bar = execute_command(Subcommand.Barrier { barrier_id: "bar-cli-1" }, false)
+            assert rc_bar == 0
+            let bar_out = std.sys.Stdio.Capture.stdout_text()?
+            assert bar_out.contains("bar-cli-1")
+            assert bar_out.contains("succeeded=1")
+            assert bar_out.contains("failed=1")
+            assert bar_out.contains("dead_lettered=0")
+            assert bar_out.contains("total=3")
+
+            // 4. Dlq and Unknown list expected keys
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_dlq = execute_command(Subcommand.Dlq { queue: .Some("ocr"), limit: 20 }, false)
+            assert rc_dlq == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains(dlq_key)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_unk = execute_command(
+                Subcommand.Unknown { workflow_id: .None, queue: .Some("llm"), limit: 20 },
+                false,
+            )
+            assert rc_unk == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains(unk_key)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_unk_wf = execute_command(
+                Subcommand.Unknown { workflow_id: .Some("wf-cli-1"), queue: .None, limit: 20 },
+                true,
+            )
+            assert rc_unk_wf == 0
+            let decoded_unks = std.json.decode<flatline.workflow.ReviewPage>(
+                std.sys.Stdio.Capture.stdout_text()?,
+            )?
+            assert decoded_unks.items.len() == 1
+            assert decoded_unks.items[0].idempotency_key == unk_key
+
+            // 5. Reconcile (--outcome succeeded --output-json '{"ok":true}')
+            // Verify intent transitions to Succeeded AND outbox signal is enqueued.
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_rec = execute_command(
+                Subcommand.Reconcile {
+                    actor: "ops"
+                    evidence: "case-7"
+                    idempotency_key: unk_key.clone()
+                    expected_attempt: decoded_unks.items[0].attempt
+                    outcome: "succeeded"
+                    output_json: "{\"ok\":true}"
+                    detail: ""
+                },
+                true,
+            )
+            assert rc_rec == 0
+            let rec_intent = std.json.decode<flatline.workflow.ActivityIntent>(
+                std.sys.Stdio.Capture.stdout_text()?,
+            )?
+            assert rec_intent.status == flatline.workflow.ActivityStatus.Succeeded
+            assert rec_intent.output_json == "{\"ok\":true}"
+
+            let signals = flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-cli-1"),
+                "cli-test-checker",
+                now_ns + 5_000_000_000,
+                60_000_000_000,
+                20,
+            )?
+            let found_succeeded_signal = false
+            for sig in signals {
+                if sig.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
+                    found_succeeded_signal = true
+                }
+            }
+            assert found_succeeded_signal
+
+            // 6. ReplayDlq dry_run=true leaves DeadLetter; dry_run=false replays to Pending with retry_attempt == 0.
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_dry = execute_command(
+                Subcommand.ReplayDlq {
+                    queue: .Some("ocr")
+                    limit: 50
+                    reason: "preview"
+                    dry_run: true
+                },
+                true,
+            )
+            assert rc_dry == 0
+            let preview = std.json.decode<BulkReplayOutput>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert preview.reviewed.len() == 1 && preview.reviewed[0].expected_attempt == 1
+            assert flatline.workflow.Store.load_intent(dlq_key)?.status == flatline.workflow.ActivityStatus.DeadLetter
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_live = execute_command(
+                Subcommand.ReplayDlq {
+                    queue: .Some("ocr")
+                    limit: 50
+                    actor: "ops"
+                    evidence: "case-7"
+                    reviewed: std.json.encode(preview.reviewed)
+                    reason: "ops-replay"
+                    dry_run: false
+                },
+                true,
+            )
+            assert rc_live == 0
+            let replayed_intent = flatline.workflow.Store.load_intent(dlq_key)?
+            assert replayed_intent.status == flatline.workflow.ActivityStatus.Pending
+            assert replayed_intent.retry_attempt == 0
+
+            // 6b. Single-intent Replay subcommand also transitions DeadLetter -> Pending with retry_attempt == 0.
+            let claimed_again = flatline.workflow.Store.claim_intent(dlq_key, "worker-3", now_ns + 6_000_000_000, 5_000_000_000)?
+            flatline.workflow.Store.update_intent(
+                claimed_again.attempt,
+                "worker-3",
+                flatline.workflow.ActivityIntent {
+                    status: .DeadLetter
+                    retry_attempt: 2
+                    lease_owner: ""
+                    lease_expires_at_ns: 0
+                    error_detail: "second failure"
+                    updated_at_ns: now_ns + 6_000_000_010
+                    ..claimed_again
+                },
+                make_seed_audit("wf-cli-1", 2, .ActivityDeadLettered, now_ns + 6_000_000_010),
+            )?
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_single = execute_command(
+                Subcommand.Replay {
+                    idempotency_key: dlq_key.clone()
+                    actor: "ops"
+                    evidence: "case-7"
+                    expected_attempt: 2
+                    reason: "single-replay"
+                },
+                true,
+            )
+            assert rc_single == 0
+            let single_out = std.json.decode<flatline.workflow.ActivityIntent>(
+                std.sys.Stdio.Capture.stdout_text()?,
+            )?
+            assert single_out.status == flatline.workflow.ActivityStatus.Pending
+            assert single_out.retry_attempt == 0
+            assert single_out.attempt == claimed_again.attempt
+
+            // 7. QueuePause / QueueStatus / QueueResume
+            std.sys.Stdio.Capture.clear_stdout()
+            assert execute_command(Subcommand.QueuePause { queue: "ocr" }, false) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("paused")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert execute_command(Subcommand.QueueStatus { queue: "ocr" }, true) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"paused\":true")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert execute_command(Subcommand.QueueResume { queue: "ocr" }, true) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"paused\":false")
+
+            // 8. Missing workflow_id / barrier_id returns exit code 1 with error on stderr.
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert execute_command(Subcommand.Inspect { workflow_id: "wf-missing" }, false) == 1
+            assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert execute_command(Subcommand.Barrier { barrier_id: "bar-missing" }, false) == 1
+            assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+    }
+}

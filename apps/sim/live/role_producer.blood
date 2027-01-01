@@ -1,0 +1,288 @@
+namespace flatline.sim
+
+priv fn submit_smoke_family(idx: u64) needs { flatline.workflow.Store, LiveStore, std.sys.Clock } fails { flatline.sim.core.Error } {
+    let family = match idx % 4 {
+        0 => "payment"
+        1 => "order"
+        2 => "doc"
+        _ => "batch"
+    }
+    let now_ns = live_wall_now_ns()
+    let sub = match family {
+        "payment" => try flatline.sim.core.submit_payment_saga(flatline.sim.core.PaymentSagaSubmit {
+            transfer_id: "smoke-pay-$idx"
+            from_account: idx % flatline.sim.core.BANK_ACCOUNT_COUNT
+            to_account: (idx + 1) % flatline.sim.core.BANK_ACCOUNT_COUNT
+            amount: 500 + idx * 25
+            clearing_sla_ns: 20_000_000_000
+            dedupe_key: .Some("dk:smoke:pay:$idx")
+        })
+        "order" => try flatline.sim.core.submit_order_fulfillment(flatline.sim.core.OrderFulfillmentSubmit {
+            order_id: "smoke-ord-$idx"
+            sku_id: idx % flatline.sim.core.SKU_COUNT
+            quantity: 1
+            amount_cents: 1999
+            dedupe_key: .Some("dk:smoke:ord:$idx")
+        })
+        "doc" => try flatline.sim.core.submit_doc_pipeline(flatline.sim.core.DocPipelineSubmit {
+            doc_id: "smoke-doc-$idx"
+            fast_confidence_bps: 9_200u16
+            fallback_confidence_bps: 9_400u16
+            review_sla_ns: 20_000_000_000
+            dedupe_key: .Some("dk:smoke:doc:$idx")
+        })
+        _ => try flatline.sim.core.submit_batch_etl(flatline.sim.core.BatchEtlSubmit {
+            batch_id: "smoke-batch-$idx"
+            expected_children: 2
+            dedupe_key: .Some("dk:smoke:batch:$idx")
+        })
+    }
+    match sub {
+        .Ok(_) => {
+            LiveStore.record_rollup_delta(RollupDelta { events_ingested: 1 }, now_ns) catch {
+                err => fail flatline.sim.core.Error.Store(err)
+            }
+        }
+        .Err(err) => fail flatline.sim.core.Error.Workflow(err)
+    }
+}
+
+/// Bounded multi-fiber smoke runner verifying `worker-alpha` and `worker-beta` both claim work,
+/// publish heartbeats, complete workflows, and maintain `double_executions == 0`.
+priv fn run_local_serve_smoke(
+    world: flatline.sim.core.ExternalWorld,
+    faults: flatline.sim.core.FaultInjector,
+    store_backend: str,
+    workflow_count: u64,
+    max_rounds: u64,
+) -> LiveClusterStats needs {
+    flatline.workflow.Store,
+    LiveStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.Log,
+} fails { flatline.sim.core.Error } {
+    LiveStore.ensure_initialized(live_wall_now_ns()) catch {
+        err => fail flatline.sim.core.Error.Store(err)
+    }
+    for i in 0u64..workflow_count {
+        submit_smoke_family(i)?
+    }
+
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let world_cursor = new_world_delta_cursor()
+    defer close_world_delta_cursor(move world_cursor)
+
+    scope {
+        let t_alpha = fork {
+            let s = stop.share()
+            defer std.tasks.CancelSource.close(move s)
+            let w = world.share()
+            defer flatline.sim.core.ExternalWorld.close(move w)
+            let wc = share_world_delta_cursor(world_cursor)
+            defer close_world_delta_cursor(move wc)
+            let f = faults.share()
+            defer flatline.sim.core.FaultInjector.close(move f)
+            run_worker_loop("worker-alpha", 5, w, wc, f, s, max_rounds)?
+        }
+        let t_beta = fork {
+            let s = stop.share()
+            defer std.tasks.CancelSource.close(move s)
+            let w = world.share()
+            defer flatline.sim.core.ExternalWorld.close(move w)
+            let wc = share_world_delta_cursor(world_cursor)
+            defer close_world_delta_cursor(move wc)
+            let f = faults.share()
+            defer flatline.sim.core.FaultInjector.close(move f)
+            run_worker_loop("worker-beta", 5, w, wc, f, s, max_rounds)?
+        }
+
+        let res_alpha = std.tasks.Task.join(move t_alpha)
+        let res_beta = std.tasks.Task.join(move t_beta)
+        let _ = res_alpha?
+        let _ = res_beta?
+    }
+
+    let stats = compute_live_cluster_stats(store_backend, live_wall_now_ns()) catch {
+        err => fail flatline.sim.core.Error.Store(err)
+    }
+    stats
+}
+
+priv fn run_local_producer_loop(
+    node_id: str,
+    interval_ms: u64,
+    stop: std.tasks.CancelSource,
+) needs { flatline.workflow.Store, LiveStore, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let tok = stop.token()
+    let seq: u64 = live_wall_now_ns()
+    let sent_count: u64 = 0
+    while !tok.is_cancelled() {
+        let now_ns = live_wall_now_ns()
+        let family = match sent_count % 4 {
+            0 => "payment"
+            1 => "order"
+            2 => "doc"
+            _ => "batch"
+        }
+        seq = std.u64.wrapping_add(seq, 1)
+        let sub_res = try submit_live_family_workflow(family, seq, .Some("dk:local-prod:$seq"))
+        match sub_res {
+            .Ok(created) => {
+                if !created.deduplicated {
+                    sent_count = std.u64.saturating_add(sent_count, 1)
+                    log_live_err(
+                        "local producer rollup",
+                        try LiveStore.record_rollup_delta(
+                            RollupDelta { events_ingested: 1, transitions_processed: 1 },
+                            now_ns,
+                        ),
+                    )
+                    log_live_err(
+                        "local producer MissionSpawned",
+                        try LiveStore.append_event(
+                            now_ns,
+                            flatline.sim.core.VisualEvent.MissionSpawned {
+                                seq: 0
+                                tick: seq
+                                workflow_id: created.workflow_id.clone()
+                                family: family.clone()
+                                label: node_id.clone()
+                            },
+                        ),
+                    )
+                }
+            }
+            .Err(err) => {
+                std.Log.warn("local producer submit failed: ${std.text.show(err)}")
+            }
+        }
+        log_live_err(
+            "local producer heartbeat",
+            try LiveStore.upsert_node(ClusterNodeStatus {
+                node_id: node_id.clone()
+                role: "producer"
+                status: "online"
+                active_workflow_id: ""
+                last_heartbeat_ns: now_ns
+                handled_count: sent_count
+            }),
+        )
+        let _ = tok.wait_timeout(std.num.max(interval_ms, 50) * 1_000_000)
+    }
+}
+
+priv fn post_producer_event(
+    events_url: str,
+    family: str,
+    emitter_label: str,
+) -> std.Result<CreateLiveEventResponse, str> needs { http.Client } {
+    let req = http.ClientRequest.post(events_url)
+        .with_json(CreateLiveEventRequest {
+            family: family.clone()
+            simulate_crash: false
+            emitter_label: emitter_label.clone()
+        })
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 3_000
+            headers_ms: 5_000
+            idle_ms: 5_000
+            total_ms: 8_000
+        })
+    let resp = http.Client.execute(req) catch {
+        err => return .Err(err.describe())
+    }
+    let ok_resp = http.ClientResponse.filter_status_ok(move resp) catch {
+        err => return .Err(err.describe())
+    }
+    let parsed = ok_resp.json<CreateLiveEventResponse>() catch {
+        err => return .Err(err.describe())
+    }
+    .Ok(parsed)
+}
+
+/// Run the standalone `flatline-sim producer` posting continuous workflow events to `--hub-url`
+/// using Blood's `pkg/http` `http.Client` with exponential backoff retries.
+pub fn run_producer(config: ProducerConfig) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    tls.Tls,
+} {
+    let base = config.hub_url.trim()
+    while base.ends_with("/") {
+        let end = base.len() - 1
+        let trimmed: view str = base[..end]
+        base = trimmed.to_owned()
+    }
+    if base.is_empty() {
+        std.sys.Stdio.eprintln("error: --hub-url must not be empty")
+        return 1u8
+    }
+    let events_url = "$base/live/events"
+
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: failed to install signal watcher: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    defer live_close_signal_watcher(move signals)
+
+    live_log_stdout("flatline-sim producer '${config.node_id}' targeting $events_url (interval=${config.interval_ms}ms)")
+
+    let sent: u64 = 0
+    let backoff_ms: u64 = 250
+
+    provide {
+        http.DnsLookup
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: true
+            allow_private_ips: true
+        })
+    } {
+        loop {
+            let sig_res = try std.sys.Signals.try_recv(signals)
+            if sig_res is .Ok(.Some(_)) {
+                break
+            }
+            if config.max_events > 0 && sent >= config.max_events {
+                break
+            }
+            let family = match sent % 4 {
+                0 => "payment"
+                1 => "order"
+                2 => "doc"
+                _ => "batch"
+            }
+            match post_producer_event(events_url, family, config.node_id) {
+                .Ok(created) => {
+                    sent += 1
+                    backoff_ms = 250
+                    live_log_stdout("producer[${config.node_id}] -> ${created.workflow_id} (${created.family}:${created.status_tag})")
+                    let wait_res = try std.sys.Signals.wait(signals, .Some(std.num.max(config.interval_ms, 50) * 1_000_000))
+                    if wait_res is .Ok(.Some(_)) {
+                        break
+                    }
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("warning: producer POST failed (retry in ${backoff_ms}ms): ${sanitize_inline(msg)}")
+                    let wait_res = try std.sys.Signals.wait(signals, .Some(backoff_ms * 1_000_000))
+                    if wait_res is .Ok(.Some(_)) {
+                        break
+                    }
+                    backoff_ms = std.num.min(backoff_ms * 2, 5_000)
+                }
+            }
+        }
+    }
+
+    live_log_stdout("flatline-sim producer '${config.node_id}' stopped cleanly (sent=$sent)")
+    0u8
+}

@@ -1,0 +1,416 @@
+namespace flatline.sim
+
+/// Maximum number of `VisualEvent` rows retained in `flatline_live_events`.
+pub const MAX_LIVE_EVENTS: u64 = 2_000
+/// TTL for the in-memory `/live/frame` snapshot cache (`200 ms`).
+pub const FRAME_CACHE_TTL_NS: u64 = 200_000_000
+/// Default maximum number of terminal workflow rows kept in hot `workflows` storage.
+pub const DEFAULT_MAX_RETAINED_WORKFLOWS: u64 = 500
+/// Auto-recovery duration for `queue_outage` chaos commands (seconds).
+pub const QUEUE_OUTAGE_DURATION_SEC: u64 = 15
+/// Auto-recovery duration for `comms_jam` chaos commands (seconds).
+pub const COMMS_JAM_DURATION_SEC: u64 = 10
+/// Cooldown window after a targeted `crash_worker` chaos event (nanoseconds).
+pub const CRASH_WORKER_WINDOW_NS: u64 = 3_000_000_000
+/// Maximum events returned in a single mid-stream delta response.
+pub const DELTA_EVENT_LIMIT: u64 = 256
+/// Number of most recent events returned on initial connect (`since_seq == 0`) or cursor reset.
+pub const INITIAL_EVENT_WINDOW: u64 = 64
+
+priv const TERMINAL_WORKFLOW_PRED: str = """
+(
+    (workflow_type = 'sim.payment.saga' AND status_tag IN ('Settled', 'Compensated', 'Escalated'))
+    OR (workflow_type = 'sim.order.fulfillment' AND status_tag IN ('Completed', 'Compensated', 'Escalated'))
+    OR (workflow_type = 'sim.doc.pipeline' AND status_tag IN ('Indexed', 'Rejected', 'Escalated'))
+    OR (workflow_type = 'sim.batch.etl' AND status_tag IN ('Converged', 'Escalated'))
+    OR (workflow_type = 'sim.batch.child' AND status_tag IN ('Succeeded', 'Failed'))
+)
+AND NOT EXISTS (
+    SELECT 1 FROM intents i
+    WHERE i.workflow_id = workflows.workflow_id
+      AND i.status IN ('Pending', 'InFlight', 'UnknownOutcome', 'DeadLetter')
+)
+"""
+
+/// Return the current wall-clock timestamp in nanoseconds from `std.sys.Clock`.
+pub fn live_wall_now_ns() -> u64 needs { std.sys.Clock } {
+    flatline.sim.core.wall_now_ns()
+}
+
+/// Durable single-row cumulative cluster rollup (`flatline_live_rollup`).
+@derive(Eq, Show, std.Json)
+pub struct LiveRollup {
+    pub events_ingested: u64 = 0
+    pub workflows_completed: u64 = 0
+    pub transitions_processed: u64 = 0
+    pub consumer_deliveries: u64 = 0
+    pub return_acks_delivered: u64 = 0
+    pub crashes_survived: u64 = 0
+    pub unknown_reconciled: u64 = 0
+    pub dlq_replayed: u64 = 0
+    pub double_executions: u64 = 0
+    pub invariant_violations: u64 = 0
+    pub started_at_ns: u64 = 0
+    pub next_event_seq: u64 = 1
+    pub updated_at_ns: u64 = 0
+}
+
+/// Additive delta applied atomically to `flatline_live_rollup`.
+@derive(Eq, Show, std.Json)
+pub struct RollupDelta {
+    pub events_ingested: u64 = 0
+    pub workflows_completed: u64 = 0
+    pub transitions_processed: u64 = 0
+    pub consumer_deliveries: u64 = 0
+    pub return_acks_delivered: u64 = 0
+    pub crashes_survived: u64 = 0
+    pub unknown_reconciled: u64 = 0
+    pub dlq_replayed: u64 = 0
+    pub double_executions: u64 = 0
+    pub invariant_violations: u64 = 0
+}
+
+/// Heartbeat record for one cluster node (`flatline_live_nodes`).
+@derive(Eq, Show, std.Json)
+pub struct ClusterNodeStatus {
+    pub node_id: str
+    pub role: str
+    pub status: str
+    pub active_workflow_id: str = ""
+    pub last_heartbeat_ns: u64 = 0
+    pub handled_count: u64 = 0
+}
+
+/// Targeted or timed chaos command stored in `flatline_live_chaos_cmd`.
+@derive(Eq, Show, std.Json)
+pub struct ChaosCommand {
+    pub cmd_id: u64
+    pub kind: str
+    pub target: str = ""
+    pub issued_at_ns: u64 = 0
+    pub expires_at_ns: u64 = 0
+    pub consumed_at_ns: u64 = 0
+    pub consumed_by: str = ""
+}
+
+/// Aggregate cluster statistics returned by `GET /live/stats` and embedded in `LiveFrameResponse`.
+@derive(Eq, Show, std.Json)
+pub struct LiveClusterStats {
+    pub started_at_ns: u64 = 0
+    pub uptime_sec: u64 = 0
+    pub store_backend: str = "sqlite"
+    pub events_ingested: u64 = 0
+    pub workflows_completed: u64 = 0
+    pub transitions_processed: u64 = 0
+    pub consumer_deliveries: u64 = 0
+    pub return_acks_delivered: u64 = 0
+    pub crashes_survived: u64 = 0
+    pub unknown_reconciled: u64 = 0
+    pub dlq_replayed: u64 = 0
+    pub double_executions: u64 = 0
+    pub invariant_violations: u64 = 0
+    pub events_per_sec: u64 = 0
+    pub workflows_per_sec: u64 = 0
+    pub nodes: Vec<ClusterNodeStatus> = []
+    pub active_interference: Option<str> = .None
+}
+
+/// Cursor-delta frame payload returned by `GET /live/frame?since_seq=N`.
+@derive(Eq, Show, std.Json)
+pub struct LiveFrameResponse {
+    pub seq: u64 = 0
+    pub cursor_reset: bool = false
+    pub stats: LiveClusterStats
+    pub frame: flatline.sim.core.FramePacket
+}
+
+/// Result of slicing a retained event buffer for a requested `since_seq` cursor.
+@derive(Eq, Show)
+pub struct EventDeltaResult {
+    pub cursor_seq: u64
+    pub cursor_reset: bool
+    pub events: Vec<flatline.sim.core.VisualEvent>
+}
+
+/// Return a copy of `event` stamped with sequence number `seq`.
+pub fn stamp_visual_event_seq(
+    event: flatline.sim.core.VisualEvent,
+    seq: u64,
+) -> flatline.sim.core.VisualEvent {
+    match event {
+        .MissionSpawned { tick, workflow_id, family, label, .. } => {
+            flatline.sim.core.VisualEvent.MissionSpawned {
+                seq
+                tick
+                workflow_id: workflow_id.clone()
+                family: family.clone()
+                label: label.clone()
+            }
+        }
+        .VaultCommitted { tick, workflow_id, revision, status_tag, .. } => {
+            flatline.sim.core.VisualEvent.VaultCommitted {
+                seq
+                tick
+                workflow_id: workflow_id.clone()
+                revision
+                status_tag: status_tag.clone()
+            }
+        }
+        .PodClaimed { tick, pod_idx, queue, workflow_id, activity, attempt, .. } => {
+            flatline.sim.core.VisualEvent.PodClaimed {
+                seq
+                tick
+                pod_idx
+                queue: queue.clone()
+                workflow_id: workflow_id.clone()
+                activity: activity.clone()
+                attempt
+            }
+        }
+        .PodHeartbeat { tick, pod_idx, workflow_id, attempt, lease_remaining_pct, .. } => {
+            flatline.sim.core.VisualEvent.PodHeartbeat {
+                seq
+                tick
+                pod_idx
+                workflow_id: workflow_id.clone()
+                attempt
+                lease_remaining_pct
+            }
+        }
+        .PodCrashed { tick, pod_idx, queue, workflow_id, activity, after_effect, .. } => {
+            flatline.sim.core.VisualEvent.PodCrashed {
+                seq
+                tick
+                pod_idx
+                queue: queue.clone()
+                workflow_id: workflow_id.clone()
+                activity: activity.clone()
+                after_effect
+            }
+        }
+        .UnknownShieldRaised { tick, workflow_id, idempotency_key, activity, .. } => {
+            flatline.sim.core.VisualEvent.UnknownShieldRaised {
+                seq
+                tick
+                workflow_id: workflow_id.clone()
+                idempotency_key: idempotency_key.clone()
+                activity: activity.clone()
+            }
+        }
+        .ReconcilerProbed { tick, workflow_id, idempotency_key, resolution, .. } => {
+            flatline.sim.core.VisualEvent.ReconcilerProbed {
+                seq
+                tick
+                workflow_id: workflow_id.clone()
+                idempotency_key: idempotency_key.clone()
+                resolution: resolution.clone()
+            }
+        }
+        .ExternalEffectApplied { tick, workflow_id, activity, target_label, succeeded, .. } => {
+            flatline.sim.core.VisualEvent.ExternalEffectApplied {
+                seq
+                tick
+                workflow_id: workflow_id.clone()
+                activity: activity.clone()
+                target_label: target_label.clone()
+                succeeded
+            }
+        }
+        .WebhookDelivered { tick, workflow_id, signal_name, duplicate, .. } => {
+            flatline.sim.core.VisualEvent.WebhookDelivered {
+                seq
+                tick
+                workflow_id: workflow_id.clone()
+                signal_name: signal_name.clone()
+                duplicate
+            }
+        }
+        .ReturnAckDelivered { tick, workflow_id, activity, succeeded, .. } => {
+            flatline.sim.core.VisualEvent.ReturnAckDelivered {
+                seq
+                tick
+                workflow_id: workflow_id.clone()
+                activity: activity.clone()
+                succeeded
+            }
+        }
+        .DlqParked { tick, workflow_id, idempotency_key, activity, .. } => {
+            flatline.sim.core.VisualEvent.DlqParked {
+                seq
+                tick
+                workflow_id: workflow_id.clone()
+                idempotency_key: idempotency_key.clone()
+                activity: activity.clone()
+            }
+        }
+        .DlqReplayed { tick, workflow_id, idempotency_key, .. } => {
+            flatline.sim.core.VisualEvent.DlqReplayed {
+                seq
+                tick
+                workflow_id: workflow_id.clone()
+                idempotency_key: idempotency_key.clone()
+            }
+        }
+        .VaultPowerCut { tick, crash_number, leases_dropped, .. } => {
+            flatline.sim.core.VisualEvent.VaultPowerCut { seq, tick, crash_number, leases_dropped }
+        }
+        .QueueToggled { tick, queue, paused, .. } => {
+            flatline.sim.core.VisualEvent.QueueToggled {
+                seq
+                tick
+                queue: queue.clone()
+                paused
+            }
+        }
+        .MissionFinished { tick, workflow_id, family, status_tag, .. } => {
+            flatline.sim.core.VisualEvent.MissionFinished {
+                seq
+                tick
+                workflow_id: workflow_id.clone()
+                family: family.clone()
+                status_tag: status_tag.clone()
+            }
+        }
+    }
+}
+
+priv fn tail_events(
+    all_events: Vec<(u64, flatline.sim.core.VisualEvent)>,
+    window: u64,
+) -> Vec<flatline.sim.core.VisualEvent> {
+    let total = all_events.len()
+    let start = if total > window { total - window } else { 0 }
+    let out: Vec<flatline.sim.core.VisualEvent> = Vec.with_capacity(total - start)
+    for i in start..total {
+        let (_, ev) = all_events[i].clone()
+        out.push(ev)
+    }
+    out
+}
+
+/// Slice an ascending retained event list for cursor `since_seq`, setting `cursor_reset = true`
+/// whenever `since_seq` points past `latest_seq` (restart) or before pruned-away history.
+pub fn slice_events_for_cursor(
+    all_events: Vec<(u64, flatline.sim.core.VisualEvent)>,
+    latest_seq: u64,
+    since_seq: u64,
+) -> EventDeltaResult {
+    if since_seq == 0 {
+        return EventDeltaResult {
+            cursor_seq: latest_seq
+            cursor_reset: false
+            events: tail_events(all_events, INITIAL_EVENT_WINDOW)
+        }
+    }
+
+    if since_seq > latest_seq {
+        return EventDeltaResult {
+            cursor_seq: latest_seq
+            cursor_reset: true
+            events: tail_events(all_events, INITIAL_EVENT_WINDOW)
+        }
+    }
+
+    if all_events.is_empty() {
+        return EventDeltaResult {
+            cursor_seq: latest_seq
+            cursor_reset: since_seq < latest_seq
+            events: []
+        }
+    }
+
+    let (oldest_seq, _) = all_events[0]
+    let min_contiguous = if oldest_seq > 0 { oldest_seq - 1 } else { 0 }
+    if since_seq < min_contiguous {
+        return EventDeltaResult {
+            cursor_seq: latest_seq
+            cursor_reset: true
+            events: tail_events(all_events, INITIAL_EVENT_WINDOW)
+        }
+    }
+
+    let out: Vec<flatline.sim.core.VisualEvent> = []
+    let last_returned = since_seq
+    for i in 0u64..all_events.len() {
+        let (ev_seq, ev) = all_events[i].clone()
+        if ev_seq <= since_seq {
+            continue
+        }
+        out.push(ev)
+        last_returned = ev_seq
+        if out.len() >= DELTA_EVENT_LIMIT {
+            break
+        }
+    }
+    let final_cursor = if out.is_empty() { latest_seq } else { last_returned }
+    EventDeltaResult {
+        cursor_seq: final_cursor
+        cursor_reset: false
+        events: out
+    }
+}
+
+priv fn apply_rollup_delta(mut r: LiveRollup, d: RollupDelta, now_ns: u64) {
+    r.events_ingested = std.u64.saturating_add(r.events_ingested, d.events_ingested)
+    r.workflows_completed = std.u64.saturating_add(r.workflows_completed, d.workflows_completed)
+    r.transitions_processed = std.u64.saturating_add(r.transitions_processed, d.transitions_processed)
+    r.consumer_deliveries = std.u64.saturating_add(r.consumer_deliveries, d.consumer_deliveries)
+    r.return_acks_delivered = std.u64.saturating_add(r.return_acks_delivered, d.return_acks_delivered)
+    r.crashes_survived = std.u64.saturating_add(r.crashes_survived, d.crashes_survived)
+    r.unknown_reconciled = std.u64.saturating_add(r.unknown_reconciled, d.unknown_reconciled)
+    r.dlq_replayed = std.u64.saturating_add(r.dlq_replayed, d.dlq_replayed)
+    r.double_executions = std.u64.saturating_add(r.double_executions, d.double_executions)
+    r.invariant_violations = std.u64.saturating_add(r.invariant_violations, d.invariant_violations)
+    if r.started_at_ns == 0 && now_ns > 0 {
+        r.started_at_ns = now_ns
+    }
+    if now_ns > r.updated_at_ns {
+        r.updated_at_ns = now_ns
+    }
+}
+
+priv fn rollup_latest_seq(r: LiveRollup) -> u64 {
+    if r.next_event_seq > 1 {
+        r.next_event_seq - 1
+    } else {
+        0
+    }
+}
+
+/// Shareable auxiliary persistence service for live cluster rollups, heartbeats,
+/// bounded `VisualEvent` cursor history, chaos commands, and terminal workflow pruning.
+pub shareable service LiveStore {
+    fn ensure_initialized(now_ns: u64) fails { flatline.workflow.StoreError }
+    fn load_rollup() -> LiveRollup fails { flatline.workflow.StoreError }
+    fn record_rollup_delta(delta: RollupDelta, now_ns: u64) fails { flatline.workflow.StoreError }
+    fn append_event(now_ns: u64, event: flatline.sim.core.VisualEvent) -> u64 fails { flatline.workflow.StoreError }
+    fn event_count() -> u64 fails { flatline.workflow.StoreError }
+    fn load_recent_events(limit: u64) -> (u64, Vec<(u64, flatline.sim.core.VisualEvent)>) fails { flatline.workflow.StoreError }
+    fn upsert_node(node: ClusterNodeStatus) fails { flatline.workflow.StoreError }
+    fn list_nodes() -> Vec<ClusterNodeStatus> fails { flatline.workflow.StoreError }
+    fn enqueue_chaos(kind: str, target: str, now_ns: u64, expires_at_ns: u64) -> u64 fails { flatline.workflow.StoreError }
+    fn claim_crash_cmd(worker_id: str, now_ns: u64) -> Option<ChaosCommand> fails { flatline.workflow.StoreError }
+    fn list_active_chaos(now_ns: u64) -> Vec<ChaosCommand> fails { flatline.workflow.StoreError }
+    fn consume_expired_interference(now_ns: u64) -> Vec<ChaosCommand> fails { flatline.workflow.StoreError }
+    fn prune_terminal_workflows(max_retained: u64) -> u64 fails { flatline.workflow.StoreError }
+}
+
+priv fn live_clamp_i64(v: u64) -> i64 {
+    std.num.min(v, std.i64.MAX.to_u64()).to_i64()
+}
+
+/// Maximum hot workflows scanned when building `/live/frame` mission summaries and flow counters.
+priv const LIVE_FRAME_SCAN_LIMIT: u64 = 1_000
+/// Maximum mission summary rows emitted inside one `FramePacket`.
+priv const LIVE_FRAME_MAX_MISSIONS: u64 = 64
+
+/// Map a hub/store backend label (`"sqlite"`, `"sqlite-memory"`, `"postgres"`, `"pg"`, `"simfs"`, `"memory"`)
+/// onto the canonical `flatline.sim.core.BackendKind`.
+pub fn backend_kind_from_label(label: str) -> flatline.sim.core.BackendKind {
+    match label {
+        "sqlite" | "sqlite-memory" => flatline.sim.core.BackendKind.Sqlite
+        "postgres" | "pg" => flatline.sim.core.BackendKind.Postgres
+        "simfs" => flatline.sim.core.BackendKind.SimFs
+        _ => flatline.sim.core.BackendKind.Memory
+    }
+}

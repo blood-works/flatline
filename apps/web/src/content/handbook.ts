@@ -112,12 +112,12 @@ export const cookbook: DocPage = {
     {
       id: "dispatch", heading: "Protect a supply dispatch",
       paragraphs: ["For a relief shipment, a second carrier booking could divert scarce capacity. Apply the [handover rule](/docs/cookbook#retail.carrier-handover) and require the original scan. In the ERP simulation, a duplicate dispatch confirmation must cause only one stock movement and one completion."],
-      code: test("Check duplicated confirmation", "apps/sim/rail_delivery_tests.blood", "duplicate dispatch confirmation"),
+      code: test("Check duplicated confirmation", "apps/sim/tests/rail/delivery_tests.blood", "duplicate dispatch confirmation"),
     },
     {
       id: "manufacturing", heading: "Keep a second production line moving",
       paragraphs: ["A blocked supplier should not hold up a separate destination. The order simulation exercises this scheduling rule. It can bypass one blocked peer while preserving the order of requests to that peer. Apply the rule to independent production lines only where their inventory constraints allow it."],
-      code: test("Check per-destination order", "apps/sim/rail_delivery_tests.blood", "skips a blocked peer"),
+      code: test("Check per-destination order", "apps/sim/tests/rail/delivery_tests.blood", "skips a blocked peer"),
     },
     {
       id: "maintenance", heading: "Choose a missed maintenance policy",

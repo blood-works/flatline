@@ -1,0 +1,258 @@
+namespace flatline.sim
+
+priv const LIVE_PG_DDL: str = """
+CREATE TABLE IF NOT EXISTS flatline_live_rollup (
+    id BIGINT PRIMARY KEY NOT NULL,
+    events_ingested BIGINT NOT NULL,
+    workflows_completed BIGINT NOT NULL,
+    transitions_processed BIGINT NOT NULL,
+    consumer_deliveries BIGINT NOT NULL,
+    return_acks_delivered BIGINT NOT NULL,
+    crashes_survived BIGINT NOT NULL,
+    unknown_reconciled BIGINT NOT NULL,
+    dlq_replayed BIGINT NOT NULL,
+    double_executions BIGINT NOT NULL,
+    invariant_violations BIGINT NOT NULL,
+    started_at_ns BIGINT NOT NULL,
+    next_event_seq BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flatline_live_nodes (
+    node_id TEXT COLLATE "C" PRIMARY KEY NOT NULL,
+    role TEXT NOT NULL,
+    status TEXT NOT NULL,
+    active_workflow_id TEXT NOT NULL DEFAULT '',
+    last_heartbeat_ns BIGINT NOT NULL,
+    handled_count BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flatline_live_events (
+    seq BIGINT PRIMARY KEY NOT NULL,
+    at_ns BIGINT NOT NULL,
+    event_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flatline_live_chaos_cmd (
+    cmd_id BIGINT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    issued_at_ns BIGINT NOT NULL,
+    expires_at_ns BIGINT NOT NULL,
+    consumed_at_ns BIGINT NOT NULL,
+    consumed_by TEXT NOT NULL DEFAULT ''
+);
+"""
+
+/// Advisory lock serializing concurrent `flatline_live_*` DDL initialization on Postgres.
+priv const LIVE_SCHEMA_LOCK_KEY: i64 = 7_345_291_042_184_930_229
+
+priv fn live_map_pg_err(err: pg.Error) -> flatline.workflow.StoreError {
+    flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+}
+
+priv fn live_map_sql_err(err: sql.Error) -> flatline.workflow.StoreError {
+    flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+}
+
+priv fn live_pg_text(s: str) -> pg.Param {
+    pg.Param.ext(pg.TEXT, false, .Some(std.bytes.of_str(s)))
+}
+
+priv fn live_pg_i64(v: i64) -> pg.Param {
+    pg.Param.ext(pg.INT8, false, .Some(std.bytes.of_str("$v")))
+}
+
+priv fn live_pg_u64(v: u64) -> pg.Param {
+    live_pg_i64(flatline.store.sqlite.u64_to_sql_i64(v))
+}
+
+priv fn live_pg_cell_str(rs: pg.QueryResult, row: u64, col: u64, field: str) -> str fails { flatline.workflow.StoreError } {
+    let .Some(row_cells) = rs.rows.get_view(row) else {
+        fail flatline.workflow.StoreError.Backend { detail: "missing pg live row $row: $field" }
+    }
+    let .Some(cell) = row_cells.get_view(col) else {
+        fail flatline.workflow.StoreError.Backend { detail: "missing pg live col: $field" }
+    }
+    match cell {
+        .None => fail flatline.workflow.StoreError.Backend { detail: "expected TEXT for live col: $field" }
+        .Some(bytes) => std.text.from_utf8_slice(bytes) catch {
+            _ => fail flatline.workflow.StoreError.Backend { detail: "invalid utf8 in live col: $field" }
+        }
+    }
+}
+
+priv fn live_pg_cell_i64(rs: pg.QueryResult, row: u64, col: u64, field: str) -> i64 fails { flatline.workflow.StoreError } {
+    let raw = live_pg_cell_str(rs, row, col, field)?
+    pg.decode_i64(raw) catch { err => fail live_map_pg_err(err) }
+}
+
+priv fn live_pg_cell_u64(rs: pg.QueryResult, row: u64, col: u64, field: str) -> u64 fails { flatline.workflow.StoreError } {
+    flatline.store.sqlite.sql_i64_to_u64(live_pg_cell_i64(rs, row, col, field)?)
+}
+
+priv fn live_pg_with_conn<T>(
+    pool: sql.pg.Pool,
+    body: (mut pg.Conn) -> T from { body } fails E,
+) -> T needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { flatline.workflow.StoreError, E } {
+    let lease = pool.acquire() catch { err => fail live_map_sql_err(err) }
+    defer sql.pg.Pool.release(pool, move lease)
+    body(mut lease.conn)?
+}
+
+priv fn live_pg_simple_query(
+    mut conn: pg.Conn,
+    sql: str,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let _ = conn.simple_query(sql) catch { err => fail live_map_pg_err(err) }
+}
+
+priv fn live_pg_exec(
+    mut conn: pg.Conn,
+    sql: str,
+    params: [pg.Param],
+) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    conn.exec(sql, params, 0, pg.PrepareMode.None) catch { err => fail live_map_pg_err(err) }
+}
+
+priv fn live_pg_query(
+    mut conn: pg.Conn,
+    sql: str,
+    params: [pg.Param],
+) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    conn.query(sql, params, 0, pg.PrepareMode.None) catch { err => fail live_map_pg_err(err) }
+}
+
+priv fn live_pg_with_tx<T>(
+    pool: sql.pg.Pool,
+    body: (mut pg.Conn) -> std.Result<T, flatline.workflow.StoreError>,
+) -> T needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { flatline.workflow.StoreError } {
+    let lease = pool.acquire() catch { err => fail live_map_sql_err(err) }
+    defer sql.pg.Pool.release(pool, move lease)
+    let _ = live_pg_exec(mut lease.conn, "BEGIN", [])?
+    let res = body(mut lease.conn)
+    match move res {
+        .Ok(v) => {
+            let _ = live_pg_exec(mut lease.conn, "COMMIT", [])?
+            v
+        }
+        .Err(err) => {
+            let rb_res = try live_pg_exec(mut lease.conn, "ROLLBACK", [])
+            if rb_res is .Err(rb_err) {
+                fail flatline.workflow.StoreError.Backend {
+                    detail: "${std.text.show(err)} (rollback failed: ${std.text.show(rb_err)})"
+                }
+            }
+            fail err
+        }
+    }
+}
+
+priv fn pg_ensure_rollup_tx(
+    mut tx: pg.Conn,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let z = live_pg_u64(0)
+    let _ = live_pg_exec(
+        mut tx,
+        """
+INSERT INTO flatline_live_rollup (
+    id, events_ingested, workflows_completed, transitions_processed,
+    consumer_deliveries, return_acks_delivered, crashes_survived,
+    unknown_reconciled, dlq_replayed, double_executions,
+    invariant_violations, started_at_ns, next_event_seq, updated_at_ns
+) VALUES (1, $1, $1, $1, $1, $1, $1, $1, $1, $1, $1, $2, $3, $2)
+ON CONFLICT (id) DO NOTHING
+""",
+        [z, live_pg_u64(now_ns), live_pg_u64(1)],
+    )?
+}
+
+priv fn pg_load_rollup_conn(
+    mut conn: pg.Conn,
+    for_update: bool,
+) -> LiveRollup needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let suffix = if for_update { " FOR UPDATE" } else { "" }
+    let rs = live_pg_query(
+        mut conn,
+        "SELECT events_ingested, workflows_completed, transitions_processed, consumer_deliveries, return_acks_delivered, crashes_survived, unknown_reconciled, dlq_replayed, double_executions, invariant_violations, started_at_ns, next_event_seq, updated_at_ns FROM flatline_live_rollup WHERE id = 1$suffix",
+        [],
+    )?
+    if rs.rows.is_empty() {
+        return LiveRollup {}
+    }
+    LiveRollup {
+        events_ingested: live_pg_cell_u64(rs, 0, 0, "events_ingested")?
+        workflows_completed: live_pg_cell_u64(rs, 0, 1, "workflows_completed")?
+        transitions_processed: live_pg_cell_u64(rs, 0, 2, "transitions_processed")?
+        consumer_deliveries: live_pg_cell_u64(rs, 0, 3, "consumer_deliveries")?
+        return_acks_delivered: live_pg_cell_u64(rs, 0, 4, "return_acks_delivered")?
+        crashes_survived: live_pg_cell_u64(rs, 0, 5, "crashes_survived")?
+        unknown_reconciled: live_pg_cell_u64(rs, 0, 6, "unknown_reconciled")?
+        dlq_replayed: live_pg_cell_u64(rs, 0, 7, "dlq_replayed")?
+        double_executions: live_pg_cell_u64(rs, 0, 8, "double_executions")?
+        invariant_violations: live_pg_cell_u64(rs, 0, 9, "invariant_violations")?
+        started_at_ns: live_pg_cell_u64(rs, 0, 10, "started_at_ns")?
+        next_event_seq: live_pg_cell_u64(rs, 0, 11, "next_event_seq")?
+        updated_at_ns: live_pg_cell_u64(rs, 0, 12, "updated_at_ns")?
+    }
+}
+
+priv fn pg_save_rollup_tx(
+    mut tx: pg.Conn,
+    r: LiveRollup,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let _ = live_pg_exec(
+        mut tx,
+        """
+UPDATE flatline_live_rollup SET
+    events_ingested = $1,
+    workflows_completed = $2,
+    transitions_processed = $3,
+    consumer_deliveries = $4,
+    return_acks_delivered = $5,
+    crashes_survived = $6,
+    unknown_reconciled = $7,
+    dlq_replayed = $8,
+    double_executions = $9,
+    invariant_violations = $10,
+    started_at_ns = $11,
+    next_event_seq = $12,
+    updated_at_ns = $13
+WHERE id = 1
+""",
+        [
+            live_pg_u64(r.events_ingested)
+            live_pg_u64(r.workflows_completed)
+            live_pg_u64(r.transitions_processed)
+            live_pg_u64(r.consumer_deliveries)
+            live_pg_u64(r.return_acks_delivered)
+            live_pg_u64(r.crashes_survived)
+            live_pg_u64(r.unknown_reconciled)
+            live_pg_u64(r.dlq_replayed)
+            live_pg_u64(r.double_executions)
+            live_pg_u64(r.invariant_violations)
+            live_pg_u64(r.started_at_ns)
+            live_pg_u64(r.next_event_seq)
+            live_pg_u64(r.updated_at_ns)
+        ],
+    )?
+}

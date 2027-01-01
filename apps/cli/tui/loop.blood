@@ -1,0 +1,302 @@
+namespace flatline.cli
+
+/// Load a fresh point-in-time `OperatorSnapshot` from the active `Store`.
+pub fn load_operator_snapshot(
+    queue_filter: Option<str>,
+    barrier_id: Option<str>,
+) -> OperatorSnapshot needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: DEFAULT_LIST_LIMIT
+    })?
+    let dead_letters = flatline.workflow.review_page(.DeadLetter, .None, queue_filter, .None, DEFAULT_LIST_LIMIT)?
+
+    let unknown_outcomes = flatline.workflow.review_page(.UnknownOutcome, .None, queue_filter, .None, DEFAULT_LIST_LIMIT)?
+
+    let watched_barrier: Option<flatline.workflow.BatchBarrier> = match barrier_id {
+        .Some(bid) if !bid.is_empty() => {
+            try {
+                .Some(flatline.workflow.Store.load_barrier(bid)?)
+            } catch {
+                flatline.workflow.StoreError.NotFound { .. } => .None
+                err => fail err
+            }
+        }
+        _ => .None
+    }
+
+    OperatorSnapshot {
+        workflows
+        more_dead_letters: dead_letters.truncated
+        more_unknown: unknown_outcomes.truncated
+        dead_letters: dead_letters.items
+        unknown_outcomes: unknown_outcomes.items
+        watched_barrier
+    }
+}
+
+/// Execute a `StoreCommand` against `flatline.workflow.Store` and return the resulting `OperatorMsg`.
+pub fn execute_store_command(
+    cmd: StoreCommand,
+    queue_filter: Option<str>,
+    barrier_id: Option<str>,
+) -> OperatorMsg needs { flatline.workflow.Store, std.sys.Clock } {
+    match cmd {
+        .Refresh => {
+            let res = try load_operator_snapshot(queue_filter, barrier_id)
+            match move res {
+                .Ok(snap) => OperatorMsg.Loaded(snap)
+                .Err(err) => OperatorMsg.ActionFailed {
+                    message: "Refresh failed: ${sanitize_inline(std.text.show(err))}"
+                }
+            }
+        }
+        .ReconcileNotExecuted { idempotency_key, expected_attempt, evidence } => {
+            let rec_res = try flatline.workflow.Store.reconcile_intent_record(
+                idempotency_key,
+                expected_attempt,
+                flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,
+                wall_now_ns(),
+                evidence,
+            )
+            match rec_res {
+                .Err(err) => return OperatorMsg.ActionFailed {
+                    message: "Reconcile failed: ${sanitize_inline(std.text.show(err))}"
+                }
+                .Ok(_) => ()
+            }
+            let snap_res = try load_operator_snapshot(queue_filter, barrier_id)
+            match move snap_res {
+                .Ok(snapshot) => OperatorMsg.ActionCompleted {
+                    message: "Reconciled ${sanitize_inline(idempotency_key)} as not executed"
+                    snapshot
+                }
+                .Err(err) => OperatorMsg.ActionFailed {
+                    message: "Reconciled but refresh failed: ${sanitize_inline(std.text.show(err))}"
+                }
+            }
+        }
+        .ReconcileFailed { idempotency_key, expected_attempt, detail, evidence } => {
+            let rec_res = try flatline.workflow.Store.reconcile_intent_record(
+                idempotency_key,
+                expected_attempt,
+                flatline.workflow.ReconciliationOutcome.ConfirmedFailed { detail: detail.clone() },
+                wall_now_ns(),
+                evidence,
+            )
+            match rec_res {
+                .Err(err) => return OperatorMsg.ActionFailed {
+                    message: "Reconcile failed: ${sanitize_inline(std.text.show(err))}"
+                }
+                .Ok(_) => ()
+            }
+            let snap_res = try load_operator_snapshot(queue_filter, barrier_id)
+            match move snap_res {
+                .Ok(snapshot) => OperatorMsg.ActionCompleted {
+                    message: "Reconciled ${sanitize_inline(idempotency_key)} as failed"
+                    snapshot
+                }
+                .Err(err) => OperatorMsg.ActionFailed {
+                    message: "Reconciled but refresh failed: ${sanitize_inline(std.text.show(err))}"
+                }
+            }
+        }
+        .BulkReplayDlq { reviewed, evidence } => {
+            if (try flatline.workflow.validate_replay_selection(reviewed, DEFAULT_LIST_LIMIT, evidence)).is_err() {
+                return OperatorMsg.ActionFailed { message: "Check the reviewed selection and operator evidence" }
+            }
+            let now_ns = wall_now_ns()
+            let replayed_count: u64 = 0
+            let skipped_count: u64 = 0
+            for item in reviewed {
+                let r = try flatline.workflow.replay_reviewed(item, queue_filter, "tui-bulk-replay", evidence, now_ns)
+                match r {
+                    .Ok(_) => replayed_count += 1
+                    .Err(_) => skipped_count += 1
+                }
+            }
+            let snap_res = try load_operator_snapshot(queue_filter, barrier_id)
+            match move snap_res {
+                .Ok(snapshot) => OperatorMsg.ActionCompleted {
+                    message: "Replayed $replayed_count dead-letter intent(s) ($skipped_count skipped)"
+                    snapshot
+                }
+                .Err(err) => OperatorMsg.ActionFailed {
+                    message: "Replayed $replayed_count intent(s) but refresh failed: ${sanitize_inline(std.text.show(err))}"
+                }
+            }
+        }
+    }
+}
+
+/// Handle global keyboard quit events (`q` or `Ctrl+C`) cleanly.
+pub fn handle_operator_key(ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0u8), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        return .Quit
+    }
+    .None
+}
+
+priv fn dispatch_ui_msg(
+    mut state: OperatorState,
+    msg: OperatorMsg,
+    cmd_sink: std.sync.Sink<StoreCommand>,
+) -> tui.Action {
+    let (act, cmd_opt) = update_operator_ui(mut state, msg)
+    if cmd_opt is .Some(cmd) {
+        let _ = cmd_sink.try_send(move cmd)
+    }
+    act
+}
+
+priv fn handle_live_event(
+    mut state: OperatorState,
+    ev: terminal.Event,
+    cmd_sink: std.sync.Sink<StoreCommand>,
+) -> tui.Action {
+    if handle_operator_key(ev) == .Quit {
+        return .Quit
+    }
+    if tui.matches_chord(tui.chord('1', 0u8), ev) {
+        return dispatch_ui_msg(mut state, .SelectTab(.Workflows), cmd_sink)
+    }
+    if tui.matches_chord(tui.chord('2', 0u8), ev) {
+        return dispatch_ui_msg(mut state, .SelectTab(.DeadLetters), cmd_sink)
+    }
+    if tui.matches_chord(tui.chord('3', 0u8), ev) {
+        return dispatch_ui_msg(mut state, .SelectTab(.UnknownOutcomes), cmd_sink)
+    }
+    if tui.matches_chord(tui.chord('4', 0u8), ev) {
+        return dispatch_ui_msg(mut state, .SelectTab(.Barriers), cmd_sink)
+    }
+    if tui.matches_chord(tui.chord('[', 0u8), ev) {
+        let prev_tab = match state.active_tab {
+            .Workflows => OperatorTab.Barriers
+            .DeadLetters => OperatorTab.Workflows
+            .UnknownOutcomes => OperatorTab.DeadLetters
+            .Barriers => OperatorTab.UnknownOutcomes
+        }
+        return dispatch_ui_msg(mut state, .SelectTab(prev_tab), cmd_sink)
+    }
+    if tui.matches_chord(tui.chord(']', 0u8), ev) {
+        let next_tab = match state.active_tab {
+            .Workflows => OperatorTab.DeadLetters
+            .DeadLetters => OperatorTab.UnknownOutcomes
+            .UnknownOutcomes => OperatorTab.Barriers
+            .Barriers => OperatorTab.Workflows
+        }
+        return dispatch_ui_msg(mut state, .SelectTab(next_tab), cmd_sink)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_UP, 0u8), ev) {
+        let prev = if state.selected_idx > 0 { state.selected_idx - 1 } else { 0 }
+        return dispatch_ui_msg(mut state, .SelectRow(prev), cmd_sink)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0u8), ev) {
+        return dispatch_ui_msg(mut state, .SelectRow(state.selected_idx + 1), cmd_sink)
+    }
+    if tui.matches_chord(tui.chord('r', 0u8), ev) {
+        return dispatch_ui_msg(mut state, .RequestRefresh, cmd_sink)
+    }
+    if tui.matches_chord(tui.chord('n', 0u8), ev) {
+        return dispatch_ui_msg(mut state, .RequestReconcileNotExecuted, cmd_sink)
+    }
+    if tui.matches_chord(tui.chord('f', 0u8), ev) {
+        return dispatch_ui_msg(mut state, .RequestReconcileFailed, cmd_sink)
+    }
+    if tui.matches_chord(tui.chord('p', 0u8), ev) {
+        return dispatch_ui_msg(mut state, .RequestBulkReplayDlq, cmd_sink)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0u8), ev) {
+        return dispatch_ui_msg(mut state, .DismissStatus, cmd_sink)
+    }
+    .None
+}
+
+/// Run the interactive `pkg/tui` operator dashboard with a background `Store` worker fiber.
+pub fn run_tui(
+    queue_filter: Option<str>,
+    barrier_id: Option<str>,
+    evidence: flatline.workflow.OperatorEvidence,
+) -> u8 needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Env,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    if !wch.is_open() {
+        return 1u8
+    }
+
+    let state = OperatorState {
+        evidence: if evidence.actor.is_empty() || evidence.reference.is_empty() { .None } else { .Some(evidence.clone()) }
+        queue_filter: queue_filter.clone()
+        barrier_id: barrier_id.clone()
+    }
+    let init_res = try load_operator_snapshot(queue_filter, barrier_id)
+    match move init_res {
+        .Ok(snap) => apply_snapshot(mut state, move snap)
+        .Err(err) => {
+            state.status_banner = .Some("Initial load failed: ${sanitize_inline(std.text.show(err))}")
+        }
+    }
+
+    let cmd_ch = std.sync.Channel.unbounded<StoreCommand>()
+    defer std.sync.Channel.release(move cmd_ch)
+    let cmd_sink = cmd_ch.sink()
+    defer std.sync.Sink.release(move cmd_sink)
+    let msg_ch = std.sync.Channel.unbounded<OperatorMsg>()
+    defer std.sync.Channel.release(move msg_ch)
+    let msg_sink = msg_ch.sink()
+    defer std.sync.Sink.release(move msg_sink)
+    let waker = wch.waker()
+
+    let worker_queue = queue_filter.clone()
+    let worker_barrier = barrier_id.clone()
+
+    let cfg = tui.RunConfig {
+        title: "Flatline Operator Dashboard"
+        tick_ms: 0u64
+    }
+    let rt = tui.Runtime.new<OperatorMsg>(
+        80u16,
+        24u16,
+        ui.tokens.Theme.Dark,
+        terminal.caps_from_env(),
+        cfg,
+    )
+
+    let rc: i32 = 0i32
+    scope {
+        let worker = fork {
+            loop {
+                let next_cmd = try cmd_ch.recv()
+                let .Ok(cmd) = move next_cmd else { break }
+                let reply = execute_store_command(cmd, worker_queue, worker_barrier)
+                let _ = msg_sink.send(move reply)
+                let _ = waker.wake()
+            }
+        }
+
+        rc = tui.run(
+            mut rt,
+            mut state,
+            cfg,
+            wch,
+            msg_ch,
+            { mut st, mut v => draw_operator_ui(st, mut v) },
+            { mut st, move msg => dispatch_ui_msg(mut st, msg, cmd_sink) },
+            { mut st, ev, _ => handle_live_event(mut st, ev, cmd_sink) },
+        )
+
+        cmd_sink.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+
+    if rc == 0i32 { 0u8 } else { 1u8 }
+}

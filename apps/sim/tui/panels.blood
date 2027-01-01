@@ -1,0 +1,509 @@
+namespace flatline.sim
+
+priv fn draw_wide_dashboard(state: UiState, mut v: tui.View<UiMsg>, cols: u16, rows: u16) {
+    let snap = state.snapshot
+    let has_violations = !snap.violations.is_empty()
+    let mode_tag = if has_violations {
+        "HALTED"
+    } else if state.failed {
+        "FAILED"
+    } else if state.finished {
+        "DRAINED"
+    } else if state.paused {
+        "PAUSED"
+    } else {
+        "RUNNING"
+    }
+    let spin = spinner_glyph(snap.tick, state.paused, state.finished, state.failed, has_violations)
+    let base_ns: u64 = if flatline.sim.core.SIM_WALL_BASE_NS < 0 { 0 } else { flatline.sim.core.SIM_WALL_BASE_NS.to_u64() }
+    let vclock_s = std.u64.saturating_sub(snap.virtual_now_ns, base_ns) / 1_000_000_000
+    let stock_total = std.u64.saturating_add(
+        std.u64.saturating_add(snap.stock_available, snap.stock_reserved),
+        snap.stock_shipped,
+    )
+    let bank_ok = snap.bank_total == flatline.sim.core.INITIAL_BANK_TOTAL
+    let stock_ok = stock_total == flatline.sim.core.INITIAL_TOTAL_STOCK
+    let double_ok = snap.double_executions == 0
+    let header_border = if has_violations || state.failed {
+        color_crimson()
+    } else if state.paused {
+        color_amber()
+    } else {
+        color_border_ok()
+    }
+    let mode_fg = if has_violations || state.failed {
+        color_crimson()
+    } else if state.paused {
+        color_amber()
+    } else if state.finished {
+        color_emerald()
+    } else {
+        color_cyan()
+    }
+    let wf_rate = format_rate_tenths(snap.total_workflows, snap.tick)
+    let tx_spark = render_sparkline(snap.tick_transitions_history.view_of(), 32)
+    let wf_spark = render_sparkline(snap.tick_workflows_history.view_of(), 32)
+    let (p_fill, p_empty) = split_block_bar(snap.tick, snap.total_ticks, 18)
+    let pct = compute_percent(snap.tick, snap.total_ticks)
+    let scale_max = std.u64.saturating_mul(flatline.sim.core.INITIAL_ACCOUNT_BALANCE, 2)
+    let flow_bar_slots: u64 = if cols >= 132u16 { 14 } else { 10 }
+    let bank_bar_slots: u64 = if cols >= 132u16 { 26 } else { 20 }
+    let sku_bar_slots: u64 = if cols >= 132u16 { 26 } else { 18 }
+    let feed_rows: u64 = if rows >= 36u16 {
+        6
+    } else if rows > 30u16 {
+        (rows - 30u16).to_u64()
+    } else {
+        3
+    }
+    let feed_max_bytes: u64 = if cols > 10u16 { (cols - 6u16).to_u64() } else { 100 }
+
+    v.col(tui.Box {
+        width: .Fill
+        height: .Fill
+        gap: 0
+        background: color_bg_default()
+    }) { mut v =>
+        // Panel 1: Header Deck + Throughput Waveform (4 rows)
+        v.col(tui.Box {
+            width: .Fill
+            height: .Fixed { cells: 4u16 }
+            border: .Rounded
+            border_color: header_border
+            background: color_bg_default()
+        }) { mut v =>
+            v.row(tui.Box {
+                width: .Fill
+                justify: .SpaceBetween
+                background: color_bg_default()
+            }) { mut v =>
+                v.rich(tui.TextOptions {
+                    foreground: color_text()
+                    background: color_bg_default()
+                }) { mut v =>
+                    v.span(" $spin ", tui.Style {
+                        foreground: mode_fg
+                        background: color_bg_default()
+                        bold: true
+                    })
+                    v.span("FLATLINE // DURABLE WORKFLOW VOPR", tui.Style {
+                        foreground: color_title()
+                        background: color_bg_default()
+                        bold: true
+                    })
+                    v.span(" │ s=${snap.seed} ${format_profile_label(snap.profile)} ${format_backend_label(snap.backend)} +${vclock_s}s ${state.tick_ms}ms ", tui.Style {
+                        foreground: color_slate()
+                        background: color_bg_default()
+                    })
+                    v.span("[$mode_tag]", tui.Style {
+                        foreground: mode_fg
+                        background: color_bg_default()
+                        bold: true
+                    })
+                }
+                draw_status_pill(mut v, has_violations, state.failed, snap.violations.len())
+            }
+
+            v.rich(tui.TextOptions {
+                foreground: color_text()
+                background: color_bg_default()
+            }) { mut v =>
+                v.span(" TX/TICK ", tui.Style {
+                    foreground: color_slate()
+                    background: color_bg_default()
+                    bold: true
+                })
+                v.span(tx_spark, tui.Style {
+                    foreground: color_cyan()
+                    background: color_bg_default()
+                })
+                v.span(" │ wf:${snap.total_workflows}/${snap.target_workflows} tx:${snap.total_transitions} ${wf_rate}/t rl:${snap.rate_limited} │ ", tui.Style {
+                    foreground: color_text()
+                    background: color_bg_default()
+                })
+                v.span(p_fill, tui.Style {
+                    foreground: if has_violations || state.failed { color_crimson() } else { color_emerald() }
+                    background: color_bg_default()
+                })
+                v.span(p_empty, tui.Style {
+                    foreground: color_track()
+                    background: color_bg_default()
+                })
+                v.span(" ${format_pad_u64(pct, 3)}% (${snap.tick}/${snap.total_ticks})", tui.Style {
+                    foreground: color_text()
+                    background: color_bg_default()
+                    bold: true
+                })
+            }
+        }
+
+        // Panel 2: Pipelines + Safety Oracle (9 rows)
+        v.row(tui.Box {
+            width: .Fill
+            height: .Fixed { cells: 9u16 }
+            gap: 0
+            background: color_bg_default()
+        }) { mut v =>
+            // Left: 4 Concurrent Multi-Queue Pipelines
+            v.col(tui.Box {
+                width: .FillWeight { weight: 1u8 }
+                height: .Fill
+                border: .Rounded
+                border_color: color_border_slate()
+                padding: tui.Insets { top: 0, right: 1, bottom: 0, left: 1 }
+                background: color_bg_default()
+            }) { mut v =>
+                v.text("4 CONCURRENT MULTI-QUEUE PIPELINES", tui.TextOptions {
+                    foreground: color_title()
+                    background: color_bg_default()
+                    bold: true
+                })
+                draw_flow_line(mut v, "Payment Saga", snap.payments, false, flow_bar_slots)
+                draw_flow_line(mut v, "Order Fulfillment", snap.orders, false, flow_bar_slots)
+                draw_flow_line(mut v, "Doc Pipeline", snap.docs, true, flow_bar_slots)
+                draw_flow_line(mut v, "Batch ETL", snap.batches, false, flow_bar_slots)
+                v.rich(tui.TextOptions {
+                    foreground: color_text()
+                    background: color_bg_default()
+                }) { mut v =>
+                    v.span("PULSE ", tui.Style {
+                        foreground: color_slate()
+                        background: color_bg_default()
+                        bold: true
+                    })
+                    v.span(wf_spark, tui.Style {
+                        foreground: color_emerald_bright()
+                        background: color_bg_default()
+                    })
+                }
+                let storm_label = if snap.queue_pause_storm_active { "ACTIVE" } else { "OFF" }
+                v.rich(tui.TextOptions {
+                    foreground: color_slate()
+                    background: color_bg_default()
+                }) { mut v =>
+                    v.span("Queue Pause Storm: ", tui.Style {
+                        foreground: color_slate()
+                        background: color_bg_default()
+                    })
+                    v.span(storm_label, tui.Style {
+                        foreground: if snap.queue_pause_storm_active { color_amber() } else { color_emerald() }
+                        background: color_bg_default()
+                        bold: true
+                    })
+                }
+            }
+
+            // Right: Safety & Fault-Recovery Oracle
+            v.col(tui.Box {
+                width: .FillWeight { weight: 1u8 }
+                height: .Fill
+                border: .Rounded
+                border_color: if has_violations { color_crimson() } else { color_border_slate() }
+                padding: tui.Insets { top: 0, right: 1, bottom: 0, left: 1 }
+                background: color_bg_default()
+            }) { mut v =>
+                v.text("SAFETY & FAULT-RECOVERY ORACLE", tui.TextOptions {
+                    foreground: color_title()
+                    background: color_bg_default()
+                    bold: true
+                })
+                v.rich(tui.TextOptions { foreground: color_text(), background: color_bg_default() }) { mut v =>
+                    v.span("Double-Executions : ", tui.Style { foreground: color_slate(), background: color_bg_default() })
+                    v.span("${snap.double_executions}  ", tui.Style {
+                        foreground: if double_ok { color_emerald() } else { color_crimson() }
+                        background: color_bg_default()
+                        bold: true
+                    })
+                    v.span(if double_ok { "[✓ ZERO DUPLICATES]" } else { "[✗ BREACH]" }, tui.Style {
+                        foreground: if double_ok { color_emerald_bright() } else { color_crimson() }
+                        background: color_bg_default()
+                    })
+                }
+                v.rich(tui.TextOptions { foreground: color_text(), background: color_bg_default() }) { mut v =>
+                    v.span("UnknownOutcome    : ", tui.Style { foreground: color_slate(), background: color_bg_default() })
+                    v.span("${snap.unknown_outcomes_pending} pend / ${snap.unknown_outcomes_reconciled} reconciled", tui.Style {
+                        foreground: if snap.unknown_outcomes_pending > 0 { color_amber() } else { color_emerald() }
+                        background: color_bg_default()
+                    })
+                }
+                v.rich(tui.TextOptions { foreground: color_text(), background: color_bg_default() }) { mut v =>
+                    v.span("Dead-Letter Queue : ", tui.Style { foreground: color_slate(), background: color_bg_default() })
+                    v.span("${snap.dlq_pending} pend / ${snap.dlq_replayed} replayed (DLQ)", tui.Style {
+                        foreground: if snap.dlq_pending > 0 { color_amber() } else { color_cyan() }
+                        background: color_bg_default()
+                    })
+                }
+                v.rich(tui.TextOptions { foreground: color_text(), background: color_bg_default() }) { mut v =>
+                    v.span("Disk Crashes      : ", tui.Style { foreground: color_slate(), background: color_bg_default() })
+                    v.span("${snap.disk_crashes_survived} survived", tui.Style {
+                        foreground: if snap.disk_crashes_survived > 0 { color_orange() } else { color_text() }
+                        background: color_bg_default()
+                        bold: snap.disk_crashes_survived > 0
+                    })
+                }
+                v.rich(tui.TextOptions { foreground: color_text(), background: color_bg_default() }) { mut v =>
+                    v.span("Conservation      : ", tui.Style { foreground: color_slate(), background: color_bg_default() })
+                    v.span("Bank ${snap.bank_total} ", tui.Style {
+                        foreground: if bank_ok { color_emerald() } else { color_crimson() }
+                        background: color_bg_default()
+                        bold: true
+                    })
+                    v.span("│ SKU $stock_total/${flatline.sim.core.INITIAL_TOTAL_STOCK}", tui.Style {
+                        foreground: if stock_ok { color_emerald() } else { color_crimson() }
+                        background: color_bg_default()
+                        bold: true
+                    })
+                }
+                v.text(
+                    if has_violations {
+                        "Oracle Verdict    : HALTED (${snap.violations.len()} invariant violation(s))"
+                    } else {
+                        "Oracle Verdict    : 6/6 invariants holding continuously"
+                    },
+                    tui.TextOptions {
+                        foreground: if has_violations { color_crimson() } else { color_emerald() }
+                        background: color_bg_default()
+                        bold: has_violations
+                    },
+                )
+            }
+        }
+
+        // Panel 3: TigerBeetle-Style Conservation Vault (11 rows)
+        v.row(tui.Box {
+            width: .Fill
+            height: .Fixed { cells: 11u16 }
+            gap: 0
+            background: color_bg_default()
+        }) { mut v =>
+            // Left: Bank Accounts A0..A7 Live Balance Bars
+            v.col(tui.Box {
+                width: .FillWeight { weight: 1u8 }
+                height: .Fill
+                border: .Rounded
+                border_color: if bank_ok { color_border_slate() } else { color_crimson() }
+                padding: tui.Insets { top: 0, right: 1, bottom: 0, left: 1 }
+                background: color_bg_default()
+            }) { mut v =>
+                v.rich(tui.TextOptions { foreground: color_title(), background: color_bg_default() }) { mut v =>
+                    v.span("BANK CONSERVATION VAULT ", tui.Style {
+                        foreground: color_title()
+                        background: color_bg_default()
+                        bold: true
+                    })
+                    v.span("SUM=${snap.bank_total}/${flatline.sim.core.INITIAL_BANK_TOTAL} CLR=${snap.bank_pending_clearing}", tui.Style {
+                        foreground: if bank_ok { color_emerald() } else { color_crimson() }
+                        background: color_bg_default()
+                    })
+                }
+                for idx in 0u64..flatline.sim.core.BANK_ACCOUNT_COUNT {
+                    let bal = account_balance_at(snap, idx)
+                    let (filled_s, empty_s) = split_block_bar(bal, scale_max, bank_bar_slots)
+                    let bar_fg = if bal > flatline.sim.core.INITIAL_ACCOUNT_BALANCE {
+                        color_emerald_bright()
+                    } else if bal < flatline.sim.core.INITIAL_ACCOUNT_BALANCE {
+                        color_amber()
+                    } else {
+                        color_emerald()
+                    }
+                    let delta_fg = if bal > flatline.sim.core.INITIAL_ACCOUNT_BALANCE {
+                        color_emerald()
+                    } else if bal < flatline.sim.core.INITIAL_ACCOUNT_BALANCE {
+                        color_amber()
+                    } else {
+                        color_slate()
+                    }
+                    v.rich(tui.TextOptions { foreground: color_text(), background: color_bg_default() }) { mut v =>
+                        v.span("A$idx  ", tui.Style {
+                            foreground: color_slate()
+                            background: color_bg_default()
+                            bold: true
+                        })
+                        v.span(filled_s, tui.Style { foreground: bar_fg, background: color_bg_default() })
+                        v.span(empty_s, tui.Style { foreground: color_track(), background: color_bg_default() })
+                        v.span("  ${format_pad_right(format_commas_u64(bal), 7)} ", tui.Style {
+                            foreground: color_text()
+                            background: color_bg_default()
+                        })
+                        v.span("(${format_delta_balance(bal)})", tui.Style {
+                            foreground: delta_fg
+                            background: color_bg_default()
+                        })
+                    }
+                }
+            }
+
+            // Right: SKU Inventory S0..S5 Live Stacked Conservation Meters
+            v.col(tui.Box {
+                width: .FillWeight { weight: 1u8 }
+                height: .Fill
+                border: .Rounded
+                border_color: if stock_ok { color_border_slate() } else { color_crimson() }
+                padding: tui.Insets { top: 0, right: 1, bottom: 0, left: 1 }
+                background: color_bg_default()
+            }) { mut v =>
+                v.rich(tui.TextOptions { foreground: color_title(), background: color_bg_default() }) { mut v =>
+                    v.span("INVENTORY CONSERVATION VAULT ", tui.Style {
+                        foreground: color_title()
+                        background: color_bg_default()
+                        bold: true
+                    })
+                    v.span("TOTAL=$stock_total/${flatline.sim.core.INITIAL_TOTAL_STOCK}", tui.Style {
+                        foreground: if stock_ok { color_emerald() } else { color_crimson() }
+                        background: color_bg_default()
+                    })
+                }
+                v.rich(tui.TextOptions { foreground: color_slate(), background: color_bg_default() }) { mut v =>
+                    v.span("█ avail (${snap.stock_available})   ", tui.Style {
+                        foreground: color_emerald()
+                        background: color_bg_default()
+                    })
+                    v.span("▓ resv (${snap.stock_reserved})   ", tui.Style {
+                        foreground: color_amber()
+                        background: color_bg_default()
+                    })
+                    v.span("▒ ship (${snap.stock_shipped})", tui.Style {
+                        foreground: color_cyan()
+                        background: color_bg_default()
+                    })
+                }
+                for idx in 0u64..flatline.sim.core.SKU_COUNT {
+                    let (avail, resv, ship) = sku_triplet_at(snap, idx)
+                    let sku_sum = std.u64.saturating_add(std.u64.saturating_add(avail, resv), ship)
+                    let (a_s, r_s, s_s) = split_sku_bar(avail, resv, ship, sku_bar_slots)
+                    v.rich(tui.TextOptions { foreground: color_text(), background: color_bg_default() }) { mut v =>
+                        v.span("S$idx  ", tui.Style {
+                            foreground: color_slate()
+                            background: color_bg_default()
+                            bold: true
+                        })
+                        if !a_s.is_empty() {
+                            v.span(a_s, tui.Style { foreground: color_emerald(), background: color_bg_default() })
+                        }
+                        if !r_s.is_empty() {
+                            v.span(r_s, tui.Style { foreground: color_amber(), background: color_bg_default() })
+                        }
+                        if !s_s.is_empty() {
+                            v.span(s_s, tui.Style { foreground: color_cyan(), background: color_bg_default() })
+                        }
+                        v.span("  av:${format_pad_u64(avail, 2)} rs:${format_pad_u64(resv, 2)} sh:${format_pad_u64(ship, 2)} ($sku_sum)", tui.Style {
+                            foreground: color_text()
+                            background: color_bg_default()
+                        })
+                    }
+                }
+                v.text(
+                    if stock_ok {
+                        "✓ All 6 SKUs conserved (40 units/SKU = 240 total)"
+                    } else {
+                        "✗ Inventory conservation violation detected!"
+                    },
+                    tui.TextOptions {
+                        foreground: if stock_ok { color_slate() } else { color_crimson() }
+                        background: color_bg_default()
+                    },
+                )
+            }
+        }
+
+        // Panel 4: Live Chaos Event Feed (Fill remaining height)
+        v.col(tui.Box {
+            width: .Fill
+            height: .Fill
+            border: .Rounded
+            border_color: if has_violations || state.failed { color_crimson() } else { color_border_slate() }
+            padding: tui.Insets { top: 0, right: 1, bottom: 0, left: 1 }
+            background: color_bg_default()
+        }) { mut v =>
+            v.row(tui.Box {
+                width: .Fill
+                justify: .SpaceBetween
+                background: color_bg_default()
+            }) { mut v =>
+                v.text("LIVE CHAOS & LIFECYCLE EVENT FEED", tui.TextOptions {
+                    foreground: color_title()
+                    background: color_bg_default()
+                    bold: true
+                })
+                if has_violations {
+                    let first_v = snap.violations[0]
+                    let detail = truncate_sanitized("${first_v.invariant_name}: ${first_v.detail}", 68)
+                    v.text("✗ VIOLATION: $detail", tui.TextOptions {
+                        foreground: color_crimson()
+                        background: color_bg_default()
+                        bold: true
+                    })
+                } else if state.failed {
+                    let clean_err = truncate_sanitized(state.status_banner, 68)
+                    v.text("✗ ERROR: $clean_err", tui.TextOptions {
+                        foreground: color_crimson()
+                        background: color_bg_default()
+                        bold: true
+                    })
+                } else if !state.status_banner.is_empty() {
+                    let clean_banner = truncate_sanitized(state.status_banner, 68)
+                    v.text("● $clean_banner", tui.TextOptions {
+                        foreground: color_amber()
+                        background: color_bg_default()
+                    })
+                } else {
+                    v.text("● live oracle active", tui.TextOptions {
+                        foreground: color_emerald()
+                        background: color_bg_default()
+                    })
+                }
+            }
+            let ev_len = snap.recent_events.len()
+            if ev_len == 0 {
+                draw_tagged_event_line(mut v, snap.last_event, feed_max_bytes)
+            } else {
+                let start_ev = if ev_len > feed_rows { ev_len - feed_rows } else { 0 }
+                for idx in start_ev..ev_len {
+                    draw_tagged_event_line(mut v, snap.recent_events[idx], feed_max_bytes)
+                }
+            }
+        }
+
+        // Panel 5: Interactive Hotkey Footer (3 rows)
+        let key_fg = if state.finished { color_slate() } else { color_cyan() }
+        let lbl_fg = color_slate()
+        v.row(tui.Box {
+            width: .Fill
+            height: .Fixed { cells: 3u16 }
+            border: .Rounded
+            border_color: color_border_slate()
+            padding: tui.Insets { top: 0, right: 1, bottom: 0, left: 1 }
+            justify: .SpaceBetween
+            background: color_bg_default()
+        }) { mut v =>
+            v.rich(tui.TextOptions {
+                foreground: lbl_fg
+                background: color_bg_default()
+            }) { mut v =>
+                v.span("[Space]", tui.Style { foreground: key_fg, background: color_bg_default(), bold: !state.finished, dim: state.finished })
+                v.span(" Pause  ", tui.Style { foreground: lbl_fg, background: color_bg_default(), dim: state.finished })
+                v.span("[s]", tui.Style { foreground: key_fg, background: color_bg_default(), bold: !state.finished, dim: state.finished })
+                v.span(" 10x Spike  ", tui.Style { foreground: lbl_fg, background: color_bg_default(), dim: state.finished })
+                v.span("[c]", tui.Style { foreground: key_fg, background: color_bg_default(), bold: !state.finished, dim: state.finished })
+                v.span(" Crash  ", tui.Style { foreground: lbl_fg, background: color_bg_default(), dim: state.finished })
+                v.span("[r]", tui.Style { foreground: key_fg, background: color_bg_default(), bold: !state.finished, dim: state.finished })
+                v.span(" Reconcile  ", tui.Style { foreground: lbl_fg, background: color_bg_default(), dim: state.finished })
+                v.span("[p]", tui.Style { foreground: key_fg, background: color_bg_default(), bold: !state.finished, dim: state.finished })
+                v.span(" Pause Q  ", tui.Style { foreground: lbl_fg, background: color_bg_default(), dim: state.finished })
+                v.span("[d]", tui.Style { foreground: key_fg, background: color_bg_default(), bold: !state.finished, dim: state.finished })
+                v.span(" Power Cut  ", tui.Style { foreground: lbl_fg, background: color_bg_default(), dim: state.finished })
+                v.span("[+/-]", tui.Style { foreground: key_fg, background: color_bg_default(), bold: !state.finished, dim: state.finished })
+                v.span(" Speed  ", tui.Style { foreground: lbl_fg, background: color_bg_default(), dim: state.finished })
+                v.span("[q]", tui.Style { foreground: color_cyan(), background: color_bg_default(), bold: true })
+                v.span(" Quit", tui.Style { foreground: lbl_fg, background: color_bg_default() })
+            }
+            if state.finished {
+                v.text("CONTROLS LOCKED (FINISHED)", tui.TextOptions {
+                    foreground: color_slate()
+                    background: color_bg_default()
+                    dim: true
+                })
+            }
+        }
+    }
+}

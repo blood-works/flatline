@@ -36,7 +36,7 @@ Use JSON diagnostics, `test --failed`, VM traces, replay tokens; report refusals
 | `apps/demo/` | [AGENTS.md](apps/demo/AGENTS.md) |
 | `apps/web/` | [AGENTS.md](apps/web/AGENTS.md) |
 | `verify/` | [AGENTS.md](verify/AGENTS.md) |
-| `apps/cli/` | `flatline.cli` (`caps`: `[.Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio,.Tty]`; `test_caps`: minus `.Process, .Tty`): `@derive(cli.Command)`, `pkg/tui`, root AWS-LC; `apps/cli/cli_tests.blood` `@tag("pg")` (`crypto.awslc.{Sys, Live}` + `tls.Disabled`) |
+| `apps/cli/` | `flatline.cli` (`caps`: `[.Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio,.Tty]`; `test_caps`: minus `.Process, .Tty`): `@derive(cli.Command)`, `pkg/tui`, root AWS-LC; `apps/cli/tests/pg_tests.blood` `@tag("pg")` (`crypto.awslc.{Sys, Live}` + `tls.Disabled`) |
 | `apps/dev-cli/` | `flatline.dev`: separate prefix; disposable-app install tests |
 | `apps/bench/` | `flatline.bench`: 8 `bench_*` + `profile_main` (`0B` live heap); no crypto/TLS/HTTP |
 | Docs/scripts | [docs/README.md](docs/README.md), `scripts/`, `tools/agents/` |

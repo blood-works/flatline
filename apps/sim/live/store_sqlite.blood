@@ -1,0 +1,386 @@
+namespace flatline.sim
+
+// =============================================================================
+// SQLite File-Backed LiveStore Backend (WAL + synchronous = FULL)
+// =============================================================================
+
+/// Owned linear handle to auxiliary live tables on a durable SQLite database file.
+pub linear struct LiveSqlite {
+    priv db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>
+}
+
+priv struct LiveTxError {
+    err: flatline.workflow.StoreError
+}
+
+/// Open a WAL-mode SQLite connection on `path` managing the 4 `flatline_live_*` auxiliary tables
+/// and bounded terminal workflow pruning.
+pub fn LiveSqlite.open(path: str) -> LiveSqlite needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let db = bsqlite.Database.open_rw(path) catch { err => fail live_map_bsqlite(err) }
+    db.set_busy_timeout(std.time.seconds(5))
+    let init_res = try init_live_sqlite_schema(mut db)
+    match init_res {
+        .Ok(()) => LiveSqlite {
+            db: std.sync.Shared.new_mutex(move db)
+        }
+        .Err(err) => {
+            bsqlite.Database.close(move db)
+            fail err
+        }
+    }
+}
+
+/// Share the underlying mutex handle for wiring `LiveStore.Sqlite`.
+pub fn LiveSqlite.handle(s: LiveSqlite) -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> {
+    s.db.share()
+}
+
+/// Release this handle to the SQLite live store connection.
+pub fn LiveSqlite.close(move s: LiveSqlite) needs { std.sys.Fs } {
+    let LiveSqlite { db } = move s
+    live_release_sqlite(move db)
+}
+
+/// SQLite-backed `LiveStore` layer sharing the durable database file via WAL + `busy_timeout`.
+pub layer LiveStore.Sqlite(
+    move handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>,
+): LiveStore needs { std.sys.Fs } {
+    defer live_release_sqlite(move handle)
+
+    fn ensure_initialized(now_ns: u64) fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction_immediate { mut tx =>
+                sqlite_ensure_rollup_tx(mut tx, now_ns) catch { err => fail LiveTxError { err } }
+            } catch {
+                LiveTxError { err } => fail err
+                db_err => fail live_map_bsqlite(db_err)
+            }
+        }
+    }
+
+    fn load_rollup() -> LiveRollup fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            sqlite_load_rollup_conn(mut db)?
+        }
+    }
+
+    fn record_rollup_delta(delta: RollupDelta, now_ns: u64) fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction_immediate { mut tx =>
+                sqlite_ensure_rollup_tx(mut tx, now_ns) catch { err => fail LiveTxError { err } }
+                let cur = sqlite_load_rollup_conn(mut tx) catch { err => fail LiveTxError { err } }
+                apply_rollup_delta(mut cur, delta, now_ns)
+                sqlite_save_rollup_tx(mut tx, cur) catch { err => fail LiveTxError { err } }
+            } catch {
+                LiveTxError { err } => fail err
+                db_err => fail live_map_bsqlite(db_err)
+            }
+        }
+    }
+
+    fn append_event(now_ns: u64, event: flatline.sim.core.VisualEvent) -> u64 fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction_immediate { mut tx =>
+                sqlite_ensure_rollup_tx(mut tx, now_ns) catch { err => fail LiveTxError { err } }
+                let cur = sqlite_load_rollup_conn(mut tx) catch { err => fail LiveTxError { err } }
+                let seq = if cur.next_event_seq == 0 { 1 } else { cur.next_event_seq }
+                cur.next_event_seq = std.u64.saturating_add(seq, 1)
+                if now_ns > cur.updated_at_ns {
+                    cur.updated_at_ns = now_ns
+                }
+                sqlite_save_rollup_tx(mut tx, cur) catch { err => fail LiveTxError { err } }
+
+                let stamped = stamp_visual_event_seq(event, seq)
+                let encoded = std.json.encode(stamped)
+                live_sql_exec_params(
+                    mut tx,
+                    "INSERT INTO flatline_live_events (seq, at_ns, event_json) VALUES (?1, ?2, ?3)",
+                    [live_u64_param(seq), live_u64_param(now_ns), bsqlite.OwnedVal.text(encoded)],
+                ) catch { err => fail LiveTxError { err } }
+
+                if seq > MAX_LIVE_EVENTS {
+                    let cutoff = seq - MAX_LIVE_EVENTS
+                    live_sql_exec_params(
+                        mut tx,
+                        "DELETE FROM flatline_live_events WHERE seq <= ?1",
+                        [live_u64_param(cutoff)],
+                    ) catch { err => fail LiveTxError { err } }
+                }
+                seq
+            } catch {
+                LiveTxError { err } => fail err
+                db_err => fail live_map_bsqlite(db_err)
+            }
+        }
+    }
+
+    fn event_count() -> u64 fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            let rs = live_sql_query_params(mut db, "SELECT COUNT(*) FROM flatline_live_events", [])?
+            if rs.is_empty() {
+                return 0
+            }
+            let c = live_cell_i64(rs, 0, 0, "count")?
+            if c < 0 { 0 } else { c.to_u64() }
+        }
+    }
+
+    fn load_recent_events(limit: u64) -> (u64, Vec<(u64, flatline.sim.core.VisualEvent)>) fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            let r = sqlite_load_rollup_conn(mut db)?
+            let latest = rollup_latest_seq(r)
+            let cap = std.num.min(limit, MAX_LIVE_EVENTS)
+            let rs = live_sql_query_params(
+                mut db,
+                "SELECT seq, event_json FROM (SELECT seq, event_json FROM flatline_live_events ORDER BY seq DESC LIMIT ?1) sub ORDER BY seq ASC",
+                [bsqlite.OwnedVal.Int(live_clamp_i64(cap))],
+            )?
+            let out: Vec<(u64, flatline.sim.core.VisualEvent)> = Vec.with_capacity(rs.len())
+            for row in 0u64..rs.len() {
+                let seq = live_cell_u64(rs, row, 0, "seq")?
+                let raw = live_cell_str(rs, row, 1, "event_json")?
+                let ev = std.json.decode<flatline.sim.core.VisualEvent>(raw) catch {
+                    err => fail flatline.workflow.StoreError.Backend {
+                        detail: "decode live event $seq failed: ${err.format()}"
+                    }
+                }
+                out.push((seq, ev))
+            }
+            (latest, out)
+        }
+    }
+
+    fn upsert_node(node: ClusterNodeStatus) fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            live_sql_exec_params(
+                mut db,
+                """
+INSERT INTO flatline_live_nodes (node_id, role, status, active_workflow_id, last_heartbeat_ns, handled_count)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+ON CONFLICT(node_id) DO UPDATE SET
+    role = excluded.role,
+    status = excluded.status,
+    active_workflow_id = excluded.active_workflow_id,
+    last_heartbeat_ns = excluded.last_heartbeat_ns,
+    handled_count = excluded.handled_count
+""",
+                [
+                    bsqlite.OwnedVal.text(node.node_id)
+                    bsqlite.OwnedVal.text(node.role)
+                    bsqlite.OwnedVal.text(node.status)
+                    bsqlite.OwnedVal.text(node.active_workflow_id)
+                    live_u64_param(node.last_heartbeat_ns)
+                    live_u64_param(node.handled_count)
+                ],
+            )?
+        }
+    }
+
+    fn list_nodes() -> Vec<ClusterNodeStatus> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            let rs = live_sql_query_params(
+                mut db,
+                "SELECT node_id, role, status, active_workflow_id, last_heartbeat_ns, handled_count FROM flatline_live_nodes ORDER BY node_id ASC",
+                [],
+            )?
+            let out: Vec<ClusterNodeStatus> = Vec.with_capacity(rs.len())
+            for row in 0u64..rs.len() {
+                out.push(ClusterNodeStatus {
+                    node_id: live_cell_str(rs, row, 0, "node_id")?
+                    role: live_cell_str(rs, row, 1, "role")?
+                    status: live_cell_str(rs, row, 2, "status")?
+                    active_workflow_id: live_cell_str(rs, row, 3, "active_workflow_id")?
+                    last_heartbeat_ns: live_cell_u64(rs, row, 4, "last_heartbeat_ns")?
+                    handled_count: live_cell_u64(rs, row, 5, "handled_count")?
+                })
+            }
+            out
+        }
+    }
+
+    fn enqueue_chaos(kind: str, target: str, now_ns: u64, expires_at_ns: u64) -> u64 fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction_immediate { mut tx =>
+                let rs = live_sql_query_params(
+                    mut tx,
+                    "SELECT cmd_id FROM flatline_live_chaos_cmd ORDER BY cmd_id DESC LIMIT 1",
+                    [],
+                ) catch { err => fail LiveTxError { err } }
+                let next_id: u64 = if rs.is_empty() {
+                    1
+                } else {
+                    let prev = live_cell_u64(rs, 0, 0, "cmd_id") catch { err => fail LiveTxError { err } }
+                    std.u64.saturating_add(prev, 1)
+                }
+                live_sql_exec_params(
+                    mut tx,
+                    "INSERT INTO flatline_live_chaos_cmd (cmd_id, kind, target, issued_at_ns, expires_at_ns, consumed_at_ns, consumed_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '')",
+                    [
+                        live_u64_param(next_id)
+                        bsqlite.OwnedVal.text(kind)
+                        bsqlite.OwnedVal.text(target)
+                        live_u64_param(now_ns)
+                        live_u64_param(expires_at_ns)
+                        live_u64_param(0)
+                    ],
+                ) catch { err => fail LiveTxError { err } }
+                next_id
+            } catch {
+                LiveTxError { err } => fail err
+                db_err => fail live_map_bsqlite(db_err)
+            }
+        }
+    }
+
+    fn claim_crash_cmd(worker_id: str, now_ns: u64) -> Option<ChaosCommand> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction_immediate { mut tx =>
+                let rs = live_sql_query_params(
+                    mut tx,
+                    "SELECT cmd_id, kind, target, issued_at_ns, expires_at_ns FROM flatline_live_chaos_cmd WHERE consumed_at_ns = ?1 AND kind = 'crash_worker' ORDER BY cmd_id ASC LIMIT 32",
+                    [live_u64_param(0)],
+                ) catch { err => fail LiveTxError { err } }
+                for row in 0u64..rs.len() {
+                    let cmd_id = live_cell_u64(rs, row, 0, "cmd_id") catch { err => fail LiveTxError { err } }
+                    let kind = live_cell_str(rs, row, 1, "kind") catch { err => fail LiveTxError { err } }
+                    let target = live_cell_str(rs, row, 2, "target") catch { err => fail LiveTxError { err } }
+                    let issued_at_ns = live_cell_u64(rs, row, 3, "issued_at_ns") catch { err => fail LiveTxError { err } }
+                    let expires_at_ns = live_cell_u64(rs, row, 4, "expires_at_ns") catch { err => fail LiveTxError { err } }
+
+                    if expires_at_ns > 0 && now_ns >= expires_at_ns {
+                        live_sql_exec_params(
+                            mut tx,
+                            "UPDATE flatline_live_chaos_cmd SET consumed_at_ns = ?1, consumed_by = 'expired' WHERE cmd_id = ?2",
+                            [live_u64_param(now_ns), live_u64_param(cmd_id)],
+                        ) catch { err => fail LiveTxError { err } }
+                        continue
+                    }
+                    if target.is_empty() || target == worker_id {
+                        live_sql_exec_params(
+                            mut tx,
+                            "UPDATE flatline_live_chaos_cmd SET consumed_at_ns = ?1, consumed_by = ?2 WHERE cmd_id = ?3",
+                            [live_u64_param(now_ns), bsqlite.OwnedVal.text(worker_id), live_u64_param(cmd_id)],
+                        ) catch { err => fail LiveTxError { err } }
+                        return .Some(ChaosCommand {
+                            cmd_id
+                            kind
+                            target
+                            issued_at_ns
+                            expires_at_ns
+                            consumed_at_ns: now_ns
+                            consumed_by: worker_id.clone()
+                        })
+                    }
+                }
+                .None
+            } catch {
+                LiveTxError { err } => fail err
+                db_err => fail live_map_bsqlite(db_err)
+            }
+        }
+    }
+
+    fn list_active_chaos(now_ns: u64) -> Vec<ChaosCommand> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            let rs = live_sql_query_params(
+                mut db,
+                "SELECT cmd_id, kind, target, issued_at_ns, expires_at_ns FROM flatline_live_chaos_cmd WHERE consumed_at_ns = ?1 ORDER BY cmd_id ASC",
+                [live_u64_param(0)],
+            )?
+            let out: Vec<ChaosCommand> = []
+            for row in 0u64..rs.len() {
+                let expires_at_ns = live_cell_u64(rs, row, 4, "expires_at_ns")?
+                if expires_at_ns == 0 || now_ns < expires_at_ns {
+                    out.push(ChaosCommand {
+                        cmd_id: live_cell_u64(rs, row, 0, "cmd_id")?
+                        kind: live_cell_str(rs, row, 1, "kind")?
+                        target: live_cell_str(rs, row, 2, "target")?
+                        issued_at_ns: live_cell_u64(rs, row, 3, "issued_at_ns")?
+                        expires_at_ns
+                        consumed_at_ns: 0
+                        consumed_by: ""
+                    })
+                }
+            }
+            out
+        }
+    }
+
+    fn consume_expired_interference(now_ns: u64) -> Vec<ChaosCommand> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction_immediate { mut tx =>
+                let rs = live_sql_query_params(
+                    mut tx,
+                    "SELECT cmd_id, kind, target, issued_at_ns, expires_at_ns FROM flatline_live_chaos_cmd WHERE consumed_at_ns = ?1 AND kind IN ('queue_outage', 'comms_jam') AND expires_at_ns > ?1 AND expires_at_ns <= ?2 ORDER BY cmd_id ASC",
+                    [live_u64_param(0), live_u64_param(now_ns)],
+                ) catch { err => fail LiveTxError { err } }
+                let out: Vec<ChaosCommand> = Vec.with_capacity(rs.len())
+                for row in 0u64..rs.len() {
+                    let cmd_id = live_cell_u64(rs, row, 0, "cmd_id") catch { err => fail LiveTxError { err } }
+                    live_sql_exec_params(
+                        mut tx,
+                        "UPDATE flatline_live_chaos_cmd SET consumed_at_ns = ?1, consumed_by = 'auto_recover' WHERE cmd_id = ?2",
+                        [live_u64_param(now_ns), live_u64_param(cmd_id)],
+                    ) catch { err => fail LiveTxError { err } }
+                    out.push(ChaosCommand {
+                        cmd_id
+                        kind: live_cell_str(rs, row, 1, "kind") catch { err => fail LiveTxError { err } }
+                        target: live_cell_str(rs, row, 2, "target") catch { err => fail LiveTxError { err } }
+                        issued_at_ns: live_cell_u64(rs, row, 3, "issued_at_ns") catch { err => fail LiveTxError { err } }
+                        expires_at_ns: live_cell_u64(rs, row, 4, "expires_at_ns") catch { err => fail LiveTxError { err } }
+                        consumed_at_ns: now_ns
+                        consumed_by: "auto_recover"
+                    })
+                }
+                out
+            } catch {
+                LiveTxError { err } => fail err
+                db_err => fail live_map_bsqlite(db_err)
+            }
+        }
+    }
+
+    fn prune_terminal_workflows(max_retained: u64) -> u64 fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction_immediate { mut tx =>
+                let count_rs = live_sql_query_params(
+                    mut tx,
+                    "SELECT COUNT(*) FROM workflows WHERE $TERMINAL_WORKFLOW_PRED",
+                    [],
+                ) catch { err => fail LiveTxError { err } }
+                let total_raw = if count_rs.is_empty() {
+                    0i64
+                } else {
+                    live_cell_i64(count_rs, 0, 0, "count") catch { err => fail LiveTxError { err } }
+                }
+                let total_term = if total_raw < 0 { 0u64 } else { total_raw.to_u64() }
+                if total_term <= max_retained {
+                    return 0u64
+                }
+                let excess = total_term - max_retained
+                let ids_rs = live_sql_query_params(
+                    mut tx,
+                    "SELECT workflow_id FROM workflows WHERE $TERMINAL_WORKFLOW_PRED ORDER BY updated_at_ns ASC, workflow_id ASC LIMIT ?1",
+                    [bsqlite.OwnedVal.Int(live_clamp_i64(excess))],
+                ) catch { err => fail LiveTxError { err } }
+                let pruned: u64 = 0
+                for row in 0u64..ids_rs.len() {
+                    let wf_id = live_cell_str(ids_rs, row, 0, "workflow_id") catch { err => fail LiveTxError { err } }
+                    let p = [bsqlite.OwnedVal.text(wf_id)]
+                    live_sql_exec_params(mut tx, "DELETE FROM barrier_children WHERE barrier_id IN (SELECT barrier_id FROM barriers WHERE parent_workflow_id = ?1)", p) catch { err => fail LiveTxError { err } }
+                    live_sql_exec_params(mut tx, "DELETE FROM barriers WHERE parent_workflow_id = ?1", p) catch { err => fail LiveTxError { err } }
+                    live_sql_exec_params(mut tx, "DELETE FROM intents WHERE workflow_id = ?1", p) catch { err => fail LiveTxError { err } }
+                    live_sql_exec_params(mut tx, "DELETE FROM timers WHERE workflow_id = ?1", p) catch { err => fail LiveTxError { err } }
+                    live_sql_exec_params(mut tx, "DELETE FROM signals WHERE workflow_id = ?1", p) catch { err => fail LiveTxError { err } }
+                    live_sql_exec_params(mut tx, "DELETE FROM audit_log WHERE workflow_id = ?1", p) catch { err => fail LiveTxError { err } }
+                    live_sql_exec_params(mut tx, "DELETE FROM workflows WHERE workflow_id = ?1", p) catch { err => fail LiveTxError { err } }
+                    pruned = std.u64.saturating_add(pruned, 1)
+                }
+                pruned
+            } catch {
+                LiveTxError { err } => fail err
+                db_err => fail live_map_bsqlite(db_err)
+            }
+        }
+    }
+}

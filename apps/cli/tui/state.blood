@@ -1,0 +1,247 @@
+namespace flatline.cli
+
+/// Active dashboard view tab in the operator TUI.
+@derive(Copy, Eq, Show)
+pub enum OperatorTab {
+    Workflows
+    DeadLetters
+    UnknownOutcomes
+    Barriers
+}
+
+/// Immutable point-in-time snapshot loaded from `flatline.workflow.Store` for the operator TUI.
+@derive(Eq, Show)
+pub struct OperatorSnapshot {
+    pub workflows: Vec<flatline.workflow.SnapshotEnvelope>
+    pub dead_letters: Vec<flatline.workflow.ActivityIntent>
+    pub unknown_outcomes: Vec<flatline.workflow.ActivityIntent>
+    pub more_dead_letters: bool = false
+    pub more_unknown: bool = false
+    pub watched_barrier: Option<flatline.workflow.BatchBarrier>
+}
+
+/// Asynchronous store commands emitted by the pure TUI reducer and executed on the background worker fiber.
+@derive(Eq, Show)
+pub enum StoreCommand {
+    Refresh
+    ReconcileNotExecuted { idempotency_key: str, expected_attempt: u64, evidence: flatline.workflow.OperatorEvidence }
+    ReconcileFailed { idempotency_key: str, expected_attempt: u64, detail: str, evidence: flatline.workflow.OperatorEvidence }
+    BulkReplayDlq { reviewed: Vec<flatline.workflow.ReviewedAttempt>, evidence: flatline.workflow.OperatorEvidence }
+}
+
+/// UI and background-worker messages routed through the operator TUI state machine.
+@derive(Eq, Show)
+pub enum OperatorMsg {
+    SelectTab(OperatorTab)
+    SelectRow(u64)
+    RequestRefresh
+    RequestReconcileNotExecuted
+    RequestReconcileFailed
+    RequestBulkReplayDlq
+    Loaded(OperatorSnapshot)
+    ActionCompleted { message: str, snapshot: OperatorSnapshot }
+    ActionFailed { message: str }
+    DismissStatus
+    Quit
+}
+
+/// Retained UI state for the Flatline operator TUI dashboard.
+@derive(Eq, Show)
+pub struct OperatorState {
+    pub evidence: Option<flatline.workflow.OperatorEvidence> = .None
+    pub workflows: Vec<flatline.workflow.SnapshotEnvelope> = []
+    pub dead_letters: Vec<flatline.workflow.ActivityIntent> = []
+    pub unknown_outcomes: Vec<flatline.workflow.ActivityIntent> = []
+    pub more_dead_letters: bool = false
+    pub more_unknown: bool = false
+    pub watched_barrier: Option<flatline.workflow.BatchBarrier> = .None
+    pub active_tab: OperatorTab = .Workflows
+    pub selected_idx: u64 = 0
+    pub status_banner: Option<str> = .None
+    pub queue_filter: Option<str> = .None
+    pub barrier_id: Option<str> = .None
+}
+
+priv const LIST_WINDOW_ROWS: u64 = 10
+
+priv fn list_window_bounds(total: u64, selected: u64, window: u64) -> (u64, u64) {
+    if total <= window {
+        return (0, total)
+    }
+    let sel = if selected >= total { total - 1 } else { selected }
+    let half = window / 2
+    let tail_span = window - half
+    let start = if sel <= half {
+        0
+    } else if sel >= total - tail_span {
+        total - window
+    } else {
+        sel - half
+    }
+    (start, start + window)
+}
+
+priv fn compute_barrier_progress(bar: flatline.workflow.BatchBarrier) -> (u64, u16) {
+    let done = std.u64.saturating_add(
+        std.u64.saturating_add(bar.succeeded, bar.failed),
+        bar.dead_lettered,
+    )
+    let permille: u16 = if bar.total == 0 {
+        0u16
+    } else {
+        let clamped = std.num.min(done, bar.total)
+        if clamped == bar.total {
+            1000u16
+        } else if clamped <= std.u64.MAX / 1000u64 {
+            ((clamped * 1000u64) / bar.total).to_u16()
+        } else {
+            std.num.min(clamped / (bar.total / 1000u64), 1000u64).to_u16()
+        }
+    }
+    (done, permille)
+}
+
+priv fn active_tab_len(state: OperatorState) -> u64 {
+    match state.active_tab {
+        .Workflows => state.workflows.len()
+        .DeadLetters => state.dead_letters.len()
+        .UnknownOutcomes => state.unknown_outcomes.len()
+        .Barriers => if state.watched_barrier.is_some() { 1 } else { 0 }
+    }
+}
+
+priv fn clamp_selection(mut state: OperatorState) {
+    let n = active_tab_len(state)
+    if n == 0 {
+        state.selected_idx = 0
+    } else if state.selected_idx >= n {
+        state.selected_idx = n - 1
+    }
+}
+
+priv fn apply_snapshot(mut state: OperatorState, move snap: OperatorSnapshot) {
+    state.more_dead_letters = snap.more_dead_letters
+    state.more_unknown = snap.more_unknown
+    state.workflows = snap.workflows
+    state.dead_letters = snap.dead_letters
+    state.unknown_outcomes = snap.unknown_outcomes
+    state.watched_barrier = snap.watched_barrier
+    clamp_selection(mut state)
+}
+
+/// Pure TUI state reducer matching `tui.run`'s effect-free `on` callback contract.
+pub fn update_operator_ui(
+    mut state: OperatorState,
+    msg: OperatorMsg,
+) -> (tui.Action, Option<StoreCommand>) {
+    match msg {
+        .SelectTab(tab) => {
+            state.active_tab = tab
+            state.selected_idx = 0
+            clamp_selection(mut state)
+            (.Redraw, .None)
+        }
+        .SelectRow(idx) => {
+            let n = active_tab_len(state)
+            if n == 0 {
+                state.selected_idx = 0
+            } else if idx >= n {
+                state.selected_idx = n - 1
+            } else {
+                state.selected_idx = idx
+            }
+            (.Redraw, .None)
+        }
+        .RequestRefresh => {
+            state.status_banner = .Some("Refreshing store snapshot...")
+            (.Redraw, .Some(.Refresh))
+        }
+        .RequestReconcileNotExecuted => {
+            if state.active_tab != .UnknownOutcomes {
+                state.status_banner = .Some("Switch to the Unknown Outcomes tab before reconciling")
+                return (.Redraw, .None)
+            }
+            let n = state.unknown_outcomes.len()
+            if n == 0 {
+                state.status_banner = .Some("No unknown-outcome intent selected")
+                return (.Redraw, .None)
+            }
+            let idx = if state.selected_idx >= n { n - 1 } else { state.selected_idx }
+            let .Some(evidence) = state.evidence.clone() else {
+                state.status_banner = .Some("Start tui with --actor and --evidence for one reviewed action")
+                return (.Redraw, .None)
+            }
+            if !evidence.late_effect_excluded {
+                state.status_banner = .Some("First rule out a late provider effect and supply --late-effect-excluded")
+                return (.Redraw, .None)
+            }
+            state.evidence = .None
+            let key = state.unknown_outcomes[idx].idempotency_key.clone()
+            state.status_banner = .Some("Reconciling ${sanitize_inline(key)} as not executed...")
+            (.Redraw, .Some(.ReconcileNotExecuted { idempotency_key: key, expected_attempt: state.unknown_outcomes[idx].attempt, evidence }))
+        }
+        .RequestReconcileFailed => {
+            if state.active_tab != .UnknownOutcomes {
+                state.status_banner = .Some("Switch to the Unknown Outcomes tab before reconciling")
+                return (.Redraw, .None)
+            }
+            let n = state.unknown_outcomes.len()
+            if n == 0 {
+                state.status_banner = .Some("No unknown-outcome intent selected")
+                return (.Redraw, .None)
+            }
+            let idx = if state.selected_idx >= n { n - 1 } else { state.selected_idx }
+            let .Some(evidence) = state.evidence.clone() else {
+                state.status_banner = .Some("Start tui with --actor and --evidence for one reviewed action")
+                return (.Redraw, .None)
+            }
+            state.evidence = .None
+            let key = state.unknown_outcomes[idx].idempotency_key.clone()
+            state.status_banner = .Some("Reconciling ${sanitize_inline(key)} as failed...")
+            (.Redraw, .Some(.ReconcileFailed {
+                idempotency_key: key
+                expected_attempt: state.unknown_outcomes[idx].attempt
+                detail: "operator-reconciled-failed"
+                evidence
+            }))
+        }
+        .RequestBulkReplayDlq => {
+            if state.active_tab != .DeadLetters {
+                state.status_banner = .Some("Switch to the Dead Letters tab before bulk replaying")
+                return (.Redraw, .None)
+            }
+            if state.dead_letters.is_empty() {
+                state.status_banner = .Some("No dead-letter intents to replay")
+                return (.Redraw, .None)
+            }
+            let .Some(evidence) = state.evidence.clone() else {
+                state.status_banner = .Some("Start tui with --actor and --evidence for one reviewed action")
+                return (.Redraw, .None)
+            }
+            state.evidence = .None
+            let (start, end) = list_window_bounds(state.dead_letters.len(), state.selected_idx, LIST_WINDOW_ROWS)
+            let reviewed = flatline.workflow.reviewed_attempts(state.dead_letters.slice(start, end))
+            state.status_banner = .Some("Replaying the displayed dead letters...")
+            (.Redraw, .Some(.BulkReplayDlq { reviewed, evidence }))
+        }
+        .Loaded(snap) => {
+            apply_snapshot(mut state, snap.clone())
+            state.status_banner = .None
+            (.Redraw, .None)
+        }
+        .ActionCompleted { message, snapshot } => {
+            apply_snapshot(mut state, snapshot.clone())
+            state.status_banner = .Some(message.clone())
+            (.Redraw, .None)
+        }
+        .ActionFailed { message } => {
+            state.status_banner = .Some(message.clone())
+            (.Redraw, .None)
+        }
+        .DismissStatus => {
+            state.status_banner = .None
+            (.Redraw, .None)
+        }
+        .Quit => (.Quit, .None),
+    }
+}

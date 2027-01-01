@@ -1,0 +1,211 @@
+namespace flatline.sim
+
+// =============================================================================
+// In-Memory LiveStore Backend (unit tests & :memory: SQLite mode)
+// =============================================================================
+
+priv struct LiveMemoryState {
+    rollup: LiveRollup = LiveRollup {}
+    nodes: std.BTreeMap<str, ClusterNodeStatus>
+    events: Vec<(u64, flatline.sim.core.VisualEvent)>
+    chaos_cmds: Vec<ChaosCommand>
+    next_cmd_id: u64 = 1
+}
+
+/// Owned handle for an in-memory `LiveStore` implementation.
+pub linear struct LiveMemory {
+    priv state: std.sync.Shared<std.sync.Mutex<LiveMemoryState>>
+}
+
+/// Create an empty in-memory `LiveMemory` handle.
+pub fn LiveMemory.new() -> LiveMemory {
+    LiveMemory {
+        state: std.sync.Shared.new_mutex(LiveMemoryState {
+            rollup: LiveRollup {}
+            nodes: std.BTreeMap.new()
+            events: []
+            chaos_cmds: []
+            next_cmd_id: 1
+        })
+    }
+}
+
+/// Share the underlying mutex handle for wiring `LiveStore.Memory`.
+pub fn LiveMemory.handle(m: LiveMemory) -> std.sync.Shared<std.sync.Mutex<LiveMemoryState>> {
+    m.state.share()
+}
+
+/// Release this handle to the in-memory live store state.
+pub fn LiveMemory.close(move m: LiveMemory) {
+    let LiveMemory { state } = move m
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn trim_memory_events(mut events: Vec<(u64, flatline.sim.core.VisualEvent)>, cap: u64) {
+    if events.len() <= cap {
+        return
+    }
+    let start = events.len() - cap
+    let kept: Vec<(u64, flatline.sim.core.VisualEvent)> = Vec.with_capacity(cap)
+    for i in start..events.len() {
+        kept.push(events[i].clone())
+    }
+    events = kept
+}
+
+/// In-memory `LiveStore` layer backed by `LiveMemory.handle()`.
+pub layer LiveStore.Memory(
+    move handle: std.sync.Shared<std.sync.Mutex<LiveMemoryState>>,
+): LiveStore {
+    fn ensure_initialized(now_ns: u64) fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            if st.rollup.started_at_ns == 0 {
+                st.rollup.started_at_ns = now_ns
+                st.rollup.updated_at_ns = now_ns
+            }
+            if st.rollup.next_event_seq == 0 {
+                st.rollup.next_event_seq = 1
+            }
+        }
+    }
+
+    fn load_rollup() -> LiveRollup fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            st.rollup
+        }
+    }
+
+    fn record_rollup_delta(delta: RollupDelta, now_ns: u64) fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            apply_rollup_delta(mut st.rollup, delta, now_ns)
+        }
+    }
+
+    fn append_event(now_ns: u64, event: flatline.sim.core.VisualEvent) -> u64 fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            let seq = if st.rollup.next_event_seq == 0 { 1 } else { st.rollup.next_event_seq }
+            st.rollup.next_event_seq = std.u64.saturating_add(seq, 1)
+            if st.rollup.started_at_ns == 0 {
+                st.rollup.started_at_ns = now_ns
+            }
+            if now_ns > st.rollup.updated_at_ns {
+                st.rollup.updated_at_ns = now_ns
+            }
+            st.events.push((seq, stamp_visual_event_seq(event, seq)))
+            trim_memory_events(mut st.events, MAX_LIVE_EVENTS)
+            seq
+        }
+    }
+
+    fn event_count() -> u64 fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            st.events.len()
+        }
+    }
+
+    fn load_recent_events(limit: u64) -> (u64, Vec<(u64, flatline.sim.core.VisualEvent)>) fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            let latest = rollup_latest_seq(st.rollup)
+            let cap = std.num.min(limit, MAX_LIVE_EVENTS)
+            let total = st.events.len()
+            let start = if total > cap { total - cap } else { 0 }
+            let out: Vec<(u64, flatline.sim.core.VisualEvent)> = Vec.with_capacity(total - start)
+            for i in start..total {
+                out.push(st.events[i].clone())
+            }
+            (latest, out)
+        }
+    }
+
+    fn upsert_node(node: ClusterNodeStatus) fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            st.nodes.insert(node.node_id.clone(), node.clone())
+        }
+    }
+
+    fn list_nodes() -> Vec<ClusterNodeStatus> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            let out: Vec<ClusterNodeStatus> = []
+            st.nodes.for_each { _k, v =>
+                out.push(v.clone())
+            }
+            out
+        }
+    }
+
+    fn enqueue_chaos(kind: str, target: str, now_ns: u64, expires_at_ns: u64) -> u64 fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            let id = st.next_cmd_id
+            st.next_cmd_id = std.u64.saturating_add(id, 1)
+            st.chaos_cmds.push(ChaosCommand {
+                cmd_id: id
+                kind: kind.clone()
+                target: target.clone()
+                issued_at_ns: now_ns
+                expires_at_ns
+                consumed_at_ns: 0
+                consumed_by: ""
+            })
+            id
+        }
+    }
+
+    fn claim_crash_cmd(worker_id: str, now_ns: u64) -> Option<ChaosCommand> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            for i in 0u64..st.chaos_cmds.len() {
+                let cmd = st.chaos_cmds[i].clone()
+                if cmd.consumed_at_ns != 0 || cmd.kind != "crash_worker" {
+                    continue
+                }
+                if cmd.expires_at_ns > 0 && now_ns >= cmd.expires_at_ns {
+                    st.chaos_cmds[i].consumed_at_ns = now_ns
+                    st.chaos_cmds[i].consumed_by = "expired"
+                    continue
+                }
+                if cmd.target.is_empty() || cmd.target == worker_id {
+                    st.chaos_cmds[i].consumed_at_ns = now_ns
+                    st.chaos_cmds[i].consumed_by = worker_id.clone()
+                    return .Some(st.chaos_cmds[i].clone())
+                }
+            }
+            .None
+        }
+    }
+
+    fn list_active_chaos(now_ns: u64) -> Vec<ChaosCommand> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            let out: Vec<ChaosCommand> = []
+            for cmd in st.chaos_cmds {
+                if cmd.consumed_at_ns == 0 && (cmd.expires_at_ns == 0 || now_ns < cmd.expires_at_ns) {
+                    out.push(cmd.clone())
+                }
+            }
+            out
+        }
+    }
+
+    fn consume_expired_interference(now_ns: u64) -> Vec<ChaosCommand> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            let out: Vec<ChaosCommand> = []
+            for i in 0u64..st.chaos_cmds.len() {
+                let cmd = st.chaos_cmds[i].clone()
+                if cmd.consumed_at_ns != 0 {
+                    continue
+                }
+                if (cmd.kind == "queue_outage" || cmd.kind == "comms_jam")
+                    && cmd.expires_at_ns > 0
+                    && now_ns >= cmd.expires_at_ns
+                {
+                    st.chaos_cmds[i].consumed_at_ns = now_ns
+                    st.chaos_cmds[i].consumed_by = "auto_recover"
+                    out.push(st.chaos_cmds[i].clone())
+                }
+            }
+            out
+        }
+    }
+
+    fn prune_terminal_workflows(_max_retained: u64) -> u64 fails { flatline.workflow.StoreError } {
+        0
+    }
+}
