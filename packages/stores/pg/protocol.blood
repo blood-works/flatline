@@ -1,0 +1,100 @@
+namespace flatline.store.pg
+
+/// SHARE locks are compatible with other readers and workers but prevent an
+/// activation transaction from changing the protocol until this operation ends.
+priv fn read_protocol(mut conn: pg.Conn)
+    -> flatline.workflow.JournalProtocol needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rows = pg_query(mut conn, "SELECT key, value FROM schema_meta FOR SHARE", [], 0, pg.PrepareMode.None)?
+    let marker = flatline.workflow.JournalProtocol {}
+    for row in 0..rows.rows.len() {
+        flatline.workflow.journal_marker(
+            mut marker, cell_str(rows, row, 0, "key")?, cell_str(rows, row, 1, "value")?,
+        )
+    }
+    marker
+}
+
+priv fn check_protocol(mut conn: pg.Conn)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let _ = flatline.workflow.needs_journal_install(read_protocol(mut conn)?, false)?
+}
+
+priv fn prepare_journal(mut tx: pg.Conn, isolated_v1: bool)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let _ = pg_query(mut tx, "SELECT pg_advisory_xact_lock($1)", [param_i64(SCHEMA_LOCK_KEY)], 0, pg.PrepareMode.None)?
+    let objects = pg_query(mut tx,
+        "SELECT relname::text FROM pg_catalog.pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r','p','v','m','f')",
+        [], 0, pg.PrepareMode.None,
+    )?
+    let fresh = objects.rows.is_empty()
+    if !fresh {
+        let names: Vec<str> = []
+        for row in 0..objects.rows.len() {
+            names.push(cell_str(objects, row, 0, "relname")?)
+        }
+        if !names.contains("schema_meta") {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "unmarked database. Requires schema 2. Inspect a backup before opening."
+            }
+        }
+        let install = flatline.workflow.needs_journal_install(read_protocol(mut tx)?, isolated_v1)?
+        for name in ["workflows", "intents", "timers", "signals", "audit_log", "barriers", "barrier_children", "queues"] {
+            if !names.contains(name) {
+                fail flatline.workflow.StoreError.InvalidState {
+                    detail: "missing journal table $name. Restore an intact backup."
+                }
+            }
+        }
+        if !install {
+            verify_layout(mut tx)?
+            return
+        }
+        verify_shape(mut tx, true)?
+    }
+
+    let _ = tx.simple_query(SCHEMA_DDL) catch { err => fail map_pg_err(err) }
+    // Legacy leases have no generation and cannot be acknowledged until reclaimed.
+    let _ = tx.simple_query("""
+ALTER TABLE workflows ADD COLUMN definition_version BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE workflows ADD COLUMN request_identity TEXT NOT NULL DEFAULT '';
+ALTER TABLE intents ADD COLUMN retry_profile_json TEXT NOT NULL DEFAULT '';
+ALTER TABLE barriers ADD COLUMN required_children_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE workflows ADD COLUMN closure TEXT NOT NULL DEFAULT 'Open';
+ALTER TABLE signals ADD COLUMN claim_generation BIGINT NOT NULL DEFAULT -9223372036854775808;
+ALTER TABLE signals ADD COLUMN claimed_at_ns BIGINT NOT NULL DEFAULT -9223372036854775808;
+ALTER TABLE signals ADD COLUMN processed_by TEXT NOT NULL DEFAULT '';
+""") catch { err => fail map_pg_err(err) }
+    verify_layout(mut tx)?
+    if !fresh {
+        let _ = pg_exec(mut tx, "DELETE FROM schema_meta WHERE key = 'schema_version'", [], 0, pg.PrepareMode.None)?
+    }
+    let _ = pg_exec(mut tx,
+        "INSERT INTO schema_meta (key, value) VALUES ('schema_version','2'), ('reader_version','2'), ('writer_version','2'), ('active_protocol','2'), ('migration_state','active')",
+        [], 0, pg.PrepareMode.None,
+    )?
+    check_protocol(mut tx)?
+}
+
+priv fn verify_layout(mut tx: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    verify_shape(mut tx, false)?
+    let _ = pg_query(mut tx, "SELECT $WORKFLOW_COLS, request_identity FROM workflows LIMIT 0", [], 0, pg.PrepareMode.None)?
+    let _ = pg_query(mut tx, "SELECT $INTENT_COLS FROM intents LIMIT 0", [], 0, pg.PrepareMode.None)?
+    let _ = pg_query(mut tx, "SELECT $SIGNAL_COLS FROM signals LIMIT 0", [], 0, pg.PrepareMode.None)?
+    let _ = pg_query(mut tx, "SELECT $TIMER_COLS FROM timers LIMIT 0", [], 0, pg.PrepareMode.None)?
+    let _ = pg_query(mut tx, "SELECT $BARRIER_COLS FROM barriers LIMIT 0", [], 0, pg.PrepareMode.None)?
+    let _ = pg_query(mut tx, "SELECT barrier_id, child_workflow_id, outcome, updated_at_ns FROM barrier_children LIMIT 0", [], 0, pg.PrepareMode.None)?
+    let _ = pg_query(mut tx, "SELECT queue, paused, updated_at_ns FROM queues LIMIT 0", [], 0, pg.PrepareMode.None)?
+    let _ = pg_query(mut tx, "SELECT workflow_id, seq, revision, at_ns, kind, event_name, detail, idempotency_key FROM audit_log LIMIT 0", [], 0, pg.PrepareMode.None)?
+    let indexes = pg_query(mut tx,
+        "SELECT i.relname::text, t.relname::text, pg_get_indexdef(i.oid) FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid JOIN pg_catalog.pg_class t ON t.oid = x.indrelid WHERE i.relnamespace = current_schema()::regnamespace AND x.indisvalid AND x.indisready AND i.relname LIKE 'idx_%'",
+        [], 0, pg.PrepareMode.None,
+    )?
+    let actual: Vec<str> = []
+    for row in 0..indexes.rows.len() {
+        actual.push(flatline.workflow.journal_index(
+            cell_str(indexes, row, 0, "name")?, cell_str(indexes, row, 1, "table")?,
+            cell_str(indexes, row, 2, "definition")?,
+        ))
+    }
+    flatline.workflow.verify_journal_indexes(SCHEMA_DDL, actual)?
+}

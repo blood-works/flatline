@@ -1,0 +1,38 @@
+namespace flatline.store.conformance
+
+/// A replacement worker has a zero retry ceiling and a different exhaustion
+/// action. The original command allows three deterministic retries.
+pub fn verify_retry_restart(expected: u64) needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    let work = flatline.workflow.Store.list_intents("approval-1")?
+    assert work.len() == 1 && work[0].attempt == expected
+    let replacement = flatline.workflow.RetryPolicy.exponential_capped(1, 1, 0, .Full) catch {
+        _ => fail flatline.workflow.StoreError.InvalidState { detail: "unexpected schedule error" }
+    }
+    if expected == 1 {
+        let prior = flatline.workflow.Store.load_workflow("approval-1")?
+        flatline.workflow.Store.migrate_definition(flatline.workflow.DefinitionMigration {
+            workflow_id: "approval-1", workflow_type: "document", expected_revision: prior.revision,
+            expected_definition: 1, target_definition: 2, operator: "release", evidence_ref: "compatible-approval-v2",
+            accepted_activities: ["publish"],
+            accepted_events: ["activity.succeeded", "activity.failed", "activity.dead_letter", "activity.unknown_outcome"]
+        })?
+        assert flatline.workflow.Store.list_intents("approval-1")? == work
+    }
+    let active = flatline.workflow.Store.load_workflow("approval-1")?
+    assert active.definition_version == if expected == 0 { 1u32 } else { 2u32 }
+    let ticket = flatline.workflow.begin_activity(
+        work[0].idempotency_key, "changed", 30_000_000_000, active.definition_version,
+    )?
+    let result = flatline.workflow.fail_activity(
+        move ticket, replacement, true, .MarkFailed, "retry probe", 42, .None,
+    )?
+    assert result.attempt == expected + 1
+    if expected < 3 {
+        assert result.status == .Pending && result.retry_attempt == expected + 1
+        assert result.next_attempt_at_ns == result.updated_at_ns + 1
+    } else {
+        assert result.status == .DeadLetter && result.retry_attempt == 3
+    }
+}

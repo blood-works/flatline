@@ -1,0 +1,80 @@
+namespace flatline.store.pg
+
+/// A dishonest success, an explicit no-op and an unsupported message share one batch.
+priv layer ReceiptDriver: flatline.runner.WorkflowDriver {
+    fn deliver_signal(
+        _workflow_id: str,
+        _workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> flatline.runner.SignalDisposition fails { flatline.workflow.WorkflowError } {
+        match signal.signal_name {
+            "unconfirmed" => .Committed
+            "recognized" => .Handled
+            _ => .Unsupported
+        }
+    }
+}
+
+@tag("pg")
+test "pg driver requires atomic receipt and redelivers unsupported signals after reopen" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Test
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_driver_receipt")?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        {
+            let store = open_pg_pool(url, 2)?
+            defer Store.close(move store)
+            store.injected_clock = true
+            provide { Store.Postgres(store), ReceiptDriver } {
+                let _ = flatline.workflow.Store.create_workflow(flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "driver"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "0"
+                }, .None, flatline.workflow.AuditEntry {
+                    workflow_id: "driver", seq: 0, revision: 0, at_ns: 1, kind: .Initialized
+                })?
+                for name in ["unconfirmed", "recognized", "unsupported"] {
+                    assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+                        workflow_id: "driver", signal_id: "test-$name", signal_name: name.clone()
+                    })?
+                }
+                let result = flatline.runner.run_signal_pump_once("driver", 1000000000, 10)?
+                assert result.claimed == 3 && result.delivered == 1 && result.failed == 2
+            }
+        }
+        for expired in [false, true] {
+            if expired { std.sys.Clock.Test.advance(std.time.seconds(2)) }
+            let store = open_pg_pool(url, 2)?
+            defer Store.close(move store)
+            store.injected_clock = true
+            provide { Store.Postgres(store) } {
+                let audit = flatline.workflow.Store.audit_log("driver")?
+                assert audit.len() == 2 && audit[1].kind == .SignalProcessed
+                assert audit[1].event_name == "recognized" && audit[1].detail == "test-recognized"
+                assert flatline.workflow.Store.load_workflow("driver")?.revision == 0
+                let pending = flatline.workflow.claim_signals(.Some("driver"), "next", 1000000000, 10)?
+                if expired {
+                    assert pending.len() == 2
+                    assert pending[0].signal_name == "unconfirmed" && pending[1].signal_name == "unsupported"
+                    for row in pending {
+                        assert row.claim_generation == 2 && row.lease_owner == "next"
+                        flatline.workflow.ack_signal(row)?
+                    }
+                } else {
+                    assert pending.is_empty()
+                }
+            }
+        }
+    }
+}

@@ -255,7 +255,7 @@ test "sqlite store create_workflow dedupes and list_workflows filters with limit
         let store = flatline.store.sqlite.Store.open_memory()?
         defer flatline.store.sqlite.Store.close(move store)
 
-        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
             let t0: u64 = 1_000_000_000
             let wf1_in = flatline.workflow.SnapshotEnvelope {
                 workflow_id: "wf-1"
@@ -307,6 +307,11 @@ test "sqlite store create_workflow dedupes and list_workflows filters with limit
                 created_at_ns: t0
                 updated_at_ns: t0
             }
+            assert (try flatline.workflow.Store.create_workflow(wf1_dup, .Some("dk-1"), audit1))
+                is .Err(.AlreadyExists { .. })
+            wf1_dup.parent_workflow_id = wf1_norm.parent_workflow_id.clone()
+            wf1_dup.status_tag = wf1_norm.status_tag.clone()
+            wf1_dup.state_json = wf1_norm.state_json.clone()
             let c_dup = flatline.workflow.Store.create_workflow(wf1_dup, .Some("dk-1"), audit1)?
             assert c_dup == flatline.workflow.CreateWorkflowResult.Deduplicated {
                 existing_workflow_id: "wf-1"
@@ -470,7 +475,7 @@ test "sqlite store create_workflow dedupes and list_workflows filters with limit
         {
             let s1 = flatline.store.sqlite.Store.open(path)?
             defer flatline.store.sqlite.Store.close(move s1)
-            provide { flatline.store.sqlite.Store.Sqlite(s1.handle()) } {
+            provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(s1.handle()) } {
                 let created = flatline.workflow.Store.create_workflow(
                     reopened_env,
                     .Some("dk-disk"),
@@ -488,7 +493,7 @@ test "sqlite store create_workflow dedupes and list_workflows filters with limit
 
         let s2 = flatline.store.sqlite.Store.open(path)?
         defer flatline.store.sqlite.Store.close(move s2)
-        provide { flatline.store.sqlite.Store.Sqlite(s2.handle()) } {
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(s2.handle()) } {
             assert flatline.workflow.Store.load_workflow("wf-disk")? == reopened_env
             assert flatline.workflow.Store.find_by_dedupe_key("dk-disk")? == .Some("wf-disk")
             assert flatline.workflow.Store.audit_log("wf-disk")?.len() == 1
@@ -513,7 +518,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
             updated_at_ns: t0
         }
 
-        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
             let _ = flatline.workflow.Store.create_workflow(
                 wf0,
                 .None,
@@ -546,7 +551,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
             )?
         }
 
-        // Seed existing timer and signals directly in SQLite to test cancel_timer_ids and ack_signal_id atomicity.
+        // Seed existing timer and signals directly in SQLite to test cancel_timer_ids and ack_signal atomicity.
         let seed_handle = store.handle()
         defer std.sync.Shared.release_mutex_with(move seed_handle) { move db =>
             bsqlite.Database.close(move db)
@@ -615,7 +620,11 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
             )?
         }
 
-        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        let leases: Vec<flatline.workflow.SignalRecord> = []
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            std.sys.Clock.Test.advance(std.time.seconds(20))
+            leases = flatline.workflow.Store.claim_pending_signals(.Some("wf-rb"), "w1", 0, 10_000_000_000, 2)?
+            assert leases.len() == 2
             let wf1 = flatline.workflow.SnapshotEnvelope {
                 workflow_id: "wf-rb"
                 workflow_type: "rb.test"
@@ -674,7 +683,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
                     timers: [timer1.clone()]
                     cancel_timer_ids: ["tmr-keep"]
                     barrier: .Some(barrier1.clone())
-                    ack_signal_id: .Some("sig-keep")
+                    ack_signal: .Some(leases[1].clone())
                     audit: audit_commit.clone()
                 },
             )
@@ -686,7 +695,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
             assert flatline.workflow.Store.list_intents("wf-rb")? == []
             assert flatline.workflow.Store.audit_log("wf-rb")?.len() == 1
 
-            // 1b. Cross-workflow ack_signal_id, duplicate intent_id, invalid timer, and invalid barrier roll back atomically.
+            // 1b. Cross-workflow ack_signal, duplicate intent_id, invalid timer, and invalid barrier roll back atomically.
             assert (try flatline.workflow.Store.commit_transition(
                 flatline.workflow.CommitTransitionRequest {
                     expected_revision: 0
@@ -695,7 +704,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
                     timers: [timer1.clone()]
                     cancel_timer_ids: ["tmr-keep"]
                     barrier: .Some(barrier1.clone())
-                    ack_signal_id: .Some("sig-other")
+                    ack_signal: .Some(flatline.workflow.SignalRecord { signal_id: "sig-other", workflow_id: "wf-other", signal_name: "other" })
                     audit: audit_commit.clone()
                 },
             )) is .Err(.InvalidState { .. })
@@ -708,7 +717,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
                     timers: [timer1.clone()]
                     cancel_timer_ids: ["tmr-keep"]
                     barrier: .Some(barrier1.clone())
-                    ack_signal_id: .Some("sig-keep")
+                    ack_signal: .Some(leases[1].clone())
                     audit: audit_commit.clone()
                 },
             )) == .Err(flatline.workflow.StoreError.AlreadyExists { key: "5:wf-rb/1/0/3:job" })
@@ -728,7 +737,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
                     intents: [intent1.clone()]
                     timers: [bad_timer]
                     cancel_timer_ids: ["tmr-keep"]
-                    ack_signal_id: .Some("sig-keep")
+                    ack_signal: .Some(leases[1].clone())
                     audit: audit_commit.clone()
                 },
             )) is .Err(.InvalidState { .. })
@@ -747,7 +756,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
                     timers: [timer1]
                     cancel_timer_ids: ["tmr-keep"]
                     barrier: .Some(bad_barrier)
-                    ack_signal_id: .Some("sig-keep")
+                    ack_signal: .Some(leases[1].clone())
                     audit: audit_commit
                 },
             )) is .Err(.InvalidState { .. })
@@ -759,7 +768,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
             let noop_conflict = try flatline.workflow.Store.commit_noop_transition(
                 "wf-rb",
                 9,
-                .Some("sig-keep"),
+                .Some(leases[1].clone()),
                 flatline.workflow.AuditEntry {
                     seq: 0
                     workflow_id: "wf-rb"
@@ -775,11 +784,11 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
             })
             assert flatline.workflow.Store.audit_log("wf-rb")?.len() == 1
 
-            // 3. Cross-workflow ack_signal_id in commit_noop_transition fails InvalidState.
+            // 3. Cross-workflow ack_signal in commit_noop_transition fails InvalidState.
             assert (try flatline.workflow.Store.commit_noop_transition(
                 "wf-rb",
                 0,
-                .Some("sig-other"),
+                .Some(flatline.workflow.SignalRecord { signal_id: "sig-other", workflow_id: "wf-other", signal_name: "other" }),
                 flatline.workflow.AuditEntry {
                     seq: 0
                     workflow_id: "wf-rb"
@@ -807,12 +816,13 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
             assert rs_sig.cell(0, 1) is .Some(v) && v.as_str() == .Some("w1")
         }
 
-        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            std.sys.Clock.Test.advance(std.time.seconds(20))
             // 4. Valid commit_noop_transition acks sig-keep and pins audit.revision to cur.revision (0).
             flatline.workflow.Store.commit_noop_transition(
                 "wf-rb",
                 0,
-                .Some("sig-keep"),
+                .Some(leases[1].clone()),
                 flatline.workflow.AuditEntry {
                     seq: 0
                     workflow_id: "wf-rb"
@@ -832,7 +842,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
             assert (try flatline.workflow.Store.commit_noop_transition(
                 "wf-rb",
                 0,
-                .Some("sig-keep"),
+                .Some(leases[1].clone()),
                 flatline.workflow.AuditEntry {
                     seq: 0
                     workflow_id: "wf-rb"
@@ -888,7 +898,7 @@ test "sqlite store commit_transition and commit_noop_transition roll back atomic
                     created_at_ns: t0
                     updated_at_ns: t0
                 })
-                ack_signal_id: .Some("sig-commit")
+                ack_signal: .Some(leases[0].clone())
                 audit: flatline.workflow.AuditEntry {
                     seq: 0
                     workflow_id: "wf-rb"
@@ -978,7 +988,7 @@ test "sqlite store claim_next_due orders by priority DESC then FIFO and respects
         let store = flatline.store.sqlite.Store.open_memory()?
         defer flatline.store.sqlite.Store.close(move store)
 
-        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
             let t0: u64 = 1_000_000_000
             let _ = flatline.workflow.Store.create_workflow(
                 flatline.workflow.SnapshotEnvelope {
@@ -1129,6 +1139,7 @@ test "sqlite store claim_next_due orders by priority DESC then FIFO and respects
             assert !flatline.workflow.Store.is_queue_paused("work")?
             flatline.workflow.Store.set_queue_paused("work", true, now_ns)?
             assert flatline.workflow.Store.is_queue_paused("work")?
+            std.sys.Clock.Test.advance(std.time.nanos(now_ns))
             assert flatline.workflow.Store.claim_next_due("work", "w1", now_ns, ttl_ns)? == .None
             assert (try flatline.workflow.Store.claim_intent("4:wf-q/1/2/2:hi", "w1", now_ns, ttl_ns))
                 == .Err(flatline.workflow.StoreError.QueuePaused { queue: "work" })
@@ -1171,7 +1182,7 @@ test "sqlite store heartbeat, update_intent, recover_expired, reconcile, and rep
             bsqlite.Database.close(move db)
         }
 
-        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
             let t0: u64 = 1_000_000_000
             let key = "7:wf-life/1/0/6:charge"
             let key_max = "7:wf-life/1/1/8:long_run"
@@ -1243,6 +1254,7 @@ test "sqlite store heartbeat, update_intent, recover_expired, reconcile, and rep
             })?
 
             // Claim attempt 1 and saturate lease on key_max to std.u64.MAX.
+            std.sys.Clock.Test.advance(std.time.nanos(t0))
             let c1 = flatline.workflow.Store.claim_intent(key, "worker-a", t0, 5_000_000_000)?
             assert c1.attempt == 1
             assert c1.retry_attempt == 0
@@ -1252,6 +1264,7 @@ test "sqlite store heartbeat, update_intent, recover_expired, reconcile, and rep
 
             // Keepalive heartbeat (.None) extends lease without appending an audit entry.
             let audit_before_hb = flatline.workflow.Store.audit_log("wf-life")?.len()
+            std.sys.Clock.Test.advance(std.time.nanos(1_000_000_000))
             let hb_keep = flatline.workflow.Store.heartbeat_intent(
                 key,
                 1,
@@ -1264,6 +1277,7 @@ test "sqlite store heartbeat, update_intent, recover_expired, reconcile, and rep
             assert flatline.workflow.Store.audit_log("wf-life")?.len() == audit_before_hb
 
             // Progress checkpoint heartbeat (.Some) updates progress_json and appends ActivityHeartbeated.
+            std.sys.Clock.Test.advance(std.time.nanos(1_000_000_000))
             let hb_prog = flatline.workflow.Store.heartbeat_intent(
                 key,
                 1,
@@ -1322,6 +1336,7 @@ test "sqlite store heartbeat, update_intent, recover_expired, reconcile, and rep
                     idempotency_key: key.clone()
                 },
             )?
+            std.sys.Clock.Test.advance(std.time.nanos(1_000_000_000))
             let c2 = flatline.workflow.Store.claim_intent(
                 key,
                 "worker-b",
@@ -1333,6 +1348,7 @@ test "sqlite store heartbeat, update_intent, recover_expired, reconcile, and rep
 
             // Expire c2 lease and recover; key_max (lease_expires_at_ns = u64.MAX) must stay InFlight.
             let t_exp = t0 + 10_000_000_000
+            std.sys.Clock.Test.advance(std.time.nanos(7_000_000_000))
             let recovered = flatline.workflow.Store.recover_expired(.Some("wf-life"), t_exp, 10)?
             assert recovered.len() == 1
             assert recovered[0].idempotency_key == key
@@ -1350,14 +1366,17 @@ test "sqlite store heartbeat, update_intent, recover_expired, reconcile, and rep
             // ConfirmedNotExecuted returns to Pending preserving attempt == 2 and retry_attempt == 2.
             let rec_not_exec = flatline.workflow.Store.reconcile_intent_record(
                 key,
+                recovered[0].attempt,
                 flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,
                 t_exp + 1,
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true },
             )?
             assert rec_not_exec.status == flatline.workflow.ActivityStatus.Pending
             assert rec_not_exec.attempt == 2
             assert rec_not_exec.retry_attempt == 2
 
             // Claim attempt 3 -> DeadLetter -> list_dead_letters -> replay_dead_letter resets retry_attempt = 0 preserving attempt == 3.
+            std.sys.Clock.Test.advance(std.time.nanos(2))
             let c3 = flatline.workflow.Store.claim_intent(key, "worker-c", t_exp + 2, 5_000_000_000)?
             assert c3.attempt == 3
             assert c3.retry_attempt == 2
@@ -1384,25 +1403,29 @@ test "sqlite store heartbeat, update_intent, recover_expired, reconcile, and rep
             assert flatline.workflow.Store.list_dead_letters(.None, 10)?.len() == 1
             assert flatline.workflow.Store.list_dead_letters(.None, 0)? == []
 
-            let replayed = flatline.workflow.Store.replay_dead_letter(key, t_exp + 4, "ops replay")?
+            let replayed = flatline.workflow.Store.replay_dead_letter(key, c3.attempt, t_exp + 4, "ops replay", flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" })?
             assert replayed.status == flatline.workflow.ActivityStatus.Pending
             assert replayed.attempt == 3
             assert replayed.retry_attempt == 0
 
             // Final attempt 4 -> expire -> global recover_expired(.None, ...) -> reconcile ConfirmedSucceeded emits canonical outbox signal.
+            std.sys.Clock.Test.advance(std.time.nanos(3))
             let c4 = flatline.workflow.Store.claim_intent(key, "worker-d", t_exp + 5, 1_000_000_000)?
             assert c4.attempt == 4
             assert c4.retry_attempt == 0
+            std.sys.Clock.Test.advance(std.time.nanos(1_999_999_995))
             assert flatline.workflow.Store.recover_expired(.None, t_exp + 2_000_000_000, 0)? == []
             let rec_global = flatline.workflow.Store.recover_expired(.None, t_exp + 2_000_000_000, 10)?
             assert rec_global.len() == 1
             assert rec_global[0].idempotency_key == key
             let final_ok = flatline.workflow.Store.reconcile_intent_record(
                 key,
+                rec_global[0].attempt,
                 flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
                     output_json: r#"{"paid":true}"#
                 },
                 t_exp + 2_000_000_001,
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
             )?
             assert final_ok.status == flatline.workflow.ActivityStatus.Succeeded
             assert final_ok.output_json == r#"{"paid":true}"#
@@ -1497,7 +1520,7 @@ test "sqlite file-backed store survives close and reopen across workflows, progr
         let t_hb: u64 = 2_000_000_000
         let t_restart: u64 = 1_000_000_000_000
         let sig_lease_ttl: u64 = 1_500_000_000_000
-        let t_sig_lease_exp: u64 = t0 + sig_lease_ttl
+        let t_sig_lease_exp: u64 = t_hb + sig_lease_ttl
         let key_progress = flatline.workflow.new_idempotency_key("wf-restart", 1, 0, "fetch")?
         let key_expire = flatline.workflow.new_idempotency_key("wf-restart", 1, 1, "charge")?
 
@@ -1505,7 +1528,7 @@ test "sqlite file-backed store survives close and reopen across workflows, progr
         {
             let store = flatline.store.sqlite.Store.open(db_path)?
             defer flatline.store.sqlite.Store.close(move store)
-            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
                 let wf_init = flatline.workflow.SnapshotEnvelope {
                     workflow_id: "wf-restart"
                     workflow_type: "order.process"
@@ -1583,6 +1606,7 @@ test "sqlite file-backed store survives close and reopen across workflows, progr
                 })?
 
                 // Claim intent 1 with long lease and checkpoint progress_json = "{\"page\":42}".
+                std.sys.Clock.Test.advance(std.time.nanos(t0))
                 let c_prog = flatline.workflow.Store.claim_intent(
                     key_progress,
                     "worker-1",
@@ -1590,6 +1614,7 @@ test "sqlite file-backed store survives close and reopen across workflows, progr
                     2_000_000_000_000,
                 )?
                 assert c_prog.attempt == 1
+                std.sys.Clock.Test.advance(std.time.nanos(t_hb - t0))
                 let hb = flatline.workflow.Store.heartbeat_intent(
                     key_progress,
                     1,
@@ -1689,7 +1714,8 @@ test "sqlite file-backed store survives close and reopen across workflows, progr
         // Phase 2: reopen the same file DB path fresh and verify full durable recovery.
         let store2 = flatline.store.sqlite.Store.open(db_path)?
         defer flatline.store.sqlite.Store.close(move store2)
-        provide { flatline.store.sqlite.Store.Sqlite(store2.handle()) } {
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store2.handle()) } {
+            std.sys.Clock.Test.advance(std.time.nanos(t_restart))
             // 1. Workflow snapshot & dedupe_key survived restart.
             let wf = flatline.workflow.Store.load_workflow("wf-restart")?
             assert wf.revision == 1
@@ -1789,7 +1815,7 @@ test "sqlite file-backed store survives close and reopen across workflows, progr
                 } else {
                     assert false
                 }
-                flatline.workflow.Store.ack_signal(s.signal_id, t_restart)?
+                flatline.workflow.Store.ack_signal(s, t_restart)?
             }
             assert sig_ids.contains("sig-ext-restart")
             assert sig_ids.contains(expected_unk_sig)
@@ -1848,8 +1874,8 @@ test "sqlite file-backed store survives close and reopen across workflows, progr
             assert bar_sigs[1].signal_id == expected_bar2
             let decoded_bar2 = std.json.decode<flatline.workflow.BatchBarrier>(bar_sigs[1].payload_json)?
             assert decoded_bar2 == b_conv
-            flatline.workflow.Store.ack_signal(expected_bar1, t_restart + 2)?
-            flatline.workflow.Store.ack_signal(expected_bar2, t_restart + 2)?
+            flatline.workflow.Store.ack_signal(bar_sigs[0], t_restart + 2)?
+            flatline.workflow.Store.ack_signal(bar_sigs[1], t_restart + 2)?
 
             // 7. Persisted InFlight signal stays leased until t_sig_lease_exp, then re-claims with new owner and acks cleanly.
             assert flatline.workflow.Store.claim_pending_signals(
@@ -1859,6 +1885,7 @@ test "sqlite file-backed store survives close and reopen across workflows, progr
                 10_000_000_000,
                 10,
             )? == []
+            std.sys.Clock.Test.advance(std.time.nanos(t_sig_lease_exp - t_restart))
             let reclaimed_sigs = flatline.workflow.Store.claim_pending_signals(
                 .Some("wf-restart"),
                 "post-restart-owner",
@@ -1873,7 +1900,7 @@ test "sqlite file-backed store survives close and reopen across workflows, progr
             assert reclaimed_sigs[0].status == flatline.workflow.SignalStatus.InFlight
             assert reclaimed_sigs[0].lease_owner == "post-restart-owner"
             assert reclaimed_sigs[0].lease_expires_at_ns == t_sig_lease_exp + 10_000_000_000
-            flatline.workflow.Store.ack_signal("sig-inflight-restart", t_sig_lease_exp)?
+            flatline.workflow.Store.ack_signal(reclaimed_sigs[0], t_sig_lease_exp)?
             assert flatline.workflow.Store.claim_pending_signals(
                 .Some("wf-restart"),
                 "post-restart-owner-2",
@@ -1905,7 +1932,7 @@ test "sqlite commit_transition preserves immutable dedupe_key and rejects diverg
         let store = flatline.store.sqlite.Store.open_memory()?
         defer flatline.store.sqlite.Store.close(move store)
 
-        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
             let t0: u64 = 1_000_000_000
             let created = flatline.workflow.Store.create_workflow(
                 flatline.workflow.SnapshotEnvelope {
@@ -2130,7 +2157,7 @@ test "sqlite open activates WAL, preserves synchronous FULL across reopen, and c
             }
 
             // Persist a workflow so reopening exercises an existing populated WAL database.
-            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
                 let created = flatline.workflow.Store.create_workflow(
                     flatline.workflow.SnapshotEnvelope {
                         workflow_id: "wf-pragma"
@@ -2171,7 +2198,7 @@ test "sqlite open activates WAL, preserves synchronous FULL across reopen, and c
             assert sync.len() == 1
             assert sync.cell(0, 0) is .Some(v) && v.as_i64() == .Some(2)
         }
-        provide { flatline.store.sqlite.Store.Sqlite(store2.handle()) } {
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store2.handle()) } {
             let wf = flatline.workflow.Store.load_workflow("wf-pragma")?
             assert wf.status_tag == "Active"
         }
@@ -2183,7 +2210,8 @@ test "sqlite open activates WAL, preserves synchronous FULL across reopen, and c
         {
             let seed = bsqlite.Database.open_rw(blocked_path)?
             defer bsqlite.Database.close(move seed)
-            let _ = seed.exec("CREATE TABLE probe (id INTEGER PRIMARY KEY);")?
+            // Create the database file without turning it into an unversioned journal.
+            let _ = seed.exec("CREATE TABLE probe (id INTEGER PRIMARY KEY); DROP TABLE probe;")?
         }
         std.sys.Fs.make_dir_all("/wal-blocked.db-wal")?
         let open_res = try flatline.store.sqlite.Store.open(blocked_path)

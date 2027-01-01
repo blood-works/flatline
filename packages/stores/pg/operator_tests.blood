@@ -1,0 +1,62 @@
+namespace flatline.store.pg
+
+@tag("pg")
+test "pg operator decisions race and retain reviewed evidence on reopen" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Test
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_review_race")?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        {
+            let store = open_pg_pool(url, 4)?
+            defer Store.close(move store)
+            let peer = open_pg_pool(url, 3)?
+            store.injected_clock = true
+            peer.injected_clock = true
+            defer Store.close(move peer)
+            provide { Store.Postgres(store) } {
+                flatline.store.conformance.verify_operator_attempts()?
+                let key = "8:wf-proto/1/0/6:charge"
+                scope {
+                    let paid = fork {
+                        try flatline.workflow.reconcile_intent(
+                            key, 4, .ConfirmedSucceeded { output_json: "{}" },
+                            flatline.workflow.OperatorEvidence { actor: "paid", reference: "receipt-4" },
+                        )
+                    }
+                    let renewal = fork {
+                        try flatline.workflow.Store.heartbeat_intent(key, 4, "worker", 0, 100, .None)
+                    }
+                    let reaper = fork { try flatline.workflow.Store.recover_expired(.None, 0, 2) }
+                    let declined = provide { Store.Postgres(peer) } {
+                        try flatline.workflow.reconcile_intent(
+                            key, 4, .ConfirmedFailed { detail: "private failure detail" },
+                            flatline.workflow.OperatorEvidence { actor: "declined", reference: "decline-4" },
+                        )
+                    }
+                    let accepted = std.tasks.Task.join_ok(move paid)
+                    let beat = std.tasks.Task.join_ok(move renewal)
+                    let sweep = std.tasks.Task.join_ok(move reaper)
+                    assert beat is .Err(.InvalidState { .. }) && sweep == .Ok([])
+                    assert (accepted.is_ok() && declined is .Err(.Store(.AlreadyProcessed { .. })))
+                        || (declined.is_ok() && accepted is .Err(.Store(.AlreadyProcessed { .. })))
+                }
+            }
+        }
+        let reopened = open_pg_pool(url, 2)?
+        defer Store.close(move reopened)
+        provide { Store.Postgres(reopened) } {
+            flatline.store.conformance.verify_operator_history()?
+            flatline.store.conformance.verify_operator_cursor()?
+        }
+    }
+}

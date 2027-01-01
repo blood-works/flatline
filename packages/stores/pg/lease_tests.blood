@@ -1,0 +1,166 @@
+namespace flatline.store.pg
+
+@tag("pg")
+test "pg lock delay cannot renew an expired lease" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_lease_delay")?
+        let store = open_pg_pool(url, 4)?
+        defer Store.close(move store)
+        provide { Store.Postgres(store) } {
+            let key = "8:wf-proto/1/0/6:charge"
+            flatline.store.conformance.seed_protocol_fixture(1)?
+            let sampled = std.sys.Clock.wall().ns.to_u64()
+            let active = flatline.workflow.Store.claim_intent(key, "same-worker", sampled, 600_000_000)?
+            let before = flatline.workflow.Store.audit_log("wf-proto")?
+            let finished = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move finished)
+            let ready = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move ready)
+            with_conn(store.pool) { mut blocker =>
+                let _ = blocker.simple_query("BEGIN; SELECT * FROM intents FOR UPDATE")?
+                scope {
+                    let worker = fork {
+                        let done = finished.share()
+                        defer std.tasks.CancelSource.close(move done)
+                        let started = ready.share()
+                        defer std.tasks.CancelSource.close(move started)
+                        let early = std.sys.Clock.wall().ns.to_u64()
+                        started.cancel()
+                        let result = try flatline.workflow.Store.heartbeat_intent(
+                            key, 1, "same-worker", early, 5_000_000_000, .Some("too late"),
+                        )
+                        done.cancel()
+                        (early, result)
+                    }
+                    let began = ready.token().wait_timeout(2_000_000_000)
+                    // An early completion means the worker escaped the write lock.
+                    let escaped = finished.token().wait_timeout(600_000_000)
+                    assert (try blocker.simple_query("COMMIT")).is_ok()
+                    assert began && !escaped
+                    match std.tasks.Task.join(move worker) {
+                        .Ok((early, res)) => {
+                            assert early < active.lease_expires_at_ns
+                            assert res is .Err(.InvalidState { .. })
+                        }
+                        .Err(_) => assert false
+                    }
+                }
+            }?
+            assert flatline.workflow.Store.load_intent(key)? == active
+            assert flatline.workflow.Store.audit_log("wf-proto")? == before
+            let now = std.sys.Clock.wall().ns.to_u64()
+            assert flatline.workflow.Store.claim_pending_signals(.None, "check", now, 1000, 1)? == []
+            let parked = flatline.workflow.Store.recover_expired(.None, now, 1)?
+            assert parked.len() == 1 && parked[0].status == flatline.workflow.ActivityStatus.UnknownOutcome
+            assert flatline.workflow.Store.recover_expired(.None, now, 1)? == []
+        }
+    }
+}
+
+@tag("pg")
+test "pg lease clock and exhausted attempt" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Test
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_lease_boundaries")?
+        let store = open_pg_pool(url, 4)?
+        defer Store.close(move store)
+        store.injected_clock = true
+        provide { Store.Postgres(store) } {
+            flatline.store.conformance.verify_lease_clock()?
+        }
+        store.clear()?
+        store.injected_clock = false
+        provide { Store.Postgres(store) } {
+            flatline.store.conformance.seed_protocol_fixture(1)?
+            let _ = pg_store_exec_raw(store, "UPDATE intents SET attempt = 9223372036854775807", [])?
+            flatline.store.conformance.verify_exhausted_attempt()?
+        }
+    }
+}
+
+@tag("pg")
+test "pg lease race fences workers against a competing reaper" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_lease_race")?
+        let store = open_pg_pool(url, 4)?
+        defer Store.close(move store)
+        let peer = open_pg_pool(url, 3)?
+        defer Store.close(move peer)
+        provide { Store.Postgres(store) } {
+            flatline.store.conformance.seed_protocol_fixture(1)?
+            let key = "8:wf-proto/1/0/6:charge"
+            let before = flatline.workflow.Store.audit_log("wf-proto")?
+            // Both workers race for the same pending command on independent connections.
+            scope {
+                let claimant = fork {
+                    try flatline.workflow.Store.claim_next_due("proto-q", "left", 0, 1)
+                }
+                let other = provide { Store.Postgres(peer) } {
+                    try flatline.workflow.Store.claim_next_due("proto-q", "right", std.u64.MAX, 1)
+                }
+                let first = std.tasks.Task.join_ok(move claimant)
+                assert first.is_ok() && other.is_ok()
+                assert (first is .Ok(.Some(_))) != (other is .Ok(.Some(_)))
+            }
+            let active = flatline.workflow.Store.load_intent(key)?
+            assert active.status == .InFlight && active.attempt == 1
+            assert active.lease_expires_at_ns == active.updated_at_ns + 1
+            scope {
+                let heartbeat = fork {
+                    try flatline.workflow.Store.heartbeat_intent(
+                        key, 1, active.lease_owner, active.updated_at_ns, 1_000_000_000, .Some("late"),
+                    )
+                }
+                let sweep = fork { try flatline.workflow.Store.recover_expired(.None, 0, 1) }
+                let concurrent = provide { Store.Postgres(peer) } {
+                    try flatline.workflow.Store.recover_expired(.None, 0, 1)
+                }
+                let renewed = std.tasks.Task.join_ok(move heartbeat)
+                let recovered = std.tasks.Task.join_ok(move sweep)
+                assert renewed is .Err(.InvalidState { .. })
+                match (recovered, concurrent) {
+                    (.Ok(a), .Ok(b)) => assert a.len() + b.len() == 1
+                    _ => assert false
+                }
+            }
+            let parked = flatline.workflow.Store.load_intent(key)?
+            assert parked.status == .UnknownOutcome && parked.attempt == 1
+            assert parked.progress_json.is_empty()
+            assert flatline.workflow.Store.audit_log("wf-proto")?.len() == before.len() + 1
+            assert flatline.workflow.Store.claim_next_due("proto-q", "other", std.u64.MAX, 100)? == .None
+            assert flatline.workflow.Store.claim_pending_signals(.None, "check", 1, 1, 10)?.len() == 1
+        }
+    }
+}

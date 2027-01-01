@@ -48,14 +48,10 @@ Follow the [consumer skill](../flatline/SKILL.md) for compiler discovery, impact
 Opening of [the memory layer](../../../packages/workflow/store.blood). Wire it outside the task scope.
 
 ```blood
-pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store {
-    fn create_workflow(
-        env: SnapshotEnvelope,
-        dedupe_key: Option<str>,
-        audit: AuditEntry,
-    ) -> CreateWorkflowResult fails { StoreError } {
+pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store needs { std.sys.Clock } {
+    fn start_workflow(req: StartWorkflowRequest) -> CreateWorkflowResult fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
-            create_workflow_in_state(mut st, env, dedupe_key, audit)?
+            start_workflow_in_state(mut st, req)?
         }
     }
 ```

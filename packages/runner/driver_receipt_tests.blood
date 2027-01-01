@@ -1,0 +1,135 @@
+namespace flatline.runner
+
+/// A dishonest success, an explicit no-op and an unsupported message share one batch.
+priv layer ReceiptDriver: WorkflowDriver {
+    fn deliver_signal(
+        _workflow_id: str,
+        _workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        match signal.signal_name {
+            "unconfirmed" => .Committed
+            "recognized" => .Handled
+            _ => .Unsupported
+        }
+    }
+}
+
+test "sqlite driver requires atomic receipt and redelivers unsupported signals after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("flatline-driver-receipt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("driver.db")?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        {
+            let store = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()), ReceiptDriver } {
+                let _ = flatline.workflow.Store.create_workflow(flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "driver"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "0"
+                }, .None, flatline.workflow.AuditEntry {
+                    workflow_id: "driver", seq: 0, revision: 0, at_ns: 1, kind: .Initialized
+                })?
+                for name in ["unconfirmed", "recognized", "unsupported"] {
+                    assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+                        workflow_id: "driver", signal_id: "test-$name", signal_name: name.clone()
+                    })?
+                }
+                let result = run_signal_pump_once("driver", 1000000000, 10)?
+                assert result.claimed == 3 && result.delivered == 1 && result.failed == 2
+                assert result.first_failure == .Some(SignalFailure {
+                    workflow_id: "driver", signal_id: "test-unconfirmed", claim_generation: 1, kind: .Acknowledgement
+                })
+            }
+        }
+        for expired in [false, true] {
+            if expired { std.sys.Clock.Test.advance(std.time.seconds(2)) }
+            let store = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                let audit = flatline.workflow.Store.audit_log("driver")?
+                assert audit.len() == 2 && audit[1].kind == .SignalProcessed
+                assert audit[1].event_name == "recognized" && audit[1].detail == "test-recognized"
+                assert flatline.workflow.Store.load_workflow("driver")?.revision == 0
+                let pending = flatline.workflow.claim_signals(.Some("driver"), "next", 1000000000, 10)?
+                if expired {
+                    assert pending.len() == 2
+                    assert pending[0].signal_name == "unconfirmed" && pending[1].signal_name == "unsupported"
+                    for row in pending {
+                        assert row.claim_generation == 2 && row.lease_owner == "next"
+                        flatline.workflow.ack_signal(row)?
+                    }
+                } else {
+                    assert pending.is_empty()
+                }
+            }
+        }
+    }
+}
+
+priv layer InputDriver(move stop: std.tasks.CancelSource): WorkflowDriver {
+    defer std.tasks.CancelSource.close(move stop)
+
+    fn deliver_signal(
+        _id: str,
+        _kind: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        if (try std.json.decode<u64>(signal.payload_json)).is_err() { return .Unsupported }
+        stop.cancel()
+        .Handled
+    }
+}
+
+test "runner surfaces malformed input and drains a healthy peer without acknowledging bad bytes" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+    provide {
+        std.tasks.PoolTasks, std.sys.Clock.Test,
+        flatline.workflow.Store.Memory(store.handle()), OutcomeRouterExecutor, InputDriver(shutdown.share()),
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        for id in ["bad", "good"] {
+            let _ = seed_workflow_with_intents(id, "docs", [])?
+            assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                workflow_id: id.clone(), signal_id: "input-$id", signal_name: "input",
+                payload_json: if id == "bad" { "{bad" } else { "42" }
+            })?
+        }
+        let config = Config {
+            worker_id: "worker", signal_batch_limit: 1, signal_interval_ns: 1_000_000,
+            signal_lease_ttl_ns: 1_000_000_000,
+            queues: [QueueConfig {
+                queue: "docs", max_concurrency: 1, retry_policy: test_retry_policy()?,
+                lease_ttl_ns: 30_000_000_000, heartbeat_interval_ns: 5_000_000_000
+            }]
+        }
+        let before = flatline.workflow.Store.audit_log("bad")?
+        let stats = Stats {}
+        scope {
+            let running = fork {
+                let stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move stop)
+                run_until_cancelled(config, stop)?
+            }
+            let handled = shutdown.token().wait_timeout(10_000_000_000)
+            shutdown.cancel()
+            stats = std.tasks.Task.join(move running)?
+            assert handled
+        }
+        assert stats.signal_errors == 1 && stats.signals_delivered == 1
+        assert stats.first_signal_failure == .Some(SignalFailure {
+            workflow_id: "bad", signal_id: "input-bad", claim_generation: 1, kind: .Unsupported
+        })
+        assert flatline.workflow.Store.audit_log("bad")? == before
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let pending = flatline.workflow.claim_signals(.None, "reviewer", 1_000_000_000, 2)?
+        assert pending.len() == 1 && pending[0].signal_id == "input-bad"
+        assert pending[0].payload_json == "{bad" && pending[0].claim_generation == 2
+    }
+}

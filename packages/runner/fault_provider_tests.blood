@@ -1,0 +1,189 @@
+namespace flatline.runner
+
+// This append-only log lives outside the workflow store. A request, a charge
+// and a receipt delivered to a worker are three different observations.
+@derive(Eq, Show)
+priv enum ProviderEntry {
+    Request { key: str, attempt: u64, payload: str }
+    Fence { key: str, through: u64 }
+    Refused { key: str, attempt: u64 }
+    Charge { key: str, attempt: u64 }
+    Receipt { key: str, attempt: u64 }
+}
+
+priv layer DelayedProvider(
+    move log: std.sync.Shared<std.sync.Mutex<Vec<ProviderEntry>>>,
+    move entered: std.tasks.CancelSource,
+    move release: std.tasks.CancelSource,
+    lose_reply: bool,
+): ActivityExecutor needs { std.tasks.Tasks } {
+    defer std.tasks.CancelSource.close(move entered)
+    defer std.tasks.CancelSource.close(move release)
+
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        if ctx.attempt == 1 {
+            // The runner's last keepalive has succeeded. No request has arrived yet.
+            entered.cancel()
+            if !release.token().wait_timeout(15_000_000_000) {
+                return .UnknownOutcome { reason: "test synchronisation failed" }
+            }
+        }
+        let key = ctx.idempotency_key.clone()
+        let attempt = ctx.attempt
+        std.sync.Shared.with_mutex(log) { mut entries =>
+            let refused = false
+            let paid = false
+            for event in entries {
+                match event {
+                    .Fence { key: id, through } => {
+                        if id == key && attempt <= through {
+                            refused = true
+                        }
+                    }
+                    .Charge { key: id, .. } => {
+                        if id == key {
+                            paid = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            entries.push(ProviderEntry.Request { key: key.clone(), attempt, payload: ctx.payload_json.clone() })
+            if refused {
+                entries.push(ProviderEntry.Refused { key: key.clone(), attempt })
+                ActivityOutcome.TerminalFailure { detail: "attempt fenced" }
+            } else {
+                if !paid {
+                    entries.push(ProviderEntry.Charge { key: key.clone(), attempt })
+                }
+                if lose_reply {
+                    ActivityOutcome.UnknownOutcome { reason: "provider reply lost" }
+                } else {
+                    entries.push(ProviderEntry.Receipt { key: key.clone(), attempt })
+                    ActivityOutcome.Succeeded { output_json: "42" }
+                }
+            }
+        }
+    }
+}
+
+test "late provider effect after final keepalive requires independent evidence after reopen" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-late-effect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for scenario in 0u64..3 {
+            let fenced = scenario == 2
+            let lose_reply = scenario == 1
+            let path = dir.join("late-$scenario.db")?
+            let log = std.sync.Shared.new_mutex(Vec.new<ProviderEntry>())
+            defer std.sync.Shared.release_mutex(move log)
+            let entered = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move entered)
+            let release = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move release)
+            let cfg = test_queue_config("payment", test_retry_policy()?)
+            let key = flatline.workflow.new_idempotency_key("wf-paid", 1, 0, "charge")?
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            provide { DelayedProvider(log.share(), entered.share(), release.share(), lose_reply) } {
+                {
+                    let first = flatline.store.sqlite.Store.open(path)?
+                    defer flatline.store.sqlite.Store.close(move first)
+                    provide { flatline.store.sqlite.Store.Sqlite(first.handle()) } {
+                        let keys = seed_workflow_with_intents("wf-paid", "payment", ["charge"])?
+                        assert keys == [key.clone()]
+                        scope {
+                            let worker = fork {
+                                let ticket = flatline.workflow.begin_activity(key, "worker", cfg.lease_ttl_ns / 2) catch { err => fail RunnerError.Workflow(err) }
+                                execute_claimed_ticket(move ticket, cfg, .None, 1)?
+                            }
+                            let started = entered.token().wait_timeout(10_000_000_000)
+                            let kept_alive = try flatline.workflow.Store.load_intent(key)
+                            std.sys.Clock.Test.advance(std.time.nanos(cfg.lease_ttl_ns))
+                            let recovered = try flatline.workflow.recover_expired_intents(.None, 1)
+                            let retry = try flatline.workflow.Store.claim_next_due("payment", "other", 0, 100)
+                            let before = try flatline.workflow.Store.audit_log("wf-paid")
+                            let empty = std.sync.Shared.with_mutex(log) { mut events =>
+                                let had_no_request = events.is_empty()
+                                if fenced {
+                                    events.push(ProviderEntry.Fence { key: key.clone(), through: 1 })
+                                }
+                                had_no_request
+                            }
+                            release.cancel()
+                            let report = std.tasks.Task.join(move worker)?
+                            assert started && empty && report.lease_lost && report.final_status == .UnknownOutcome
+                            let .Ok(active) = kept_alive else {
+                                assert false
+                                return
+                            }
+                            assert active.lease_expires_at_ns == active.updated_at_ns + cfg.lease_ttl_ns
+                            assert retry == .Ok(.None)
+                            let .Ok(rows) = recovered else {
+                                assert false
+                                return
+                            }
+                            assert rows.len() == 1 && rows[0].status == .UnknownOutcome && rows[0].attempt == 1
+                            assert flatline.workflow.Store.load_intent(key)? == rows[0]
+                            assert before == .Ok(flatline.workflow.Store.audit_log("wf-paid")?)
+                        }
+                    }
+                }
+                let second = flatline.store.sqlite.Store.open(path)?
+                defer flatline.store.sqlite.Store.close(move second)
+                provide { flatline.store.sqlite.Store.Sqlite(second.handle()) } {
+                    let parked = flatline.workflow.Store.load_intent(key)?
+                    assert parked.status == .UnknownOutcome && parked.attempt == 1
+                    assert flatline.workflow.recover_expired_intents(.None, 1)? == []
+                    assert flatline.workflow.Store.claim_next_due("payment", "other", 0, 100)? == .None
+                    assert parked.payload_json == r#"{"index":0}"#
+                    let expected = Vec.new<ProviderEntry>()
+                    if fenced {
+                        expected.push(ProviderEntry.Fence { key: key.clone(), through: 1 })
+                    }
+                    expected.push(ProviderEntry.Request { key: key.clone(), attempt: 1, payload: parked.payload_json.clone() })
+                    if fenced {
+                        expected.push(ProviderEntry.Refused { key: key.clone(), attempt: 1 })
+                        assert std.sync.Shared.with_mutex(log) { mut events => events.clone() } == expected
+                        let _ = flatline.workflow.reconcile_intent(
+                            key, 1, .ConfirmedNotExecuted,
+                            flatline.workflow.OperatorEvidence {
+                                actor: "reviewer"
+                                reference: "provider-fence-1"
+                                late_effect_excluded: true
+                            },
+                        )?
+                        let ticket = flatline.workflow.begin_activity(key, "worker", cfg.lease_ttl_ns)?
+                        let report = execute_claimed_ticket(move ticket, cfg, .None, 2)?
+                        assert report.final_status == .Succeeded
+                        expected.push(ProviderEntry.Request { key: key.clone(), attempt: 2, payload: parked.payload_json.clone() })
+                        expected.push(ProviderEntry.Charge { key: key.clone(), attempt: 2 })
+                        expected.push(ProviderEntry.Receipt { key: key.clone(), attempt: 2 })
+                    } else {
+                        expected.push(ProviderEntry.Charge { key: key.clone(), attempt: 1 })
+                        if !lose_reply {
+                            expected.push(ProviderEntry.Receipt { key: key.clone(), attempt: 1 })
+                        }
+                        assert std.sync.Shared.with_mutex(log) { mut events => events.clone() } == expected
+                        let _ = flatline.workflow.reconcile_intent(
+                            key, 1, .ConfirmedSucceeded { output_json: "42" },
+                            flatline.workflow.OperatorEvidence { actor: "reviewer", reference: "provider-charge-1" },
+                        )?
+                    }
+                    let final = flatline.workflow.Store.load_intent(key)?
+                    assert final.status == .Succeeded && final.output_json == "42"
+                    assert final.attempt == (if fenced { 2 } else { 1 })
+                    assert std.sync.Shared.with_mutex(log) { mut events => events.clone() } == expected
+                    let signals = flatline.workflow.Store.claim_pending_signals(.None, "consumer", 1, 10, 10)?
+                    assert signals.len() == 2
+                    let names: Vec<str> = [signals[0].signal_name.clone(), signals[1].signal_name.clone()]
+                    assert names.contains(flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME)
+                    assert names.contains(flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED)
+                }
+            }
+        }
+    }
+}

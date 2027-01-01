@@ -1,0 +1,166 @@
+namespace flatline.state.tests
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+priv enum Route {
+    @verify.Statechart(initial: true)
+    Waiting
+    Local
+    Remote
+    @verify.Statechart(terminal: true)
+    Sent
+}
+
+@derive(Copy, Eq, Show)
+priv enum Input { Direct, Backup, Forward, Finish }
+
+@derive(Copy)
+priv struct Router {
+    local_override: bool = true
+    broken: bool = false
+}
+
+impl flatline.state.Machine<Route, Input, u64> for Router {
+    fn initial(_m: Router) -> Route { .Waiting }
+    fn events(_m: Router, state: Route, mut out: Vec<Input>) {
+        match state {
+            .Waiting => {
+                out.push(.Direct)
+                out.push(.Backup)
+                out.push(.Forward)
+            }
+            .Local | .Remote => out.push(.Finish)
+            .Sent => {}
+        }
+    }
+    fn event_name(_m: Router, action: Input) -> str {
+        match action {
+            .Direct => "direct"
+            .Backup => "backup"
+            .Forward => "forward"
+            .Finish => "finish"
+        }
+    }
+    fn step(m: Router, state: Route, action: Input) -> flatline.state.Transition<Route, u64> {
+        if state == .Waiting {
+            if action == .Direct { return flatline.state.accept(Route.Local, [1u64]) }
+            if action == .Backup { return flatline.state.accept(Route.Local, [2u64]) }
+            if action == .Forward { return flatline.state.accept(Route.Remote, [3u64]) }
+        }
+        if action == .Finish {
+            // An explicit child rule consumes the input. Only its absence
+            // permits the enclosing rule to handle the same input.
+            if state == .Local && m.local_override { return flatline.state.accept(Route.Sent, [4u64, 5u64]) }
+            if state == .Local || state == .Remote { return flatline.state.accept(Route.Sent, [6u64]) }
+        }
+        flatline.state.reject(state, "not available")
+    }
+    fn check_invariants(m: Router, state: Route, mut out: Vec<flatline.state.InvariantViolation>) {
+        if m.broken && state == .Sent {
+            out.push(flatline.state.InvariantViolation { name: "unconfirmed" })
+        }
+    }
+}
+
+// A state-only display cannot identify two distinct actions reaching Local.
+priv fn unique_input(model: Router, from: Route, to: Route) -> Option<Input> {
+    let actions: Vec<Input> = []
+    model.events(from, mut actions)
+    let selection: Option<Input> = .None
+    for action in actions {
+        if model.step(from, action) is .Accepted(decision) && decision.next == to {
+            if selection.is_some() { return .None }
+            selection = .Some(action)
+        }
+    }
+    selection
+}
+
+test "explicit inner precedence and converging routes retain each ordered command path" {
+    for flag in [true, false] {
+        let m = Router { local_override: flag }
+        assert unique_input(m, .Waiting, .Local) == .None
+        assert unique_input(m, .Waiting, .Remote) == .Some(Input.Forward)
+        for event in [Input.Direct, Input.Backup, Input.Forward] {
+            let trace = flatline.state.run_events<Router, Route, Input, u64>(
+                m, .Waiting, [event, Input.Finish],
+            )
+            assert trace.final_state == .Sent && trace.steps.len() == 2
+            assert trace.steps[0].event_name == m.event_name(event) && trace.steps[1].event_name == "finish"
+            let first = match event {
+                .Direct => 1u64
+                .Backup => 2u64
+                .Forward => 3u64
+                .Finish => 0u64
+            }
+            let expected: Vec<u64> = if flag && event != .Forward { [first, 4u64, 5u64] } else { [first, 6u64] }
+            assert trace.commands == expected
+        }
+    }
+}
+
+test "route graph keeps both finish edges and labels interrupted exploration" {
+    let spec = flatline.state.verify_spec<Router, Route, Input, u64>(Router {})
+    let complete = spec.try_explore(.{ name: "routes-v1" })
+    assert complete.space.is_exhausted() && complete.space.states_len() == 4
+    assert complete.space.generated_edges() == 5
+    complete.verdict.assert_proved()
+    let graph = verify.Spec.render_statechart(spec.model, "routes-v1", complete)
+    assert graph.contains("Local --> Sent") && graph.contains("Remote --> Sent")
+    assert graph.contains("direct") && graph.contains("backup") && graph.contains("forward")
+    let cut = spec.try_explore(.{ name: "routes-v1", max_depth: .Some(1) })
+    assert !cut.space.is_exhausted()
+    assert cut.verdict is .Bounded { reason: .MaxDepth, .. }
+    let partial = verify.Spec.render_statechart(spec.model, "routes-v1", cut)
+    assert partial.contains("NOT A PROOF")
+    assert !partial.contains("Local --> Sent") && !partial.contains("Remote --> Sent")
+}
+
+@derive(Copy)
+priv struct Counter {}
+
+impl flatline.state.Machine<u64, u64, u64> for Counter {
+    fn initial(_m: Counter) -> u64 { 0 }
+    fn events(_m: Counter, _state: u64, mut out: Vec<u64>) { out.push(1) }
+    fn event_name(_m: Counter, _action: u64) -> str { "increment" }
+    fn step(_m: Counter, state: u64, _action: u64) -> flatline.state.Transition<u64, u64> {
+        flatline.state.accept_quiet(std.u64.saturating_add(state, 1))
+    }
+}
+
+test "counter stopped at its state bound never reports exhaustion" {
+    for bound in [4u64, 8u64] {
+        let spec = flatline.state.verify_spec<Counter, u64, u64, u64>(Counter {})
+        let stopped = spec.try_explore(.{ name: "counter-v1", max_states: .Some(bound) })
+        assert !stopped.space.is_exhausted()
+        assert stopped.verdict is .Bounded { states, reason: .MaxStates, .. } && states == bound
+    }
+}
+
+test "campaign failure replays on the named model and a changed model starts clean" {
+    let model = Router { broken: true }
+    let spec = flatline.state.verify_spec<Router, Route, Input, u64>(model)
+    let proof = verify.Spec.try_campaign(move spec, .{
+        name: "unconfirmed-v1", seed: 31, trials: 8, max_steps: 4,
+    })
+    let .Violated { id, witness: .Tape { witness }, .. } = proof else {
+        assert false
+        return
+    }
+    assert id.op == "unconfirmed"
+    assert witness.origin is .Trial { campaign_seed: .Some(31), .. }
+    let .Some(token) = witness.token() else {
+        assert false
+        return
+    }
+    let fresh = flatline.state.verify_spec<Router, Route, Input, u64>(model)
+    let replay = fresh.replay_trace(token, .Some(4))
+    assert replay is .Fails { info, .. } && info.id.op == "unconfirmed" && info.text.contains("finish")
+    // A shorter replay cannot confirm the two-step failure. Never treat it
+    // as proof that the original machine is safe.
+    assert !(fresh.replay_trace(token, .Some(1)) is .Fails { .. })
+    let repaired = flatline.state.verify_spec<Router, Route, Input, u64>(Router {})
+    assert !(repaired.replay_trace(token, .Some(4)) is .Fails { .. })
+    let clean = repaired.try_explore(.{ name: "confirmed-v2" })
+    assert clean.space.is_exhausted()
+    clean.verdict.assert_proved()
+}

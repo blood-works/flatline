@@ -356,7 +356,7 @@ priv fn commit_stepped_transition<S: std.Json, Cmd>(
                 timers: options.timers.clone()
                 cancel_timer_ids: options.cancel_timer_ids.clone()
                 barrier: options.barrier.clone()
-                ack_signal_id: options.ack_signal_id.clone()
+                ack_signal: options.ack_signal.clone()
                 audit
             }
             flatline.workflow.Store.commit_transition(req) catch {
@@ -377,7 +377,7 @@ priv fn commit_stepped_transition<S: std.Json, Cmd>(
             flatline.workflow.Store.commit_noop_transition(
                 env.workflow_id,
                 env.revision,
-                options.ack_signal_id,
+                options.ack_signal,
                 audit,
                 now_ns,
             ) catch {
@@ -398,7 +398,7 @@ priv fn commit_stepped_transition<S: std.Json, Cmd>(
             flatline.workflow.Store.commit_noop_transition(
                 env.workflow_id,
                 env.revision,
-                options.ack_signal_id,
+                options.ack_signal,
                 audit,
                 now_ns,
             ) catch {
@@ -3168,6 +3168,10 @@ pub layer Executor(
     defer ExternalWorld.close(move world)
     defer FaultInjector.close(move faults)
 
+    fn dispatch_refusal(env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        check_flow_snapshot(env)
+    }
+
     fn execute(ctx: flatline.runner.ActivityContext) -> flatline.runner.ActivityOutcome {
         if next_injected_fault(faults, ctx.idempotency_key, ctx.activity_name) is .Some(fault) {
             match fault {
@@ -3208,13 +3212,42 @@ pub layer Executor(
     }
 }
 
+// Validate the original notification, even if a later attempt is now current.
+priv fn notification_intent(
+    signal: flatline.workflow.SignalRecord,
+) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.WorkflowError } {
+    let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+    let .Ok(key) = try flatline.workflow.new_idempotency_key(
+        intent.workflow_id, intent.workflow_revision, intent.cmd_index, intent.activity_name,
+    ) else { return .None }
+    if intent.attempt == 0 || intent.idempotency_key != key { return .None }
+    let .Ok(.Some(expected)) = try flatline.workflow.new_intent_outbox_signal(
+        intent, signal.created_at_ns,
+    ) else { return .None }
+    if signal.workflow_id != expected.workflow_id || signal.signal_id != expected.signal_id
+        || signal.signal_name != expected.signal_name
+    {
+        return .None
+    }
+    .Some(intent)
+}
+
+priv fn matches_sla_timer(signal: flatline.workflow.SignalRecord, timer_id: str) -> bool {
+    let size = timer_id.len()
+    let .Ok(suffix) = try std.text.strip_prefix(signal.signal_id, "timer:$size:$timer_id/") else { return false }
+    let parsed: Option<u64> = try std.num.parse_u64(suffix)
+    let .Some(due) = parsed else { return false }
+    let .Ok(expected) = try flatline.workflow.new_timer_signal_id(timer_id, due) else { return false }
+    expected == signal.signal_id && due <= signal.created_at_ns && signal.payload_json == "{}"
+}
+
 priv fn deliver_payment_signal(
     world: ExternalWorld,
     workflow_id: str,
     signal: flatline.workflow.SignalRecord,
-) needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+) -> flatline.runner.SignalDisposition needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
     let event = if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
-        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
         match intent.activity_name {
             "debit_source" => {
                 let out = decode_json_wf<DebitSourceOutput>(intent.output_json)?
@@ -3234,15 +3267,12 @@ priv fn deliver_payment_signal(
             "refund_debit" => PaymentSagaEvent.CompensationSucceeded {
                 step: PaymentStep.DebitSource
             }
-            _ => {
-                flatline.workflow.ack_signal(signal.signal_id)?
-                return
-            }
+            _ => return .Unsupported
         }
     } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED
         || signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
     {
-        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
         match intent.activity_name {
             "debit_source" => PaymentSagaEvent.DebitFailed { reason: intent.error_detail }
             "credit_destination" => PaymentSagaEvent.CreditFailed { reason: intent.error_detail }
@@ -3257,13 +3287,10 @@ priv fn deliver_payment_signal(
                 step: PaymentStep.DebitSource
                 reason: intent.error_detail
             }
-            _ => {
-                flatline.workflow.ack_signal(signal.signal_id)?
-                return
-            }
+            _ => return .Unsupported
         }
     } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME {
-        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
         match intent.activity_name {
             "debit_source" => PaymentSagaEvent.DebitOutcomeUnknown {
                 idempotency_key: intent.idempotency_key
@@ -3274,10 +3301,9 @@ priv fn deliver_payment_signal(
             "settle_external_clearing" => PaymentSagaEvent.ClearingOutcomeUnknown {
                 idempotency_key: intent.idempotency_key
             }
-            _ => {
-                flatline.workflow.ack_signal(signal.signal_id)?
-                return
-            }
+            // Parked for reconciliation without changing the domain state.
+            "reverse_credit" | "refund_debit" => return .Handled
+            _ => return .Unsupported
         }
     } else if signal.signal_name == SIGNAL_CLEARING_WEBHOOK {
         let payload = decode_json_wf<ClearingWebhookPayload>(signal.payload_json)?
@@ -3289,14 +3315,20 @@ priv fn deliver_payment_signal(
     } else if signal.signal_name == SIGNAL_CLEARING_SLA_EXPIRED {
         PaymentSagaEvent.ClearingSlaExpired
     } else {
-        flatline.workflow.ack_signal(signal.signal_id)?
-        return
+        return .Unsupported
     }
 
     let (env, cur) = load_workflow_decoded<PaymentSagaState>(workflow_id)?
+    if signal.signal_name == SIGNAL_CLEARING_SLA_EXPIRED
+        && !matches_sla_timer(signal, "clearing_sla:${cur.transfer_id}")
+    {
+        return .Unsupported
+    }
     let now_ns = wall_now_ns()
     let event_name = PaymentSagaMachine {}.event_name(event)
-    let transition = PaymentSagaMachine {}.step(cur, event)
+    let transition = checked_flow_step<PaymentSagaMachine, PaymentSagaState, PaymentSagaEvent, PaymentSagaCmd>(
+        PaymentSagaMachine {}, env, cur, event,
+    )?
     let timers: Vec<flatline.workflow.TimerRecord> = []
     let cancel_timer_ids: Vec<str> = []
     let status_tag = payment_phase_tag(cur.phase)
@@ -3330,7 +3362,7 @@ priv fn deliver_payment_signal(
         move transition,
         flatline.workflow.ApplyEventOptions {
             status_tag
-            ack_signal_id: .Some(signal.signal_id.clone())
+            ack_signal: .Some(signal.clone())
             timers
             cancel_timer_ids
         },
@@ -3343,14 +3375,15 @@ priv fn deliver_payment_signal(
             let _ = world.finalize_clearing(d.next.transfer_id)
         }
     }
+    .Committed
 }
 
 priv fn deliver_order_signal(
     workflow_id: str,
     signal: flatline.workflow.SignalRecord,
-) needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+) -> flatline.runner.SignalDisposition needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
     let event = if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
-        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
         match intent.activity_name {
             "reserve_stock" => {
                 let out = decode_json_wf<ReserveStockOutput>(intent.output_json)?
@@ -3370,15 +3403,12 @@ priv fn deliver_order_signal(
             "release_stock" => OrderFulfillmentEvent.CompensationSucceeded {
                 step: OrderStep.ReserveStock
             }
-            _ => {
-                flatline.workflow.ack_signal(signal.signal_id)?
-                return
-            }
+            _ => return .Unsupported
         }
     } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED
         || signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
     {
-        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
         match intent.activity_name {
             "reserve_stock" => OrderFulfillmentEvent.StockFailed { reason: intent.error_detail }
             "authorize_card" => OrderFulfillmentEvent.CardFailed { reason: intent.error_detail }
@@ -3391,31 +3421,28 @@ priv fn deliver_order_signal(
                 step: OrderStep.ReserveStock
                 reason: intent.error_detail
             }
-            _ => {
-                flatline.workflow.ack_signal(signal.signal_id)?
-                return
-            }
+            _ => return .Unsupported
         }
     } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME {
-        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
         match intent.activity_name {
             "authorize_card" => OrderFulfillmentEvent.CardOutcomeUnknown {
                 idempotency_key: intent.idempotency_key
             }
-            _ => {
-                flatline.workflow.ack_signal(signal.signal_id)?
-                return
-            }
+            // Parked for reconciliation without changing the domain state.
+            "reserve_stock" | "ship_order" | "void_auth" | "release_stock" => return .Handled
+            _ => return .Unsupported
         }
     } else {
-        flatline.workflow.ack_signal(signal.signal_id)?
-        return
+        return .Unsupported
     }
 
     let (env, cur) = load_workflow_decoded<OrderFulfillmentState>(workflow_id)?
     let now_ns = wall_now_ns()
     let event_name = OrderFulfillmentMachine {}.event_name(event)
-    let transition = OrderFulfillmentMachine {}.step(cur, event)
+    let transition = checked_flow_step<OrderFulfillmentMachine, OrderFulfillmentState, OrderFulfillmentEvent, OrderFulfillmentCmd>(
+        OrderFulfillmentMachine {}, env, cur, event,
+    )?
     let status_tag = match transition {
         .Accepted(d) => order_phase_tag(d.next.phase)
         .Ignored { state, .. } => order_phase_tag(state.phase)
@@ -3428,19 +3455,27 @@ priv fn deliver_order_signal(
         move transition,
         flatline.workflow.ApplyEventOptions {
             status_tag
-            ack_signal_id: .Some(signal.signal_id.clone())
+            ack_signal: .Some(signal.clone())
         },
         now_ns,
         encode_order_cmd,
     )?
+    .Committed
 }
 
 priv fn deliver_doc_signal(
     workflow_id: str,
     signal: flatline.workflow.SignalRecord,
-) needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+) -> flatline.runner.SignalDisposition needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME {
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
+        return match intent.activity_name {
+            "ocr_fast" | "ocr_fallback" | "index_doc" => .Handled
+            _ => .Unsupported
+        }
+    }
     let event = if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
-        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
         match intent.activity_name {
             "ocr_fast" | "ocr_fallback" => {
                 let out = decode_json_wf<OcrOutput>(intent.output_json)?
@@ -3454,24 +3489,18 @@ priv fn deliver_doc_signal(
                 let out = decode_json_wf<IndexDocOutput>(intent.output_json)?
                 DocPipelineEvent.IndexSucceeded { index_id: out.index_id }
             }
-            _ => {
-                flatline.workflow.ack_signal(signal.signal_id)?
-                return
-            }
+            _ => return .Unsupported
         }
     } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED
         || signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
     {
-        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
         match intent.activity_name {
             "ocr_fast" | "ocr_fallback" => DocPipelineEvent.OcrFailed {
                 reason: intent.error_detail
             }
             "index_doc" => DocPipelineEvent.IndexFailed { reason: intent.error_detail }
-            _ => {
-                flatline.workflow.ack_signal(signal.signal_id)?
-                return
-            }
+            _ => return .Unsupported
         }
     } else if signal.signal_name == SIGNAL_DOC_REVIEW_WEBHOOK {
         let payload = decode_json_wf<DocReviewWebhookPayload>(signal.payload_json)?
@@ -3489,14 +3518,20 @@ priv fn deliver_doc_signal(
     } else if signal.signal_name == SIGNAL_DOC_REVIEW_SLA_EXPIRED {
         DocPipelineEvent.HumanReviewSlaExpired
     } else {
-        flatline.workflow.ack_signal(signal.signal_id)?
-        return
+        return .Unsupported
     }
 
     let (env, cur) = load_workflow_decoded<DocPipelineState>(workflow_id)?
+    if signal.signal_name == SIGNAL_DOC_REVIEW_SLA_EXPIRED
+        && !matches_sla_timer(signal, "doc_sla:${cur.doc_id}")
+    {
+        return .Unsupported
+    }
     let now_ns = wall_now_ns()
     let event_name = DocPipelineMachine {}.event_name(event)
-    let transition = DocPipelineMachine {}.step(cur, event)
+    let transition = checked_flow_step<DocPipelineMachine, DocPipelineState, DocPipelineEvent, DocPipelineCmd>(
+        DocPipelineMachine {}, env, cur, event,
+    )?
     let timers: Vec<flatline.workflow.TimerRecord> = []
     let cancel_timer_ids: Vec<str> = []
     let status_tag = doc_phase_tag(cur.phase)
@@ -3530,24 +3565,31 @@ priv fn deliver_doc_signal(
         move transition,
         flatline.workflow.ApplyEventOptions {
             status_tag
-            ack_signal_id: .Some(signal.signal_id.clone())
+            ack_signal: .Some(signal.clone())
             timers
             cancel_timer_ids
         },
         now_ns,
         encode_doc_cmd,
     )?
+    .Committed
 }
 
 priv fn deliver_batch_parent_signal(
     workflow_id: str,
     signal: flatline.workflow.SignalRecord,
-) needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+) -> flatline.runner.SignalDisposition needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME {
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
+        return match intent.activity_name {
+            "prepare_batch" => .Handled
+            _ => .Unsupported
+        }
+    }
     if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
-        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
         if intent.activity_name != "prepare_batch" {
-            flatline.workflow.ack_signal(signal.signal_id)?
-            return
+            return .Unsupported
         }
         let (env, cur) = load_workflow_decoded<BatchParentState>(workflow_id)?
         // Crash-safe 3-step single-load OCC sequence:
@@ -3565,7 +3607,9 @@ priv fn deliver_batch_parent_signal(
                 created_at_ns: now_ns
                 updated_at_ns: now_ns
             }
-            let transition = BatchParentMachine {}.step(cur, BatchParentEvent.BatchPrepared)
+            let transition = checked_flow_step<BatchParentMachine, BatchParentState, BatchParentEvent, BatchParentCmd>(
+                BatchParentMachine {}, env, cur, BatchParentEvent.BatchPrepared,
+            )?
             let status_tag = match transition {
                 .Accepted(d) => batch_parent_phase_tag(d.next.phase)
                 .Ignored { state, .. } => batch_parent_phase_tag(state.phase)
@@ -3588,22 +3632,24 @@ priv fn deliver_batch_parent_signal(
                 submit_batch_child_idempotent(workflow_id, cur.batch_id, cur.barrier_id, i)?
             }
         }
-        flatline.workflow.ack_signal(signal.signal_id)?
-        return
+        if cur.phase != BatchParentPhase.Ingesting { return .Handled }
+        flatline.workflow.ack_signal(signal)?
+        return .Committed
     }
 
     if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED
         || signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
     {
-        let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
         if intent.activity_name != "prepare_batch" {
-            flatline.workflow.ack_signal(signal.signal_id)?
-            return
+            return .Unsupported
         }
         let event = BatchParentEvent.PrepareFailed { reason: intent.error_detail }
         let (env, cur) = load_workflow_decoded<BatchParentState>(workflow_id)?
         let now_ns = wall_now_ns()
-        let transition = BatchParentMachine {}.step(cur, event)
+        let transition = checked_flow_step<BatchParentMachine, BatchParentState, BatchParentEvent, BatchParentCmd>(
+            BatchParentMachine {}, env, cur, event,
+        )?
         let status_tag = match transition {
             .Accepted(d) => batch_parent_phase_tag(d.next.phase)
             .Ignored { state, .. } => batch_parent_phase_tag(state.phase)
@@ -3615,16 +3661,24 @@ priv fn deliver_batch_parent_signal(
             move transition,
             flatline.workflow.ApplyEventOptions {
                 status_tag
-                ack_signal_id: .Some(signal.signal_id.clone())
+                ack_signal: .Some(signal.clone())
             },
             now_ns,
             encode_batch_parent_cmd,
         )?
-        return
+        return .Committed
     }
 
     if signal.signal_name == SIGNAL_BATCH_BARRIER_REPORT {
         let barrier = decode_json_wf<flatline.workflow.BatchBarrier>(signal.payload_json)?
+        let .Ok(expected) = try flatline.workflow.new_barrier_signal_id(
+            barrier.barrier_id, barrier.revision,
+        ) else { return .Unsupported }
+        if barrier.parent_workflow_id != workflow_id || barrier.completion_event != signal.signal_name
+            || barrier.revision == 0 || expected != signal.signal_id
+        {
+            return .Unsupported
+        }
         let report = flatline.patterns.BatchReport {
             total: barrier.total
             succeeded: barrier.succeeded
@@ -3634,8 +3688,11 @@ priv fn deliver_batch_parent_signal(
         }
         let event = BatchParentEvent.BarrierReported(report)
         let (env, cur) = load_workflow_decoded<BatchParentState>(workflow_id)?
+        if cur.barrier_id != barrier.barrier_id { return .Unsupported }
         let now_ns = wall_now_ns()
-        let transition = BatchParentMachine {}.step(cur, event)
+        let transition = checked_flow_step<BatchParentMachine, BatchParentState, BatchParentEvent, BatchParentCmd>(
+            BatchParentMachine {}, env, cur, event,
+        )?
         let status_tag = match transition {
             .Accepted(d) => batch_parent_phase_tag(d.next.phase)
             .Ignored { state, .. } => batch_parent_phase_tag(state.phase)
@@ -3647,15 +3704,15 @@ priv fn deliver_batch_parent_signal(
             move transition,
             flatline.workflow.ApplyEventOptions {
                 status_tag
-                ack_signal_id: .Some(signal.signal_id.clone())
+                ack_signal: .Some(signal.clone())
             },
             now_ns,
             encode_batch_parent_cmd,
         )?
-        return
+        return .Committed
     }
 
-    flatline.workflow.ack_signal(signal.signal_id)?
+    .Unsupported
 }
 
 priv fn child_phase_matches_outcome(
@@ -3673,13 +3730,19 @@ priv fn child_phase_matches_outcome(
 priv fn deliver_batch_child_signal(
     workflow_id: str,
     signal: flatline.workflow.SignalRecord,
-) needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+) -> flatline.runner.SignalDisposition needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME {
+        let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
+        return match intent.activity_name {
+            "process_batch_item" => .Handled
+            _ => .Unsupported
+        }
+    }
     let (event, barrier_outcome): (BatchChildEvent, flatline.workflow.ChildOutcome) =
         if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
-            let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
             if intent.activity_name != "process_batch_item" {
-                flatline.workflow.ack_signal(signal.signal_id)?
-                return
+                return .Unsupported
             }
             let out = decode_json_wf<BatchItemOutput>(intent.output_json)?
             (
@@ -3687,13 +3750,15 @@ priv fn deliver_batch_child_signal(
                 flatline.workflow.ChildOutcome.Succeeded,
             )
         } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED {
-            let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
+            if intent.activity_name != "process_batch_item" { return .Unsupported }
             (
                 BatchChildEvent.ItemFailed { reason: intent.error_detail },
                 flatline.workflow.ChildOutcome.Failed,
             )
         } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER {
-            let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            let .Some(intent) = notification_intent(signal)? else { return .Unsupported }
+            if intent.activity_name != "process_batch_item" { return .Unsupported }
             (
                 BatchChildEvent.ItemDeadLettered {
                     idempotency_key: intent.idempotency_key
@@ -3702,14 +3767,15 @@ priv fn deliver_batch_child_signal(
                 flatline.workflow.ChildOutcome.DeadLettered,
             )
         } else {
-            flatline.workflow.ack_signal(signal.signal_id)?
-            return
+            return .Unsupported
         }
 
     let (env, cur) = load_workflow_decoded<BatchChildState>(workflow_id)?
     let now_ns = wall_now_ns()
     let event_name = BatchChildMachine {}.event_name(event)
-    let transition = BatchChildMachine {}.step(cur, event)
+    let transition = checked_flow_step<BatchChildMachine, BatchChildState, BatchChildEvent, BatchChildCmd>(
+        BatchChildMachine {}, env, cur, event,
+    )?
     let status_tag = match transition {
         .Accepted(d) => batch_child_phase_tag(d.next.phase)
         .Ignored { state, .. } => batch_child_phase_tag(state.phase)
@@ -3738,8 +3804,8 @@ priv fn deliver_batch_child_signal(
                 barrier_outcome,
             )?
         }
-        flatline.workflow.ack_signal(signal.signal_id)?
-        return
+        flatline.workflow.ack_signal(signal)?
+        return .Committed
     }
 
     if child_phase_matches_outcome(cur.phase, barrier_outcome) && !cur.barrier_id.is_empty() {
@@ -3756,11 +3822,12 @@ priv fn deliver_batch_child_signal(
         move transition,
         flatline.workflow.ApplyEventOptions {
             status_tag
-            ack_signal_id: .Some(signal.signal_id.clone())
+            ack_signal: .Some(signal.clone())
         },
         now_ns,
         encode_batch_child_cmd,
     )?
+    .Committed
 }
 
 /// Simulation `WorkflowDriver` routing durable outbox, webhook, timer, and barrier signals
@@ -3774,14 +3841,54 @@ pub layer Driver(
         workflow_id: str,
         workflow_type: str,
         signal: flatline.workflow.SignalRecord,
-    ) fails { flatline.workflow.WorkflowError } {
+    ) -> flatline.runner.SignalDisposition fails { flatline.workflow.WorkflowError } {
+        if signal.workflow_id != workflow_id { return .Unsupported }
         match workflow_type {
             "sim.payment.saga" => deliver_payment_signal(world, workflow_id, signal)?
             "sim.order.fulfillment" => deliver_order_signal(workflow_id, signal)?
             "sim.doc.pipeline" => deliver_doc_signal(workflow_id, signal)?
             "sim.batch.etl" => deliver_batch_parent_signal(workflow_id, signal)?
             "sim.batch.child" => deliver_batch_child_signal(workflow_id, signal)?
-            _ => flatline.workflow.ack_signal(signal.signal_id)?
+            _ => .Unsupported
         }
     }
+}
+
+/// Worker binding for the five supported simulation definitions.
+pub fn check_flow_snapshot(env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+    if env.definition_version != 1 { return .Some("unsupported simulation definition") }
+    match env.workflow_type {
+        "sim.payment.saga" => flatline.workflow.dispatch_refusal<PaymentSagaMachine, PaymentSagaState, PaymentSagaEvent, PaymentSagaCmd>(
+            PaymentSagaMachine {}, env, FLOW_SCHEMA_VERSION,
+        )
+        "sim.order.fulfillment" => flatline.workflow.dispatch_refusal<OrderFulfillmentMachine, OrderFulfillmentState, OrderFulfillmentEvent, OrderFulfillmentCmd>(
+            OrderFulfillmentMachine {}, env, FLOW_SCHEMA_VERSION,
+        )
+        "sim.doc.pipeline" => flatline.workflow.dispatch_refusal<DocPipelineMachine, DocPipelineState, DocPipelineEvent, DocPipelineCmd>(
+            DocPipelineMachine {}, env, FLOW_SCHEMA_VERSION,
+        )
+        "sim.batch.etl" => flatline.workflow.dispatch_refusal<BatchParentMachine, BatchParentState, BatchParentEvent, BatchParentCmd>(
+            BatchParentMachine {}, env, FLOW_SCHEMA_VERSION,
+        )
+        "sim.batch.child" => flatline.workflow.dispatch_refusal<BatchChildMachine, BatchChildState, BatchChildEvent, BatchChildCmd>(
+            BatchChildMachine {}, env, FLOW_SCHEMA_VERSION,
+        )
+        _ => .Some("unknown simulation workflow")
+    }
+}
+
+priv fn checked_flow_step<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Clone, Ev, Cmd>(
+    m: M, env: flatline.workflow.SnapshotEnvelope, state: S, event: Ev,
+) -> flatline.state.Transition<S, Cmd> fails { flatline.workflow.WorkflowError } {
+    let name = m.event_name(event)
+    flatline.workflow.validate_machine_state<M, S, Ev, Cmd>(
+        m, state, env.workflow_id, env.definition_version, env.revision, name,
+    ) catch { err => fail flatline.workflow.WorkflowError.Store(err) }
+    let decision = flatline.state.normalized_step<M, S, Ev, Cmd>(m, state, event)
+    if decision is .Accepted(d) {
+        flatline.workflow.validate_machine_state<M, S, Ev, Cmd>(
+            m, d.next, env.workflow_id, env.definition_version, std.u64.saturating_add(env.revision, 1), name,
+        ) catch { err => fail flatline.workflow.WorkflowError.Store(err) }
+    }
+    decision
 }

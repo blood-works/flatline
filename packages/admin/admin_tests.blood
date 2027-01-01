@@ -300,6 +300,7 @@ test "admin api inspects barriers, lists DLQ and unknown outcomes, reconciles wi
         assert unk_intent_3.idempotency_key == "4:wf-2/1/1/3:sms"
         let _ = commit_with_intents(wf2, "Running", [unk_intent_2, unk_intent_3], t0 + 400)?
 
+        std.sys.Clock.Test.advance(std.time.nanos(500))
         let _ = move_intent_to_dead_letter("4:wf-1/1/0/3:ocr", t0 + 500)?
         let _ = move_intent_to_unknown_outcome("4:wf-1/1/1/6:charge", t0 + 600)?
         let _ = move_intent_to_unknown_outcome("4:wf-2/1/0/5:email", t0 + 700)?
@@ -308,7 +309,7 @@ test "admin api inspects barriers, lists DLQ and unknown outcomes, reconciles wi
         // Drain the earlier outbox signals emitted during seeding so we isolate the reconcile wakeup signals.
         let seeded_sigs = flatline.workflow.Store.claim_pending_signals(.None, "drain", t0 + 800, 1_000_000, 20)?
         for sig in seeded_sigs {
-            flatline.workflow.Store.ack_signal(sig.signal_id, t0 + 800)?
+            flatline.workflow.Store.ack_signal(sig, t0 + 800)?
         }
 
         std.sys.Clock.Test.advance(std.time.seconds(5))
@@ -324,42 +325,46 @@ test "admin api inspects barriers, lists DLQ and unknown outcomes, reconciles wi
             assert !bar.completed
 
             let dlqs = client.list_dead_letters(DeadLetterQuery {})?
-            assert dlqs.len() == 1
-            assert dlqs[0].idempotency_key == "4:wf-1/1/0/3:ocr"
+            assert dlqs.items.len() == 1
+            assert dlqs.items[0].idempotency_key == "4:wf-1/1/0/3:ocr"
 
             let dlqs_other = client.list_dead_letters(DeadLetterQuery { queue: .Some("payments") })?
-            assert dlqs_other.is_empty()
+            assert dlqs_other.items.is_empty()
 
             let unk_wf1 = client.list_unknown_outcomes(UnknownOutcomeQuery {
                 workflow_id: .Some("wf-1")
             })?
-            assert unk_wf1.len() == 1
-            assert unk_wf1[0].idempotency_key == "4:wf-1/1/1/6:charge"
+            assert unk_wf1.items.len() == 1
+            assert unk_wf1.items[0].idempotency_key == "4:wf-1/1/1/6:charge"
 
             let unk_all = client.list_unknown_outcomes(UnknownOutcomeQuery {})?
-            assert unk_all.len() == 3
-            assert unk_all[0].idempotency_key == "4:wf-1/1/1/6:charge"
-            assert unk_all[1].idempotency_key == "4:wf-2/1/0/5:email"
-            assert unk_all[2].idempotency_key == "4:wf-2/1/1/3:sms"
+            assert unk_all.items.len() == 3
+            assert unk_all.items[0].idempotency_key == "4:wf-1/1/1/6:charge"
+            assert unk_all.items[1].idempotency_key == "4:wf-2/1/0/5:email"
+            assert unk_all.items[2].idempotency_key == "4:wf-2/1/1/3:sms"
 
             let unk_q = client.list_unknown_outcomes(UnknownOutcomeQuery {
                 queue: .Some("notify")
             })?
-            assert unk_q.len() == 2
-            assert unk_q[0].idempotency_key == "4:wf-2/1/0/5:email"
-            assert unk_q[1].idempotency_key == "4:wf-2/1/1/3:sms"
+            assert unk_q.items.len() == 2
+            assert unk_q.items[0].idempotency_key == "4:wf-2/1/0/5:email"
+            assert unk_q.items[1].idempotency_key == "4:wf-2/1/1/3:sms"
 
             let unk_lim = client.list_unknown_outcomes(UnknownOutcomeQuery { limit: .Some(1) })?
-            assert unk_lim.len() == 1
-            assert unk_lim[0].idempotency_key == "4:wf-1/1/1/6:charge"
+            assert unk_lim.items.len() == 1
+            assert unk_lim.items[0].idempotency_key == "4:wf-1/1/1/6:charge"
 
-            let unk_scan = client.list_unknown_outcomes(UnknownOutcomeQuery { scan_limit: .Some(1) })?
-            assert unk_scan.len() == 1
-            assert unk_scan[0].idempotency_key == "4:wf-1/1/1/6:charge"
+            assert unk_lim.truncated && unk_lim.next_cursor.is_some()
+            let rest = client.list_unknown_outcomes(UnknownOutcomeQuery { cursor: unk_lim.next_cursor })?
+            assert !rest.truncated && rest.next_cursor.is_none()
+            assert rest.items == unk_all.items.slice(1, 3)
+            assert http.call(http.Method.Get, "/v1/intents/unknown-outcomes?limit=0").status == 400
+            assert http.call(http.Method.Get, "/v1/intents/unknown-outcomes?cursor=bad").status == 400
 
-            // Reconcile slash-containing idempotency_key via JSON body and assert outbox wakeup signal.
             let reconciled = client.reconcile_intent(ReconcileRequest {
+                evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
                 idempotency_key: "4:wf-1/1/1/6:charge"
+                expected_attempt: 1
                 outcome: .ConfirmedSucceeded { output_json: r#"{"tx":1}"# }
             })?
             assert reconciled.status == flatline.workflow.ActivityStatus.Succeeded
@@ -378,14 +383,18 @@ test "admin api inspects barriers, lists DLQ and unknown outcomes, reconciles wi
 
             // Round-trip ConfirmedNotExecuted and ConfirmedFailed over HTTP JSON as well.
             let reset_intent = client.reconcile_intent(ReconcileRequest {
+                evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
                 idempotency_key: "4:wf-2/1/0/5:email"
+                expected_attempt: 1
                 outcome: .ConfirmedNotExecuted
             })?
             assert reset_intent.status == flatline.workflow.ActivityStatus.Pending
             assert reset_intent.attempt == 1
 
             let failed_intent = client.reconcile_intent(ReconcileRequest {
+                evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
                 idempotency_key: "4:wf-2/1/1/3:sms"
+                expected_attempt: 1
                 outcome: .ConfirmedFailed { detail: "carrier rejected" }
             })?
             assert failed_intent.status == flatline.workflow.ActivityStatus.Failed
@@ -402,6 +411,8 @@ test "admin api inspects barriers, lists DLQ and unknown outcomes, reconciles wi
 
             // Replay slash-containing DeadLetter key via JSON body.
             let replayed = client.replay_dead_letter(ReplayRequest {
+                expected_attempt: 1
+                evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
                 idempotency_key: "4:wf-1/1/0/3:ocr"
                 reason: "ops retry"
             })?
@@ -432,6 +443,7 @@ test "admin api bulk replay supports dry_run and isolates per-item errors" {
         let i1 = make_intent("wf-bulk-1", 1, 0, "batch", "step1", t0 + 100)?
         let i2 = make_intent("wf-bulk-1", 1, 1, "batch", "step2", t0 + 100)?
         let _ = commit_with_intents(wf1, "Running", [i1.clone(), i2.clone()], t0 + 100)?
+        std.sys.Clock.Test.advance(std.time.nanos(200))
         let _ = move_intent_to_dead_letter(i1.idempotency_key, t0 + 200)?
         let _ = move_intent_to_dead_letter(i2.idempotency_key, t0 + 300)?
 
@@ -455,6 +467,8 @@ test "admin api bulk replay supports dry_run and isolates per-item errors" {
             let live = client.replay_dead_letters_bulk(BulkReplayRequest {
                 queue: .Some("batch")
                 limit: 10
+                reviewed: dry.reviewed.clone()
+                evidence: .Some(flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true })
                 reason: "bulk ops replay"
                 dry_run: false
             })?
@@ -473,6 +487,7 @@ test "admin api bulk replay supports dry_run and isolates per-item errors" {
         let j1 = make_intent("wf-bulk-2", 1, 0, "iso", "op1", t0 + 500)?
         let j2 = make_intent("wf-bulk-2", 1, 1, "iso", "op2", t0 + 500)?
         let _ = commit_with_intents(wf2, "Running", [j1.clone(), j2.clone()], t0 + 500)?
+        std.sys.Clock.Test.advance(std.time.nanos(400))
         let _ = move_intent_to_dead_letter(j1.idempotency_key, t0 + 600)?
         let _ = move_intent_to_dead_letter(j2.idempotency_key, t0 + 700)?
 
@@ -480,6 +495,8 @@ test "admin api bulk replay supports dry_run and isolates per-item errors" {
         let partial = Api.replay_dead_letters_bulk(BulkReplayRequest {
             queue: .Some("iso")
             limit: 10
+            reviewed: flatline.workflow.reviewed_attempts(flatline.workflow.Store.list_dead_letters(.Some("iso"), 10)?)
+            evidence: .Some(flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true })
             reason: "partial replay"
             dry_run: false
         })?
@@ -550,7 +567,7 @@ test "admin api pauses and resumes queues and maps store errors to HTTP 400, 404
             http.Method.Post,
             "/v1/intents/reconcile",
             "Content-Type: application/json",
-            r#"{"idempotency_key":"missing/key","outcome":"ConfirmedNotExecuted"}"#,
+            r#"{"idempotency_key":"missing/key","expected_attempt":1,"evidence":{"actor":"ops","reference":"case-7","late_effect_excluded":true},"outcome":"ConfirmedNotExecuted"}"#,
         )
         assert missing_reconcile.status == 404
 
@@ -558,7 +575,7 @@ test "admin api pauses and resumes queues and maps store errors to HTTP 400, 404
             http.Method.Post,
             "/v1/intents/replay",
             "Content-Type: application/json",
-            r#"{"idempotency_key":"missing/key","reason":"retry"}"#,
+            r#"{"idempotency_key":"missing/key","expected_attempt":1,"evidence":{"actor":"ops","reference":"case-7"},"reason":"retry"}"#,
         )
         assert missing_replay.status == 404
 
@@ -567,7 +584,7 @@ test "admin api pauses and resumes queues and maps store errors to HTTP 400, 404
             http.Method.Post,
             "/v1/intents/reconcile",
             "Content-Type: application/json",
-            r#"{"idempotency_key":"","outcome":"ConfirmedNotExecuted"}"#,
+            r#"{"idempotency_key":"","expected_attempt":1,"evidence":{"actor":"ops","reference":"case-7","late_effect_excluded":true},"outcome":"ConfirmedNotExecuted"}"#,
         )
         assert empty_reconcile.status == 400
 
@@ -575,12 +592,14 @@ test "admin api pauses and resumes queues and maps store errors to HTTP 400, 404
             http.Method.Post,
             "/v1/intents/replay",
             "Content-Type: application/json",
-            r#"{"idempotency_key":""}"#,
+            r#"{"idempotency_key":"","expected_attempt":1,"evidence":{"actor":"ops","reference":"case-7"}}"#,
         )
         assert empty_replay.status == 400
 
         let invalid_reconcile_body = std.json.encode(ReconcileRequest {
+            evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
             idempotency_key: pending_intent.idempotency_key.clone()
+            expected_attempt: 1
             outcome: .ConfirmedFailed { detail: "boom" }
         })
         let invalid_reconcile = http.call(
@@ -592,6 +611,8 @@ test "admin api pauses and resumes queues and maps store errors to HTTP 400, 404
         assert invalid_reconcile.status == 400
 
         let invalid_replay_body = std.json.encode(ReplayRequest {
+            expected_attempt: 1
+            evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
             idempotency_key: pending_intent.idempotency_key.clone()
             reason: "not dlq"
         })
@@ -695,10 +716,46 @@ test "admin api rejects invalid ConfirmedSucceeded output_json with HTTP 400 lea
         let wf = seed_workflow("wf-bad-json-1", "doc.ingest", "Init", "", t0)?
         let unk_intent = make_intent("wf-bad-json-1", 1, 0, "payments", "charge", t0 + 100)?
         let _ = commit_with_intents(wf, "Running", [unk_intent.clone()], t0 + 100)?
+        std.sys.Clock.Test.advance(std.time.nanos(200))
         let _ = move_intent_to_unknown_outcome(unk_intent.idempotency_key, t0 + 200)?
 
+        let key = unk_intent.idempotency_key.clone()
+        let missing_attempt = http.call(
+            http.Method.Post, "/v1/intents/reconcile", "Content-Type: application/json",
+            "{\"idempotency_key\":\"$key\",\"outcome\":\"ConfirmedNotExecuted\"}",
+        )
+        assert missing_attempt.status == 422
+        let missing_evidence = http.call(
+            http.Method.Post, "/v1/intents/reconcile", "Content-Type: application/json",
+            "{\"idempotency_key\":\"$key\",\"expected_attempt\":1,\"outcome\":\"ConfirmedNotExecuted\"}",
+        )
+        assert missing_evidence.status == 422
+        let incomplete = http.call(
+            http.Method.Post, "/v1/intents/reconcile", "Content-Type: application/json",
+            std.json.encode(ReconcileRequest {
+                idempotency_key: key.clone()
+                expected_attempt: 1
+                evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "not-found" }
+                outcome: .ConfirmedNotExecuted
+            }),
+        )
+        assert incomplete.status == 400
+        let stale = http.call(
+            http.Method.Post, "/v1/intents/reconcile", "Content-Type: application/json",
+            std.json.encode(ReconcileRequest {
+                evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
+                idempotency_key: key.clone()
+                expected_attempt: 2
+                outcome: .ConfirmedNotExecuted
+            }),
+        )
+        assert stale.status == 409
+        assert flatline.workflow.Store.load_intent(key)?.status == flatline.workflow.ActivityStatus.UnknownOutcome
+
         let empty_out_body = std.json.encode(ReconcileRequest {
+            evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
             idempotency_key: unk_intent.idempotency_key.clone()
+            expected_attempt: 1
             outcome: .ConfirmedSucceeded { output_json: "" }
         })
         let empty_out_resp = http.call(
@@ -711,7 +768,9 @@ test "admin api rejects invalid ConfirmedSucceeded output_json with HTTP 400 lea
         assert flatline.workflow.Store.load_intent(unk_intent.idempotency_key)?.status == flatline.workflow.ActivityStatus.UnknownOutcome
 
         let malformed_out_body = std.json.encode(ReconcileRequest {
+            evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
             idempotency_key: unk_intent.idempotency_key.clone()
+            expected_attempt: 1
             outcome: .ConfirmedSucceeded { output_json: "{bad json" }
         })
         let malformed_out_resp = http.call(
@@ -724,7 +783,9 @@ test "admin api rejects invalid ConfirmedSucceeded output_json with HTTP 400 lea
         assert flatline.workflow.Store.load_intent(unk_intent.idempotency_key)?.status == flatline.workflow.ActivityStatus.UnknownOutcome
 
         let trailing_out_body = std.json.encode(ReconcileRequest {
+            evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
             idempotency_key: unk_intent.idempotency_key.clone()
+            expected_attempt: 1
             outcome: .ConfirmedSucceeded { output_json: "{\"ok\":true} trailing" }
         })
         let trailing_out_resp = http.call(

@@ -1,0 +1,146 @@
+namespace flatline.workflow
+
+/// Compare-and-swap request to bind a verified legacy definition or migrate a run.
+/// The target must be able to read the current state and honour outstanding work.
+@derive(Eq, Show, std.Json)
+pub struct DefinitionMigration {
+    pub workflow_id: str
+    pub workflow_type: str
+    pub expected_revision: u64
+    pub expected_definition: u32
+    pub target_definition: u32
+    pub operator: str
+    pub evidence_ref: str
+    pub quarantine: bool = false
+    pub accepted_events: Vec<str> = []
+    pub accepted_activities: Vec<str> = []
+}
+
+/// Version zero fences historical runs awaiting mapping and quarantined runs.
+pub fn require_definition(actual: u32, expected: u32) fails { StoreError } {
+    if actual == 0 || actual != expected {
+        fail StoreError.InvalidState {
+            detail: "workflow definition $actual cannot run on handler $expected"
+        }
+    }
+}
+
+/// Ordinary transitions cannot change handler identity or impersonate migration.
+pub fn validate_definition_transition(
+    current_version: u32,
+    current_type: str,
+    req: CommitTransitionRequest,
+) fails { StoreError } {
+    require_definition(current_version, req.next.definition_version)?
+    if current_type != req.next.workflow_type || req.audit.kind == AuditKind.DefinitionMigrated {
+        fail StoreError.InvalidState { detail: "workflow definition can only change through migration" }
+    }
+}
+
+/// Validate a locked snapshot and produce the only permitted change and receipt.
+/// Mapping an unversioned journal preserves its live leases. An actual rule change
+/// must wait for all in-flight activities and live signal claims. Stores revoke
+/// expired signal leases atomically with the change, including quarantine.
+pub fn plan_definition_migration(
+    current: SnapshotEnvelope,
+    req: DefinitionMigration,
+    busy: bool,
+    now_ns: u64,
+) -> (SnapshotEnvelope, AuditEntry) fails { StoreError } {
+    if current.revision != req.expected_revision {
+        fail StoreError.Conflict {
+            expected_revision: req.expected_revision
+            actual_revision: current.revision
+        }
+    }
+    if current.workflow_id != req.workflow_id || current.workflow_type != req.workflow_type
+        || current.definition_version != req.expected_definition || current.revision == std.u64.MAX
+        || (req.target_definition == 0) != req.quarantine || req.target_definition == current.definition_version
+        || req.operator.trim().is_empty() || req.evidence_ref.trim().is_empty()
+    {
+        fail StoreError.InvalidState { detail: "invalid or stale workflow definition migration" }
+    }
+    if req.quarantine {
+        validate_operator_evidence(OperatorEvidence {
+            actor: req.operator.clone()
+            reference: req.evidence_ref.clone()
+        })?
+    }
+    if current.definition_version != 0 && busy {
+        fail StoreError.InvalidState { detail: "release outstanding claims before migrating workflow definition" }
+    }
+    let next = current.clone()
+    next.revision += 1
+    next.definition_version = req.target_definition
+    next.updated_at_ns = now_ns
+    let audit = AuditEntry {
+        seq: 0
+        workflow_id: current.workflow_id.clone()
+        revision: next.revision
+        at_ns: now_ns
+        kind: AuditKind.DefinitionMigrated
+        event_name: if req.quarantine { "workflow_quarantined" } else { "definition_migration" }
+        detail: std.json.encode(req)
+    }
+    (next, audit)
+}
+
+/// Fence claims using the raw journal envelope. No application payload decode is required.
+pub fn quarantine_workflow(
+    workflow_id: str,
+    expected_revision: u64,
+    evidence: OperatorEvidence,
+) needs { Store } fails { StoreError } {
+    let env = Store.load_workflow(workflow_id)?
+    Store.migrate_definition(DefinitionMigration {
+        workflow_id: workflow_id.clone()
+        workflow_type: env.workflow_type.clone()
+        expected_revision
+        expected_definition: env.definition_version
+        target_definition: 0
+        quarantine: true
+        operator: evidence.actor.clone()
+        evidence_ref: evidence.reference.clone()
+    })?
+}
+
+/// The target declares the exact names it can still consume, including old
+/// names retained as aliases. Never rename or rewrite an outstanding record.
+pub fn require_definition_binding(req: DefinitionMigration, kind: str, name: str) fails { StoreError } {
+    if req.quarantine {
+        return
+    }
+    if kind == "activity" && req.accepted_activities.contains(name) {
+        for event in [SIGNAL_ACTIVITY_SUCCEEDED, SIGNAL_ACTIVITY_FAILED, SIGNAL_ACTIVITY_DEAD_LETTER, SIGNAL_ACTIVITY_UNKNOWN_OUTCOME] {
+            if !req.accepted_events.contains(event) {
+                fail StoreError.InvalidState { detail: "target definition must handle outstanding activity outcomes" }
+            }
+        }
+        return
+    }
+    if kind == "event" && req.accepted_events.contains(name) {
+        return
+    }
+    fail StoreError.InvalidState { detail: "target definition lacks a binding for outstanding $kind on ${req.workflow_id}" }
+}
+
+/// Check a candidate command against an immutable historical operation before
+/// binding a handler. Reordering two operations with the same name must still
+/// compare position, payload and queue. This helper never dispatches work.
+pub fn verify_definition_command(
+    recorded: ActivityIntent,
+    revision: u64,
+    index: u64,
+    proposed: CommandSpec,
+) fails { StoreError } {
+    let key = new_idempotency_key(recorded.workflow_id, revision, index, proposed.activity_name) catch {
+        _ => fail StoreError.InvalidState { detail: "invalid historical command identity" }
+    }
+    if recorded.idempotency_key != key || recorded.workflow_revision != revision || recorded.cmd_index != index
+        || recorded.activity_name != proposed.activity_name || recorded.payload_json != proposed.payload_json
+        || recorded.queue != proposed.queue || recorded.priority != proposed.priority
+        || recorded.retry_profile != proposed.retry_profile
+    {
+        fail StoreError.InvalidState { detail: "candidate command differs from the recorded operation at revision $revision index $index" }
+    }
+}

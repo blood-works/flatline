@@ -5,6 +5,20 @@ All notable changes to Flatline are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+Changes to the Flatline 0.1.1 development workspace on Blood 0.0.28.
+
+- **Store adapter change.** Implement the optional `once_for_definition` parameter on `append_audit`. Guarded appends check the workflow, definition and revision under lock, and preserve a single copy of a repeated diagnostic. Existing two-argument calls still append every entry.
+- The demo now verifies historical order commands against their originating events and receipts. Contradictory orders stay unbound. A changed queued receipt is parked for review before shipment. See the [upgrade contract](docs/p0-versions.md).
+- **Breaking changes for operators.** Reconciliation and dead-letter replay require the reviewed attempt and `OperatorEvidence`. Provide `--actor`, `--evidence` and `--expected-attempt` in the CLI. Reopening a payment as unexecuted requires evidence excluding a late effect. Review [operator procedures](docs/p0-operators.md) before upgrading.
+- **Journal schema 2.** Stop and isolate earlier writers before [migration](docs/p0-versions.md). Runs carry a workflow definition separately from the state schema and revision. The demo commits order creation and its first input atomically. A changed request under the same key conflicts.
+- **Store and runner API changes.** Use the complete claimed record in `ack_signal`. The store checks generation, owner and expiry. Internal notifications reserve their own IDs. Implement the new store operations and executor `dispatch_refusal` hook before upgrading. A failed invariant can park a claimed delivery with its own audit entry. Check `RunTrace.violation` before treating a pure run as complete.
+- A barrier may require specific registered children. A count alone cannot establish which tasks succeeded.
+- Activity leases use the store clock after locking. PostgreSQL uses server time. SQLite and Memory use the host clock supplied through `std.sys.Clock`. Custom adapters must pass the locked clock sample to `prepare_intent_update` and use the same authority for claims, renewals and recovery. The caller's `now_ns` cannot grant lease authority. Exhausted attempts cannot be claimed.
+- The runner checks the lease immediately before invoking an executor. This adds a keepalive operation per dispatch. Execution deadlines use monotonic time. A lease check cannot make an external side effect atomic with a journal write, so preserve idempotency keys and explicitly reconcile `UnknownOutcome`.
+- Store adapters must implement `list_unknown_outcomes(queue, limit)`. Global discovery now filters intents before limiting results. Remove `--scan-limit` and `scan_limit` from callers. The discovery index is additive. Existing activity idempotency keys are preserved.
+
 ## [0.1.1] - 2026-12-31
 
 Flatline 0.1.1 targets **Blood `0.0.28`**.

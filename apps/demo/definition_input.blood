@@ -1,0 +1,238 @@
+namespace flatline.example.demo
+
+/// The audit record supplies the workflow ID. Keep payload values, raw JSON
+/// tokens and untrusted extension keys out of the diagnostic.
+@derive(Eq, Show, std.Json)
+priv struct HistoricalInputError {
+    contract_version: u32 = 1
+    activity_name: str
+    field: str
+}
+
+priv fn check_argument<T: std.Json>(name: str, raw: str, mismatch: (T) -> str) -> Option<HistoricalInputError> {
+    let value = std.json.decode<T>(raw) catch {
+        bad => {
+            let field = bad.field ?? "payload_json"
+            let safe = match field {
+                "order_id" | "customer_id" | "reservation_id" | "payment_id"
+                | "amount_cents" | "simulate_crash_on_charge" => field.clone()
+                _ => "payload_json"
+            }
+            return .Some(HistoricalInputError { activity_name: name.clone(), field: safe })
+        }
+    }
+    let field = mismatch(value)
+    if !field.is_empty() {
+        return .Some(HistoricalInputError { activity_name: name.clone(), field })
+    }
+    .None
+}
+
+priv fn historical_argument(name: str, raw: str, state: OrderState) -> Option<HistoricalInputError> {
+    match name {
+        "reserve_inventory" => check_argument<ReserveInventoryPayload>(name, raw, { value =>
+            if value.order_id != state.order_id { "order_id" }
+            else if value.customer_id != state.customer_id { "customer_id" }
+            else if value.amount_cents != state.amount_cents { "amount_cents" }
+            else { "" }
+        })
+        "charge_payment" => check_argument<ChargePaymentPayload>(name, raw, { value =>
+            if value.order_id != state.order_id { "order_id" }
+            else if value.customer_id != state.customer_id { "customer_id" }
+            else if value.reservation_id != state.reservation_id || value.reservation_id.is_empty() { "reservation_id" }
+            else if value.amount_cents != state.amount_cents { "amount_cents" }
+            else if value.simulate_crash_on_charge != state.simulate_crash_on_charge { "simulate_crash_on_charge" }
+            else { "" }
+        })
+        "ship_order" => check_argument<ShipOrderPayload>(name, raw, { value =>
+            if value.order_id != state.order_id { "order_id" }
+            else if value.customer_id != state.customer_id { "customer_id" }
+            else if value.reservation_id != state.reservation_id { "reservation_id" }
+            else if value.payment_id != state.payment_id { "payment_id" }
+            else { "" }
+        })
+        "refund_payment" => check_argument<RefundPaymentPayload>(name, raw, { value =>
+            if value.order_id != state.order_id { "order_id" }
+            else if value.payment_id != state.payment_id { "payment_id" }
+            else if value.amount_cents != state.amount_cents { "amount_cents" }
+            else { "" }
+        })
+        "release_inventory" => check_argument<ReleaseInventoryPayload>(name, raw, { value =>
+            if value.order_id != state.order_id { "order_id" }
+            else if value.reservation_id != state.reservation_id { "reservation_id" }
+            else { "" }
+        })
+        _ => .Some(HistoricalInputError { activity_name: "unsupported", field: "activity_name" })
+    }
+}
+
+/// Keep an incompatible order at definition zero. An operator may repair an
+/// isolated copy and map it explicitly after reviewing the diagnostic.
+priv fn inspect_order_v1(old: flatline.workflow.SnapshotEnvelope, history: Vec<flatline.workflow.AuditEntry>)
+    -> Option<HistoricalInputError> needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let parsed = try flatline.workflow.decode_snapshot<OrderState>(old, 1)
+    let .Ok(state) = parsed else {
+        return .Some(HistoricalInputError { activity_name: "order", field: "state_json" })
+    }
+    if flatline.state.first_violation<OrderMachine, OrderState, OrderEvent, OrderCmd>(OrderMachine {}, state) is .Some(issue) {
+        return .Some(HistoricalInputError { activity_name: "order", field: issue.name.clone() })
+    }
+    if old.dedupe_key != old.workflow_id || !old.workflow_id.starts_with("order:")
+        || old.status_tag != order_phase_tag(state.phase)
+        || (!state.order_id.is_empty() && old.workflow_id != "order:${state.order_id}")
+    {
+        return .Some(HistoricalInputError { activity_name: "order", field: "workflow_id" })
+    }
+    let intents = flatline.workflow.Store.list_intents(old.workflow_id)?
+    // A committed phase owns a command even if its result is waiting for
+    // delivery. Never reconstruct a missing command from a later submission.
+    let required = match state.phase {
+        .Reserving => "reserve_inventory"
+        .Charging => "charge_payment"
+        .Shipping => "ship_order"
+        _ => ""
+    }
+    let seen: std.Set<str> = std.Set.new()
+    for intent in intents {
+        if historical_argument(intent.activity_name, intent.payload_json, state) is .Some(problem) {
+            return .Some(problem)
+        }
+        let key = try flatline.workflow.new_idempotency_key(
+            old.workflow_id, intent.workflow_revision, intent.cmd_index, intent.activity_name,
+        )
+        if intent.workflow_revision == 0 || intent.workflow_revision > old.revision
+            || intent.cmd_index != 0 || !(key is .Ok(k) && k == intent.idempotency_key) {
+            return .Some(HistoricalInputError { activity_name: intent.activity_name.clone(), field: "idempotency_key" })
+        }
+        // The v1 order machine emits at most one command per decision and
+        // never emits the same activity twice. A retry keeps its original row.
+        if !seen.insert(intent.activity_name.clone()) {
+            return .Some(HistoricalInputError { activity_name: intent.activity_name.clone(), field: "duplicate_command" })
+        }
+        let origin = for entry in history {
+            if entry.kind == .TransitionAccepted && entry.revision == intent.workflow_revision {
+                break entry.event_name.clone()
+            }
+        } else { "" }
+        let authorised = match intent.activity_name {
+            "reserve_inventory" => origin == "Submit" && intent.workflow_revision == 1
+            "charge_payment" => origin == "InventoryReserved" && intent.workflow_revision == 2
+            "ship_order" => origin == "PaymentCharged"
+            "refund_payment" => origin == "ShippingFailed"
+            "release_inventory" => origin == "PaymentFailed" || origin == "CompensationSucceeded"
+            _ => false
+        }
+        if !authorised {
+            return .Some(HistoricalInputError { activity_name: intent.activity_name.clone(), field: "workflow_revision" })
+        }
+    }
+    if !required.is_empty() && !seen.contains(required) {
+        return .Some(HistoricalInputError { activity_name: required, field: "missing_command" })
+    }
+    // A valid payload alone cannot identify the order that owns a receipt.
+    // Compare historical references to the immutable commands before binding.
+    for entry in history {
+        let activity = match entry.kind {
+            .ActivityScheduled | .ActivityHeartbeated | .ActivityCompleted
+            | .ActivityRetryScheduled | .ActivityFailed | .ActivityDeadLettered
+            | .DeadLetterReplayed | .ActivityUnknownOutcome | .LeaseRecovered
+            | .ActivityReconciled => true
+            _ => false
+        }
+        if !activity { continue }
+        let found = for intent in intents {
+            if intent.idempotency_key == entry.idempotency_key
+                && intent.workflow_id == old.workflow_id && intent.workflow_revision == entry.revision
+                && entry.revision <= old.revision {
+                break true
+            }
+        } else { false }
+        if !found {
+            return .Some(HistoricalInputError { activity_name: "order", field: "audit_log.idempotency_key" })
+        }
+    }
+    let reservation = state.reservation_id.is_empty()
+    let payment = state.payment_id.is_empty()
+    let tracking = state.tracking_id.is_empty()
+    let charge = state.unknown_charge_key.is_empty()
+    for intent in intents {
+        let name = intent.activity_name
+        if name == "charge_payment" && state.unknown_charge_key == intent.idempotency_key {
+            charge = true
+        }
+        if intent.status == .UnknownOutcome && !intent.output_json.is_empty() {
+            return .Some(HistoricalInputError { activity_name: name.clone(), field: "output_json" })
+        }
+        if intent.status != .Succeeded && intent.status != .UnknownOutcome { continue }
+        // v1 recorded the reconciliation outcome as plain text. Only a
+        // confirmed success following uncertainty can supply a custom receipt.
+        let uncertain = false
+        let completed = false
+        let reviewed = false
+        let valid = intent.attempt > 0
+        for entry in history {
+            if entry.idempotency_key != intent.idempotency_key { continue }
+            match entry.kind {
+                .ActivityUnknownOutcome | .LeaseRecovered => {
+                    if uncertain || completed { valid = false }
+                    uncertain = true
+                }
+                .ActivityReconciled => {
+                    if !uncertain || completed { valid = false }
+                    uncertain = false
+                    if entry.detail == "confirmed_succeeded" {
+                        completed = true
+                        reviewed = true
+                    } else if entry.detail != "confirmed_not_executed" {
+                        valid = false
+                    }
+                }
+                .ActivityCompleted => {
+                    if uncertain || completed { valid = false }
+                    completed = true
+                }
+                _ => {}
+            }
+        }
+        if !valid || (intent.status == .Succeeded && !completed)
+            || (intent.status == .UnknownOutcome && !uncertain) {
+            return .Some(HistoricalInputError { activity_name: name.clone(), field: "audit_log.receipt" })
+        }
+        if intent.status != .Succeeded { continue }
+        // Completion may already be durable while its notification is still pending.
+        // Once an identifier reaches state, it must match the recorded result.
+        match name {
+            "reserve_inventory" => {
+                let result = try std.json.decode<ReserveInventoryOutput>(intent.output_json)
+                // The 0.1.0 synthetic inventory provider assigned one fixed
+                // receipt per order. Agreement among copied rows is insufficient.
+                reservation = result is .Ok(r) && !is_blank_text(r.reservation_id)
+                    && (reviewed || r.reservation_id == "res-${state.order_id}")
+                    && (state.reservation_id.is_empty() || r.reservation_id == state.reservation_id)
+                if !reservation {
+                    return .Some(HistoricalInputError { activity_name: name.clone(), field: "reservation_id" })
+                }
+            }
+            "charge_payment" => {
+                let result = try std.json.decode<ChargePaymentOutput>(intent.output_json)
+                payment = result is .Ok(r) && !is_blank_text(r.payment_id)
+                    && (reviewed || r.payment_id == "pay-${state.order_id}")
+                    && (state.payment_id.is_empty() || r.payment_id == state.payment_id)
+            }
+            "ship_order" => {
+                let result = try std.json.decode<ShipOrderOutput>(intent.output_json)
+                tracking = result is .Ok(r) && !is_blank_text(r.tracking_id)
+                    && (reviewed || r.tracking_id == "trk-${state.order_id}")
+                    && (state.tracking_id.is_empty() || r.tracking_id == state.tracking_id)
+            }
+            _ => {}
+        }
+    }
+    if !charge {
+        return .Some(HistoricalInputError { activity_name: "charge_payment", field: "unknown_charge_key" })
+    }
+    if !reservation || !payment || !tracking {
+        return .Some(HistoricalInputError { activity_name: "order", field: "output_json" })
+    }
+    .None
+}

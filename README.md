@@ -12,7 +12,7 @@
   <a href="docs/catalogue.md">Statechart catalogue</a> ·
   <a href="docs/vessel.md">Build the Vessel portal</a> ·
   <a href="docs/vessel.md#run-the-european-order-simulation">Run the ERP simulation</a> ·
-  <a href="#proven-under-fire">VOPR Stress Proof</a> ·
+  <a href="#simulation-results">Simulation results</a> ·
   <a href="#performance-zero-alloc-guards--memory-profile">Performance</a> ·
   <a href="#workspace-packages">Packages</a> ·
   <a href="#commands--verification-gates">Commands</a> ·
@@ -60,23 +60,29 @@ The measurements below describe specific release runs. Simulated power cuts exer
 | --- | --- |
 | **Workspace** | **16 Blood packages** (`v0.1.1`) and a separate npm application |
 | **VOPR Chaos Simulation (`flatline-sim`)** | **578 seeds** · **41,597** workflows · **144,482** transitions · **0** double executions · **0** violations |
-| **Power-Cut Durability (`SimFs` SQLite WAL+FULL)** | **300 sudden disk power cuts survived** (`220` primary soak + `80` heavy chaos) · **0** data loss |
+| **Power-Cut Durability (`SimFs` SQLite WAL+FULL)** | **300 simulated power cuts survived** (`220` primary soak + `80` heavy chaos) · **0** observed losses |
 | **Native `-O3` Hot Paths (Blood `0.0.28`)** | **0.82 ns–1.53 µs/iter** (`1.9–2.1 MiB` RSS) · `@budget(max_heap_allocs: 0)` regression guards |
 | **Allocation & Live-Heap Profile** | **0B live heap at exit** (`count 0`, `peak 1.7 MiB`, `wall 9.37 ms`) |
-| **Release verification baseline** | **0** lint findings (`lexicon: true`) · **0** dead code · **198/198** offline tests (native + VM) · **10/10** live PostgreSQL 16 tests |
+| **Earlier release verification baseline** | **0** lint findings (`lexicon: true`) · **0** dead code · **198/198** offline tests (native + VM) · **10/10** live PostgreSQL 16 tests |
 
 ---
 
 ## Why Flatline
 
-Flatline enforces distributed workflow safety through **Blood's type system, linear ownership, and exhaustive formal verification** — not developer discipline or runtime conventions.
+Flatline separates a decision from a remote write. A lost reply means the application needs evidence about that specific attempt before it can decide what to do next.
 
-### Safety Guarantees Enforced by Types & Proofs
+### What the checks cover
 
-1. **Never silently retry `UnknownOutcome`:** Activity intents, timers, barriers, and state snapshots persist atomically in one `Store` transaction *before* external work runs. If a worker crashes or its lease expires while an activity is `InFlight`, the reaper transitions the intent strictly to `UnknownOutcome` and enqueues an atomic outbox signal. Re-dispatch is blocked until explicit reconciliation (`reconcile_intent` with `ConfirmedSucceeded`, `ConfirmedNotExecuted`, or `ConfirmedFailed`), preventing silent double-charges or duplicate external mutations.
-2. **Compile-time linear ticket accountability:** Claiming an activity yields a sealed `linear struct DispatchTicket` (owned by `flatline.workflow`). Forgetting to settle a claimed activity on an early return or error path is a **compile-time error** — every code path must consume the ticket via `complete_activity`, `fail_activity*`, or `mark_unknown_outcome`.
-3. **Fencing & optimistic concurrency:** State commits require a matching `expected_revision` (including atomic `commit_noop_transition` for `Ignored`/`Rejected` events and `AlreadyProcessed` protection against duplicate signal delivery). Heartbeats and intent updates fence on monotonic `attempt` and `lease_owner`, preventing stale or zombie workers from overwriting newer state. All durable timestamps use UTC `std.sys.Clock.wall()`.
-4. **One formally verified 29-op `Store` service contract:** `flatline.store.conformance` checks the exact same state-transition, fencing, idempotency, timer, barrier, signal, and recovery semantics across `Store.Memory`, `Store.Sqlite` (WAL + `synchronous = FULL`), `Store.Postgres` (`FOR UPDATE SKIP LOCKED`, PgBouncer `stmt_cache: .Off`), and composable `Store.Instrumented` (Prometheus + OpenTelemetry).
+- **Compiler checks.** The workflow API returns a sealed linear `DispatchTicket`. A caller must consume it on every normal path. The compiler cannot establish that the provider executed a request or that an operator interpreted a receipt correctly.
+- **Storage rules.** A transition commits its new revision, intents and audit together. After acquiring the lock, stores check the worker and attempt against the lease using PostgreSQL server time or the single-host clock on SQLite and Memory. A renewal or settlement at expiry is already too late. The check applies at the locked decision. A commit may finish later. Operators must keep the store clock trustworthy. An expired activity stays unclaimable until recovery parks it in `UnknownOutcome`. There is no automatic retry from that state.
+- **Reconciliation.** Pass `reconcile_intent(key, expected_attempt, outcome, evidence)` with the attempt you reviewed. [Operator evidence](docs/p0-operators.md) identifies the reviewer and durable record. The store rejects stale evidence atomically. Only `ConfirmedNotExecuted` reopens the intent. Require provider evidence that rules out a late commit. A missing receipt alone is inconclusive.
+- **Model checks.** The [protocol model](packages/stores/conformance/conformance.blood) explores a single intent with two worker identities and up to three claims. The [tests](packages/stores/conformance/conformance_tests.blood) check exploration and inject an illegal retry. Trace replay checks concrete stores against that model. Separate integration tests cover transactions, timers, signals, barriers and concurrency. The model does not cover every database interleaving or external system.
+- **Concurrent histories.** The [two-intent test](packages/stores/conformance/history_tests.blood) exhausts 42 states for one queue, two commands and at most one reviewed retry. Blood checks one synthetic 11-call history against that sequential model and rejects three altered histories. The [scope and limits](docs/p2-coverage.md#fl-30--concurrent-histories) exclude fairness, unbounded histories and a general database linearizability claim.
+- **Event coverage.** The verifier explores only the events a machine offers. A separate [order test](packages/stores/conformance/fault_catalogue_tests.blood) checks direct inputs, including ignored and rejected decisions, and the ordered command payloads. Applications need their own independent cases. The typed runner checks declared invariants on input and successor states. An executor must validate restored work in `dispatch_refusal` before calling its provider.
+- **Delivery.** Acknowledge the complete claim record. An invariant failure on a claimed input records `SignalParked` at the unchanged revision. The delivery stays visible for review and out of normal polling. Keep the claim generation and reason when investigating.
+- **Journal upgrades.** Read the [schema 2 upgrade procedure](docs/p0-versions.md) before opening an existing journal. Isolate earlier writers and test on a copy. The [upgrade tests](scripts/test-journal-upgrade.py) reopened 0.1.0 journals on 0.1.1 using SQLite and PostgreSQL 16.16. They cover completed orders, parked charges and a payment interrupted under a live lease. The interrupted payment entered review after expiry and stayed at one attempt through explicit reconciliation and restart. These tests use synthetic receipts.
+
+See the [core reliability plan](docs/core-reliability.md) for remaining work and release criteria.
 
 ### Designed Idiomatically for Blood `0.0.28`
 
@@ -100,7 +106,7 @@ flowchart LR
     end
 
     subgraph kernel["Durable Execution Kernel"]
-        workflow["flatline.workflow — 29-op Store, linear DispatchTicket, OCC"]
+        workflow["flatline.workflow — 30-op Store, linear DispatchTicket, OCC"]
         runner["flatline.runner — Bounded Multi-Queue Worker Runtime"]
     end
 
@@ -210,7 +216,7 @@ blood --frozen run flatline.example.demo.main -- --port 8080 --seed-demo
 Then open **`http://127.0.0.1:8080/`** in your browser for the self-contained, zero-CDN dark-mode **Live Web Control Room**:
 
 - **Interactive Order Launcher:** Fire a **Normal Order**, a **Crash-on-Charge Order** (`simulate_crash_on_charge: true`, driving a real `UnknownOutcome`), or a **10-Order Mixed Burst** against `POST /orders`.
-- **Interactive SVG Statechart + Proved Mermaid Drawer:** 8-phase `OrderMachine` SVG statechart lighting up with live workflow counts, click-to-filter phases, and an expandable `@derive(verify.Statechart)` Mermaid `stateDiagram-v2` drawer fetched from `GET /admin/v1/statecharts/order.fulfillment`.
+- **Interactive SVG Statechart + Mermaid Drawer:** 8-phase `OrderMachine` SVG statechart lighting up with live workflow counts, click-to-filter phases, and an expandable `@derive(verify.Statechart)` Mermaid `stateDiagram-v2` drawer fetched from `GET /admin/v1/statecharts/order.fulfillment`.
 - **`UnknownOutcome` Reconciliation & DLQ Replay Decks:** Inspect stuck `UnknownOutcome` intents and settle them live (`Confirm Succeeded`, `Confirm Not Executed`, `Confirm Failed`) or replay dead-lettered intents back to `Pending`.
 - **Workflow Inspector & Immutable Audit Trail:** Click any workflow to inspect its decoded `OrderState` JSON, activity intents, and ordered audit log (`GET /admin/v1/workflows/{id}` & `/audit`).
 - **Live Queue Controls & Prometheus KPIs:** Pause/resume `inventory`, `payments`, and `shipping` queues live (`POST /admin/v1/queues/{q}/{pause|resume}`) while watching real-time `GET /metrics` KPI cards and a 30-sample SVG throughput sparkline.
@@ -219,11 +225,11 @@ Then open **`http://127.0.0.1:8080/`** in your browser for the self-contained, z
 
 ---
 
-## Proven Under Fire
+## Simulation results
 
 `flatline.sim` concurrently drives **4 realistic workflow families** (`PaymentSagaMachine`, `OrderFulfillmentMachine`, `DocPipelineMachine`, and `BatchParentMachine`/`BatchChildMachine`) under worker crashes, lease expiry, transient store faults, duplicate submissions/webhooks, queue pause storms, DLQ replays, and abrupt `SimFs` disk power cuts across **all 4 storage backends**.
 
-Measured with the release-optimized `flatline-sim` binary (`blood --frozen build --release flatline.sim.main`):
+Historical measurements from Flatline 0.1.0 on Blood 0.0.28, using the release-optimized `flatline-sim` binary (`blood --frozen build --release flatline.sim.main`):
 
 | Campaign | Backend & Profile | Seeds | Workflows | Transitions | Worker Crashes / Reconciled | DLQ Replays | Disk Power Cuts Survived | Throughput | Violations |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -239,7 +245,7 @@ Measured with the release-optimized `flatline-sim` binary (`blood --frozen build
 
 ### 6 Continuously Enforced Invariants
 
-Every simulation tick — and after every `SimFs` power cut and final drain — [the simulation oracle](packages/sim-core/oracle.blood) verifies all 6 invariants across every workflow, intent, audit entry, bank account, and SKU:
+The [simulation oracle](packages/sim-core/oracle.blood) checks these properties within each simulated world. Drain checks apply at campaign end. Simulated disk cuts exercise a storage model and do not establish hardware power-loss behaviour.
 
 1. **`no_double_execution`** — Zero duplicate external side-effect executions across crashes, lease expiries, retries, duplicate webhooks, and power-cut restarts.
 2. **`money_conserved`** — Across all 8 bank accounts (`A0..A7`) plus pending clearing escrow, total money remains locked at `800,000` on every tick and after drain.
@@ -290,12 +296,12 @@ The [workspace](workspace.blood) contains 16 packages at version `0.1.1`. The [h
 | Package | Path | Capabilities | Responsibility |
 | --- | --- | --- | --- |
 | `flatline.state` | [`packages/state/`](packages/state/) | `caps: []` | Pure `Machine<S, E, Cmd>` contract, explicit `Transition<S, Cmd>` (`Accepted`/`Ignored`/`Rejected`), `run_events`, `pkg/verify` (`MachineModel<M, S, Cmd>`, `verify_spec`) + `@derive(verify.Statechart)` Mermaid bridge, and `@budget(max_heap_allocs: 0)` guards. Zero I/O, WASM-friendly. |
-| `flatline.workflow` | [`packages/workflow/`](packages/workflow/) | `caps: [.Clock]` | Durable multi-worker kernel: versioned `std.json` envelopes & upcasting, business-key deduping, injective keys (`new_idempotency_key`, `new_intent_signal_id`, `new_intent_outbox_signal`, `new_timer_signal_id`, `new_barrier_signal_id`), priority queues, heartbeats, monotonic `attempt` fencing vs. resettable `retry_attempt`, sealed `linear struct DispatchTicket`, `UnknownOutcome` recovery + reconciliation, `DeadLetter` replay, atomic outbox signals, durable timers/cron (`schedule.CronSchedule`), leased signals (`SignalRequest`, `send_signal`), converging `BatchBarrier`s, `Filter` queries, `pkg/schedule` retries/budgets, and 29-op `Store` `service` + `Store.Memory`. |
-| `flatline.store.conformance` | [`packages/stores/conformance/`](packages/stores/conformance/) | `caps: [.Clock]` | Reusable formal verification harness (`IntentProtocolModel`, pure `verify.Spec.conform` for `Store.Memory`, and effectful `verify_store_conformance` trace-replay harness for SQLite, Postgres, and external adapters). |
-| `flatline.store.sqlite` | [`packages/stores/sqlite/`](packages/stores/sqlite/) | `caps: [.Fs, .Clock, .Random, .Stdio]` | Zero-ops durable 29-op `Store` handle and `Store.Sqlite` layer on `pkg/bsqlite` with verified WAL mode + `synchronous = FULL`, `transaction_immediate` atomicity, `@budget(max_heap_allocs: 0)` XOR-biased order-preserving `u64 <-> i64` codec, full conformance verification (memory & disk), and close/reopen durability tests. Free of crypto/TLS/HTTP/TUI deps. |
-| `flatline.store.pg` | [`packages/stores/pg/`](packages/stores/pg/) | `caps: [.Clock, .Fs, .Net, .Random]` | Multi-worker durable 29-op `Store` handle and `Store.Postgres` layer on `pkg/pg` + `pkg/sql.pg.Pool`. FFI-free, backend-agnostic library threading `needs { crypto.Crypto, tls.Tls }` with advisory-locked idempotent schema init, `COLLATE "C"` ordering, `@budget(max_heap_allocs: 0)` `u64 <-> i64` `BIGINT` codec, `FOR UPDATE SKIP LOCKED` claiming/recovery, PgBouncer `stmt_cache: .Off` support, conformance verification, and multi-worker E2E tests. *(Pre-alpha caution below.)* |
+| `flatline.workflow` | [`packages/workflow/`](packages/workflow/) | `caps: [.Clock]` | Durable multi-worker kernel: versioned `std.json` envelopes & upcasting, business-key deduping, injective keys (`new_idempotency_key`, `new_intent_signal_id`, `new_intent_outbox_signal`, `new_timer_signal_id`, `new_barrier_signal_id`), priority queues, heartbeats, monotonic `attempt` fencing vs. resettable `retry_attempt`, sealed `linear struct DispatchTicket`, `UnknownOutcome` recovery + reconciliation, `DeadLetter` replay, atomic outbox signals, durable timers/cron (`schedule.CronSchedule`), leased signals (`SignalRequest`, `send_signal`), converging `BatchBarrier`s, `Filter` queries, `pkg/schedule` retries/budgets, and 30-op `Store` `service` + `Store.Memory`. |
+| `flatline.store.conformance` | [`packages/stores/conformance/`](packages/stores/conformance/) | `caps: [.Clock]` | Bounded intent protocol model and store trace replay (`IntentProtocolModel`, pure `verify.Spec.conform` for `Store.Memory`, and effectful `verify_store_conformance` trace-replay harness for SQLite, Postgres, and external adapters). |
+| `flatline.store.sqlite` | [`packages/stores/sqlite/`](packages/stores/sqlite/) | `caps: [.Fs, .Clock, .Random, .Stdio]` | Zero-ops durable 30-op `Store` handle and `Store.Sqlite` layer on `pkg/bsqlite` with verified WAL mode + `synchronous = FULL`, `transaction_immediate` atomicity, `@budget(max_heap_allocs: 0)` XOR-biased order-preserving `u64 <-> i64` codec, intent protocol replay and integration tests (memory & disk), and close/reopen durability tests. Free of crypto/TLS/HTTP/TUI deps. |
+| `flatline.store.pg` | [`packages/stores/pg/`](packages/stores/pg/) | `caps: [.Clock, .Fs, .Net, .Random]` | Multi-worker durable 30-op `Store` handle and `Store.Postgres` layer on `pkg/pg` + `pkg/sql.pg.Pool`. FFI-free, backend-agnostic library threading `needs { crypto.Crypto, tls.Tls }` with advisory-locked idempotent schema init, `COLLATE "C"` ordering, `@budget(max_heap_allocs: 0)` `u64 <-> i64` `BIGINT` codec, `FOR UPDATE SKIP LOCKED` claiming/recovery, PgBouncer `stmt_cache: .Off` support, intent protocol replay, and multi-worker E2E tests. *(Pre-alpha caution below.)* |
 | `flatline.runner` | [`packages/runner/`](packages/runner/) | `caps: [.Clock, .Scheduler]` | Bounded multi-queue worker runtime (`Config`, `QueueConfig`, `Stats`) over `std.tasks`, `pkg/ratelimit`, and `pkg/schedule`: `ActivityExecutor`/`WorkflowDriver` `shareable service` hooks, linear `ActivityContext`, background lease heartbeating with lease-loss cancellation and `max_execution_ns` capping, pre-claim rate limiting with idle/paused refund, `RetryBudget` support, reaper/timer/signal loops with per-signal isolation, and graceful mid-flight drain in `run_until_cancelled`. |
-| `flatline.patterns` | [`packages/patterns/`](packages/patterns/) | `caps: []` | Pure, JSON-serializable, `pkg/verify`-embeddable patterns: LIFO `SagaTracker<StepId>`, confidence-routed `RouteDecision<Stage>` + `ConfidencePolicy` (`evaluate_confidence_route`), and converging `BatchTracker` (`apply_barrier_report`), with exhaustive `pkg/verify` proofs, `@budget(max_heap_allocs: 0)` guards, and Legal Document Ingestion & Financial Saga reference suites. |
+| `flatline.patterns` | [`packages/patterns/`](packages/patterns/) | `caps: []` | Pure, JSON-serializable, `pkg/verify`-embeddable patterns: LIFO `SagaTracker<StepId>`, confidence-routed `RouteDecision<Stage>` + `ConfidencePolicy` (`evaluate_confidence_route`), and converging `BatchTracker` (`apply_barrier_report`), with bounded `pkg/verify` checks of the modelled states and actions, `@budget(max_heap_allocs: 0)` guards, and Legal Document Ingestion & Financial Saga reference suites. |
 | `flatline.telemetry` | [`packages/telemetry/`](packages/telemetry/) | `caps: [.Clock, .Env, .Random]` | Composable `Store.Instrumented` layer (`Config`, `Recorder`, `Recorder.export_prometheus`, `Recorder.span_processor`) over `std.Log`, `pkg/metrics` (Prometheus text exposition 0.0.4), and `pkg/otel` (`otel.SpanStatus`), verified against `flatline.store.conformance`. Free of `http`, `tls`, `.Net`, `.Process`, and `.Scheduler` deps. |
 | `flatline.admin` | [`packages/admin/`](packages/admin/) | `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | Embeddable `@derive(http.Api)` HTTP/JSON admin service (`Api`, `Api.Live`, `StatechartRegistry`) over `pkg/http` for workflow/audit/barrier/statechart inspection, DLQ & `UnknownOutcome` triage, explicit reconciliation, single/bulk DLQ replay, and queue pause/resume. *(Pre-alpha caution below.)* |
 | `flatline.cli` | [`apps/cli/`](apps/cli/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Native SQLite/PostgreSQL operator CLI (`@derive(cli.Command)` with human text & `--json` output) and interactive `pkg/tui` + `pkg/terminal` dashboard with sanitized rendering and background `Store` worker fiber. Wires `crypto.awslc.{Sys, Live}` + `tls.awslc.{Sys, Live}` once at root `main()`. *(Pre-alpha caution below.)* |
@@ -332,7 +338,7 @@ OUT_DIR="$(mktemp -d)" \
   && "$OUT_DIR/flatline-sim" run --profile combined --seeds 0:5 --store simfs --json >/dev/null \
   && rm -rf "$OUT_DIR"
 
-# Offline test suites: native, deterministic VM, 100-seed VM fuzzing, state proofs, and release + underflow guard
+# Offline test suites: native, deterministic VM, 100-seed VM fuzzing, state model checks, and release + underflow guard
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine vm --seeds 0:100

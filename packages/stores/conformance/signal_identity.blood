@@ -1,0 +1,276 @@
+namespace flatline.store.conformance
+
+/// Try to suppress A's payment completion by sending its generated ID to B.
+pub fn occupy_payment_signal() -> bool needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError } {
+    seed_protocol_fixture(1)?
+    let env = flatline.workflow.Store.load_workflow(PROTO_WF_ID)?
+    env.workflow_id = "wf-other"
+    env.revision = 0
+    let _ = flatline.workflow.Store.create_workflow(env, .None, flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: "wf-other"
+        revision: 0
+        at_ns: 1
+        kind: .Initialized
+    })?
+    let id = flatline.workflow.new_intent_signal_id(PROTO_INTENT_KEY, 1, "succeeded")?
+    let ticket = flatline.workflow.begin_activity(PROTO_INTENT_KEY, "worker", PROTO_LEASE_TTL_NS)?
+    let sent = try flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+        workflow_id: "wf-other"
+        signal_id: id
+        signal_name: "unrelated"
+        payload_json: "other"
+    })
+    let _ = flatline.workflow.complete_activity(move ticket, "receipt")?
+    match sent {
+        .Ok(inserted) => {
+            assert inserted
+            true
+        }
+        .Err(.Store(.InvalidState { .. })) => false
+        .Err(err) => fail err
+    }
+}
+
+pub fn inspect_payment_signal(occupied: bool) needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.KeyError } {
+    let intent = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+    assert intent.status == .Succeeded && intent.attempt == 1 && intent.output_json == "receipt"
+    let audit = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    assert audit.len() == 3 && audit[2].kind == .ActivityCompleted
+    assert flatline.workflow.Store.audit_log("wf-other")?.len() == 1
+    let other = flatline.workflow.Store.claim_pending_signals(.Some("wf-other"), "observer", wall_now_ns(), PROTO_LEASE_TTL_NS, 10)?
+    if occupied {
+        assert other.len() == 1 && other[0].payload_json == "other"
+    } else {
+        assert other.is_empty()
+    }
+    let own = flatline.workflow.Store.claim_pending_signals(.Some(PROTO_WF_ID), "observer", wall_now_ns(), PROTO_LEASE_TTL_NS, 10)?
+    assert own.len() == 1
+    if !own.is_empty() {
+        assert own[0].signal_id == flatline.workflow.new_intent_signal_id(PROTO_INTENT_KEY, 1, "succeeded")?
+        assert own[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED
+    }
+}
+
+test "memory payment completion survives a public signal collision" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Live, flatline.workflow.Store.Memory(store.handle()) } {
+        let occupied = occupy_payment_signal()?
+        inspect_payment_signal(occupied)?
+        verify_public_signal_identity()?
+    }
+}
+
+priv fn seed_wakeups() needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+        timer_id: "wake"
+        workflow_id: PROTO_WF_ID
+        event_name: "due"
+        kind: .OneShot
+        fire_at_ns: 10
+    })?
+    flatline.workflow.Store.create_barrier(flatline.workflow.BatchBarrier {
+        barrier_id: "jobs"
+        parent_workflow_id: PROTO_WF_ID
+        completion_event: "done"
+        total: 1
+    })?
+}
+
+pub fn verify_public_signal_identity() needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.KeyError } {
+    seed_wakeups()?
+    let original = flatline.workflow.SignalRecord {
+        signal_id: "public-1"
+        workflow_id: "wf-other"
+        signal_name: "hello"
+        payload_json: "unchanged"
+        created_at_ns: 1
+    }
+    let ids = [
+        flatline.workflow.new_timer_signal_id("wake", 10)?,
+        flatline.workflow.new_barrier_signal_id("jobs", 1)?,
+        flatline.workflow.new_intent_signal_id(PROTO_INTENT_KEY, 1, "succeeded")?,
+    ]
+    for pass in 0..2 {
+        for id in ids {
+            let invalid = original.clone()
+            invalid.signal_id = id.clone()
+            assert (try flatline.workflow.Store.enqueue_signal(invalid)) is .Err(.InvalidState { .. })
+        }
+        if pass == 0 {
+            assert flatline.workflow.Store.claim_due_timers(10, 1)?.len() == 1
+            assert flatline.workflow.Store.record_child_outcome("jobs", "child", .Succeeded, 10)?.completed
+        }
+    }
+    let notifications = flatline.workflow.Store.claim_pending_signals(.Some(PROTO_WF_ID), "observer", wall_now_ns(), PROTO_LEASE_TTL_NS, 10)?
+    assert notifications.len() == 2
+    assert notifications[0].signal_id != notifications[1].signal_id
+    for sig in notifications {
+        assert sig.signal_id == ids[0] || sig.signal_id == ids[1]
+        let copy = sig.clone()
+        copy.status = .Pending
+        copy.lease_owner = ""
+        copy.lease_expires_at_ns = 0
+        assert (try flatline.workflow.Store.enqueue_signal(copy)) is .Err(.InvalidState { .. })
+    }
+    assert flatline.workflow.Store.enqueue_signal(original)?
+    let claimed = flatline.workflow.Store.claim_pending_signals(.Some("wf-other"), "consumer", wall_now_ns(), PROTO_LEASE_TTL_NS, 10)?
+    assert claimed.len() == 1
+    let repeat = original.clone()
+    repeat.created_at_ns = 2
+    assert !flatline.workflow.Store.enqueue_signal(repeat)?
+    for field in 0..3 {
+        let changed = original.clone()
+        match field {
+            0 => changed.workflow_id = PROTO_WF_ID
+            1 => changed.signal_name = "changed"
+            _ => changed.payload_json = "different"
+        }
+        assert (try flatline.workflow.Store.enqueue_signal(changed)) is .Err(.AlreadyExists { .. })
+    }
+    assert flatline.workflow.Store.claim_pending_signals(.None, "other", wall_now_ns(), 1, 10)? == []
+}
+
+/// Occupied engine IDs from an earlier writer are ambiguous even if already processed.
+pub fn verify_legacy_signal_rollback() needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    seed_protocol_fixture(1)?
+    let env = flatline.workflow.Store.load_workflow(PROTO_WF_ID)?
+    env.workflow_id = "legacy"
+    env.revision = 0
+    let _ = flatline.workflow.Store.create_workflow(env, .None, flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: "legacy"
+        revision: 0
+        at_ns: 1
+        kind: .Initialized
+    })?
+    seed_wakeups()?
+    let active = flatline.workflow.Store.claim_intent(PROTO_INTENT_KEY, "worker", wall_now_ns(), PROTO_LEASE_TTL_NS)?
+    let before = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    let barrier = flatline.workflow.Store.load_barrier("jobs")?
+    let payment = active.clone()
+    payment.status = .Succeeded
+    payment.output_json = "external-receipt"
+    let audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: PROTO_WF_ID
+        revision: 1
+        at_ns: wall_now_ns()
+        kind: .ActivityCompleted
+        idempotency_key: PROTO_INTENT_KEY
+    }
+    assert (try flatline.workflow.Store.update_intent(1, "worker", payment, audit)).is_err()
+    assert flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)? == active
+    assert (try flatline.workflow.Store.claim_due_timers(10, 10)).is_err()
+    assert (try flatline.workflow.Store.record_child_outcome("jobs", "child", .Succeeded, 10)).is_err()
+    assert flatline.workflow.Store.load_barrier("jobs")? == barrier
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == before
+    assert flatline.workflow.Store.claim_pending_signals(.Some(PROTO_WF_ID), "observer", wall_now_ns(), 1, 10)? == []
+    assert flatline.workflow.Store.cancel_timer("wake", 11)?
+    let legacy = flatline.workflow.Store.claim_pending_signals(.Some("legacy"), "observer", wall_now_ns(), PROTO_LEASE_TTL_NS, 10)?
+    assert legacy.len() == 2
+    for sig in legacy {
+        assert sig.payload_json == "original" && sig.signal_name == "earlier"
+    }
+}
+
+pub fn verify_signal_delivery_claim() needs {
+    flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    seed_protocol_fixture(1)?
+    let signal = flatline.workflow.SignalRecord {
+        signal_id: "notify"
+        workflow_id: PROTO_WF_ID
+        signal_name: "advance"
+    }
+    assert flatline.workflow.Store.enqueue_signal(signal)?
+    let first = flatline.workflow.Store.claim_pending_signals(.None, "same", wall_now_ns(), 100, 1)?
+    assert first.len() == 1
+    let before = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    let env = flatline.workflow.Store.load_workflow(PROTO_WF_ID)?
+    let audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: PROTO_WF_ID
+        revision: 2
+        at_ns: wall_now_ns()
+        kind: .TransitionAccepted
+    }
+    let next = env.clone()
+    next.revision = 2
+    let original = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+    let intent = original.clone()
+    intent.workflow_revision = 2
+    intent.idempotency_key = "8:wf-proto/2/0/6:charge"
+    let timer = flatline.workflow.TimerRecord {
+        timer_id: "deferred"
+        workflow_id: PROTO_WF_ID
+        event_name: "wake"
+        kind: .OneShot
+        fire_at_ns: 10
+    }
+    let request = flatline.workflow.CommitTransitionRequest {
+        expected_revision: 1
+        next
+        audit: audit.clone()
+        ack_signal: .Some(first[0].clone())
+        intents: [intent.clone()]
+        timers: [timer]
+    }
+    assert first[0].claim_generation == 1
+    assert flatline.workflow.Store.pending_delivery(0)? == .Some(PROTO_WF_ID)
+    assert flatline.workflow.Store.pending_delivery(0)? == .Some(PROTO_WF_ID)
+    std.sys.Clock.Test.advance(std.time.nanos(100))
+    assert (try flatline.workflow.Store.ack_signal(first[0], 0)).is_err()
+    assert (try flatline.workflow.Store.commit_transition(request)).is_err()
+    assert (try flatline.workflow.Store.commit_noop_transition(PROTO_WF_ID, 1, .Some(first[0].clone()), audit, 0)).is_err()
+    let second = flatline.workflow.Store.claim_pending_signals(.None, "same", wall_now_ns(), 100, 1)?
+    assert second.len() == 1
+    assert second[0].claim_generation == 2 && second[0].lease_owner == first[0].lease_owner
+    assert (try flatline.workflow.Store.ack_signal(first[0], wall_now_ns())).is_err()
+    assert (try flatline.workflow.Store.commit_transition(request)).is_err()
+    assert (try flatline.workflow.Store.commit_noop_transition(PROTO_WF_ID, 1, .Some(first[0].clone()), audit, 0)).is_err()
+    std.sys.Clock.Test.advance(std.time.nanos(100))
+    let third = flatline.workflow.Store.claim_pending_signals(.None, "another", 0, 100, 1)?
+    assert third.len() == 1 && third[0].claim_generation == 3
+    assert (try flatline.workflow.Store.ack_signal(second[0], 0)).is_err()
+    let wrong_owner = third[0].clone()
+    wrong_owner.lease_owner = "same"
+    assert (try flatline.workflow.Store.ack_signal(wrong_owner, 0)).is_err()
+    let old_generation = third[0].clone()
+    old_generation.claim_generation = 1
+    assert (try flatline.workflow.Store.ack_signal(old_generation, 0)).is_err()
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == before
+    assert flatline.workflow.Store.load_workflow(PROTO_WF_ID)? == env
+    assert (try flatline.workflow.Store.load_intent(intent.idempotency_key)) is .Err(.NotFound { .. })
+    assert flatline.workflow.Store.claim_due_timers(100, 1)? == []
+    request.ack_signal = .Some(third[0].clone())
+    flatline.workflow.Store.commit_transition(request)?
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)?.len() == before.len() + 1
+    assert flatline.workflow.Store.load_intent(intent.idempotency_key)? == intent
+    // A driver may have committed the acknowledgement before the runner checks it.
+    flatline.workflow.Store.ack_signal(third[0], 0)?
+    assert (try flatline.workflow.Store.ack_signal(first[0], 0)).is_err()
+    std.sys.Clock.Test.advance(std.time.seconds(10))
+    assert flatline.workflow.Store.claim_pending_signals(.None, "late", std.u64.MAX, 1, 1)? == []
+    assert flatline.workflow.Store.pending_delivery(9)? == .None
+    assert flatline.workflow.Store.pending_delivery(10)? == .Some(PROTO_WF_ID)
+    assert flatline.workflow.Store.claim_due_timers(100, 1)?.len() == 1
+}
+
+test "memory stale signal claim cannot acknowledge redelivery" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        verify_signal_delivery_claim()?
+    }
+}

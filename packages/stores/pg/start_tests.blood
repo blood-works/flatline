@@ -1,0 +1,101 @@
+namespace flatline.store.pg
+
+@tag("pg")
+test "pg atomic purchase starts preserve one decision under racing retries" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Test
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_start_race")?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        {
+            let store = open_pg_pool(url, 4)?
+            defer Store.close(move store)
+            let peer = open_pg_pool(url, 3)?
+            store.injected_clock = true
+            peer.injected_clock = true
+            defer Store.close(move peer)
+            provide { Store.Postgres(store) } {
+                flatline.store.conformance.verify_purchase_rollback()?
+                for key in ["same", "changed", "same-id"] {
+                    let amount = if key == "changed" { 500000u64 } else { 10000u64 }
+                    let other_id = if key == "same-id" { "first-$key" } else { "second-$key" }
+                    scope {
+                        let first = fork {
+                            try flatline.store.conformance.submit_purchase(key, "first-$key", 10000, "a-$key")
+                        }
+                        let second = provide { Store.Postgres(peer) } {
+                            try flatline.store.conformance.submit_purchase(key, other_id, amount, "b-$key")
+                        }
+                        let left = std.tasks.Task.join_ok(move first)
+                        flatline.store.conformance.verify_purchase_race(key, left, second)
+                    }
+                }
+            }
+        }
+        for closed in [false, true] {
+            let reopened = open_pg_pool(url, 2)?
+            reopened.injected_clock = true
+            defer Store.close(move reopened)
+            provide { Store.Postgres(reopened) } {
+                flatline.store.conformance.verify_purchase_repeat("same", closed)?
+                flatline.store.conformance.verify_purchase_repeat("changed", closed)?
+                flatline.store.conformance.verify_purchase_repeat("same-id", closed)?
+            }
+        }
+    }
+}
+
+@tag("pg")
+test "pg atomic purchase rollback at every journal write" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Test
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_start_cut")?
+        {
+            let store = open_pg_pool(url, 2)?
+            defer Store.close(move store)
+            let _ = pg_store_exec_raw(
+                store,
+                "CREATE FUNCTION abort_start() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''start interrupted''; END;'",
+                [],
+            )?
+            provide { Store.Postgres(store) } {
+                for (operation, table, predicate) in flatline.store.conformance.purchase_cut_points() {
+                    let _ = pg_store_exec_raw(
+                        store,
+                        "CREATE TRIGGER cut_start AFTER $operation ON $table FOR EACH ROW WHEN ($predicate) EXECUTE FUNCTION abort_start()", [],
+                    )?
+                    let result = try flatline.store.conformance.submit_purchase("cut", "cut", 10000, "cut")
+                    assert result is .Err(.Store(.Backend { .. }))
+                    let _ = pg_store_exec_raw(store, "DROP TRIGGER cut_start ON $table", [])?
+                    flatline.store.conformance.verify_aborted_purchase()?
+                }
+            }
+        }
+        for _i in 0..2 {
+            let store = open_pg_pool(url, 2)?
+            defer Store.close(move store)
+            provide { Store.Postgres(store) } {
+                flatline.store.conformance.verify_aborted_purchase()?
+            }
+        }
+    }
+}

@@ -1,0 +1,144 @@
+namespace flatline.store.conformance
+
+// Deliberately faulty implementation. Bit 0 means paid, bit 1 means shipped.
+@derive(Copy)
+priv struct Shipment { initial_bits: u64 = 0 }
+
+impl flatline.state.Machine<u64, u64, u64> for Shipment {
+    fn initial(m: Shipment) -> u64 { m.initial_bits }
+    fn events(_m: Shipment, _s: u64, mut out: Vec<u64>) { out.push(2) }
+    fn event_name(_m: Shipment, _event: u64) -> str { "ship" }
+    fn step(_m: Shipment, s: u64, event: u64) -> flatline.state.Transition<u64, u64> {
+        if event == 0 { return flatline.state.ignore(s, "duplicate") }
+        if event == 4 { return flatline.state.reject(s, "unrecognised") }
+        flatline.state.accept(s | event, [event])
+    }
+    fn check_invariants(_m: Shipment, s: u64, mut out: Vec<flatline.state.InvariantViolation>) {
+        if s == 2 { out.push(flatline.state.InvariantViolation { name: "shipment_requires_payment" }) }
+    }
+}
+
+priv fn dispatch_command(event: u64) -> flatline.workflow.CommandSpec {
+    flatline.workflow.CommandSpec { activity_name: "dispatch", payload_json: std.json.encode(event) }
+}
+
+pub fn reject_unsafe_shipment() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError } {
+    let initial = try flatline.workflow.init_workflow<Shipment, u64, u64, u64>(
+        Shipment { initial_bits: 2 }, "bad-initial", 1,
+    )
+    assert initial is .Err(.Store(.InvalidState { .. }))
+    let invalid = try flatline.workflow.start_workflow<Shipment, u64, u64, u64, u64>(
+        Shipment {}, "bad-start", 1, flatline.workflow.InitWorkflowOptions {
+            workflow_type: "shipment", dedupe_key: .Some("manifest")
+        }, 2, { value => value }, flatline.workflow.ApplyEventOptions {}, [], dispatch_command,
+    )
+    assert invalid is .Err(.Store(.InvalidState { .. }))
+    let _ = flatline.workflow.init_workflow<Shipment, u64, u64, u64>(Shipment {}, "dispatch", 1)?
+    assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+        workflow_id: "dispatch", signal_id: "waybill", signal_name: "ship"
+    })?
+    let signals = flatline.workflow.claim_signals(.Some("dispatch"), "driver", PROTO_LEASE_TTL_NS, 1)?
+    assert signals.len() == 1
+    let options = flatline.workflow.ApplyEventOptions {
+        ack_signal: .Some(signals[0].clone())
+        timers: [flatline.workflow.TimerRecord {
+            workflow_id: "dispatch", timer_id: "bad-timer", event_name: "late", kind: .OneShot, fire_at_ns: 8
+        }]
+        barrier: .Some(flatline.workflow.BatchBarrier {
+            parent_workflow_id: "dispatch", barrier_id: "bad-join", total: 1, completion_event: "done"
+        })
+    }
+    let failed = try flatline.workflow.apply_event<Shipment, u64, u64, u64>(
+        Shipment {}, "dispatch", 1, 2, options, { _v, raw => raw.clone() }, dispatch_command,
+    )
+    assert failed is .Err(.Store(.InvalidState { detail })) && detail.contains("shipment_requires_payment")
+        && detail.contains("dispatch") && detail.contains("ship")
+    assert (try flatline.workflow.Store.ack_signal(signals[0], 1, true)).is_err()
+    assert (try flatline.workflow.Store.ack_signal(signals[0], 1)) is .Err(.InvalidState { .. })
+    let old = flatline.workflow.SnapshotEnvelope {
+        workflow_id: "restored", schema_version: 1, revision: 0, state_json: "2"
+    }
+    let _ = flatline.workflow.Store.create_workflow(old, .None, flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: "restored", revision: 0, at_ns: 1, kind: .Initialized
+    })?
+    let _ = flatline.workflow.init_workflow<Shipment, u64, u64, u64>(Shipment { initial_bits: 1 }, "paid", 1)?
+    for event in [0u64, 4u64, 2u64] {
+        let _ = flatline.workflow.apply_event<Shipment, u64, u64, u64>(
+            Shipment {}, "paid", 1, event, flatline.workflow.ApplyEventOptions {},
+            { _v, raw => raw.clone() }, dispatch_command,
+        )?
+    }
+}
+
+pub fn inspect_shipment() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    for id in ["bad-initial", "bad-start"] {
+        assert (try flatline.workflow.Store.load_workflow(id)) is .Err(.NotFound { .. })
+    }
+    assert flatline.workflow.Store.find_by_dedupe_key("manifest")? is .None
+    for id in ["dispatch", "restored"] {
+        let before = flatline.workflow.Store.load_workflow(id)?
+        let result = try flatline.workflow.apply_event<Shipment, u64, u64, u64>(
+            Shipment {}, id, 1, (if id == "dispatch" { 2u64 } else { 1u64 }),
+            flatline.workflow.ApplyEventOptions {}, { _v, raw => raw.clone() }, dispatch_command,
+        )
+        assert result is .Err(.Store(.InvalidState { .. }))
+        let upcast = try flatline.workflow.apply_event<Shipment, u64, u64, u64>(
+            Shipment {}, id, 2, 1, flatline.workflow.ApplyEventOptions {}, { _v, _raw => "2" }, dispatch_command,
+        )
+        assert upcast is .Err(.Store(.InvalidState { .. }))
+        assert before.revision == 0 && flatline.workflow.Store.load_workflow(id)? == before
+        let log = flatline.workflow.Store.audit_log(id)?
+        if id == "dispatch" {
+            assert log.len() == 2 && log[1].revision == 0 && log[1].kind == .SignalParked
+            assert log[1].detail.contains("waybill") && log[1].detail.contains("shipment_requires_payment")
+        } else {
+            assert log.len() == 1
+        }
+        assert flatline.workflow.Store.list_intents(id)?.is_empty()
+    }
+    // Even after six lease intervals a parked delivery must not return to polling.
+    for _poll in 0..3 {
+        assert flatline.workflow.Store.claim_pending_signals(.Some("dispatch"), "replacement", 0, PROTO_LEASE_TTL_NS, 1)?.is_empty()
+    }
+    assert flatline.workflow.Store.pending_delivery(9)? == .Some("dispatch")
+    assert flatline.workflow.Store.claim_due_timers(9, 10)?.is_empty()
+    assert (try flatline.workflow.Store.load_barrier("bad-join")) is .Err(.NotFound { .. })
+    assert flatline.workflow.Store.load_workflow("paid")?.state_json == "3"
+    assert flatline.workflow.Store.list_intents("paid")?.len() == 1
+}
+
+pub fn resume_shipment() needs { flatline.workflow.Store, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    flatline.workflow.Store.migrate_definition(flatline.workflow.DefinitionMigration {
+        workflow_id: "dispatch", workflow_type: "", expected_revision: 0,
+        expected_definition: 1, target_definition: 2, operator: "reviewer",
+        evidence_ref: "corrected-shipment-definition", accepted_events: ["ship"]
+    })?
+    let next = flatline.workflow.Store.claim_pending_signals(.Some("dispatch"), "reviewer", 10, PROTO_LEASE_TTL_NS, 1, 2)?
+    assert next.len() == 1 && next[0].signal_id == "waybill" && next[0].claim_generation == 2
+}
+
+test "memory runtime refuses unpaid shipment before publication" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        reject_unsafe_shipment()?
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        inspect_shipment()?
+        resume_shipment()?
+    }
+}
+
+test "pure runner stops before an invalid shipment even if raw step accepts it" {
+    let machine = Shipment {}
+    assert machine.step(0, 2) is .Accepted(_)
+    let unsafe_run = flatline.state.run_events<Shipment, u64, u64, u64>(machine, 0, [2, 1])
+    assert unsafe_run.commands.is_empty() && unsafe_run.steps.is_empty() && unsafe_run.final_state == 0
+    assert unsafe_run.violation is .Some(issue) && issue.name == "shipment_requires_payment"
+    let restored = flatline.state.run_events<Shipment, u64, u64, u64>(machine, 2, [1])
+    assert restored.violation.is_some() && restored.steps.is_empty() && restored.commands.is_empty()
+    let valid = flatline.state.run_events<Shipment, u64, u64, u64>(machine, 1, [2])
+    assert valid.final_state == 3 && valid.commands == [2u64]
+}

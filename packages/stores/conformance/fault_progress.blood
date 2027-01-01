@@ -1,0 +1,230 @@
+namespace flatline.store.conformance
+
+// C032. The observer and control cross the same two gates. Each inspection
+// is a single row read, never a claim or a transaction spanning both reads.
+pub fn progress_schedule(inspect: bool) -> (
+    flatline.workflow.ActivityIntent,
+    Vec<flatline.workflow.AuditEntry>,
+    Vec<flatline.workflow.SignalRecord>,
+) needs {
+    flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    let at = wall_now_ns()
+    seed_protocol_fixture(at)?
+    let key = PROTO_INTENT_KEY
+    let _ = flatline.workflow.Store.claim_intent(key, "sender", at, PROTO_LEASE_TTL_NS)?
+    let before = flatline.workflow.Store.heartbeat_intent(key, 1, "sender", at, PROTO_LEASE_TTL_NS, .Some("50"))?
+    let settled = before.clone()
+    settled.status = .Succeeded
+    settled.output_json = "42"
+    settled.lease_owner = ""
+    settled.lease_expires_at_ns = 0
+    let ready = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move ready)
+    let completed = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move completed)
+    scope {
+        let observer = fork {
+            let start = ready.share()
+            defer std.tasks.CancelSource.close(move start)
+            let arrived = completed.share()
+            defer std.tasks.CancelSource.close(move arrived)
+            start.cancel()
+            let first = if inspect { flatline.workflow.Store.load_intent(key)? } else { before.clone() }
+            let reached = arrived.token().wait_timeout(10_000_000_000)
+            let second = if inspect { flatline.workflow.Store.load_intent(key)? } else { settled.clone() }
+            (first, reached, second)
+        }
+        let started = ready.token().wait_timeout(10_000_000_000)
+        let result = try flatline.workflow.Store.update_intent(1, "sender", settled, flatline.workflow.AuditEntry {
+            seq: 0, workflow_id: PROTO_WF_ID, revision: 1, at_ns: at, kind: .ActivityCompleted, idempotency_key: key.clone(),
+        })
+        completed.cancel()
+        let next = try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+            signal_id: "next", workflow_id: PROTO_WF_ID, signal_name: "receipt", payload_json: "43", created_at_ns: at + 1,
+        })
+        let (first, reached, second) = std.tasks.Task.join(move observer)?
+        assert started && reached
+        result?
+        assert next?
+        assert first == before || first == settled
+        assert second == settled
+    }
+    let history = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    assert history.len() == 4
+    assert history[0].kind == .Initialized && history[1].kind == .TransitionAccepted
+    assert history[2].kind == .ActivityHeartbeated && history[3].kind == .ActivityCompleted
+    // SQL sequence numbers are global and survive a fixture reset.
+    let base = history[0].seq
+    for i in 0u64..history.len() {
+        history[i].seq = history[i].seq - base
+        if i > 0 { assert history[i].seq > history[i-1].seq }
+    }
+    assert flatline.workflow.Store.list_intents(PROTO_WF_ID)? == [settled.clone()]
+    assert flatline.workflow.Store.load_workflow(PROTO_WF_ID)?.revision == 1
+    let signals = flatline.workflow.Store.claim_pending_signals(.None, "consumer", at + 1, PROTO_LEASE_TTL_NS, 10)?
+    assert signals.len() == 2
+    assert signals[0].signal_name == "activity.succeeded" && signals[0].payload_json == std.json.encode(settled)
+    assert signals[1].signal_id == "next" && signals[1].payload_json == "43"
+    for item in signals { assert item.claim_generation == 1 && item.lease_owner == "consumer" }
+    (settled, history, signals)
+}
+
+// C033. Store has no worker registry. Reusing a name at either claim entry
+// point cannot adopt its live lease. Attempt fencing still applies once
+// explicit review has authorised another attempt with that same name.
+pub fn repeated_owner() needs {
+    flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    let start = wall_now_ns()
+    seed_protocol_fixture(start)?
+    let key = PROTO_INTENT_KEY
+    let worker = "reused"
+    let ticket = flatline.workflow.begin_activity(key, worker, 100)?
+    // Consume A's linear ticket even if setup of B reports an error.
+    let replacement = try replace_expired_worker(key, worker, start)
+    let timeout = try flatline.workflow.mark_unknown_outcome(move ticket, "A timed out")
+    let (second, history) = replacement?
+    assert timeout is .Err(.Store(.StaleAttempt { .. }))
+    assert flatline.workflow.Store.load_intent(key)? == second
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == history
+    let signals = flatline.workflow.Store.claim_pending_signals(.None, "consumer", start + 100, 1000, 10)?
+    assert signals.len() == 1 && signals[0].signal_name == "activity.unknown_outcome"
+    let alive = flatline.workflow.Store.heartbeat_intent(key, 2, worker, start + 100, 2000, .Some("B"))?
+    assert alive.attempt == 2 && alive.lease_expires_at_ns == start + 2100
+    let success = alive.clone()
+    success.status = .Succeeded
+    success.output_json = "43"
+    flatline.workflow.Store.update_intent(2, worker, success, flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: PROTO_WF_ID, revision: 1, at_ns: start + 100,
+        kind: .ActivityCompleted, idempotency_key: key.clone(),
+    })?
+    let settled = flatline.workflow.Store.load_intent(key)?
+    assert settled.status == .Succeeded && settled.attempt == 2 && settled.output_json == "43"
+    let result = flatline.workflow.Store.claim_pending_signals(.None, "consumer", start + 100, 1000, 10)?
+    assert result.len() == 1 && result[0].signal_name == "activity.succeeded"
+    // C092. A delayed failure callback arrives after B has committed success
+    // but before its outbox acknowledgement. It cannot replace that receipt.
+    let settled_history = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    let obsolete = second.clone()
+    obsolete.attempt = 1
+    obsolete.status = .Failed
+    obsolete.error_detail = "late callback"
+    assert (try flatline.workflow.Store.update_intent(1, worker, obsolete, flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: PROTO_WF_ID, revision: 1, at_ns: start + 100,
+        kind: .ActivityFailed, idempotency_key: key.clone(),
+    })) is .Err(.StaleAttempt { .. })
+    assert flatline.workflow.Store.load_intent(key)? == settled
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == settled_history
+    assert flatline.workflow.Store.claim_pending_signals(.None, "other", start + 100, 1000, 10)? == []
+    flatline.workflow.Store.ack_signal(result[0], start + 100)?
+    assert flatline.workflow.Store.load_intent(key)? == settled
+}
+
+priv fn replace_expired_worker(key: str, worker: str, start: u64) -> (
+    flatline.workflow.ActivityIntent, Vec<flatline.workflow.AuditEntry>,
+) needs {
+    flatline.workflow.Store, std.sys.Clock.TestControl, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    let active = flatline.workflow.Store.load_intent(key)?
+    let before = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    std.sys.Clock.Test.advance(std.time.nanos(99))
+    assert (try flatline.workflow.Store.claim_intent(key, worker, start + 99, 1000)) is .Err(.NotClaimable { .. })
+    assert flatline.workflow.Store.claim_next_due(PROTO_QUEUE, worker, start + 99, 1000)? == .None
+    assert flatline.workflow.Store.load_intent(key)? == active
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == before
+    std.sys.Clock.Test.advance(std.time.nanos(1))
+    let parked = flatline.workflow.Store.recover_expired(.None, start + 100, 1)?
+    assert parked.len() == 1 && parked[0].status == .UnknownOutcome && parked[0].attempt == 1
+    assert flatline.workflow.Store.claim_next_due(PROTO_QUEUE, worker, start + 100, 1000)? == .None
+    let _ = flatline.workflow.Store.reconcile_intent_record(key, 1, .ConfirmedNotExecuted, start + 100,
+        flatline.workflow.OperatorEvidence { actor: "fixture", reference: "no-dispatch", late_effect_excluded: true })?
+    let second = flatline.workflow.Store.claim_intent(key, worker, start + 100, 1000)?
+    assert second.attempt == 2 && second.lease_owner == worker
+    let history = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    assert (try flatline.workflow.Store.heartbeat_intent(key, 1, worker, start + 100, 5000, .Some("A")))
+        is .Err(.StaleAttempt { .. })
+    let late = active.clone()
+    late.status = .Succeeded
+    late.output_json = "42"
+    assert (try flatline.workflow.Store.update_intent(1, worker, late, flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: PROTO_WF_ID, revision: 1, at_ns: start + 100,
+        kind: .ActivityCompleted, idempotency_key: key.clone(),
+    })) is .Err(.StaleAttempt { .. })
+    assert flatline.workflow.Store.load_intent(key)? == second
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == history
+    (second, history)
+}
+
+test "memory inspection cannot reorder completion and worker name reuse grants no authority" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, flatline.workflow.Store.Memory(store.handle()) } {
+        let control = progress_schedule(false)?
+        store.clear()
+        assert progress_schedule(true)? == control
+        store.clear()
+        repeated_owner()?
+    }
+}
+
+// C034. Close the first store after retry scheduling and before the deadline.
+pub fn defer_first_attempt() -> flatline.workflow.ActivityIntent needs {
+    flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    let at = wall_now_ns()
+    seed_protocol_fixture(at)?
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        100, 100, 1, .Range { min_bps: 10000, max_bps: 10000 },
+    ) catch { _ => fail flatline.workflow.StoreError.InvalidState { detail: "invalid retry schedule" } }
+    let ticket = flatline.workflow.begin_activity(PROTO_INTENT_KEY, "first", 5000)?
+    let pending = flatline.workflow.fail_activity(move ticket, policy, true, .MarkFailed, "deferred", 7, .None)?
+    assert pending.status == .Pending && pending.attempt == 1 && pending.retry_attempt == 1
+    assert pending.lease_owner.is_empty() && pending.lease_expires_at_ns == 0
+    assert pending.next_attempt_at_ns == at + 100
+    assert flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)? == pending
+    pending
+}
+
+pub fn race_deferred_attempt(pending: flatline.workflow.ActivityIntent) needs {
+    flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    let due = pending.next_attempt_at_ns
+    let key = PROTO_INTENT_KEY
+    let audit = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    assert audit.len() == 3 && audit[2].kind == .ActivityRetryScheduled
+    std.sys.Clock.Test.advance(std.time.nanos(99))
+    assert wall_now_ns() == due - 1
+    assert flatline.workflow.Store.claim_next_due(PROTO_QUEUE, "early", std.u64.MAX, 2000)? == .None
+    assert (try flatline.workflow.Store.claim_intent(key, "early", std.u64.MAX, 2000)) is .Err(.NotReady { .. })
+    assert flatline.workflow.Store.load_intent(key)? == pending
+    std.sys.Clock.Test.advance(std.time.nanos(1))
+    scope {
+        let contender = fork { flatline.workflow.Store.claim_next_due(PROTO_QUEUE, "left", 0, 2000)? }
+        let right = try flatline.workflow.Store.claim_next_due(PROTO_QUEUE, "right", 0, 2000)
+        let left = std.tasks.Task.join(move contender)?
+        let other = right?
+        let winner = flatline.workflow.Store.load_intent(key)?
+        assert (left == .Some(winner.clone()) && other == .None && winner.lease_owner == "left")
+            || (other == .Some(winner.clone()) && left == .None && winner.lease_owner == "right")
+        assert winner.attempt == 2 && winner.retry_attempt == 1 && winner.status == .InFlight
+        assert winner.lease_expires_at_ns == due + 2000
+    }
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == audit
+    assert flatline.workflow.Store.claim_pending_signals(.None, "check", due, 1000, 1)? == []
+}
+
+test "memory deferred activity admits one claimant at its deadline" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, flatline.workflow.Store.Memory(store.handle()) } {
+        let pending = defer_first_attempt()?
+        race_deferred_attempt(pending)?
+    }
+}

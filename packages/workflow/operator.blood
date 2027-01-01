@@ -1,0 +1,164 @@
+namespace flatline.workflow
+
+/// The caller identifies the decision maker and a redacted, durable evidence reference.
+/// A negative lookup alone does not prove a suspended sender cannot finish later.
+@derive(Eq, Show, std.Json)
+pub struct OperatorEvidence {
+    pub actor: str
+    pub reference: str
+    pub late_effect_excluded: bool = false
+}
+
+/// AuditEntry already supplies the key, workflow, revision, sequence and decision time.
+@derive(Eq, Show, std.Json)
+pub struct OperatorDecision {
+    pub expected_attempt: u64
+    pub outcome: str
+    pub evidence: OperatorEvidence
+    pub reason: str = ""
+}
+
+priv fn validate_reference(s: str) fails { StoreError } {
+    if s.is_empty() || s.len() > 256 {
+        fail StoreError.InvalidState { detail: "provide a short operator ID and a redacted evidence reference" }
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 33 || c > 126 {
+            fail StoreError.InvalidState { detail: "use printable IDs without spaces for operator and evidence" }
+        }
+    }
+}
+
+pub fn validate_operator_evidence(evidence: OperatorEvidence) fails { StoreError } {
+    validate_reference(evidence.actor)?
+    validate_reference(evidence.reference)?
+}
+
+priv fn decision_detail(expected_attempt: u64, outcome: str, evidence: OperatorEvidence, reason: str) -> str fails { StoreError } {
+    validate_operator_evidence(evidence)?
+    if outcome == "confirmed_not_executed" && !evidence.late_effect_excluded {
+        fail StoreError.InvalidState { detail: "a late provider effect must be ruled out before retry" }
+    }
+    std.json.encode(OperatorDecision {
+        expected_attempt
+        outcome: outcome.clone()
+        evidence: evidence.clone()
+        reason: reason.clone()
+    })
+}
+
+/// A bulk replay must name the exact rows and attempts the operator inspected.
+@derive(Eq, Show, std.Json)
+pub struct ReviewedAttempt {
+    pub idempotency_key: str
+    pub expected_attempt: u64
+}
+
+pub fn reviewed_attempts(items: Vec<ActivityIntent>) -> Vec<ReviewedAttempt> {
+    let out: Vec<ReviewedAttempt> = []
+    for item in items {
+        out.push(ReviewedAttempt { idempotency_key: item.idempotency_key.clone(), expected_attempt: item.attempt })
+    }
+    out
+}
+
+/// Validate the entire selection before replaying any item. Each write still checks
+/// the expected attempt under its own lock and may lose a race with another operator.
+pub fn validate_replay_selection(
+    reviewed: Vec<ReviewedAttempt>,
+    limit: u64,
+    evidence: OperatorEvidence,
+) fails { StoreError } {
+    validate_operator_evidence(evidence)?
+    if reviewed.is_empty() || reviewed.len() > limit || reviewed.len() > 1000 {
+        fail StoreError.InvalidState { detail: "provide the reviewed dead-letter keys and attempts within the batch limit" }
+    }
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for row in reviewed {
+        if row.idempotency_key.is_empty() || row.expected_attempt == 0 || seen.get_view(row.idempotency_key).is_some() {
+            fail StoreError.InvalidState { detail: "each reviewed key must appear once with a positive attempt" }
+        }
+        seen.insert(row.idempotency_key.clone(), true)
+    }
+}
+
+pub fn replay_reviewed(
+    row: ReviewedAttempt,
+    queue: Option<str>,
+    reason: str,
+    evidence: OperatorEvidence,
+    now_ns: u64,
+) -> ActivityIntent needs { Store } fails { StoreError } {
+    // Queue belongs to the immutable command. Check scope before invoking the
+    // fenced store operation and never substitute an attempt from a fresh read.
+    if queue is .Some(q) && Store.load_intent(row.idempotency_key)?.queue != q {
+        fail StoreError.InvalidState { detail: "reviewed intent belongs to another queue" }
+    }
+    Store.replay_dead_letter(row.idempotency_key, row.expected_attempt, now_ns, reason, evidence)?
+}
+
+/// Exclusive keyset position. Hex JSON preserves u64 precision in browser clients.
+@derive(Eq, Show, std.Json)
+pub struct ReviewCursor {
+    pub updated_at_ns: u64
+    pub idempotency_key: str
+    pub status: ActivityStatus
+    pub workflow_id: Option<str>
+    pub queue: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReviewPage {
+    pub items: Vec<ActivityIntent>
+    pub truncated: bool
+    pub next_cursor: Option<str>
+}
+
+priv fn invalid_cursor() -> StoreError {
+    StoreError.InvalidState { detail: "invalid review cursor for these filters" }
+}
+
+pub fn review_page(
+    status: ActivityStatus,
+    workflow_id: Option<str>,
+    queue: Option<str>,
+    cursor: Option<str>,
+    limit: u64,
+) -> ReviewPage needs { Store } fails { StoreError } {
+    if status != .UnknownOutcome && status != .DeadLetter {
+        fail StoreError.InvalidState { detail: "only parked and dead-letter intents can be reviewed" }
+    }
+    if limit == 0 || limit > 1000 {
+        fail StoreError.InvalidState { detail: "review limit must be between 1 and 1000" }
+    }
+    if workflow_id is .Some(wf) {
+        let _ = Store.load_workflow(wf)?
+    }
+    let after: Option<ReviewCursor> = .None
+    if cursor is .Some(token) {
+        let bytes = std.enc.hex_decode_vec(token) catch { _ => fail invalid_cursor() }
+        let raw = std.text.from_utf8(bytes) catch { _ => fail invalid_cursor() }
+        let c = std.json.decode<ReviewCursor>(raw) catch { _ => fail invalid_cursor() }
+        if c.status != status || c.workflow_id != workflow_id || c.queue != queue || c.idempotency_key.is_empty() {
+            fail invalid_cursor()
+        }
+        after = .Some(move c)
+    }
+    let items = Store.review_page(status, workflow_id, queue, after, limit + 1)?
+    let truncated = items.len() > limit
+    let next_cursor: Option<str> = .None
+    if truncated {
+        items.truncate(limit)
+        let last = items[limit - 1]
+        let position = ReviewCursor {
+            updated_at_ns: last.updated_at_ns
+            idempotency_key: last.idempotency_key.clone()
+            status
+            workflow_id: workflow_id.clone()
+            queue: queue.clone()
+        }
+        next_cursor = .Some(std.enc.hex_str(std.bytes.of_str(std.json.encode(position))))
+    }
+    ReviewPage { items, truncated, next_cursor }
+}

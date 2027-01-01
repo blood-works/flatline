@@ -1,0 +1,155 @@
+namespace flatline.workflow
+
+/// Store the original creation request separately from the evolving snapshot.
+/// The requested run ID and wall time can differ on a retry.
+pub fn creation_identity(env: SnapshotEnvelope) -> str {
+    let original = env.clone()
+    original.workflow_id = ""
+    original.dedupe_key = ""
+    original.created_at_ns = 0
+    original.updated_at_ns = 0
+    let json = std.json.encode(original)
+    "create:1:$json"
+}
+
+/// A barrier can aggregate external reports until its children are registered.
+/// A registered child always belongs to its recorded parent and barrier.
+@derive(Copy)
+pub struct ChildMembership {
+    required: bool
+    matches: bool
+}
+
+pub fn validate_membership(child: ChildMembership) fails { StoreError } {
+    if child.required && !child.matches {
+        fail StoreError.InvalidState { detail: "child does not belong to this barrier" }
+    }
+}
+
+/// Return no change for an identical repeat, including after completion.
+/// Only a previously dead-lettered outcome may converge to a new result.
+pub fn plan_child_report(
+    current: BatchBarrier, previous: Option<ChildOutcome>, outcome: ChildOutcome, now_ns: u64,
+) -> Option<(BatchBarrier, bool, Option<SignalRecord>)> fails { StoreError } {
+    let next = current.clone()
+    let was_completed = next.completed
+    let converged = false
+
+    match previous {
+        .Some(prev) => {
+            if prev == outcome {
+                return .None
+            }
+            match prev {
+                .Succeeded | .Failed => {
+                    fail StoreError.InvalidState {
+                        detail: "terminal child outcome is immutable"
+                    }
+                }
+                .DeadLettered => {
+                    if next.dead_lettered == 0 {
+                        fail StoreError.InvalidState {
+                            detail: "barrier dead_lettered counter underflow"
+                        }
+                    }
+                    next.dead_lettered -= 1
+                    match outcome {
+                        .Succeeded => next.succeeded = std.u64.saturating_add(next.succeeded, 1)
+                        .Failed => next.failed = std.u64.saturating_add(next.failed, 1)
+                        .DeadLettered => {}
+                    }
+                    converged = true
+                }
+            }
+        }
+        .None => {
+            let recorded = std.u64.saturating_add(
+                std.u64.saturating_add(next.succeeded, next.failed),
+                next.dead_lettered,
+            )
+            if recorded >= next.total {
+                fail StoreError.InvalidState {
+                    detail: "barrier already recorded all expected children"
+                }
+            }
+            match outcome {
+                .Succeeded => next.succeeded = std.u64.saturating_add(next.succeeded, 1)
+                .Failed => next.failed = std.u64.saturating_add(next.failed, 1)
+                .DeadLettered => next.dead_lettered = std.u64.saturating_add(next.dead_lettered, 1)
+            }
+        }
+    }
+
+    next.updated_at_ns = now_ns
+    let total_recorded = std.u64.saturating_add(
+        std.u64.saturating_add(next.succeeded, next.failed),
+        next.dead_lettered,
+    )
+    let became_completed = !was_completed && total_recorded == next.total
+    if became_completed {
+        next.completed = true
+    }
+
+    let should_signal = became_completed || (was_completed && converged)
+    let maybe_signal: Option<SignalRecord> = if should_signal {
+        if next.revision == std.u64.MAX {
+            fail StoreError.InvalidState { detail: "barrier revision exhausted" }
+        }
+        next.revision += 1
+        let signal_id = new_barrier_signal_id(next.barrier_id, next.revision) catch {
+            err => fail StoreError.InvalidState { detail: std.text.show(err) }
+        }
+        .Some(SignalRecord {
+            signal_id
+            workflow_id: next.parent_workflow_id.clone()
+            signal_name: next.completion_event.clone()
+            payload_json: std.json.encode(next)
+            status: SignalStatus.Pending
+            created_at_ns: now_ns
+        })
+    } else {
+        .None
+    }
+
+    .Some((next, became_completed, maybe_signal))
+}
+
+/// Named prerequisites bind to exact run IDs. Count-only joins cannot attest
+/// that specific steps ran. Shared children and nested named waits are unsupported.
+pub fn validate_named_children(b: BatchBarrier) fails { StoreError } {
+    if b.required_children.is_empty() { return }
+    if b.required_children.len() != b.total {
+        fail StoreError.InvalidState { detail: "barrier child count does not match membership" }
+    }
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for id in b.required_children {
+        if id.is_empty() || id == b.parent_workflow_id || seen.contains(id) {
+            fail StoreError.InvalidState { detail: "invalid or repeated barrier member" }
+        }
+        seen.insert(id.clone(), true)
+    }
+}
+
+pub fn validate_reporter(
+    b: BatchBarrier, id: str, outcome: ChildOutcome, closure: Closure,
+) fails { StoreError } {
+    validate_named_children(b)?
+    if id == b.parent_workflow_id || (!b.required_children.is_empty() && !b.required_children.contains(id)) {
+        fail StoreError.InvalidState { detail: "unexpected child workflow" }
+    }
+    // A named member may still cancel until its own decision is durable.
+    // Terminal closure is immutable. An earlier read of Open is safe to refuse.
+    // Count-only barriers also support reports from external producers.
+    if !b.required_children.is_empty() && closure == .Open {
+        fail StoreError.InvalidState { detail: "named child must close before reporting an outcome" }
+    }
+    if closure == .Cancelled && outcome != .Failed {
+        fail StoreError.InvalidState { detail: "cancelled child cannot satisfy a required step" }
+    }
+}
+
+pub fn decode_members(raw: str) -> Vec<str> fails { StoreError } {
+    std.json.decode<Vec<str>>(raw) catch {
+        _ => fail StoreError.InvalidState { detail: "invalid barrier membership" }
+    }
+}

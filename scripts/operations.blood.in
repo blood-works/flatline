@@ -1,0 +1,265 @@
+namespace flatline.example.demo
+
+// Synthetic, one store handle per native worker. The supervisor reopens
+// the journal independently and checks every item against the input manifest.
+priv const LEASE_NS: u64 = 60_000_000_000
+
+priv fn prepare_backlog(count: u64) needs { flatline.workflow.Store, std.sys.Clock }
+    fails { flatline.workflow.StoreError, flatline.workflow.KeyError, flatline.workflow.WorkflowError } {
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        1, 1, 1, .Range { min_bps: 10000, max_bps: 10000 },
+    ) catch { _ => fail flatline.workflow.StoreError.InvalidState { detail: "bad retry schedule" } }
+    for i in 0u64..count {
+        let id = "work-$i"
+        let now = std.sys.Clock.wall().ns.to_u64()
+        let next = flatline.workflow.SnapshotEnvelope {
+            workflow_id: id.clone(), workflow_type: "fixture", revision: 0, schema_version: 1,
+            state_json: "0", created_at_ns: now, updated_at_ns: now
+        }
+        let note = flatline.workflow.AuditEntry {
+            seq: 0, workflow_id: id.clone(), revision: 0, at_ns: now, kind: .Initialized
+        }
+        let _ = flatline.workflow.Store.create_workflow(next, .None, note)?
+        next.revision = 1
+        note.revision = 1
+        note.kind = .TransitionAccepted
+        let key = flatline.workflow.new_idempotency_key(id, 1, 0, "work")?
+        flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+            expected_revision: 0, next, audit: note,
+            intents: [flatline.workflow.ActivityIntent {
+                idempotency_key: key.clone(), workflow_id: id.clone(), workflow_revision: 1, cmd_index: 0,
+                queue: if i % 8 == 1 { "minor" } else { "busy" }, activity_name: "work",
+                payload_json: "$i", status: .Pending, created_at_ns: now, updated_at_ns: now
+            }]
+            timers: [flatline.workflow.TimerRecord {
+                timer_id: "deadline-$i", workflow_id: id.clone(), event_name: "wake",
+                kind: .OneShot, fire_at_ns: now, created_at_ns: now, updated_at_ns: now
+            }]
+        })?
+        let _ = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+            workflow_id: id.clone(), signal_id: "input-$i", signal_name: "input",
+            payload_json: if i == 0 { "{broken" } else { "$i" }, created_at_ns: now
+        })?
+        if i % 4 == 0 {
+            let _ = flatline.workflow.Store.claim_intent(key, "abandoned", now, 1)?
+        } else {
+            let ticket = flatline.workflow.begin_activity(key, "prior", LEASE_NS)?
+            let _ = flatline.workflow.fail_activity(move ticket, policy, true, .SendToDeadLetter, "temporary", 0, .None)?
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Sample {
+    queue: str
+    key: str = ""
+    claim_ns: u64
+    heartbeat_ns: u64 = 0
+    review_ns: u64
+    finished_ns: u64
+    oldest_ns: u64 = 0
+    recovered: u64
+    fired: u64
+    delivered: u64 = 0
+    malformed: str = ""
+}
+
+// Keep the failing operation across unwinding. The native process otherwise
+// reports only the error type and the supervisor discards its temporary files.
+priv struct WorkerPosition {
+    turn: u64 = 0
+    operation: str = "start"
+}
+
+priv fn drain(owner: str, mut position: WorkerPosition) needs { flatline.workflow.Store, std.sys.Clock, std.sys.Stdio }
+    fails { flatline.workflow.StoreError, std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let idle = 0u64
+    for turn in 0u64..1024 {
+        let at = std.sys.Clock.wall().ns.to_u64()
+        position.turn = turn
+        position.operation = "recover_expired"
+        let expired = flatline.workflow.Store.recover_expired(.None, at, 2)?
+        position.operation = "claim_due_timers"
+        let timers = flatline.workflow.Store.claim_due_timers(at, 2)?
+        let queue = if turn % 2 == 0 { "busy" } else { "minor" }
+        let before = std.sys.Clock.now()
+        position.operation = "claim_next_due"
+        let claimed = flatline.workflow.Store.claim_next_due(queue, owner, at, LEASE_NS)?
+        let taken = std.sys.Clock.now()
+        let sample = Sample {
+            queue: queue.clone(), claim_ns: taken - before, review_ns: 0, finished_ns: 0,
+            recovered: expired.len(), fired: timers.len()
+        }
+        if claimed is .Some(item) {
+            let begin = std.sys.Clock.now()
+            position.operation = "heartbeat_intent"
+            let updated = flatline.workflow.Store.heartbeat_intent(
+                item.idempotency_key, item.attempt, owner, at, LEASE_NS, .Some("1"),
+            )?
+            sample.heartbeat_ns = std.sys.Clock.now() - begin
+            sample.key = item.idempotency_key.clone()
+            sample.oldest_ns = std.u64.saturating_sub(item.updated_at_ns, item.next_attempt_at_ns)
+            updated.status = .Succeeded
+            updated.output_json = item.payload_json.clone()
+            position.operation = "update_intent"
+            flatline.workflow.Store.update_intent(item.attempt, owner, updated, flatline.workflow.AuditEntry {
+                seq: 0, workflow_id: item.workflow_id.clone(), revision: 1, at_ns: std.sys.Clock.wall().ns.to_u64(),
+                idempotency_key: item.idempotency_key.clone(), kind: .ActivityCompleted
+            })?
+            sample.finished_ns = std.sys.Clock.now() - started
+        }
+        let review = std.sys.Clock.now()
+        position.operation = "review_page"
+        let _ = flatline.workflow.review_page(.UnknownOutcome, .None, .None, .None, 8)?
+        sample.review_ns = std.sys.Clock.now() - review
+        position.operation = "claim_pending_signals"
+        let messages = flatline.workflow.Store.claim_pending_signals(.None, owner, at, LEASE_NS, 8)?
+        for signal in messages {
+            if signal.signal_name == "input" && (try std.json.decode<u64>(signal.payload_json)).is_err() {
+                sample.malformed = signal.signal_id.clone()
+                continue
+            }
+            position.operation = "ack_signal"
+            flatline.workflow.Store.ack_signal(signal, at)?
+            sample.delivered += 1
+        }
+        position.operation = "write_out"
+        std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(sample)}\n"))?
+        if claimed.is_none() && expired.is_empty() && timers.is_empty() && messages.is_empty() {
+            idle += 1
+            if idle == 2 { return }
+        } else { idle = 0 }
+    }
+    fail flatline.workflow.StoreError.InvalidState { detail: "maintenance turn limit reached" }
+}
+
+
+priv fn idle_heartbeats() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Stdio }
+    fails { flatline.workflow.StoreError, std.sys.IoError } {
+    let id = "heartbeat-control"
+    let now = std.sys.Clock.wall().ns.to_u64()
+    let next = flatline.workflow.SnapshotEnvelope {
+        workflow_id: id.clone(), workflow_type: "fixture", revision: 0, schema_version: 1,
+        state_json: "0", created_at_ns: now, updated_at_ns: now
+    }
+    let note = flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: id.clone(), revision: 0, at_ns: now, kind: .Initialized
+    }
+    let _ = flatline.workflow.Store.create_workflow(next, .None, note)?
+    next.revision = 1
+    note.revision = 1
+    note.kind = .TransitionAccepted
+    let key = flatline.workflow.new_idempotency_key(id, 1, 0, "probe") catch {
+        _ => fail flatline.workflow.StoreError.InvalidState { detail: "invalid control key" }
+    }
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0, next, audit: note,
+        intents: [flatline.workflow.ActivityIntent {
+            idempotency_key: key.clone(), workflow_id: id.clone(), workflow_revision: 1, cmd_index: 0,
+            queue: "control", activity_name: "probe", payload_json: "0", status: .Pending
+        }]
+    })?
+    let active = flatline.workflow.Store.claim_intent(key, "control", now, LEASE_NS)?
+    let times: Vec<u64> = []
+    for _ in 0u64..64 {
+        let before = std.sys.Clock.now()
+        let _ = flatline.workflow.Store.heartbeat_intent(key, 1, "control", now, LEASE_NS, .Some("1"))?
+        times.push(std.sys.Clock.now() - before)
+    }
+    active.status = .Succeeded
+    active.output_json = "0"
+    flatline.workflow.Store.update_intent(1, "control", active, flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: id, revision: 1, at_ns: std.sys.Clock.wall().ns.to_u64(),
+        idempotency_key: key, kind: .ActivityCompleted
+    })?
+    std.sys.Stdio.write_out(std.bytes.of_str(std.json.encode(times)))?
+}
+
+priv fn cancelled_copy(replay: bool) needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let id = "withdrawn"
+    let at = std.sys.Clock.wall().ns.to_u64()
+    let next = flatline.workflow.SnapshotEnvelope {
+        workflow_id: id.clone(), schema_version: 1, revision: 0, state_json: "42",
+        created_at_ns: at, updated_at_ns: at
+    }
+    let note = flatline.workflow.AuditEntry {
+        workflow_id: id.clone(), seq: 0, revision: 0, kind: .Initialized, at_ns: at
+    }
+    let input = flatline.workflow.SignalRecord {
+        workflow_id: id.clone(), signal_id: "dispatch-old", signal_name: "dispatch",
+        payload_json: "42", created_at_ns: at
+    }
+    if replay {
+        next.workflow_id = "successor"
+        note.workflow_id = "successor"
+        let result = flatline.workflow.Store.create_workflow(next, .Some("original"), note)?
+        if result is .Deduplicated { existing_workflow_id, envelope } && existing_workflow_id == id
+            && envelope.closure == .Cancelled && envelope.revision == 1 {
+            next.state_json = "99"
+            if (try flatline.workflow.Store.create_workflow(next, .Some("original"), note)) is .Err(.AlreadyExists { .. })
+                && !flatline.workflow.Store.enqueue_signal(input)? { return }
+        }
+        fail flatline.workflow.StoreError.InvalidState { detail: "restored cancellation lost its identity" }
+    }
+    let _ = flatline.workflow.Store.create_workflow(next, .Some("original"), note)?
+    let _ = flatline.workflow.Store.enqueue_signal(input)?
+    let held = flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "worker", at, LEASE_NS, 1)?
+    if held.len() != 1 { fail flatline.workflow.StoreError.InvalidState { detail: "missing queued input" } }
+    next.closure = .Cancelled
+    next.revision = 1
+    next.updated_at_ns = at
+    note.revision = 1
+    note.kind = .TransitionAccepted
+    note.event_name = "withdraw"
+    note.at_ns = at
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        next, expected_revision: 0, ack_signal: .Some(held[0].clone()), audit: note
+    })?
+}
+
+priv fn fault_run() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, flatline.workflow.StoreError } {
+    if std.sys.Env.var("OPS_CANCEL") is .Some(mode) { return cancelled_copy(mode == "replay")? }
+    if std.sys.Env.var("OPS_REPEAT").is_some() {
+        for turn in 0u64..128 {
+            let fresh = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                workflow_id: "work-1", signal_id: "input-1", signal_name: "input",
+                payload_json: "1", created_at_ns: turn
+            })?
+            if fresh {
+                fail flatline.workflow.StoreError.InvalidState { detail: "duplicate accepted" }
+            }
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("128"))?
+        return
+    }
+    if std.sys.Env.var("OPS_IDLE").is_some() { return idle_heartbeats()? }
+    if std.sys.Env.var("OPS_COUNT") is .Some(size) {
+        let count = std.json.decode<u64>(size) catch {
+            _ => fail flatline.workflow.StoreError.InvalidState { detail: "invalid backlog size" }
+        }
+        prepare_backlog(count) catch {
+            flatline.workflow.StoreError.Backend { detail } => fail flatline.workflow.StoreError.Backend { detail }
+            _ => fail flatline.workflow.StoreError.InvalidState { detail: "failed to prepare backlog" }
+        }
+        return
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("READY\n"))?
+    let gate = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in_max(mut gate, 1)? != 1 {
+        fail flatline.workflow.StoreError.InvalidState { detail: "missing start gate" }
+    }
+    let owner = std.sys.Env.var("OPS_WORKER") ?? "worker"
+    let position = WorkerPosition {}
+    drain(owner, mut position) catch {
+        flatline.workflow.StoreError.Backend { detail } => {
+            std.sys.Stdio.eprintln("worker=$owner turn=${position.turn} operation=${position.operation} backend=$detail")
+            fail flatline.workflow.StoreError.Backend { detail }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("worker=$owner turn=${position.turn} operation=${position.operation}")
+            fail flatline.workflow.StoreError.InvalidState { detail: "drain failed" }
+        }
+    }
+}

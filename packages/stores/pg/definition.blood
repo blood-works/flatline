@@ -1,0 +1,67 @@
+namespace flatline.store.pg
+
+priv fn migrate_definition_tx(
+    mut tx: pg.Conn,
+    req: flatline.workflow.DefinitionMigration,
+    injected: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
+    let locked = pg_query(
+        mut tx,
+        "SELECT $WORKFLOW_COLS FROM workflows WHERE workflow_id = $1 FOR UPDATE",
+        [param_text(req.workflow_id)], 0, pg.PrepareMode.None,
+    )?
+    if locked.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: req.workflow_id.clone() }
+    }
+    let now = lease_now_tx(mut tx, injected)?
+    // Revoke expired deliveries under the workflow lock. A refused migration
+    // rolls this back. Historical binding preserves the original leases.
+    if req.expected_definition != 0 {
+        let _ = pg_exec(mut tx,
+            "UPDATE signals SET status = 'Pending', lease_owner = '', lease_expires_at_ns = $1 WHERE workflow_id = $2 AND status = 'InFlight' AND lease_expires_at_ns <= $3",
+            [param_u64(0), param_text(req.workflow_id), param_u64(now)], 0, pg.PrepareMode.None,
+        )?
+    }
+    let active = pg_query(
+        mut tx,
+        "SELECT 1 FROM intents WHERE workflow_id = $1 AND status = 'InFlight' UNION ALL SELECT 1 FROM signals WHERE workflow_id = $1 AND status = 'InFlight' LIMIT 1",
+        [param_text(req.workflow_id)], 0, pg.PrepareMode.None,
+    )?
+    let (next, receipt) = flatline.workflow.plan_definition_migration(
+        decode_workflow_row(locked, 0)?, req, !active.rows.is_empty(), now,
+    )?
+    if !req.quarantine {
+        let bindings = pg_query(
+            mut tx,
+            """
+SELECT 'activity', activity_name FROM intents WHERE workflow_id = $1 AND status NOT IN ('Succeeded', 'Failed')
+UNION ALL SELECT 'event', signal_name FROM signals WHERE workflow_id = $1 AND status <> 'Processed'
+UNION ALL SELECT 'event', event_name FROM timers WHERE workflow_id = $1 AND status = 'Scheduled'
+UNION ALL SELECT 'event', completion_event FROM barriers WHERE parent_workflow_id = $1 AND (NOT completed OR dead_lettered <> -9223372036854775808)
+""",
+            [param_text(req.workflow_id)], 0, pg.PrepareMode.None,
+        )?
+        for row in 0..bindings.rows.len() {
+            flatline.workflow.require_definition_binding(
+                req, cell_str(bindings, row, 0, "kind")?, cell_str(bindings, row, 1, "name")?,
+            )?
+        }
+    }
+    let _ = pg_exec(
+        mut tx,
+        "UPDATE workflows SET definition_version = $1, revision = $2, updated_at_ns = $3 WHERE workflow_id = $4",
+        [
+            param_i64(next.definition_version.to_i64()),
+            param_u64(next.revision),
+            param_u64(next.updated_at_ns),
+            param_text(next.workflow_id),
+        ], 0, pg.PrepareMode.None,
+    )?
+    if !req.quarantine {
+        let _ = pg_exec(mut tx,
+            "UPDATE signals SET status = 'Pending' WHERE workflow_id = $1 AND status = 'Parked'",
+            [param_text(req.workflow_id)], 0, pg.PrepareMode.None,
+        )?
+    }
+    push_audit_tx(mut tx, req.workflow_id, receipt)?
+}

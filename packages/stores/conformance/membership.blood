@@ -1,0 +1,257 @@
+namespace flatline.store.conformance
+
+priv fn register_batch_child(id: str, parent: str, barrier: str)
+    needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let _ = flatline.workflow.Store.create_workflow(flatline.workflow.SnapshotEnvelope {
+        workflow_id: id.clone()
+        parent_workflow_id: parent.clone()
+        barrier_id: barrier.clone()
+        schema_version: 1
+        revision: 0
+        state_json: "0"
+    }, .None, flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: id.clone(), revision: 0, at_ns: 1, kind: .Initialized
+    })?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Inspection {
+    Pass
+    Reject
+    Cancel
+}
+
+pub fn inspection_result(review: Inspection) -> flatline.workflow.ChildOutcome {
+    if review == .Pass { .Succeeded } else { .Failed }
+}
+
+pub fn prepare_inspection(review: Inspection) -> flatline.workflow.BatchBarrier needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError } {
+    let _ = flatline.workflow.Store.create_workflow(flatline.workflow.SnapshotEnvelope {
+        workflow_id: "plant", schema_version: 1, revision: 0, state_json: "0",
+        status_tag: "cancel-on-inspection-failure",
+    }, .None, flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: "plant", revision: 0, at_ns: 1, kind: .Initialized,
+    })?
+    open_receiver("other-plant")?
+    for id in ["mix", "fill", "extra"] { register_batch_child(id, "plant", "batch")? }
+    register_batch_child("old", "plant", "earlier")?
+    register_batch_child("foreign", "other-plant", "other-batch")?
+    let manifest = flatline.workflow.BatchBarrier {
+        parent_workflow_id: "plant"
+        barrier_id: "batch"
+        total: 3
+        required_children: ["mix", "fill", "inspect"]
+        completion_event: "ready"
+    }
+    if review == .Reject {
+        // A wait registered first must fail without leaving a blocked barrier.
+        assert (try flatline.workflow.Store.create_barrier(manifest)) is .Err(.InvalidState { .. })
+        assert (try flatline.workflow.Store.load_barrier("batch")) is .Err(.NotFound { .. })
+    }
+    manifest
+}
+
+/// Start the same inspection from two producers. The input and the batch are
+/// part of the request, even though the workflow ID is fixed.
+pub fn request_inspection(input: str, batch: str)
+    -> flatline.workflow.CreateWorkflowResult needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    flatline.workflow.Store.create_workflow(flatline.workflow.SnapshotEnvelope {
+        workflow_id: "inspect", schema_version: 1, revision: 0, state_json: input.clone(),
+        parent_workflow_id: "plant", barrier_id: batch.clone()
+    }, .Some("inspection-request"), flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: "inspect", revision: 0, at_ns: 1, kind: .Initialized
+    })?
+}
+
+pub fn check_inspection_start(
+    manifest: flatline.workflow.BatchBarrier,
+    first: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>,
+    second: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>,
+    wait: Result<(), flatline.workflow.StoreError>,
+) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError } {
+    assert (first is .Ok(.Created(_)) && second is .Ok(.Deduplicated { .. }))
+        || (second is .Ok(.Created(_)) && first is .Ok(.Deduplicated { .. }))
+    if wait.is_err() {
+        // The wait arrived before its member was committed. Only the
+        // registration must be repeated, never the child work.
+        assert wait is .Err(.InvalidState { .. })
+        assert (try flatline.workflow.Store.load_barrier("batch")) is .Err(.NotFound { .. })
+        flatline.workflow.Store.create_barrier(manifest)?
+    }
+    assert flatline.workflow.Store.load_barrier("batch")? == manifest
+    assert flatline.workflow.Store.find_by_dedupe_key("inspection-request")? == .Some("inspect")
+}
+
+pub fn start_inspection(review: Inspection, manifest: flatline.workflow.BatchBarrier)
+    needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError } {
+    assert flatline.workflow.Store.load_barrier("batch")? == manifest
+    let registered = flatline.workflow.Store.load_workflow("inspect")?
+    assert registered.state_json == "0" && registered.barrier_id == "batch" && registered.revision == 0
+    assert flatline.workflow.Store.audit_log("inspect")?.len() == 1
+    close_receiver("mix", .Completed, .None)?
+    close_receiver("fill", .Completed, .None)?
+    let _ = flatline.workflow.Store.record_child_outcome("batch", "mix", .Succeeded, 2)?
+    let before = flatline.workflow.Store.record_child_outcome("batch", "fill", .Succeeded, 3)?
+    assert (try flatline.workflow.Store.record_child_outcome("batch", "extra", .Succeeded, 4)) is .Err(.InvalidState { .. })
+    for id in ["plant", "old", "foreign", "absent"] {
+        assert (try flatline.workflow.Store.record_child_outcome("batch", id, .Succeeded, 4)) is .Err(.InvalidState { .. })
+    }
+    assert (try flatline.workflow.Store.record_child_outcome("batch", "mix", .Failed, 4)) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.record_child_outcome("batch", "mix", .Succeeded, 5)? == before
+    assert before.succeeded == 2 && before.revision == 0 && !before.completed
+    // An open inspection can still cancel. Neither the early success nor
+    // a premature failure can decide the parent, even on a duplicate report.
+    for premature in [flatline.workflow.ChildOutcome.Succeeded, .Failed, .Succeeded] {
+        assert (try flatline.workflow.Store.record_child_outcome("batch", "inspect", premature, 5)) is .Err(.InvalidState { .. })
+        assert flatline.workflow.Store.load_barrier("batch")? == before
+        assert (try close_receiver("plant", .Completed, .None)) is .Err(.InvalidState { .. })
+        assert flatline.workflow.Store.load_workflow("plant")?.closure == .Open
+    }
+    assert before.required_children == manifest.required_children
+    assert flatline.workflow.Store.audit_log("plant")?.len() == 1
+    assert flatline.workflow.Store.claim_pending_signals(.Some("plant"), "reader", 5, PROTO_LEASE_TTL_NS, 5)?.is_empty()
+    let other = manifest.clone()
+    other.barrier_id = "second"
+    other.parent_workflow_id = "other-plant"
+    assert (try flatline.workflow.Store.create_barrier(other)) is .Err(.InvalidState { .. })
+    other.parent_workflow_id = "inspect"
+    other.required_children = ["inspect", "fill", "plant"]
+    assert (try flatline.workflow.Store.create_barrier(other)) is .Err(.InvalidState { .. })
+    other.required_children = ["plant", "other-plant", "mix"]
+    assert (try flatline.workflow.Store.create_barrier(other)) is .Err(.InvalidState { .. })
+    // The child exits before its parent receives anything. Its durable state
+    // distinguishes a cancelled inspection from a completed failing inspection.
+    let child = flatline.workflow.Store.load_workflow("inspect")?
+    let reassigned = child.clone()
+    reassigned.parent_workflow_id = "other-plant"
+    reassigned.barrier_id = "other-batch"
+    reassigned.revision = 1
+    let transfer = try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0, next: reassigned,
+        audit: flatline.workflow.AuditEntry {
+            seq: 0, workflow_id: "inspect", revision: 1, at_ns: 5, kind: .TransitionAccepted,
+        },
+    })
+    assert transfer is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.load_workflow("inspect")? == child
+    assert flatline.workflow.Store.audit_log("inspect")?.len() == 1
+    child.closure = if review == .Cancel { .Cancelled } else { .Completed }
+    child.revision = 1
+    child.status_tag = std.text.show(review)
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0, next: child,
+        audit: flatline.workflow.AuditEntry {
+            seq: 0, workflow_id: "inspect", revision: 1, at_ns: 5, kind: .TransitionAccepted,
+            event_name: std.text.show(review),
+        },
+    })?
+    if review == .Cancel {
+        assert (try flatline.workflow.Store.record_child_outcome("batch", "inspect", .Succeeded, 5)) is .Err(.InvalidState { .. })
+        assert flatline.workflow.Store.load_barrier("batch")? == before
+    }
+}
+
+pub fn finish_inspection(
+    review: Inspection, stage: u64, stale: Option<flatline.workflow.SignalRecord>,
+) -> Option<flatline.workflow.SignalRecord> needs {
+    flatline.workflow.Store, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    let prior = flatline.workflow.Store.load_barrier("batch")?
+    assert prior.required_children == ["mix", "fill", "inspect"]
+    let child = flatline.workflow.Store.load_workflow("inspect")?
+    assert child.state_json == "0" && child.barrier_id == "batch"
+    assert flatline.workflow.Store.audit_log("inspect")?.len() == 2
+    assert child.status_tag == std.text.show(review) && child.revision == 1
+    assert (child.closure == .Cancelled) == (review == .Cancel)
+    // Both before delivery and after parent closure, a completed child stays final.
+    if review == .Pass {
+        let late = child.clone()
+        late.revision = 2
+        late.closure = .Cancelled
+        let changed = try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+            expected_revision: 1, next: late,
+            audit: flatline.workflow.AuditEntry {
+                seq: 0, workflow_id: "inspect", revision: 2, at_ns: 8, kind: .TransitionAccepted
+            }
+        })
+        assert changed is .Err(.InvalidState { .. })
+        assert flatline.workflow.Store.load_workflow("inspect")? == child
+        assert flatline.workflow.Store.audit_log("inspect")?.len() == 2
+    }
+    let report = inspection_result(review)
+    let result = flatline.workflow.Store.record_child_outcome("batch", "inspect", report, 8)?
+    assert result == prior && result.completed && result.revision == 1
+    assert result.succeeded == (if review == .Pass { 3u64 } else { 2u64 })
+    assert result.failed == (if review == .Pass { 0u64 } else { 1u64 })
+    let opposite = if review == .Pass { flatline.workflow.ChildOutcome.Failed } else { flatline.workflow.ChildOutcome.Succeeded }
+    assert (try flatline.workflow.Store.record_child_outcome("batch", "inspect", opposite, 9)) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.load_barrier("batch")? == result
+    let parent = flatline.workflow.Store.load_workflow("plant")?
+    assert parent.status_tag == "cancel-on-inspection-failure"
+    let history = flatline.workflow.Store.audit_log("plant")?
+    assert history.len() == (if stage > 1 { 3u64 } else { 2u64 })
+    assert history[1].kind == .BarrierCompleted
+    let ttl = if stage == 0 { 1u64 } else { PROTO_LEASE_TTL_NS }
+    let deliveries = flatline.workflow.Store.claim_pending_signals(.Some("plant"), "reader", 10, ttl, 2)?
+    let closure = if result.failed == 0 { flatline.workflow.Closure.Completed } else { flatline.workflow.Closure.Cancelled }
+    if stage < 2 {
+        assert parent.revision == 0 && parent.closure == .Open
+        assert deliveries.len() == 1 && deliveries[0].signal_name == "ready"
+        assert deliveries[0].payload_json == std.json.encode(result)
+        if stage == 0 { return .Some(deliveries[0].clone()) }
+        let .Some(earlier) = stale else {
+            assert false
+            return .None
+        }
+        assert earlier.signal_id == deliveries[0].signal_id
+        assert earlier.claim_generation + 1 == deliveries[0].claim_generation
+        assert (try close_receiver("plant", .Completed, stale)) is .Err(.InvalidState { .. })
+        assert flatline.workflow.Store.load_workflow("plant")? == parent
+        assert flatline.workflow.Store.audit_log("plant")? == history
+        close_receiver("plant", closure, .Some(deliveries[0].clone()))?
+    } else {
+        assert deliveries.is_empty()
+        assert parent.closure == closure && parent.revision == 1
+        assert history[2].kind == .TransitionAccepted
+        assert flatline.workflow.Store.list_intents("plant")?.is_empty()
+    }
+    .None
+}
+
+test "memory named barrier cannot substitute an extra child for inspection" {
+    for review in [Inspection.Pass, Inspection.Reject, Inspection.Cancel] {
+        let store = flatline.workflow.MemoryStore.new()
+        defer flatline.workflow.MemoryStore.close(move store)
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live, flatline.workflow.Store.Memory(store.handle()) } {
+            let manifest = prepare_inspection(review)?
+            scope {
+                let start = fork { try request_inspection("0", "batch") }
+                let wait = fork { try flatline.workflow.Store.create_barrier(manifest) }
+                let other = try request_inspection("0", "batch")
+                let first = std.tasks.Task.join_ok(move start)
+                let waiting = std.tasks.Task.join_ok(move wait)
+                check_inspection_start(manifest, first, other, waiting)?
+            }
+            scope {
+                let amount = fork { try request_inspection("1", "batch") }
+                let batch = fork { try request_inspection("0", "earlier") }
+                assert (try request_inspection("0", "batch")) is .Ok(.Deduplicated { .. })
+                assert std.tasks.Task.join_ok(move amount) is .Err(.AlreadyExists { .. })
+                assert std.tasks.Task.join_ok(move batch) is .Err(.AlreadyExists { .. })
+            }
+            start_inspection(review, manifest)?
+            let outcome = inspection_result(review)
+            scope {
+                let report = fork { try flatline.workflow.Store.record_child_outcome("batch", "inspect", outcome, 6) }
+                let foreign = fork { try flatline.workflow.Store.record_child_outcome("batch", "foreign", .Succeeded, 6) }
+                let repeat = try flatline.workflow.Store.record_child_outcome("batch", "inspect", outcome, 7)
+                let original = std.tasks.Task.join_ok(move report)
+                let rejected = std.tasks.Task.join_ok(move foreign)
+                assert original.is_ok() && original == repeat
+                assert rejected is .Err(.InvalidState { .. })
+            }
+            let stale: Option<flatline.workflow.SignalRecord> = .None
+            for stage in 0..4 { stale = finish_inspection(review, stage, stale)? }
+        }
+    }
+}

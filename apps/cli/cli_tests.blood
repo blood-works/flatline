@@ -39,7 +39,7 @@ priv fn make_seed_audit(
     }
 }
 
-priv fn seed_cli_store_fixture(now_ns: u64) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError, flatline.workflow.KeyError } {
+priv fn seed_cli_store_fixture(now_ns: u64) needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.KeyError } {
     let wf_id = "wf-cli-1"
     let env0 = make_seed_envelope(wf_id, "ingestion", "running", 1, now_ns)
     let _ = flatline.workflow.Store.create_workflow(
@@ -113,7 +113,8 @@ priv fn seed_cli_store_fixture(now_ns: u64) needs { flatline.workflow.Store } fa
     )?
 
     // Move unk_key to UnknownOutcome via claim -> recover_expired.
-    let _ = flatline.workflow.Store.claim_intent(unk_key, "worker-2", now_ns + 50, 1_000_000_000)?
+    let _ = flatline.workflow.Store.claim_intent(unk_key, "worker-2", now_ns + 50, 1)?
+    std.sys.Clock.sleep(std.time.millis(1))
     let recovered = flatline.workflow.Store.recover_expired(.Some(wf_id), now_ns + 2_000_000_000, 10)?
     assert recovered.len() == 1
 }
@@ -200,23 +201,28 @@ test "cli parses subcommands, rejects ambiguous or missing backend, and validate
         workflow_id: .Some("wf-1")
         queue: .Some("llm")
         limit: 100
-        scan_limit: 1000
     }
 
     let a_rec = cli.parse_versioned<Args>("flatline", "0.1.1", [
-        "--sqlite", "state.db", "reconcile", "key-1", "--outcome", "succeeded", "--output-json", "{\"ok\":true}",
+        "--sqlite", "state.db", "reconcile", "key-1", "--actor", "ops", "--evidence", "case-7", "--expected-attempt", "2", "--outcome", "succeeded", "--output-json", "{\"ok\":true}",
     ])?
     assert a_rec.command == Subcommand.Reconcile {
+        actor: "ops"
+        evidence: "case-7"
         idempotency_key: "key-1"
+        expected_attempt: 2
         outcome: "succeeded"
         output_json: "{\"ok\":true}"
         detail: ""
     }
 
     let a_rep = cli.parse_versioned<Args>("flatline", "0.1.1", [
-        "--sqlite", "state.db", "replay", "key-1", "--reason", "manual-retry",
+        "--sqlite", "state.db", "replay", "key-1", "--expected-attempt", "1", "--actor", "ops", "--evidence", "case-7", "--reason", "manual-retry",
     ])?
     assert a_rep.command == Subcommand.Replay {
+        actor: "ops"
+        evidence: "case-7"
+        expected_attempt: 1
         idempotency_key: "key-1"
         reason: "manual-retry"
     }
@@ -331,7 +337,7 @@ test "cli subcommands execute against SQLite store with text and json output" {
 
             std.sys.Stdio.Capture.clear_stdout()
             let rc_unk = execute_command(
-                Subcommand.Unknown { workflow_id: .None, queue: .Some("llm"), limit: 20, scan_limit: 100 },
+                Subcommand.Unknown { workflow_id: .None, queue: .Some("llm"), limit: 20 },
                 false,
             )
             assert rc_unk == 0
@@ -339,22 +345,25 @@ test "cli subcommands execute against SQLite store with text and json output" {
 
             std.sys.Stdio.Capture.clear_stdout()
             let rc_unk_wf = execute_command(
-                Subcommand.Unknown { workflow_id: .Some("wf-cli-1"), queue: .None, limit: 20, scan_limit: 100 },
+                Subcommand.Unknown { workflow_id: .Some("wf-cli-1"), queue: .None, limit: 20 },
                 true,
             )
             assert rc_unk_wf == 0
-            let decoded_unks = std.json.decode<Vec<flatline.workflow.ActivityIntent>>(
+            let decoded_unks = std.json.decode<flatline.workflow.ReviewPage>(
                 std.sys.Stdio.Capture.stdout_text()?,
             )?
-            assert decoded_unks.len() == 1
-            assert decoded_unks[0].idempotency_key == unk_key
+            assert decoded_unks.items.len() == 1
+            assert decoded_unks.items[0].idempotency_key == unk_key
 
             // 5. Reconcile (--outcome succeeded --output-json '{"ok":true}')
             // Verify intent transitions to Succeeded AND outbox signal is enqueued.
             std.sys.Stdio.Capture.clear_stdout()
             let rc_rec = execute_command(
                 Subcommand.Reconcile {
+                    actor: "ops"
+                    evidence: "case-7"
                     idempotency_key: unk_key.clone()
+                    expected_attempt: decoded_unks.items[0].attempt
                     outcome: "succeeded"
                     output_json: "{\"ok\":true}"
                     detail: ""
@@ -395,6 +404,8 @@ test "cli subcommands execute against SQLite store with text and json output" {
                 true,
             )
             assert rc_dry == 0
+            let preview = std.json.decode<BulkReplayOutput>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert preview.reviewed.len() == 1 && preview.reviewed[0].expected_attempt == 1
             assert flatline.workflow.Store.load_intent(dlq_key)?.status == flatline.workflow.ActivityStatus.DeadLetter
 
             std.sys.Stdio.Capture.clear_stdout()
@@ -402,6 +413,9 @@ test "cli subcommands execute against SQLite store with text and json output" {
                 Subcommand.ReplayDlq {
                     queue: .Some("ocr")
                     limit: 50
+                    actor: "ops"
+                    evidence: "case-7"
+                    reviewed: std.json.encode(preview.reviewed)
                     reason: "ops-replay"
                     dry_run: false
                 },
@@ -432,6 +446,9 @@ test "cli subcommands execute against SQLite store with text and json output" {
             let rc_single = execute_command(
                 Subcommand.Replay {
                     idempotency_key: dlq_key.clone()
+                    actor: "ops"
+                    evidence: "case-7"
+                    expected_attempt: 2
                     reason: "single-replay"
                 },
                 true,
@@ -590,6 +607,7 @@ test "tui operator dashboard renders sanitized state, handles empty lists, and e
                 make_seed_audit(wf_id, 2, .ActivityDeadLettered, now_ns + 25),
             )?
             let _ = flatline.workflow.Store.claim_intent(unk_key, "w2", now_ns + 30, 1_000_000_000)?
+            std.sys.Clock.Test.advance(std.time.seconds(2))
             let _ = flatline.workflow.Store.recover_expired(.Some(wf_id), now_ns + 2_000_000_000, 10)?
 
             state.barrier_id = .Some("bar-tui-1")
@@ -707,6 +725,9 @@ test "tui operator dashboard renders sanitized state, handles empty lists, and e
 
             // Trigger RequestReconcileNotExecuted -> execute_store_command -> ActionCompleted (UnknownOutcome -> Pending).
             let _ = update_operator_ui(mut state, .SelectTab(.UnknownOutcomes))
+            let (_, no_proof) = update_operator_ui(mut state, .RequestReconcileNotExecuted)
+            assert no_proof.is_none()
+            state.evidence = .Some(flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true })
             let (rec_act, rec_cmd_opt) = update_operator_ui(mut state, .RequestReconcileNotExecuted)
             assert rec_act == tui.Action.Redraw
             let .Some(rec_cmd) = rec_cmd_opt else {
@@ -721,6 +742,8 @@ test "tui operator dashboard renders sanitized state, handles empty lists, and e
 
             // Trigger RequestBulkReplayDlq -> execute_store_command -> ActionCompleted (DeadLetter -> Pending).
             let _ = update_operator_ui(mut state, .SelectTab(.DeadLetters))
+            assert state.evidence.is_none()
+            state.evidence = .Some(flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-8" })
             let (rep_act, rep_cmd_opt) = update_operator_ui(mut state, .RequestBulkReplayDlq)
             assert rep_act == tui.Action.Redraw
             let .Some(rep_cmd) = rep_cmd_opt else {
@@ -814,6 +837,7 @@ test "cli and tui sanitize ANSI, CR, and newline payloads across stdout, stderr,
                 make_seed_audit(wf_id, 2, .ActivityDeadLettered, now_ns + 25),
             )?
             let _ = flatline.workflow.Store.claim_intent(unk_key, "w2", now_ns + 30, 1_000_000_000)?
+            std.sys.Clock.Test.advance(std.time.seconds(2))
             let _ = flatline.workflow.Store.recover_expired(.Some(wf_id.clone()), now_ns + 2_000_000_000, 10)?
 
             // CLI workflows TSV stays strictly 2 lines (header + 1 workflow row), no ANSI/CR/newline split.
@@ -857,7 +881,7 @@ test "cli and tui sanitize ANSI, CR, and newline payloads across stdout, stderr,
             // CLI Unknown TSV stays strictly 2 lines (header + 1 intent row), no ANSI/CR/newline split.
             std.sys.Stdio.Capture.clear_stdout()
             assert execute_command(
-                Subcommand.Unknown { workflow_id: .Some(wf_id), queue: .None, limit: 20, scan_limit: 50 },
+                Subcommand.Unknown { workflow_id: .Some(wf_id), queue: .None, limit: 20 },
                 false,
             ) == 0
             let unk_out = std.sys.Stdio.Capture.stdout_text()?
@@ -1126,6 +1150,9 @@ test "cli commands execute cleanly against live Store.Postgres" {
                 Subcommand.ReplayDlq {
                     queue: .Some("ocr")
                     limit: 50
+                    actor: "ops"
+                    evidence: "case-7"
+                    reviewed: std.json.encode(flatline.workflow.reviewed_attempts(flatline.workflow.Store.list_dead_letters(.Some("ocr"), 50)?))
                     reason: "pg-cli-replay"
                     dry_run: false
                 },
@@ -1137,5 +1164,33 @@ test "cli commands execute cleanly against live Store.Postgres" {
             assert flatline.workflow.Store.load_intent(dlq_key)?.status == flatline.workflow.ActivityStatus.Pending
             assert flatline.workflow.Store.load_intent(dlq_key)?.retry_attempt == 0
         }
+    }
+}
+
+test "regression dashboard finds parked work beyond workflow page" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(mem.handle()) } {
+        let now = test_now_ns()
+        seed_cli_store_fixture(now)?
+        let initial = load_operator_snapshot(.None, .None)?
+        assert initial.unknown_outcomes.len() == 1
+        for n in 0u64..1000 {
+            if n == 100 {
+                let first = load_operator_snapshot(.None, .None)?
+                assert first.workflows.len() == 100 && first.unknown_outcomes == initial.unknown_outcomes
+            }
+            let id = "a-$n"
+            let _ = flatline.workflow.Store.create_workflow(
+                make_seed_envelope(id, "ingestion", "running", 1, now),
+                .None,
+                make_seed_audit(id, 1, .Initialized, now),
+            )?
+        }
+        let snap = load_operator_snapshot(.None, .None)?
+        assert snap.workflows.len() == 100
+        assert snap.unknown_outcomes == initial.unknown_outcomes
+        let current = flatline.workflow.Store.load_intent(initial.unknown_outcomes[0].idempotency_key)?
+        assert current.status == flatline.workflow.ActivityStatus.UnknownOutcome
     }
 }

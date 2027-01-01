@@ -1,0 +1,67 @@
+namespace flatline.runner
+
+// C077/C088. One worker, one retry token, no operator during execution.
+test "backoff releases the only worker and budget exhaustion survives two restarts" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.SystemFs, std.sys.SystemEnv, OutcomeRouterExecutor } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-backoff")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("single.db")?
+        let hour = 3_600_000_000_000u64
+        let cfg = QueueConfig {
+            queue: "solo"
+            max_concurrency: 1
+            retry_policy: flatline.workflow.RetryPolicy.exponential_capped(
+                hour, hour, 3, .Range { min_bps: 10000, max_bps: 10000 },
+            )?
+            failure_action: .SendToDeadLetter
+            retry_budget: .Some(RetryBudgetConfig { capacity: 1, initial: 1, cost: 1, reward: 0 })
+        }
+        let key = ""
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let start = test_wall_now_ns()
+        {
+            let budget = schedule.RetryBudget.with_initial(1, 1, 0)
+            defer schedule.RetryBudget.close(move budget)
+            let store = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                let keys = seed_workflow_with_intents("slow", "solo", ["retry_plain"])?
+                key = keys[0].clone()
+                let first = poll_queue_once(cfg, "only", .None, .Some(budget), 1)?
+                assert first.retried == 1 && budget.available() == 0
+                let waiting = flatline.workflow.Store.load_intent(key)?
+                assert waiting.next_attempt_at_ns == start + hour && waiting.lease_owner.is_empty()
+                let ready = seed_workflow_with_intents("ready", "solo", ["ok"])?
+                flatline.workflow.Store.set_queue_paused("solo", true, start)?
+                assert poll_queue_once(cfg, "only", .None, .Some(budget), 2)?.claimed == 0
+                assert flatline.workflow.Store.load_intent(ready[0])?.attempt == 0
+                flatline.workflow.Store.set_queue_paused("solo", false, start)?
+                assert poll_queue_once(cfg, "only", .None, .Some(budget), 3)?.succeeded == 1
+                assert flatline.workflow.Store.load_intent(ready[0])?.status == .Succeeded
+                assert test_wall_now_ns() == start && budget.available() == 0
+                std.sys.Clock.Test.advance(std.time.nanos(hour - 1))
+                assert poll_queue_once(cfg, "only", .None, .Some(budget), 4)?.claimed == 0
+                assert flatline.workflow.Store.load_intent(key)? == waiting
+                std.sys.Clock.Test.advance(std.time.nanos(1))
+                assert poll_queue_once(cfg, "only", .None, .Some(budget), 5)?.dead_lettered == 1
+            }
+        }
+        for _ in 0u64..2 {
+            let reopened = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move reopened)
+            provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+                let page = flatline.workflow.review_page(.DeadLetter, .None, .Some("solo"), .None, 1)?
+                assert page.items.len() == 1 && page.next_cursor == .None
+                let row = page.items[0].clone()
+                assert row.idempotency_key == key && row.activity_name == "retry_plain"
+                assert row.status == .DeadLetter && row.attempt == 2 && row.retry_attempt == 1
+                let audit = flatline.workflow.Store.audit_log(row.workflow_id)?
+                assert audit.len() == 4 && audit[3].kind == .ActivityDeadLettered
+                assert audit[3].idempotency_key == key && audit[3].detail.contains("BudgetEmpty")
+                assert audit[3].at_ns == start + hour && row.error_detail == "transient"
+                assert poll_queue_once(cfg, "only", .None, .None, 6)?.claimed == 0
+                assert flatline.workflow.Store.audit_log(row.workflow_id)? == audit
+            }
+        }
+    }
+}

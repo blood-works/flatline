@@ -1,0 +1,97 @@
+namespace flatline.runner
+
+// C071/C074. A handler schedules its successor through the decision commit.
+// The timer sweep publishes one durable input for a later pump turn.
+priv layer AlternatingDriver: WorkflowDriver needs { flatline.workflow.Store, std.sys.Clock } {
+    fn deliver_signal(
+        workflow_id: str,
+        _workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        if signal.signal_name == "waiting" { return .Handled }
+        if signal.signal_name != "left" && signal.signal_name != "right" { return .Unsupported }
+        let env = flatline.workflow.Store.load_workflow(workflow_id) catch {
+            err => fail flatline.workflow.WorkflowError.Store(err)
+        }
+        let prior = env.revision
+        let now = test_wall_now_ns()
+        env.revision += 1
+        env.state_json = std.json.encode(signal.signal_name)
+        env.updated_at_ns = now
+        flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+            expected_revision: prior, next: env, ack_signal: .Some(signal.clone()),
+            audit: flatline.workflow.AuditEntry {
+                workflow_id: workflow_id.clone(), revision: prior + 1, seq: 0, at_ns: now,
+                kind: .TransitionAccepted, event_name: signal.signal_name.clone()
+            }
+            timers: [flatline.workflow.TimerRecord {
+                timer_id: "turn-$prior", workflow_id: workflow_id.clone(), kind: .OneShot,
+                event_name: if signal.signal_name == "left" { "right" } else { "left" },
+                fire_at_ns: now, created_at_ns: now, updated_at_ns: now
+            }]
+        }) catch { err => fail flatline.workflow.WorkflowError.Store(err) }
+        .Committed
+    }
+}
+
+test "follow-up stays behind committed inputs and a cycle yields to heartbeats and ready work" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide {
+        std.sys.Clock.Test, std.tasks.PoolTasks, flatline.workflow.Store.Memory(store.handle()),
+        AlternatingDriver, OutcomeRouterExecutor,
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = seed_workflow_with_intents("loop", "loop", [])?
+        for name in ["left", "waiting"] {
+            assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                workflow_id: "loop", signal_name: name.clone(), signal_id: name.clone(),
+                created_at_ns: test_wall_now_ns()
+            })?
+            std.sys.Clock.Test.advance(std.time.nanos(1))
+        }
+        let original = flatline.workflow.Store.audit_log("loop")?
+        store.fail_next("commit_transition")
+        let failed = run_signal_pump_once("old", 100, 1)?
+        assert failed.failed == 1 && failed.delivered == 0
+        assert flatline.workflow.Store.audit_log("loop")? == original
+        assert run_timer_sweep_once(1)? == 0
+        std.sys.Clock.Test.advance(std.time.nanos(101))
+        // The original waiting input is older than the expired lease.
+        assert run_signal_pump_once("restart", 100, 1)?.delivered == 1
+        let history = flatline.workflow.Store.audit_log("loop")?
+        assert history.len() == original.len() + 1
+        assert history[original.len()].event_name == "waiting"
+        assert run_timer_sweep_once(1)? == 0
+        let active = seed_workflow_with_intents("lease", "slow", ["ok"])?
+        let ready = seed_workflow_with_intents("peer", "ready", ["ok"])?
+        let cfg = test_queue_config("ready", test_retry_policy()?)
+        let _ = flatline.workflow.Store.claim_intent(active[0], "owner", test_wall_now_ns(), 100)?
+        for turn in 0u64..64 {
+            std.sys.Clock.Test.advance(std.time.nanos(50))
+            let result = run_signal_pump_once("restart", 100, 1)?
+            assert result.claimed == 1 && result.delivered == 1
+            let env = flatline.workflow.Store.load_workflow("loop")?
+            assert env.revision == turn + 2
+            assert env.state_json == std.json.encode(if turn % 2 == 0 { "left" } else { "right" })
+            let renewed = flatline.workflow.Store.heartbeat_intent(
+                active[0], 1, "owner", test_wall_now_ns(), 100, .None,
+            )?
+            assert renewed.lease_expires_at_ns == test_wall_now_ns() + 100
+            assert run_timer_sweep_once(1)? == 1
+            assert run_timer_sweep_once(1)? == 0
+            if turn == 1 {
+                assert poll_queue_once(cfg, "other", .None, .None, turn)?.succeeded == 1
+                let done = flatline.workflow.Store.load_intent(ready[0])?
+                assert done.attempt == 1 && done.status == .Succeeded
+                let peer = flatline.workflow.Store.claim_pending_signals(.Some("peer"), "other", test_wall_now_ns(), 100, 1)?
+                assert peer.len() == 1 && peer[0].signal_name == "activity.succeeded"
+                assert peer[0].payload_json == std.json.encode(done)
+                flatline.workflow.Store.ack_signal(peer[0], test_wall_now_ns())?
+            }
+        }
+        let left = flatline.workflow.Store.claim_pending_signals(.Some("loop"), "next", test_wall_now_ns(), 100, 2)?
+        assert left.len() == 1 && left[0].signal_name == "left"
+        assert flatline.workflow.Store.load_intent(active[0])?.status == .InFlight
+    }
+}

@@ -206,7 +206,8 @@ def exercise(sqlite_binary, pg_binary, directory, cleanup, url, sql, recover, ca
                                   "WHERE workflow_id='rail/auditor'"))
 
         before = snapshot()
-        for key in ("workflow_id", "workflow_type", "dedupe_key", "schema_version", "created_at_ns"):
+        for key in ("workflow_id", "workflow_type", "dedupe_key", "schema_version", "created_at_ns",
+                    "definition_version", "request_identity", "closure"):
             check(before[key] == row[key], f"lost {key}")
         check(before["revision"] > row["revision"], "no new PostgreSQL checkpoint")
         # Hide SQLite and its WAL from the restarted auditor.

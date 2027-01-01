@@ -5,11 +5,6 @@ pub linear struct Store {
     priv db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>
 }
 
-priv struct PlannedRecovery {
-    intent: flatline.workflow.ActivityIntent
-    signal: flatline.workflow.SignalRecord
-}
-
 priv struct PlannedTimerFire {
     updated: flatline.workflow.TimerRecord
     signal: flatline.workflow.SignalRecord
@@ -40,6 +35,7 @@ priv fn is_wal_mode(mode: str) -> bool {
 
 priv fn configure_wal_connection(
     mut db: bsqlite.Database,
+    isolated_v1: bool,
 ) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     let rs = db.query("PRAGMA journal_mode = WAL") catch {
         err => fail map_bsqlite_err(err)
@@ -56,20 +52,82 @@ priv fn configure_wal_connection(
         }
     }
     sql_exec(mut db, "PRAGMA synchronous = FULL;")?
-    init_schema(mut db) catch {
-        err => fail map_bsqlite_err(err)
+    init_schema(mut db, isolated_v1)?
+}
+
+// Match bsqlite's bounded WAL lock backoff. A WaitFlag provides the same
+// kernel-assisted wait without adding a clock service to the public opener.
+priv fn wait_for_startup(deadline: u64, mut delay: u64) -> bool {
+    let now = std.perf.now_ns()
+    if now >= deadline { return false }
+    let flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
+    let _ = flag.wait_timeout(std.num.min(deadline - now, delay))
+    delay = std.num.min(delay * 2, 10_000_000)
+    true
+}
+
+priv fn lock_startup(path: str, deadline: u64) -> std.sys.Fs.Lock
+    needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let delay = 500_000u64
+    loop {
+        let acquired = std.sys.Fs.try_lock_path("$path.flatline-init") catch {
+            err => fail flatline.workflow.StoreError.Backend { detail: "lock journal startup: ${std.text.show(err)}" }
+        }
+        match move acquired {
+            .Some(lock) => return move lock
+            .None => {
+                if !wait_for_startup(deadline, mut delay) {
+                    fail flatline.workflow.StoreError.Backend { detail: "timed out waiting for journal startup" }
+                }
+            }
+        }
+    }
+}
+
+priv fn admit_writer(path: str, deadline: u64) -> bsqlite.Database
+    needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let delay = 500_000u64
+    loop {
+        // Other SQLite readers can briefly hold recovery locks even when no
+        // other Flatline opener is active. Retry admission only, before DDL.
+        let admitted = try bsqlite.Database.open_rw(path)
+        match move admitted {
+            .Ok(db) => return move db
+            .Err(.Busy) => {
+                if !wait_for_startup(deadline, mut delay) {
+                    fail flatline.workflow.StoreError.Backend { detail: "timed out opening busy SQLite journal" }
+                }
+            }
+            .Err(err) => fail map_bsqlite_err(err)
+        }
     }
 }
 
 /// Open (or create) a file-backed `Store` at `path` with verified WAL
 /// mode, `synchronous = FULL`, a 5-second busy timeout, and idempotent Flatline
 /// schema initialization.
-pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    let db = bsqlite.Database.open_rw(path) catch {
-        err => fail map_bsqlite_err(err)
+pub fn Store.open(path: str, isolated_v1: bool = false) -> Store needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    // bsqlite's busy timeout applies only after open_rw succeeds. Serialise
+    // writer admission, WAL setup and migration across cooperating processes.
+    // Keep the lock file in place so waiters always agree on the same inode.
+    let parent = std.path.parent(path) ?? "."
+    if !parent.is_empty() && parent != "." {
+        let exists = std.sys.Fs.exists(parent) catch { err => fail flatline.workflow.StoreError.Backend {
+            detail: "check journal directory: ${std.text.show(err)}"
+        } }
+        if !exists {
+            std.sys.Fs.make_dir_all(parent) catch { err => fail flatline.workflow.StoreError.Backend {
+                detail: "create journal directory: ${std.text.show(err)}"
+            } }
+        }
     }
+    let deadline = std.u64.saturating_add(std.perf.now_ns(), 5_000_000_000)
+    let lock = lock_startup(path, deadline)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = admit_writer(path, deadline)?
     db.set_busy_timeout(std.time.seconds(5))
-    let init_res = try configure_wal_connection(mut db)
+    let init_res = try configure_wal_connection(mut db, isolated_v1)
     match init_res {
         .Ok(()) => Store {
             db: std.sync.Shared.new_mutex(move db)
@@ -93,7 +151,7 @@ pub fn Store.open_memory() -> Store needs { std.sys.Fs } fails { flatline.workfl
         }
         .Err(err) => {
             bsqlite.Database.close(move db)
-            fail map_bsqlite_err(err)
+            fail err
         }
     }
 }
@@ -112,6 +170,7 @@ priv struct TxStoreError {
 pub fn Store.clear(s: Store) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     std.sync.Shared.with_mutex(s.db) { mut db =>
         db.transaction_immediate { mut tx =>
+            check_protocol(mut tx) catch { err => fail TxStoreError { err } }
             sql_exec(
                 mut tx,
                 """
@@ -345,6 +404,7 @@ priv fn signal_status_to_str(status: flatline.workflow.SignalStatus) -> str {
         .Pending => "Pending"
         .InFlight => "InFlight"
         .Processed => "Processed"
+        .Parked => "Parked"
     }
 }
 
@@ -353,6 +413,7 @@ priv fn signal_status_from_str(s: str) -> flatline.workflow.SignalStatus fails {
         "Pending" => flatline.workflow.SignalStatus.Pending
         "InFlight" => flatline.workflow.SignalStatus.InFlight
         "Processed" => flatline.workflow.SignalStatus.Processed
+        "Parked" => flatline.workflow.SignalStatus.Parked
         _ => fail flatline.workflow.StoreError.Backend { detail: "unknown signal status: $s" }
     }
 }
@@ -379,10 +440,12 @@ priv fn audit_kind_to_str(kind: flatline.workflow.AuditKind) -> str {
         .TimerCancelled => "TimerCancelled"
         .SignalEnqueued => "SignalEnqueued"
         .SignalProcessed => "SignalProcessed"
+        .SignalParked => "SignalParked"
         .BarrierCreated => "BarrierCreated"
         .BarrierUpdated => "BarrierUpdated"
         .BarrierCompleted => "BarrierCompleted"
         .QueuePaused => "QueuePaused"
+        .DefinitionMigrated => "DefinitionMigrated"
         .QueueResumed => "QueueResumed"
     }
 }
@@ -409,29 +472,31 @@ priv fn audit_kind_from_str(s: str) -> flatline.workflow.AuditKind fails { flatl
         "TimerCancelled" => flatline.workflow.AuditKind.TimerCancelled
         "SignalEnqueued" => flatline.workflow.AuditKind.SignalEnqueued
         "SignalProcessed" => flatline.workflow.AuditKind.SignalProcessed
+        "SignalParked" => flatline.workflow.AuditKind.SignalParked
         "BarrierCreated" => flatline.workflow.AuditKind.BarrierCreated
         "BarrierUpdated" => flatline.workflow.AuditKind.BarrierUpdated
         "BarrierCompleted" => flatline.workflow.AuditKind.BarrierCompleted
         "QueuePaused" => flatline.workflow.AuditKind.QueuePaused
+        "DefinitionMigrated" => flatline.workflow.AuditKind.DefinitionMigrated
         "QueueResumed" => flatline.workflow.AuditKind.QueueResumed
         _ => fail flatline.workflow.StoreError.Backend { detail: "unknown audit kind: $s" }
     }
 }
 
 priv const WORKFLOW_COLS: str =
-    "workflow_id, workflow_type, parent_workflow_id, barrier_id, dedupe_key, status_tag, schema_version, revision, state_json, created_at_ns, updated_at_ns"
+    "workflow_id, workflow_type, parent_workflow_id, barrier_id, dedupe_key, status_tag, schema_version, revision, state_json, created_at_ns, updated_at_ns, definition_version, closure"
 
 priv const INTENT_COLS: str =
-    "idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns"
+    "idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns, retry_profile_json"
 
 priv const TIMER_COLS: str =
     "timer_id, workflow_id, event_name, payload_json, kind, cron_expr, cron_missed_policy, fire_at_ns, status, created_at_ns, updated_at_ns"
 
 priv const SIGNAL_COLS: str =
-    "signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns"
+    "signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns, claim_generation, claimed_at_ns, processed_by"
 
 priv const BARRIER_COLS: str =
-    "barrier_id, parent_workflow_id, completion_event, total, succeeded, failed, dead_lettered, revision, completed, created_at_ns, updated_at_ns"
+    "barrier_id, parent_workflow_id, completion_event, total, succeeded, failed, dead_lettered, revision, completed, created_at_ns, updated_at_ns, required_children_json"
 
 priv fn decode_workflow_row(
     rs: bsqlite.RowSet,
@@ -445,6 +510,8 @@ priv fn decode_workflow_row(
         dedupe_key: cell_nullable_str(rs, row, 4, "dedupe_key")?
         status_tag: cell_str(rs, row, 5, "status_tag")?
         schema_version: cell_u32(rs, row, 6, "schema_version")?
+        definition_version: cell_u32(rs, row, 11, "definition_version")?
+        closure: flatline.workflow.parse_closure(cell_str(rs, row, 12, "closure")?)?
         revision: cell_u64(rs, row, 7, "revision")?
         state_json: cell_str(rs, row, 8, "state_json")?
         created_at_ns: cell_u64(rs, row, 9, "created_at_ns")?
@@ -477,6 +544,7 @@ priv fn decode_intent_row(
         error_detail: cell_str(rs, row, 16, "error_detail")?
         created_at_ns: cell_u64(rs, row, 17, "created_at_ns")?
         updated_at_ns: cell_u64(rs, row, 18, "updated_at_ns")?
+        retry_profile: flatline.workflow.decode_retry_profile(cell_str(rs, row, 19, "retry_profile_json")?)?
     }
 }
 
@@ -539,6 +607,9 @@ priv fn decode_signal_row(
         lease_expires_at_ns: cell_u64(rs, row, 6, "lease_expires_at_ns")?
         created_at_ns: cell_u64(rs, row, 7, "created_at_ns")?
         processed_at_ns: cell_u64(rs, row, 8, "processed_at_ns")?
+        claim_generation: cell_u64(rs, row, 9, "claim_generation")?
+        claimed_at_ns: cell_u64(rs, row, 10, "claimed_at_ns")?
+        processed_by: cell_str(rs, row, 11, "processed_by")?
     }
 }
 
@@ -558,164 +629,7 @@ priv fn decode_barrier_row(
         completed: cell_i64(rs, row, 8, "completed")? != 0
         created_at_ns: cell_u64(rs, row, 9, "created_at_ns")?
         updated_at_ns: cell_u64(rs, row, 10, "updated_at_ns")?
-    }
-}
-
-priv fn validate_lease_args(owner: str, lease_ttl_ns: u64) fails { flatline.workflow.StoreError } {
-    if owner.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "lease owner must not be empty" }
-    }
-    if lease_ttl_ns == 0 {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "lease_ttl_ns must be greater than 0"
-        }
-    }
-}
-
-priv fn validate_intent_fields(
-    intent: flatline.workflow.ActivityIntent,
-) fails { flatline.workflow.StoreError } {
-    if intent.idempotency_key.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "idempotency_key must not be empty"
-        }
-    }
-    if intent.workflow_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "intent workflow_id must not be empty"
-        }
-    }
-    if intent.queue.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "intent queue must not be empty" }
-    }
-    if intent.activity_name.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "intent activity_name must not be empty"
-        }
-    }
-}
-
-priv fn validate_initial_intent(
-    intent: flatline.workflow.ActivityIntent,
-) fails { flatline.workflow.StoreError } {
-    validate_intent_fields(intent)?
-    if intent.status != flatline.workflow.ActivityStatus.Pending {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new intent must start in Pending status"
-        }
-    }
-    if intent.attempt != 0 || intent.retry_attempt != 0 {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new intent must start with attempt 0 and retry_attempt 0"
-        }
-    }
-    if !intent.lease_owner.is_empty() || intent.lease_expires_at_ns != 0 {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new intent must not carry an active lease"
-        }
-    }
-}
-
-priv fn validate_timer(timer: flatline.workflow.TimerRecord) fails { flatline.workflow.StoreError } {
-    if timer.timer_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "timer_id must not be empty" }
-    }
-    if timer.workflow_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "timer workflow_id must not be empty"
-        }
-    }
-    if timer.event_name.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "timer event_name must not be empty"
-        }
-    }
-    if timer.status != flatline.workflow.TimerStatus.Scheduled {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new timer must start in Scheduled status"
-        }
-    }
-    match timer.kind {
-        .OneShot => {}
-        .Cron { expr, .. } => {
-            if timer.fire_at_ns > std.i64.MAX.to_u64() {
-                fail flatline.workflow.StoreError.InvalidState {
-                    detail: "cron timer fire_at_ns must not exceed i64 max"
-                }
-            }
-            let _ = flatline.workflow.compute_next_cron_ns(expr, 0) catch {
-                err => fail flatline.workflow.StoreError.InvalidState {
-                    detail: "invalid cron expression: ${std.text.show(err)}"
-                }
-            }
-        }
-    }
-}
-
-priv fn validate_initial_signal(
-    signal: flatline.workflow.SignalRecord,
-) fails { flatline.workflow.StoreError } {
-    if signal.signal_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "signal_id must not be empty" }
-    }
-    if signal.workflow_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "signal workflow_id must not be empty"
-        }
-    }
-    if signal.signal_name.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "signal_name must not be empty" }
-    }
-    if signal.status != flatline.workflow.SignalStatus.Pending
-        || !signal.lease_owner.is_empty()
-        || signal.lease_expires_at_ns != 0
-        || signal.processed_at_ns != 0
-    {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new signal must start in Pending status with empty lease and zero processed_at_ns"
-        }
-    }
-}
-
-priv fn validate_barrier(
-    barrier: flatline.workflow.BatchBarrier,
-) fails { flatline.workflow.StoreError } {
-    if barrier.barrier_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "barrier_id must not be empty" }
-    }
-    if barrier.parent_workflow_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "parent_workflow_id must not be empty"
-        }
-    }
-    if barrier.completion_event.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "completion_event must not be empty"
-        }
-    }
-    if barrier.total == 0 {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "barrier total must be greater than 0"
-        }
-    }
-    if barrier.succeeded != 0
-        || barrier.failed != 0
-        || barrier.dead_lettered != 0
-        || barrier.revision != 0
-        || barrier.completed
-    {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new barrier must start with zero counters, revision 0, and completed false"
-        }
-    }
-}
-
-priv fn intent_outbox_signal(
-    intent: flatline.workflow.ActivityIntent,
-    created_at_ns: u64,
-) -> Option<flatline.workflow.SignalRecord> fails { flatline.workflow.StoreError } {
-    flatline.workflow.new_intent_outbox_signal(intent, created_at_ns) catch {
-        err => fail flatline.workflow.StoreError.InvalidState { detail: std.text.show(err) }
+        required_children: flatline.workflow.decode_members(cell_str(rs, row, 11, "required_children_json")?)?
     }
 }
 
@@ -771,7 +685,7 @@ priv fn insert_intent_tx(
 ) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     sql_exec_params(
         mut tx,
-        "INSERT INTO intents (idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO intents (idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns, retry_profile_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(intent.idempotency_key),
             bsqlite.OwnedVal.text(intent.workflow_id),
@@ -792,6 +706,7 @@ priv fn insert_intent_tx(
             bsqlite.OwnedVal.text(intent.error_detail),
             encode_u64(intent.created_at_ns),
             encode_u64(intent.updated_at_ns),
+            bsqlite.OwnedVal.text(flatline.workflow.encode_retry_profile(intent.retry_profile)),
         ],
     )?
 }
@@ -827,9 +742,13 @@ priv fn insert_barrier_tx(
     mut tx: bsqlite.Database,
     barrier: flatline.workflow.BatchBarrier,
 ) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    for id in barrier.required_children {
+        let member = sql_query_params(mut tx, "SELECT 1 FROM workflows p JOIN workflows c ON c.parent_workflow_id = p.workflow_id WHERE p.workflow_id = ? AND p.parent_workflow_id = '' AND c.workflow_id = ? AND c.barrier_id = ?", [bsqlite.OwnedVal.text(barrier.parent_workflow_id), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(barrier.barrier_id)])?
+        flatline.workflow.validate_membership(flatline.workflow.ChildMembership { required: true, matches: !member.is_empty() })?
+    }
     sql_exec_params(
         mut tx,
-        "INSERT INTO barriers (barrier_id, parent_workflow_id, completion_event, total, succeeded, failed, dead_lettered, revision, completed, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO barriers (barrier_id, parent_workflow_id, completion_event, total, succeeded, failed, dead_lettered, revision, completed, created_at_ns, updated_at_ns, required_children_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(barrier.barrier_id),
             bsqlite.OwnedVal.text(barrier.parent_workflow_id),
@@ -842,17 +761,19 @@ priv fn insert_barrier_tx(
             bsqlite.OwnedVal.Int(if barrier.completed { 1 } else { 0 }),
             encode_u64(barrier.created_at_ns),
             encode_u64(barrier.updated_at_ns),
+            bsqlite.OwnedVal.text(std.json.encode(barrier.required_children)),
         ],
     )?
 }
 
-priv fn insert_signal_ignore_tx(
+priv fn insert_signal_tx(
     mut tx: bsqlite.Database,
     signal: flatline.workflow.SignalRecord,
+    default_created_at_ns: u64 = 0,
 ) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     sql_exec_params(
         mut tx,
-        "INSERT OR IGNORE INTO signals (signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO signals (signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(signal.signal_id),
             bsqlite.OwnedVal.text(signal.workflow_id),
@@ -861,7 +782,7 @@ priv fn insert_signal_ignore_tx(
             bsqlite.OwnedVal.text(signal_status_to_str(signal.status)),
             bsqlite.OwnedVal.text(signal.lease_owner),
             encode_u64(signal.lease_expires_at_ns),
-            encode_u64(signal.created_at_ns),
+            encode_u64(if signal.created_at_ns == 0 { default_created_at_ns } else { signal.created_at_ns }),
             encode_u64(signal.processed_at_ns),
         ],
     )?
@@ -897,45 +818,64 @@ priv fn load_intent_db(
     decode_intent_row(rs, 0)?
 }
 
-priv fn check_ack_signal_tx(
+priv fn acknowledge_tx(
     mut tx: bsqlite.Database,
     workflow_id: str,
-    sig_id: str,
-) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    claim: flatline.workflow.SignalRecord,
+    direct: bool,
+    confirm_only: bool,
+    park: bool = false,
+) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
     let rs = sql_query_params(
-        mut tx,
-        "SELECT workflow_id, status FROM signals WHERE signal_id = ?",
-        [bsqlite.OwnedVal.text(sig_id)],
+        mut tx, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = ?",
+        [bsqlite.OwnedVal.text(claim.signal_id)],
     )?
     if rs.is_empty() {
-        fail flatline.workflow.StoreError.NotFound { key: sig_id.clone() }
+        fail flatline.workflow.StoreError.NotFound { key: claim.signal_id.clone() }
     }
-    let sig_wf = cell_str(rs, 0, 0, "workflow_id")?
-    if sig_wf != workflow_id {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "ack_signal_id belongs to a different workflow"
-        }
+    let current = decode_signal_row(rs, 0)?
+    let decision = flatline.workflow.lease_clock_ns()?
+    if !flatline.workflow.should_ack_signal(current, claim, workflow_id, decision, direct)? {
+        return
     }
-    let status = signal_status_from_str(cell_str(rs, 0, 1, "status")?)?
-    if status == flatline.workflow.SignalStatus.Processed {
-        fail flatline.workflow.StoreError.AlreadyProcessed { key: sig_id.clone() }
+    if confirm_only {
+        fail flatline.workflow.StoreError.InvalidState { detail: "driver did not acknowledge this delivery" }
     }
-}
-
-priv fn mark_signal_processed_tx(
-    mut tx: bsqlite.Database,
-    sig_id: str,
-    processed_at_ns: u64,
-) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    if park {
+        sql_exec_params(mut tx,
+            "UPDATE signals SET status = 'Parked', lease_owner = '', lease_expires_at_ns = ? WHERE signal_id = ?",
+            [encode_u64(0), bsqlite.OwnedVal.text(claim.signal_id)],
+        )?
+        return
+    }
     sql_exec_params(
         mut tx,
-        "UPDATE signals SET status = 'Processed', lease_owner = '', lease_expires_at_ns = ?, processed_at_ns = ? WHERE signal_id = ?",
-        [
-            encode_u64(0),
-            encode_u64(processed_at_ns),
-            bsqlite.OwnedVal.text(sig_id),
-        ],
+        "UPDATE signals SET status = 'Processed', processed_by = lease_owner, lease_owner = '', lease_expires_at_ns = ?, processed_at_ns = ? WHERE signal_id = ?",
+        [encode_u64(0), encode_u64(decision), bsqlite.OwnedVal.text(claim.signal_id)],
     )?
+}
+
+priv fn start_workflow_tx(
+    mut tx: bsqlite.Database,
+    req: flatline.workflow.StartWorkflowRequest,
+) -> flatline.workflow.CreateWorkflowResult needs { std.sys.Clock, std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let result = create_workflow_tx(
+        mut tx, req.initial, .Some(req.initial.dedupe_key.clone()), req.initialized, req.identity,
+    )?
+    if result is .Deduplicated { .. } { return result }
+    commit_transition_tx(mut tx, req.first)?
+    for sig in req.signals {
+        let dup = sql_query_params(
+            mut tx,
+            "SELECT 1 FROM signals WHERE signal_id = ?",
+            [bsqlite.OwnedVal.text(sig.signal_id)],
+        )?
+        if !dup.is_empty() {
+            fail flatline.workflow.StoreError.AlreadyExists { key: sig.signal_id.clone() }
+        }
+        insert_signal_tx(mut tx, sig)?
+    }
+    flatline.workflow.CreateWorkflowResult.Created(req.first.next.clone())
 }
 
 priv fn create_workflow_tx(
@@ -943,7 +883,10 @@ priv fn create_workflow_tx(
     env: flatline.workflow.SnapshotEnvelope,
     dedupe_key: Option<str>,
     audit: flatline.workflow.AuditEntry,
+    identity: str,
 ) -> flatline.workflow.CreateWorkflowResult needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    flatline.workflow.require_open(env.closure)?
+    flatline.workflow.require_definition(env.definition_version, env.definition_version)?
     if env.workflow_id.is_empty() {
         fail flatline.workflow.StoreError.InvalidState { detail: "workflow_id must not be empty" }
     }
@@ -961,10 +904,13 @@ priv fn create_workflow_tx(
             }
             let existing = sql_query_params(
                 mut tx,
-                "SELECT $WORKFLOW_COLS FROM workflows WHERE dedupe_key = ?",
+                "SELECT $WORKFLOW_COLS, request_identity FROM workflows WHERE dedupe_key = ?",
                 [bsqlite.OwnedVal.text(dk)],
             )?
             if !existing.is_empty() {
+                if cell_str(existing, 0, 13, "request_identity")? != identity {
+                    fail flatline.workflow.StoreError.AlreadyExists { key: dk.clone() }
+                }
                 let existing_env = decode_workflow_row(existing, 0)?
                 return flatline.workflow.CreateWorkflowResult.Deduplicated {
                     existing_workflow_id: existing_env.workflow_id.clone()
@@ -996,7 +942,7 @@ priv fn create_workflow_tx(
     }
     sql_exec_params(
         mut tx,
-        "INSERT INTO workflows (workflow_id, workflow_type, parent_workflow_id, barrier_id, dedupe_key, status_tag, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO workflows (workflow_id, workflow_type, parent_workflow_id, barrier_id, dedupe_key, status_tag, schema_version, revision, state_json, created_at_ns, updated_at_ns, definition_version, request_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(normalized.workflow_id),
             bsqlite.OwnedVal.text(normalized.workflow_type),
@@ -1009,6 +955,8 @@ priv fn create_workflow_tx(
             bsqlite.OwnedVal.text(normalized.state_json),
             encode_u64(normalized.created_at_ns),
             encode_u64(normalized.updated_at_ns),
+            bsqlite.OwnedVal.Int(normalized.definition_version.to_i64()),
+            bsqlite.OwnedVal.text(identity),
         ],
     )?
     push_audit_tx(mut tx, normalized.workflow_id, audit)?
@@ -1029,6 +977,10 @@ priv fn list_workflows_db(
     if filter.workflow_type is .Some(wt) {
         preds.push("workflow_type = ?")
         params.push(bsqlite.OwnedVal.text(wt))
+    }
+    if filter.definition_version is .Some(version) {
+        preds.push("definition_version = ?")
+        params.push(bsqlite.OwnedVal.Int(version.to_i64()))
     }
     if filter.status_tag is .Some(tag) {
         preds.push("status_tag = ?")
@@ -1052,14 +1004,24 @@ priv fn list_workflows_db(
     out
 }
 
+priv fn receiver_tx(
+    mut tx: bsqlite.Database, id: str,
+) -> flatline.workflow.Closure needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let row = sql_query_params(mut tx, "SELECT closure FROM workflows WHERE workflow_id = ?", [bsqlite.OwnedVal.text(id)])?
+    if row.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: id.clone() }
+    }
+    flatline.workflow.parse_closure(cell_str(row, 0, 0, "closure")?)?
+}
+
 priv fn commit_transition_tx(
     mut tx: bsqlite.Database,
     req: flatline.workflow.CommitTransitionRequest,
-) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
     let wf_id = req.next.workflow_id.clone()
     let cur_rs = sql_query_params(
         mut tx,
-        "SELECT revision, dedupe_key FROM workflows WHERE workflow_id = ?",
+        "SELECT revision, dedupe_key, definition_version, workflow_type, closure, parent_workflow_id, barrier_id FROM workflows WHERE workflow_id = ?",
         [bsqlite.OwnedVal.text(wf_id)],
     )?
     if cur_rs.is_empty() {
@@ -1073,6 +1035,16 @@ priv fn commit_transition_tx(
             actual_revision: actual_rev
         }
     }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(cur_rs, 0, 4, "closure")?)?)?
+    if req.next.parent_workflow_id != cell_str(cur_rs, 0, 5, "parent_workflow_id")?
+        || req.next.barrier_id != cell_str(cur_rs, 0, 6, "barrier_id")? {
+        fail flatline.workflow.StoreError.InvalidState { detail: "workflow membership is immutable" }
+    }
+    flatline.workflow.validate_definition_transition(
+        cell_u32(cur_rs, 0, 2, "definition_version")?,
+        cell_str(cur_rs, 0, 3, "workflow_type")?,
+        req,
+    )?
     if req.next.revision <= req.expected_revision {
         fail flatline.workflow.StoreError.InvalidState {
             detail: "next revision must be strictly greater than expected_revision"
@@ -1086,7 +1058,7 @@ priv fn commit_transition_tx(
 
     let seen_intents: std.BTreeMap<str, bool> = std.BTreeMap.new()
     for intent in req.intents {
-        validate_initial_intent(intent)?
+        flatline.workflow.validate_initial_intent(intent)?
         if intent.workflow_id != wf_id {
             fail flatline.workflow.StoreError.InvalidState {
                 detail: "intent workflow_id does not match transition workflow_id"
@@ -1108,7 +1080,7 @@ priv fn commit_transition_tx(
 
     let seen_timers: std.BTreeMap<str, bool> = std.BTreeMap.new()
     for timer in req.timers {
-        validate_timer(timer)?
+        flatline.workflow.validate_timer(timer)?
         if timer.workflow_id != wf_id {
             fail flatline.workflow.StoreError.InvalidState {
                 detail: "timer workflow_id does not match transition workflow_id"
@@ -1145,7 +1117,7 @@ priv fn commit_transition_tx(
     }
 
     if req.barrier is .Some(b) {
-        validate_barrier(b)?
+        flatline.workflow.validate_barrier(b)?
         if b.parent_workflow_id != wf_id {
             fail flatline.workflow.StoreError.InvalidState {
                 detail: "barrier parent_workflow_id does not match transition workflow_id"
@@ -1161,15 +1133,23 @@ priv fn commit_transition_tx(
         }
     }
 
-    if req.ack_signal_id is .Some(sig_id) {
-        check_ack_signal_tx(mut tx, wf_id, sig_id)?
+    if req.ack_signal is .Some(claim) {
+        acknowledge_tx(mut tx, wf_id, claim, false, false)?
     }
 
     let commit_ts = if req.audit.at_ns > 0 { req.audit.at_ns } else { req.next.updated_at_ns }
+    // The workflow row is locked and the optional delivery was acknowledged
+    // in this transaction. Any refusal rolls back the acknowledgement too.
+    if req.next.closure != .Open {
+        let pending = sql_query_params(mut tx, "SELECT 1 FROM signals WHERE workflow_id = ? AND status <> 'Processed' UNION ALL SELECT 1 FROM intents WHERE workflow_id = ? AND status NOT IN ('Succeeded','Failed') UNION ALL SELECT 1 FROM barriers WHERE parent_workflow_id = ? AND (completed = FALSE OR dead_lettered <> ?) LIMIT 1", [bsqlite.OwnedVal.text(wf_id), bsqlite.OwnedVal.text(wf_id), bsqlite.OwnedVal.text(wf_id), encode_u64(0)])?
+        flatline.workflow.validate_closure(req, !pending.is_empty())?
+        sql_exec_params(mut tx, "UPDATE timers SET status = 'Cancelled', updated_at_ns = ? WHERE workflow_id = ? AND status = 'Scheduled'", [encode_u64(commit_ts), bsqlite.OwnedVal.text(wf_id)])?
+    }
+
 
     sql_exec_params(
         mut tx,
-        "UPDATE workflows SET workflow_type = ?, parent_workflow_id = ?, barrier_id = ?, status_tag = ?, schema_version = ?, revision = ?, state_json = ?, created_at_ns = ?, updated_at_ns = ? WHERE workflow_id = ?",
+        "UPDATE workflows SET workflow_type = ?, parent_workflow_id = ?, barrier_id = ?, status_tag = ?, schema_version = ?, revision = ?, state_json = ?, created_at_ns = ?, updated_at_ns = ?, closure = ? WHERE workflow_id = ?",
         [
             bsqlite.OwnedVal.text(req.next.workflow_type),
             bsqlite.OwnedVal.text(req.next.parent_workflow_id),
@@ -1180,6 +1160,7 @@ priv fn commit_transition_tx(
             bsqlite.OwnedVal.text(req.next.state_json),
             encode_u64(req.next.created_at_ns),
             encode_u64(req.next.updated_at_ns),
+            bsqlite.OwnedVal.text(flatline.workflow.closure_name(req.next.closure)),
             bsqlite.OwnedVal.text(wf_id),
         ],
     )?
@@ -1208,9 +1189,6 @@ priv fn commit_transition_tx(
         insert_barrier_tx(mut tx, b)?
     }
 
-    if req.ack_signal_id is .Some(sig_id) {
-        mark_signal_processed_tx(mut tx, sig_id, commit_ts)?
-    }
 
     push_audit_tx(mut tx, wf_id, req.audit)?
 }
@@ -1219,18 +1197,21 @@ priv fn commit_noop_transition_tx(
     mut tx: bsqlite.Database,
     workflow_id: str,
     expected_revision: u64,
-    ack_signal_id: Option<str>,
+    ack_signal: Option<flatline.workflow.SignalRecord>,
     audit: flatline.workflow.AuditEntry,
     now_ns: u64,
-) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
     let cur_rs = sql_query_params(
         mut tx,
-        "SELECT revision FROM workflows WHERE workflow_id = ?",
+        "SELECT revision, definition_version, closure FROM workflows WHERE workflow_id = ?",
         [bsqlite.OwnedVal.text(workflow_id)],
     )?
     if cur_rs.is_empty() {
         fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
     }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(cur_rs, 0, 2, "closure")?)?)?
+    let version = cell_u32(cur_rs, 0, 1, "definition_version")?
+    flatline.workflow.require_definition(version, version)?
     let cur_rev = cell_u64(cur_rs, 0, 0, "revision")?
     if cur_rev != expected_revision {
         fail flatline.workflow.StoreError.Conflict {
@@ -1239,12 +1220,8 @@ priv fn commit_noop_transition_tx(
         }
     }
 
-    if ack_signal_id is .Some(sig_id) {
-        check_ack_signal_tx(mut tx, workflow_id, sig_id)?
-    }
-
-    if ack_signal_id is .Some(sig_id) {
-        mark_signal_processed_tx(mut tx, sig_id, now_ns)?
+    if ack_signal is .Some(claim) {
+        acknowledge_tx(mut tx, workflow_id, claim, false, false, audit.kind == .SignalParked)?
     }
 
     let pinned_audit = audit.clone()
@@ -1258,44 +1235,43 @@ priv fn claim_intent_tx(
     owner: str,
     now_ns: u64,
     lease_ttl_ns: u64,
+    definition_version: u32,
 ) -> flatline.workflow.ActivityIntent needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    validate_lease_args(owner, lease_ttl_ns)?
-    let cur = load_intent_db(mut tx, idempotency_key)?
-    if cur.status != flatline.workflow.ActivityStatus.Pending {
+    flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
+    let initial = load_intent_db(mut tx, idempotency_key)?
+    if initial.status != flatline.workflow.ActivityStatus.Pending {
         fail flatline.workflow.StoreError.NotClaimable {
             idempotency_key: idempotency_key.clone()
-            status: cur.status
+            status: initial.status
         }
     }
-    if is_queue_paused_db(mut tx, cur.queue)? {
-        fail flatline.workflow.StoreError.QueuePaused { queue: cur.queue.clone() }
+    let binding = sql_query_params(
+        mut tx,
+        "SELECT definition_version FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(initial.workflow_id)],
+    )?
+    if binding.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: initial.workflow_id.clone() }
     }
-    if cur.next_attempt_at_ns > now_ns {
-        fail flatline.workflow.StoreError.NotReady {
-            idempotency_key: idempotency_key.clone()
-            next_attempt_at_ns: cur.next_attempt_at_ns
-        }
+    flatline.workflow.require_definition(cell_u32(binding, 0, 0, "definition_version")?, definition_version)?
+    if is_queue_paused_db(mut tx, initial.queue)? {
+        fail flatline.workflow.StoreError.QueuePaused { queue: initial.queue.clone() }
     }
-
-    cur.status = flatline.workflow.ActivityStatus.InFlight
-    cur.attempt = std.u64.saturating_add(cur.attempt, 1)
-    cur.lease_owner = owner.clone()
-    cur.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
-    cur.updated_at_ns = now_ns
+    let claimed = flatline.workflow.next_claim(initial, owner, now_ns, lease_ttl_ns)?
 
     sql_exec_params(
         mut tx,
         "UPDATE intents SET status = ?, attempt = ?, lease_owner = ?, lease_expires_at_ns = ?, updated_at_ns = ? WHERE idempotency_key = ?",
         [
-            bsqlite.OwnedVal.text(activity_status_to_str(cur.status)),
-            encode_u64(cur.attempt),
-            bsqlite.OwnedVal.text(cur.lease_owner),
-            encode_u64(cur.lease_expires_at_ns),
-            encode_u64(cur.updated_at_ns),
-            bsqlite.OwnedVal.text(cur.idempotency_key),
+            bsqlite.OwnedVal.text(activity_status_to_str(claimed.status)),
+            encode_u64(claimed.attempt),
+            bsqlite.OwnedVal.text(claimed.lease_owner),
+            encode_u64(claimed.lease_expires_at_ns),
+            encode_u64(claimed.updated_at_ns),
+            bsqlite.OwnedVal.text(claimed.idempotency_key),
         ],
     )?
-    cur
+    claimed
 }
 
 priv fn claim_next_due_tx(
@@ -1304,25 +1280,21 @@ priv fn claim_next_due_tx(
     owner: str,
     now_ns: u64,
     lease_ttl_ns: u64,
+    definition_version: u32,
 ) -> Option<flatline.workflow.ActivityIntent> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    validate_lease_args(owner, lease_ttl_ns)?
+    flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
     if is_queue_paused_db(mut tx, queue)? {
         return .None
     }
     let rs = sql_query_params(
         mut tx,
-        "SELECT $INTENT_COLS FROM intents WHERE queue = ? AND status = 'Pending' AND next_attempt_at_ns <= ? ORDER BY priority DESC, next_attempt_at_ns ASC, created_at_ns ASC, idempotency_key ASC LIMIT 1",
-        [bsqlite.OwnedVal.text(queue), encode_u64(now_ns)],
+        "SELECT $INTENT_COLS FROM intents WHERE (queue = ? AND status = 'Pending' AND attempt < 9223372036854775807 AND next_attempt_at_ns <= ?) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = intents.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = ?) ORDER BY priority DESC, next_attempt_at_ns ASC, created_at_ns ASC, idempotency_key ASC LIMIT 1",
+        [bsqlite.OwnedVal.text(queue), encode_u64(now_ns), bsqlite.OwnedVal.Int(definition_version.to_i64())],
     )?
     if rs.is_empty() {
         return .None
     }
-    let chosen = decode_intent_row(rs, 0)?
-    chosen.status = flatline.workflow.ActivityStatus.InFlight
-    chosen.attempt = std.u64.saturating_add(chosen.attempt, 1)
-    chosen.lease_owner = owner.clone()
-    chosen.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
-    chosen.updated_at_ns = now_ns
+    let chosen = flatline.workflow.next_claim(decode_intent_row(rs, 0)?, owner, now_ns, lease_ttl_ns)?
 
     sql_exec_params(
         mut tx,
@@ -1339,6 +1311,38 @@ priv fn claim_next_due_tx(
     .Some(chosen)
 }
 
+priv fn select_outcomes(
+    mut db: bsqlite.Database,
+    status: flatline.workflow.ActivityStatus,
+    workflow_id: Option<str>,
+    queue: Option<str>,
+    after: Option<flatline.workflow.ReviewCursor>,
+    limit: u64,
+) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    if queue == .Some("") || workflow_id == .Some("") {
+        return []
+    }
+    let status_name = activity_status_to_str(status)
+    let lim = bsqlite.OwnedVal.Int(clamp_limit_i64(limit))
+    let stamp = if after is .Some(c) { c.updated_at_ns } else { 0 }
+    let key = if after is .Some(c) { c.idempotency_key.clone() } else { "" }
+    let rs = sql_query_params(
+        mut db,
+        "SELECT $INTENT_COLS FROM intents WHERE status = ? AND (? = '' OR workflow_id = ?) AND (? = '' OR queue = ?) AND (updated_at_ns > ? OR (updated_at_ns = ? AND idempotency_key > ?)) ORDER BY updated_at_ns ASC, idempotency_key ASC LIMIT ?",
+        [
+            bsqlite.OwnedVal.text(status_name),
+            bsqlite.OwnedVal.text(workflow_id ?? ""), bsqlite.OwnedVal.text(workflow_id ?? ""),
+            bsqlite.OwnedVal.text(queue ?? ""), bsqlite.OwnedVal.text(queue ?? ""),
+            encode_u64(stamp), encode_u64(stamp), bsqlite.OwnedVal.text(key), move lim,
+        ],
+    )?
+    let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.len())
+    for row in 0..rs.len() {
+        out.push(decode_intent_row(rs, row)?)
+    }
+    out
+}
+
 priv fn heartbeat_intent_tx(
     mut tx: bsqlite.Database,
     idempotency_key: str,
@@ -1348,26 +1352,9 @@ priv fn heartbeat_intent_tx(
     lease_ttl_ns: u64,
     progress_json: Option<str>,
 ) -> flatline.workflow.ActivityIntent needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    validate_lease_args(owner, lease_ttl_ns)?
+    flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
     let cur = load_intent_db(mut tx, idempotency_key)?
-    if cur.attempt != expected_attempt {
-        fail flatline.workflow.StoreError.StaleAttempt {
-            expected_attempt
-            actual_attempt: cur.attempt
-        }
-    }
-    if cur.status != flatline.workflow.ActivityStatus.InFlight {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "cannot heartbeat intent that is not in flight"
-        }
-    }
-    if cur.lease_owner != owner {
-        fail flatline.workflow.StoreError.WrongLeaseOwner {
-            expected_owner: owner.clone()
-            actual_owner: cur.lease_owner.clone()
-        }
-    }
-
+    flatline.workflow.validate_active_lease(cur, expected_attempt, owner, now_ns)?
     cur.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
     let updated_progress = progress_json is .Some(_)
     if progress_json is .Some(p) {
@@ -1408,60 +1395,17 @@ priv fn update_intent_tx(
     expected_owner: str,
     intent: flatline.workflow.ActivityIntent,
     audit: flatline.workflow.AuditEntry,
-) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    validate_intent_fields(intent)?
+) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
     let cur = load_intent_db(mut tx, intent.idempotency_key)?
-    if cur.attempt != expected_attempt {
-        fail flatline.workflow.StoreError.StaleAttempt {
-            expected_attempt
-            actual_attempt: cur.attempt
-        }
-    }
-    if cur.status != flatline.workflow.ActivityStatus.InFlight {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "cannot update intent that is not in flight"
-        }
-    }
-    if cur.lease_owner != expected_owner {
-        fail flatline.workflow.StoreError.WrongLeaseOwner {
-            expected_owner: expected_owner.clone()
-            actual_owner: cur.lease_owner.clone()
-        }
-    }
-    if intent.workflow_id != cur.workflow_id {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "cannot change intent workflow_id"
-        }
-    }
-    if intent.attempt != cur.attempt {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "intent attempt must match active attempt"
-        }
-    }
-    if intent.status == flatline.workflow.ActivityStatus.InFlight {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "update_intent must transition out of InFlight"
-        }
-    }
-
-    let next = intent.clone()
-    next.lease_owner = ""
-    next.lease_expires_at_ns = 0
+    let next = flatline.workflow.prepare_intent_update(cur, expected_attempt, expected_owner, intent, flatline.workflow.lease_clock_ns()?)?
     let sig_ts = if next.updated_at_ns > 0 { next.updated_at_ns } else { audit.at_ns }
-    let maybe_signal = intent_outbox_signal(next, sig_ts)?
+    let maybe_signal = flatline.workflow.intent_outbox_signal(next, sig_ts)?
 
     sql_exec_params(
         mut tx,
-        "UPDATE intents SET workflow_revision = ?, cmd_index = ?, queue = ?, priority = ?, activity_name = ?, payload_json = ?, status = ?, attempt = ?, retry_attempt = ?, lease_owner = ?, lease_expires_at_ns = ?, next_attempt_at_ns = ?, progress_json = ?, output_json = ?, error_detail = ?, created_at_ns = ?, updated_at_ns = ? WHERE idempotency_key = ?",
+        "UPDATE intents SET status = ?, retry_attempt = ?, lease_owner = ?, lease_expires_at_ns = ?, next_attempt_at_ns = ?, progress_json = ?, output_json = ?, error_detail = ?, updated_at_ns = ? WHERE idempotency_key = ?",
         [
-            encode_u64(next.workflow_revision),
-            encode_u64(next.cmd_index),
-            bsqlite.OwnedVal.text(next.queue),
-            bsqlite.OwnedVal.Int(next.priority.to_i64()),
-            bsqlite.OwnedVal.text(next.activity_name),
-            bsqlite.OwnedVal.text(next.payload_json),
             bsqlite.OwnedVal.text(activity_status_to_str(next.status)),
-            encode_u64(next.attempt),
             encode_u64(next.retry_attempt),
             bsqlite.OwnedVal.text(next.lease_owner),
             encode_u64(next.lease_expires_at_ns),
@@ -1469,13 +1413,12 @@ priv fn update_intent_tx(
             bsqlite.OwnedVal.text(next.progress_json),
             bsqlite.OwnedVal.text(next.output_json),
             bsqlite.OwnedVal.text(next.error_detail),
-            encode_u64(next.created_at_ns),
             encode_u64(next.updated_at_ns),
             bsqlite.OwnedVal.text(next.idempotency_key),
         ],
     )?
     if maybe_signal is .Some(sig) {
-        insert_signal_ignore_tx(mut tx, sig)?
+        insert_signal_tx(mut tx, sig)?
     }
     push_audit_tx(mut tx, next.workflow_id, audit)?
 }
@@ -1483,41 +1426,14 @@ priv fn update_intent_tx(
 priv fn reconcile_intent_tx(
     mut tx: bsqlite.Database,
     idempotency_key: str,
+    expected_attempt: u64,
     outcome: flatline.workflow.ReconciliationOutcome,
     now_ns: u64,
+    evidence: flatline.workflow.OperatorEvidence,
 ) -> flatline.workflow.ActivityIntent needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     let next = load_intent_db(mut tx, idempotency_key)?
-    if next.status != flatline.workflow.ActivityStatus.UnknownOutcome {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "only UnknownOutcome intents can be reconciled"
-        }
-    }
-
-    next.lease_owner = ""
-    next.lease_expires_at_ns = 0
-    next.updated_at_ns = now_ns
-
-    let detail = match outcome {
-        .ConfirmedSucceeded { output_json } => {
-            next.status = flatline.workflow.ActivityStatus.Succeeded
-            next.output_json = output_json.clone()
-            next.error_detail = ""
-            "confirmed_succeeded"
-        }
-        .ConfirmedNotExecuted => {
-            next.status = flatline.workflow.ActivityStatus.Pending
-            next.next_attempt_at_ns = now_ns
-            next.error_detail = ""
-            "confirmed_not_executed"
-        }
-        .ConfirmedFailed { detail } => {
-            next.status = flatline.workflow.ActivityStatus.Failed
-            next.error_detail = detail.clone()
-            "confirmed_failed: $detail"
-        }
-    }
-
-    let maybe_signal = intent_outbox_signal(next, now_ns)?
+    let detail = flatline.workflow.apply_reconciliation(mut next, expected_attempt, outcome, now_ns, evidence)?
+    let maybe_signal = flatline.workflow.intent_outbox_signal(next, now_ns)?
 
     sql_exec_params(
         mut tx,
@@ -1534,7 +1450,7 @@ priv fn reconcile_intent_tx(
         ],
     )?
     if maybe_signal is .Some(sig) {
-        insert_signal_ignore_tx(mut tx, sig)?
+        insert_signal_tx(mut tx, sig)?
     }
     push_audit_tx(
         mut tx,
@@ -1555,23 +1471,13 @@ priv fn reconcile_intent_tx(
 priv fn replay_dead_letter_tx(
     mut tx: bsqlite.Database,
     idempotency_key: str,
+    expected_attempt: u64,
     now_ns: u64,
     reason: str,
+    evidence: flatline.workflow.OperatorEvidence,
 ) -> flatline.workflow.ActivityIntent needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     let next = load_intent_db(mut tx, idempotency_key)?
-    if next.status != flatline.workflow.ActivityStatus.DeadLetter {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "only DeadLetter intents can be replayed"
-        }
-    }
-
-    next.status = flatline.workflow.ActivityStatus.Pending
-    next.retry_attempt = 0
-    next.lease_owner = ""
-    next.lease_expires_at_ns = 0
-    next.next_attempt_at_ns = now_ns
-    next.error_detail = ""
-    next.updated_at_ns = now_ns
+    let detail = flatline.workflow.apply_dead_letter_replay(mut next, expected_attempt, now_ns, reason, evidence)?
 
     sql_exec_params(
         mut tx,
@@ -1596,7 +1502,7 @@ priv fn replay_dead_letter_tx(
             revision: next.workflow_revision
             at_ns: now_ns
             kind: flatline.workflow.AuditKind.DeadLetterReplayed
-            detail: reason.clone()
+            detail
             idempotency_key: next.idempotency_key.clone()
         },
     )?
@@ -1626,25 +1532,15 @@ priv fn recover_expired_tx(
         )?
     }
 
-    let plans: Vec<PlannedRecovery> = Vec.with_capacity(rs.len())
+    let plans: Vec<(flatline.workflow.ActivityIntent, flatline.workflow.SignalRecord)> = Vec.with_capacity(rs.len())
     for row in 0..rs.len() {
-        let next = decode_intent_row(rs, row)?
-        next.status = flatline.workflow.ActivityStatus.UnknownOutcome
-        next.lease_owner = ""
-        next.lease_expires_at_ns = 0
-        next.error_detail = "lease expired"
-        next.updated_at_ns = now_ns
-        let .Some(sig) = intent_outbox_signal(next, now_ns)? else {
-            fail flatline.workflow.StoreError.InvalidState {
-                detail: "missing outbox signal for UnknownOutcome"
-            }
-        }
-        plans.push(PlannedRecovery { intent: move next, signal: move sig })
+        let current = decode_intent_row(rs, row)?
+        let .Some((intent, signal)) = flatline.workflow.plan_recovery(current, now_ns)? else { continue }
+        plans.push((intent, signal))
     }
 
     let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(plans.len())
-    for plan in move plans {
-        let PlannedRecovery { intent, signal } = move plan
+    for (intent, signal) in move plans {
         sql_exec_params(
             mut tx,
             "UPDATE intents SET status = ?, lease_owner = ?, lease_expires_at_ns = ?, error_detail = ?, updated_at_ns = ? WHERE idempotency_key = ?",
@@ -1657,19 +1553,11 @@ priv fn recover_expired_tx(
                 bsqlite.OwnedVal.text(intent.idempotency_key),
             ],
         )?
-        insert_signal_ignore_tx(mut tx, signal)?
+        insert_signal_tx(mut tx, signal)?
         push_audit_tx(
             mut tx,
             intent.workflow_id,
-            flatline.workflow.AuditEntry {
-                seq: 0
-                workflow_id: intent.workflow_id.clone()
-                revision: intent.workflow_revision
-                at_ns: now_ns
-                kind: flatline.workflow.AuditKind.LeaseRecovered
-                detail: "lease expired; transitioned to UnknownOutcome"
-                idempotency_key: intent.idempotency_key.clone()
-            },
+            flatline.workflow.recovery_audit(intent),
         )?
         out.push(move intent)
     }
@@ -1680,14 +1568,29 @@ priv fn append_audit_tx(
     mut tx: bsqlite.Database,
     workflow_id: str,
     audit: flatline.workflow.AuditEntry,
+    once_for_definition: Option<u32>,
 ) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     let exists = sql_query_params(
         mut tx,
-        "SELECT 1 FROM workflows WHERE workflow_id = ?",
+        "SELECT revision, definition_version FROM workflows WHERE workflow_id = ?",
         [bsqlite.OwnedVal.text(workflow_id)],
     )?
     if exists.is_empty() {
         fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+    }
+    if once_for_definition is .Some(version) {
+        flatline.workflow.validate_audit_target(
+            workflow_id, audit, version, cell_u32(exists, 0, 1, "definition_version")?, cell_u64(exists, 0, 0, "revision")?,
+        )?
+        let prior = sql_query_params(
+            mut tx,
+            "SELECT 1 FROM audit_log WHERE workflow_id = ? AND revision = ? AND kind = ? AND event_name = ? AND detail = ? AND idempotency_key = ? LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(workflow_id), encode_u64(audit.revision), bsqlite.OwnedVal.text(audit_kind_to_str(audit.kind)),
+                bsqlite.OwnedVal.text(audit.event_name), bsqlite.OwnedVal.text(audit.detail), bsqlite.OwnedVal.text(audit.idempotency_key),
+            ],
+        )?
+        if !prior.is_empty() { return }
     }
     push_audit_tx(mut tx, workflow_id, audit)?
 }
@@ -1712,7 +1615,8 @@ priv fn schedule_timer_tx(
     mut tx: bsqlite.Database,
     timer: flatline.workflow.TimerRecord,
 ) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    validate_timer(timer)?
+    flatline.workflow.validate_timer(timer)?
+    flatline.workflow.require_open(receiver_tx(mut tx, timer.workflow_id)?)?
     let dup = sql_query_params(
         mut tx,
         "SELECT 1 FROM timers WHERE timer_id = ?",
@@ -1769,14 +1673,15 @@ priv fn claim_due_timers_tx(
     mut tx: bsqlite.Database,
     now_ns: u64,
     limit: u64,
+    definition_version: u32,
 ) -> Vec<flatline.workflow.TimerRecord> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     if limit == 0 {
         return []
     }
     let rs = sql_query_params(
         mut tx,
-        "SELECT $TIMER_COLS FROM timers WHERE status = 'Scheduled' AND fire_at_ns <= ? ORDER BY fire_at_ns ASC, timer_id ASC LIMIT ?",
-        [encode_u64(now_ns), bsqlite.OwnedVal.Int(clamp_limit_i64(limit))],
+        "SELECT $TIMER_COLS FROM timers WHERE (status = 'Scheduled' AND fire_at_ns <= ?) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = timers.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = ?) ORDER BY fire_at_ns ASC, timer_id ASC LIMIT ?",
+        [encode_u64(now_ns), bsqlite.OwnedVal.Int(definition_version.to_i64()), bsqlite.OwnedVal.Int(clamp_limit_i64(limit))],
     )?
     let plans: Vec<PlannedTimerFire> = Vec.with_capacity(rs.len())
     for row in 0..rs.len() {
@@ -1838,7 +1743,7 @@ priv fn claim_due_timers_tx(
                 bsqlite.OwnedVal.text(updated.timer_id),
             ],
         )?
-        insert_signal_ignore_tx(mut tx, signal)?
+        insert_signal_tx(mut tx, signal)?
         let wf_rev = workflow_revision_or_zero_tx(mut tx, updated.workflow_id)?
         push_audit_tx(
             mut tx,
@@ -1861,17 +1766,20 @@ priv fn claim_due_timers_tx(
 priv fn enqueue_signal_tx(
     mut tx: bsqlite.Database,
     signal: flatline.workflow.SignalRecord,
-) -> bool needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    validate_initial_signal(signal)?
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    flatline.workflow.validate_initial_signal(signal)?
     let exists = sql_query_params(
         mut tx,
-        "SELECT 1 FROM signals WHERE signal_id = ?",
+        "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = ?",
         [bsqlite.OwnedVal.text(signal.signal_id)],
     )?
     if !exists.is_empty() {
+        flatline.workflow.validate_signal_duplicate(decode_signal_row(exists, 0)?, signal)?
         return false
     }
-    insert_signal_ignore_tx(mut tx, signal)?
+    flatline.workflow.require_open(receiver_tx(mut tx, signal.workflow_id)?)?
+    let stamp = if signal.created_at_ns == 0 { flatline.workflow.lease_clock_ns()? } else { 0u64 }
+    insert_signal_tx(mut tx, signal, stamp)?
     true
 }
 
@@ -1882,8 +1790,9 @@ priv fn claim_pending_signals_tx(
     now_ns: u64,
     lease_ttl_ns: u64,
     limit: u64,
+    definition_version: u32,
 ) -> Vec<flatline.workflow.SignalRecord> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    validate_lease_args(owner, lease_ttl_ns)?
+    flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
     if limit == 0 {
         return []
     }
@@ -1891,13 +1800,13 @@ priv fn claim_pending_signals_tx(
     let rs = match workflow_id {
         .Some(wf) => sql_query_params(
             mut tx,
-            "SELECT $SIGNAL_COLS FROM signals WHERE workflow_id = ? AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= ?)) ORDER BY created_at_ns ASC, signal_id ASC LIMIT ?",
-            [bsqlite.OwnedVal.text(wf), encode_u64(now_ns), move lim],
+            "SELECT $SIGNAL_COLS FROM signals WHERE claim_generation < 9223372036854775807 AND (workflow_id = ? AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= ?))) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = ?) ORDER BY created_at_ns ASC, signal_id ASC LIMIT ?",
+            [bsqlite.OwnedVal.text(wf), encode_u64(now_ns), bsqlite.OwnedVal.Int(definition_version.to_i64()), move lim],
         )?
         .None => sql_query_params(
             mut tx,
-            "SELECT $SIGNAL_COLS FROM signals WHERE status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= ?) ORDER BY created_at_ns ASC, signal_id ASC LIMIT ?",
-            [encode_u64(now_ns), move lim],
+            "SELECT * FROM (SELECT $SIGNAL_COLS FROM signals WHERE claim_generation < 9223372036854775807 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= ?)) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = ?) ORDER BY CASE WHEN status = 'InFlight' THEN lease_expires_at_ns ELSE created_at_ns END ASC, created_at_ns ASC, signal_id ASC LIMIT ?) ORDER BY created_at_ns ASC, signal_id ASC",
+            [encode_u64(now_ns), bsqlite.OwnedVal.Int(definition_version.to_i64()), move lim],
         )?
     }
 
@@ -1906,14 +1815,18 @@ priv fn claim_pending_signals_tx(
     for row in 0..rs.len() {
         let sig = decode_signal_row(rs, row)?
         sig.status = flatline.workflow.SignalStatus.InFlight
+        sig.claim_generation += 1
+        sig.claimed_at_ns = now_ns
         sig.lease_owner = owner.clone()
         sig.lease_expires_at_ns = lease_exp
         sql_exec_params(
             mut tx,
-            "UPDATE signals SET status = 'InFlight', lease_owner = ?, lease_expires_at_ns = ? WHERE signal_id = ?",
+            "UPDATE signals SET status = 'InFlight', lease_owner = ?, lease_expires_at_ns = ?, claim_generation = ?, claimed_at_ns = ? WHERE signal_id = ?",
             [
                 bsqlite.OwnedVal.text(sig.lease_owner),
                 encode_u64(sig.lease_expires_at_ns),
+                encode_u64(sig.claim_generation),
+                encode_u64(sig.claimed_at_ns),
                 bsqlite.OwnedVal.text(sig.signal_id),
             ],
         )?
@@ -1922,31 +1835,12 @@ priv fn claim_pending_signals_tx(
     out
 }
 
-priv fn ack_signal_tx(
-    mut tx: bsqlite.Database,
-    signal_id: str,
-    now_ns: u64,
-) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    let rs = sql_query_params(
-        mut tx,
-        "SELECT status FROM signals WHERE signal_id = ?",
-        [bsqlite.OwnedVal.text(signal_id)],
-    )?
-    if rs.is_empty() {
-        fail flatline.workflow.StoreError.NotFound { key: signal_id.clone() }
-    }
-    let status = signal_status_from_str(cell_str(rs, 0, 0, "status")?)?
-    if status == flatline.workflow.SignalStatus.Processed {
-        return
-    }
-    mark_signal_processed_tx(mut tx, signal_id, now_ns)?
-}
-
 priv fn create_barrier_tx(
     mut tx: bsqlite.Database,
     barrier: flatline.workflow.BatchBarrier,
 ) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
-    validate_barrier(barrier)?
+    flatline.workflow.validate_barrier(barrier)?
+    flatline.workflow.require_open(receiver_tx(mut tx, barrier.parent_workflow_id)?)?
     let dup = sql_query_params(
         mut tx,
         "SELECT 1 FROM barriers WHERE barrier_id = ?",
@@ -1986,84 +1880,35 @@ priv fn record_child_outcome_tx(
         }
     }
     let next = load_barrier_db(mut tx, barrier_id)?
-    let was_completed = next.completed
-    let converged = false
-
     let child_rs = sql_query_params(
         mut tx,
         "SELECT outcome FROM barrier_children WHERE barrier_id = ? AND child_workflow_id = ?",
         [bsqlite.OwnedVal.text(barrier_id), bsqlite.OwnedVal.text(child_workflow_id)],
     )?
-    if !child_rs.is_empty() {
-        let prev = child_outcome_from_str(cell_str(child_rs, 0, 0, "outcome")?)?
-        if prev == outcome {
-            return next
-        }
-        match prev {
-            .Succeeded | .Failed => {
-                fail flatline.workflow.StoreError.InvalidState {
-                    detail: "terminal child outcome is immutable"
-                }
-            }
-            .DeadLettered => {
-                if next.dead_lettered == 0 {
-                    fail flatline.workflow.StoreError.InvalidState {
-                        detail: "barrier dead_lettered counter underflow"
-                    }
-                }
-                next.dead_lettered -= 1
-                match outcome {
-                    .Succeeded => next.succeeded = std.u64.saturating_add(next.succeeded, 1)
-                    .Failed => next.failed = std.u64.saturating_add(next.failed, 1)
-                    .DeadLettered => {}
-                }
-                converged = true
-            }
-        }
+    let member = sql_query_params(mut tx, "SELECT workflow_id, parent_workflow_id, barrier_id, closure FROM workflows WHERE workflow_id = ? OR (barrier_id = ? AND parent_workflow_id = ?) ORDER BY CASE WHEN workflow_id = ? THEN 0 ELSE 1 END LIMIT 1", [bsqlite.OwnedVal.text(child_workflow_id), bsqlite.OwnedVal.text(barrier_id), bsqlite.OwnedVal.text(next.parent_workflow_id), bsqlite.OwnedVal.text(child_workflow_id)])?
+    let registered = !member.is_empty()
+    flatline.workflow.validate_membership(flatline.workflow.ChildMembership {
+        required: registered || !next.required_children.is_empty(),
+        matches: registered
+            && cell_str(member, 0, 0, "workflow_id")? == child_workflow_id
+            && cell_str(member, 0, 1, "parent_workflow_id")? == next.parent_workflow_id
+            && cell_str(member, 0, 2, "barrier_id")? == barrier_id
+    })?
+    let closure = if registered {
+        flatline.workflow.parse_closure(cell_str(member, 0, 3, "closure")?)?
     } else {
-        let recorded = std.u64.saturating_add(
-            std.u64.saturating_add(next.succeeded, next.failed),
-            next.dead_lettered,
-        )
-        if recorded >= next.total {
-            fail flatline.workflow.StoreError.InvalidState {
-                detail: "barrier already recorded all expected children"
-            }
-        }
-        match outcome {
-            .Succeeded => next.succeeded = std.u64.saturating_add(next.succeeded, 1)
-            .Failed => next.failed = std.u64.saturating_add(next.failed, 1)
-            .DeadLettered => next.dead_lettered = std.u64.saturating_add(next.dead_lettered, 1)
-        }
+        flatline.workflow.Closure.Open
     }
-
-    next.updated_at_ns = now_ns
-    let total_recorded = std.u64.saturating_add(
-        std.u64.saturating_add(next.succeeded, next.failed),
-        next.dead_lettered,
-    )
-    let became_completed = !was_completed && total_recorded == next.total
-    if became_completed {
-        next.completed = true
-    }
-
-    let should_signal = became_completed || (was_completed && converged)
-    let maybe_signal: Option<flatline.workflow.SignalRecord> = if should_signal {
-        next.revision = std.u64.saturating_add(next.revision, 1)
-        let signal_id = flatline.workflow.new_barrier_signal_id(next.barrier_id, next.revision) catch {
-            err => fail flatline.workflow.StoreError.InvalidState { detail: std.text.show(err) }
-        }
-        .Some(flatline.workflow.SignalRecord {
-            signal_id
-            workflow_id: next.parent_workflow_id.clone()
-            signal_name: next.completion_event.clone()
-            payload_json: std.json.encode(next)
-            status: flatline.workflow.SignalStatus.Pending
-            created_at_ns: now_ns
-        })
-    } else {
+    flatline.workflow.validate_reporter(next, child_workflow_id, outcome, closure)?
+    let previous: Option<flatline.workflow.ChildOutcome> = if child_rs.is_empty() {
         .None
+    } else {
+        .Some(child_outcome_from_str(cell_str(child_rs, 0, 0, "outcome")?)?)
     }
+    let .Some((planned, became_completed, maybe_signal)) = flatline.workflow.plan_child_report(
+        next, previous, outcome, now_ns,
+    )? else { return next }
+    next = move planned
 
     sql_exec_params(
         mut tx,
@@ -2090,7 +1935,7 @@ priv fn record_child_outcome_tx(
     )?
 
     if maybe_signal is .Some(sig) {
-        insert_signal_ignore_tx(mut tx, sig)?
+        insert_signal_tx(mut tx, sig)?
         let audit_kind = if became_completed {
             flatline.workflow.AuditKind.BarrierCompleted
         } else {
@@ -2118,8 +1963,24 @@ priv fn record_child_outcome_tx(
 /// Durable SQLite `flatline.workflow.Store` layer backed by `pkg/bsqlite`.
 pub layer Store.Sqlite(
     move handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>,
-): flatline.workflow.Store needs { std.sys.Fs } {
+): flatline.workflow.Store needs { std.sys.Fs, std.sys.Clock } {
     defer release_sqlite_handle(move handle)
+
+    fn start_workflow(
+        req: flatline.workflow.StartWorkflowRequest,
+    ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                start_workflow_tx(mut tx, req) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
+            }
+        }
+    }
 
     fn create_workflow(
         env: flatline.workflow.SnapshotEnvelope,
@@ -2128,7 +1989,8 @@ pub layer Store.Sqlite(
     ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
-                create_workflow_tx(mut tx, env, dedupe_key, audit) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                create_workflow_tx(mut tx, env, dedupe_key, audit, flatline.workflow.creation_identity(env)) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2142,15 +2004,23 @@ pub layer Store.Sqlite(
         workflow_id: str,
     ) -> flatline.workflow.SnapshotEnvelope fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            let rs = sql_query_params(
-                mut db,
-                "SELECT $WORKFLOW_COLS FROM workflows WHERE workflow_id = ?",
-                [bsqlite.OwnedVal.text(workflow_id)],
-            )?
-            if rs.is_empty() {
-                fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    let rs = sql_query_params(
+                        mut db,
+                        "SELECT $WORKFLOW_COLS FROM workflows WHERE workflow_id = ?",
+                        [bsqlite.OwnedVal.text(workflow_id)],
+                    )?
+                    if rs.is_empty() {
+                        fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+                    }
+                    decode_workflow_row(rs, 0)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
             }
-            decode_workflow_row(rs, 0)?
         }
     }
 
@@ -2159,15 +2029,23 @@ pub layer Store.Sqlite(
             return .None
         }
         std.sync.Shared.with_mutex(handle) { mut db =>
-            let rs = sql_query_params(
-                mut db,
-                "SELECT workflow_id FROM workflows WHERE dedupe_key = ?",
-                [bsqlite.OwnedVal.text(dedupe_key)],
-            )?
-            if rs.is_empty() {
-                .None
-            } else {
-                .Some(cell_str(rs, 0, 0, "workflow_id")?)
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    let rs = sql_query_params(
+                        mut db,
+                        "SELECT workflow_id FROM workflows WHERE dedupe_key = ?",
+                        [bsqlite.OwnedVal.text(dedupe_key)],
+                    )?
+                    if rs.is_empty() {
+                        .None
+                    } else {
+                        .Some(cell_str(rs, 0, 0, "workflow_id")?)
+                    }
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
             }
         }
     }
@@ -2176,7 +2054,46 @@ pub layer Store.Sqlite(
         filter: flatline.workflow.Filter,
     ) -> Vec<flatline.workflow.SnapshotEnvelope> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            list_workflows_db(mut db, filter)?
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    list_workflows_db(mut db, filter)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
+            }
+        }
+    }
+
+    fn pending_delivery(now_ns: u64) -> Option<str> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    let rows = sql_query_params(mut db, "SELECT workflow_id FROM signals WHERE status <> 'Processed' UNION ALL SELECT workflow_id FROM timers WHERE status = 'Scheduled' AND fire_at_ns <= ? LIMIT 1", [encode_u64(now_ns)])?
+                    if rows.is_empty() { .None } else { .Some(cell_str(rows, 0, 0, "workflow_id")?) }
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
+            }
+        }
+    }
+
+    fn migrate_definition(
+        req: flatline.workflow.DefinitionMigration,
+    ) fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                migrate_definition_tx(mut tx, req) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
+            }
         }
     }
 
@@ -2185,6 +2102,7 @@ pub layer Store.Sqlite(
     ) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 commit_transition_tx(mut tx, req) catch {
                     err => fail TxStoreError { err }
                 }
@@ -2198,17 +2116,18 @@ pub layer Store.Sqlite(
     fn commit_noop_transition(
         workflow_id: str,
         expected_revision: u64,
-        ack_signal_id: Option<str>,
+        ack_signal: Option<flatline.workflow.SignalRecord>,
         audit: flatline.workflow.AuditEntry,
         now_ns: u64,
     ) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 commit_noop_transition_tx(
                     mut tx,
                     workflow_id,
                     expected_revision,
-                    ack_signal_id,
+                    ack_signal,
                     audit,
                     now_ns,
                 ) catch {
@@ -2224,10 +2143,12 @@ pub layer Store.Sqlite(
     fn append_audit(
         workflow_id: str,
         audit: flatline.workflow.AuditEntry,
+        once_for_definition: Option<u32>,
     ) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
-                append_audit_tx(mut tx, workflow_id, audit) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                append_audit_tx(mut tx, workflow_id, audit, once_for_definition) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2241,16 +2162,24 @@ pub layer Store.Sqlite(
         workflow_id: str,
     ) -> Vec<flatline.workflow.AuditEntry> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            let rs = sql_query_params(
-                mut db,
-                "SELECT workflow_id, seq, revision, at_ns, kind, event_name, detail, idempotency_key FROM audit_log WHERE workflow_id = ? ORDER BY seq ASC",
-                [bsqlite.OwnedVal.text(workflow_id)],
-            )?
-            let out: Vec<flatline.workflow.AuditEntry> = Vec.with_capacity(rs.len())
-            for row in 0..rs.len() {
-                out.push(decode_audit_row(rs, row)?)
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    let rs = sql_query_params(
+                        mut db,
+                        "SELECT workflow_id, seq, revision, at_ns, kind, event_name, detail, idempotency_key FROM audit_log WHERE workflow_id = ? ORDER BY seq ASC",
+                        [bsqlite.OwnedVal.text(workflow_id)],
+                    )?
+                    let out: Vec<flatline.workflow.AuditEntry> = Vec.with_capacity(rs.len())
+                    for row in 0..rs.len() {
+                        out.push(decode_audit_row(rs, row)?)
+                    }
+                    out
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
             }
-            out
         }
     }
 
@@ -2258,7 +2187,15 @@ pub layer Store.Sqlite(
         idempotency_key: str,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            load_intent_db(mut db, idempotency_key)?
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    load_intent_db(mut db, idempotency_key)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
+            }
         }
     }
 
@@ -2266,16 +2203,24 @@ pub layer Store.Sqlite(
         workflow_id: str,
     ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            let rs = sql_query_params(
-                mut db,
-                "SELECT $INTENT_COLS FROM intents WHERE workflow_id = ? ORDER BY workflow_revision ASC, cmd_index ASC, idempotency_key ASC",
-                [bsqlite.OwnedVal.text(workflow_id)],
-            )?
-            let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.len())
-            for row in 0..rs.len() {
-                out.push(decode_intent_row(rs, row)?)
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    let rs = sql_query_params(
+                        mut db,
+                        "SELECT $INTENT_COLS FROM intents WHERE workflow_id = ? ORDER BY workflow_revision ASC, cmd_index ASC, idempotency_key ASC",
+                        [bsqlite.OwnedVal.text(workflow_id)],
+                    )?
+                    let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.len())
+                    for row in 0..rs.len() {
+                        out.push(decode_intent_row(rs, row)?)
+                    }
+                    out
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
             }
-            out
         }
     }
 
@@ -2287,24 +2232,55 @@ pub layer Store.Sqlite(
             return []
         }
         std.sync.Shared.with_mutex(handle) { mut db =>
-            let lim = bsqlite.OwnedVal.Int(clamp_limit_i64(limit))
-            let rs = match queue {
-                .Some(q) => sql_query_params(
-                    mut db,
-                    "SELECT $INTENT_COLS FROM intents WHERE status = 'DeadLetter' AND queue = ? ORDER BY updated_at_ns ASC, idempotency_key ASC LIMIT ?",
-                    [bsqlite.OwnedVal.text(q), move lim],
-                )?
-                .None => sql_query_params(
-                    mut db,
-                    "SELECT $INTENT_COLS FROM intents WHERE status = 'DeadLetter' ORDER BY updated_at_ns ASC, idempotency_key ASC LIMIT ?",
-                    [move lim],
-                )?
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    select_outcomes(mut db, .DeadLetter, .None, queue, .None, limit)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
             }
-            let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.len())
-            for row in 0..rs.len() {
-                out.push(decode_intent_row(rs, row)?)
+        }
+    }
+
+    fn list_unknown_outcomes(
+        queue: Option<str>,
+        limit: u64,
+    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        if limit == 0 {
+            return []
+        }
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    select_outcomes(mut db, .UnknownOutcome, .None, queue, .None, limit)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
             }
-            out
+        }
+    }
+
+    fn review_page(
+        status: flatline.workflow.ActivityStatus,
+        workflow_id: Option<str>,
+        queue: Option<str>,
+        after: Option<flatline.workflow.ReviewCursor>,
+        limit: u64,
+    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    select_outcomes(mut db, status, workflow_id, queue, after, limit)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
+            }
         }
     }
 
@@ -2313,10 +2289,13 @@ pub layer Store.Sqlite(
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
+        definition_version: u32,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
-                claim_intent_tx(mut tx, idempotency_key, owner, now_ns, lease_ttl_ns) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                let decision_ns = flatline.workflow.lease_clock_ns() catch { err => fail TxStoreError { err } }
+                claim_intent_tx(mut tx, idempotency_key, owner, decision_ns, lease_ttl_ns, definition_version) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2331,10 +2310,13 @@ pub layer Store.Sqlite(
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
+        definition_version: u32,
     ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
-                claim_next_due_tx(mut tx, queue, owner, now_ns, lease_ttl_ns) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                let decision_ns = flatline.workflow.lease_clock_ns() catch { err => fail TxStoreError { err } }
+                claim_next_due_tx(mut tx, queue, owner, decision_ns, lease_ttl_ns, definition_version) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2354,12 +2336,14 @@ pub layer Store.Sqlite(
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                let decision_ns = flatline.workflow.lease_clock_ns() catch { err => fail TxStoreError { err } }
                 heartbeat_intent_tx(
                     mut tx,
                     idempotency_key,
                     expected_attempt,
                     owner,
-                    now_ns,
+                    decision_ns,
                     lease_ttl_ns,
                     progress_json,
                 ) catch {
@@ -2380,6 +2364,7 @@ pub layer Store.Sqlite(
     ) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 update_intent_tx(mut tx, expected_attempt, expected_owner, intent, audit) catch {
                     err => fail TxStoreError { err }
                 }
@@ -2392,12 +2377,15 @@ pub layer Store.Sqlite(
 
     fn reconcile_intent_record(
         idempotency_key: str,
+        expected_attempt: u64,
         outcome: flatline.workflow.ReconciliationOutcome,
         now_ns: u64,
+        evidence: flatline.workflow.OperatorEvidence,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
-                reconcile_intent_tx(mut tx, idempotency_key, outcome, now_ns) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                reconcile_intent_tx(mut tx, idempotency_key, expected_attempt, outcome, now_ns, evidence) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2409,12 +2397,15 @@ pub layer Store.Sqlite(
 
     fn replay_dead_letter(
         idempotency_key: str,
+        expected_attempt: u64,
         now_ns: u64,
         reason: str,
+        evidence: flatline.workflow.OperatorEvidence,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
-                replay_dead_letter_tx(mut tx, idempotency_key, now_ns, reason) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                replay_dead_letter_tx(mut tx, idempotency_key, expected_attempt, now_ns, reason, evidence) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2431,7 +2422,9 @@ pub layer Store.Sqlite(
     ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
-                recover_expired_tx(mut tx, workflow_id, now_ns, limit) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                let decision_ns = flatline.workflow.lease_clock_ns() catch { err => fail TxStoreError { err } }
+                recover_expired_tx(mut tx, workflow_id, decision_ns, limit) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2453,6 +2446,7 @@ pub layer Store.Sqlite(
         }
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 sql_exec_params(
                     mut tx,
                     "INSERT OR REPLACE INTO queues (queue, paused, updated_at_ns) VALUES (?, ?, ?)",
@@ -2473,13 +2467,22 @@ pub layer Store.Sqlite(
 
     fn is_queue_paused(queue: str) -> bool fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            is_queue_paused_db(mut db, queue)?
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    is_queue_paused_db(mut db, queue)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
+            }
         }
     }
 
     fn schedule_timer(timer: flatline.workflow.TimerRecord) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 schedule_timer_tx(mut tx, timer) catch {
                     err => fail TxStoreError { err }
                 }
@@ -2493,6 +2496,7 @@ pub layer Store.Sqlite(
     fn cancel_timer(timer_id: str, now_ns: u64) -> bool fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 cancel_timer_tx(mut tx, timer_id, now_ns) catch {
                     err => fail TxStoreError { err }
                 }
@@ -2506,10 +2510,12 @@ pub layer Store.Sqlite(
     fn claim_due_timers(
         now_ns: u64,
         limit: u64,
+        definition_version: u32,
     ) -> Vec<flatline.workflow.TimerRecord> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
-                claim_due_timers_tx(mut tx, now_ns, limit) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                claim_due_timers_tx(mut tx, now_ns, limit, definition_version) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2524,6 +2530,7 @@ pub layer Store.Sqlite(
     ) -> bool fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 enqueue_signal_tx(mut tx, signal) catch {
                     err => fail TxStoreError { err }
                 }
@@ -2540,16 +2547,20 @@ pub layer Store.Sqlite(
         now_ns: u64,
         lease_ttl_ns: u64,
         limit: u64,
+        definition_version: u32,
     ) -> Vec<flatline.workflow.SignalRecord> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                let decision = flatline.workflow.lease_clock_ns() catch { err => fail TxStoreError { err } }
                 claim_pending_signals_tx(
                     mut tx,
                     workflow_id,
                     owner,
-                    now_ns,
+                    decision,
                     lease_ttl_ns,
                     limit,
+                    definition_version,
                 ) catch {
                     err => fail TxStoreError { err }
                 }
@@ -2560,10 +2571,11 @@ pub layer Store.Sqlite(
         }
     }
 
-    fn ack_signal(signal_id: str, now_ns: u64) fails { flatline.workflow.StoreError } {
+    fn ack_signal(claim: flatline.workflow.SignalRecord, now_ns: u64, confirm_only: bool) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
-                ack_signal_tx(mut tx, signal_id, now_ns) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                acknowledge_tx(mut tx, claim.workflow_id, claim, true, confirm_only) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2576,6 +2588,7 @@ pub layer Store.Sqlite(
     fn create_barrier(barrier: flatline.workflow.BatchBarrier) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 create_barrier_tx(mut tx, barrier) catch {
                     err => fail TxStoreError { err }
                 }
@@ -2594,6 +2607,7 @@ pub layer Store.Sqlite(
     ) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
             db.transaction_immediate { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 record_child_outcome_tx(
                     mut tx,
                     barrier_id,
@@ -2614,7 +2628,15 @@ pub layer Store.Sqlite(
         barrier_id: str,
     ) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            load_barrier_db(mut db, barrier_id)?
+            db.transaction { mut db =>
+                check_protocol(mut db) catch { err => fail TxStoreError { err } }
+                try {
+                    load_barrier_db(mut db, barrier_id)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_bsqlite_err(db_err)
+            }
         }
     }
 }

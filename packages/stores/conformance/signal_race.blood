@@ -1,0 +1,105 @@
+namespace flatline.store.conformance
+
+/// Two independently scheduled calls share the public signal ID.
+pub fn race_message(id: str, rival: bool) -> flatline.workflow.SignalRecord {
+    flatline.workflow.SignalRecord {
+        workflow_id: if rival && id == "recipient" { "other" } else { id.clone() }
+        signal_id: if rival && id == "distinct" { "second" } else { "race-$id" }
+        signal_name: if rival && id == "name" { "changed" } else { "receive" }
+        payload_json: if rival && id == "payload" { "2" } else { "1" }
+        created_at_ns: if rival { 21 } else { 20 }
+    }
+}
+
+pub fn compete_with_arrival(id: str) -> bool needs { flatline.workflow.Store }
+    fails { flatline.workflow.StoreError } {
+    if id == "migrate" {
+        flatline.workflow.Store.migrate_definition(flatline.workflow.DefinitionMigration {
+            workflow_id: id.clone(), workflow_type: "", expected_revision: 0,
+            expected_definition: 1, target_definition: 2, accepted_events: ["receive"],
+            operator: "test", evidence_ref: "compatible receiver"
+        })?
+        return true
+    }
+    if id == "complete" || id == "cancel" {
+        close_receiver(id, if id == "cancel" { .Cancelled } else { .Completed }, .None)?
+        return true
+    }
+    flatline.workflow.Store.enqueue_signal(race_message(id, true))?
+}
+
+/// Keep the actual winning call outside the journal to check it independently after restart.
+pub fn record_arrival_winner(
+    id: str,
+    arrival: Result<bool, flatline.workflow.StoreError>,
+    other: Result<bool, flatline.workflow.StoreError>,
+) -> bool needs { std.test.Asserts } {
+    if id == "complete" || id == "cancel" {
+        assert (arrival == .Ok(true) && other is .Err(.InvalidState { .. }))
+            || (other == .Ok(true) && arrival is .Err(.InvalidState { .. }))
+    } else if id == "distinct" || id == "migrate" {
+        assert arrival == .Ok(true) && other == .Ok(true)
+    } else if id == "equal" {
+        assert (arrival == .Ok(true) && other == .Ok(false))
+            || (other == .Ok(true) && arrival == .Ok(false))
+    } else {
+        assert (arrival == .Ok(true) && other is .Err(.AlreadyExists { .. }))
+            || (other == .Ok(true) && arrival is .Err(.AlreadyExists { .. }))
+    }
+    arrival == .Ok(true)
+}
+
+pub fn inspect_arrival_winners(winners: Vec<(str, bool)>)
+    needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError } {
+    for (id, arrival) in winners {
+        let envelope = flatline.workflow.Store.load_workflow(id)?
+        let history = flatline.workflow.Store.audit_log(id)?
+        if id == "migrate" {
+            assert arrival && envelope.definition_version == 2 && envelope.revision == 1
+            assert history.len() == 2 && history[1].kind == .DefinitionMigrated
+            let scope_id: Option<str> = .Some(id.clone())
+            assert flatline.workflow.Store.claim_pending_signals(scope_id, "old", 0, PROTO_LEASE_TTL_NS, 2, 1)? == []
+            let migrated = flatline.workflow.Store.claim_pending_signals(scope_id, "new", 0, PROTO_LEASE_TTL_NS, 2, 2)?
+            assert migrated.len() == 1 && migrated[0].signal_id == "race-migrate"
+            assert migrated[0].payload_json == "1" && migrated[0].claim_generation == 1
+            flatline.workflow.Store.commit_noop_transition(id, 1, .Some(migrated[0].clone()), flatline.workflow.AuditEntry {
+                workflow_id: id.clone(), revision: 1, seq: 0, at_ns: 22, kind: .SignalProcessed,
+                event_name: "receive", detail: migrated[0].signal_id.clone()
+            }, 22)?
+            assert !flatline.workflow.Store.enqueue_signal(race_message(id, false))?
+            assert flatline.workflow.Store.claim_pending_signals(scope_id, "new", 0, PROTO_LEASE_TTL_NS, 2, 2)? == []
+            let final_log = flatline.workflow.Store.audit_log(id)?
+            assert final_log.len() == 3 && final_log[2].kind == .SignalProcessed && final_log[2].detail == "race-migrate"
+            continue
+        }
+        let closing = id == "complete" || id == "cancel"
+        if closing && !arrival {
+            let expected = if id == "cancel" { flatline.workflow.Closure.Cancelled }
+                else { flatline.workflow.Closure.Completed }
+            assert envelope.closure == expected && envelope.revision == 1
+            assert history.len() == 2 && history[1].event_name == "finish"
+            assert flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "reader", 0, PROTO_LEASE_TTL_NS, 2)?.is_empty()
+            continue
+        }
+        assert envelope.closure == .Open && envelope.revision == 0 && history.len() == 1
+        let expected = race_message(id, !arrival)
+        let claims = flatline.workflow.Store.claim_pending_signals(
+            .Some(expected.workflow_id.clone()), "reader", 0, PROTO_LEASE_TTL_NS, 2,
+        )?
+        if id == "distinct" {
+            assert claims.len() == 2 && claims[1].signal_id == "second"
+            assert claims[1].claim_generation == 1 && claims[1].created_at_ns == 21
+            flatline.workflow.Store.ack_signal(claims[1], 0)?
+        } else {
+            assert claims.len() == 1
+        }
+        assert claims[0].claim_generation == 1
+        let row = claims[0].clone()
+        assert row.workflow_id == expected.workflow_id && row.signal_id == expected.signal_id
+        assert row.signal_name == expected.signal_name && row.payload_json == expected.payload_json
+        assert row.created_at_ns == expected.created_at_ns
+        flatline.workflow.Store.ack_signal(row, 0)?
+        assert !flatline.workflow.Store.enqueue_signal(expected)?
+    }
+    assert flatline.workflow.Store.claim_pending_signals(.None, "reader", 0, PROTO_LEASE_TTL_NS, 20)?.is_empty()
+}

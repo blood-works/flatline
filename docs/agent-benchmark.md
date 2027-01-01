@@ -55,7 +55,12 @@ python3 tools/agents/benchmark.py prepare retry
 python3 tools/agents/benchmark.py prepare retry --baseline
 ```
 
-Choose retry, saga, crash, sync or payment. Start a fresh agent with no prior
+The original trials used retry, saga, crash, sync and payment. The 0.1.1
+regression suite also plants two recovery faults. `lease` accepts a late
+settlement and `reconciliation` accepts evidence from an earlier attempt.
+The historical timings cover only the original five cases.
+
+Start a fresh agent with no prior
 conversation for each directory. Give it the same assignment in each condition.
 
 > Work only in the assigned directory. Read assignment.json and the available

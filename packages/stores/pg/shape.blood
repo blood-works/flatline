@@ -1,0 +1,52 @@
+namespace flatline.store.pg
+
+/// Hold the relations against ALTER/DROP while reading the catalog. The
+/// advisory lock already serialises cooperating initialisers. ACCESS SHARE
+/// allows normal workers to continue reading and writing the active journal.
+priv fn verify_shape(mut tx: pg.Conn, legacy: bool)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let _ = tx.simple_query("LOCK TABLE schema_meta, workflows, intents, timers, signals, barriers, barrier_children, queues, audit_log IN ACCESS SHARE MODE") catch {
+        err => fail map_pg_err(err)
+    }
+    let rows = pg_query(mut tx, """
+WITH usable_keys AS (
+    SELECT c.conrelid, c.contype, c.conkey
+    FROM pg_catalog.pg_constraint c
+    JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid AND i.indrelid = c.conrelid
+    WHERE c.contype IN ('p', 'u') AND c.convalidated AND NOT c.condeferrable
+      AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
+      AND i.indpred IS NULL AND i.indexprs IS NULL
+)
+SELECT t.relname::text, a.attname::text, upper(pg_catalog.format_type(a.atttypid, a.atttypmod)),
+       a.attnotnull, coalesce(array_position(pk.conkey, a.attnum), 0)::bigint,
+       EXISTS (SELECT 1 FROM usable_keys u
+               WHERE u.conrelid = t.oid AND u.contype = 'u' AND u.conkey = ARRAY[a.attnum])
+FROM pg_catalog.pg_class t
+JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid
+LEFT JOIN usable_keys pk ON pk.conrelid = t.oid AND pk.contype = 'p'
+WHERE t.relnamespace = current_schema()::regnamespace AND t.relkind = 'r'
+  AND pg_catalog.pg_table_is_visible(t.oid)
+  AND t.relname IN ('schema_meta','workflows','intents','timers','signals','barriers','barrier_children','queues','audit_log')
+  AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
+""", [], 0, pg.PrepareMode.None)?
+    let columns: Vec<flatline.workflow.JournalColumn> = []
+    let dedupe = false
+    for i in 0..rows.rows.len() {
+        let table = cell_str(rows, i, 0, "relname")?
+        let name = cell_str(rows, i, 1, "attname")?
+        if table == "workflows" && name == "dedupe_key" {
+            dedupe = cell_bool(rows, i, 5, "unique")?
+        }
+        columns.push(flatline.workflow.JournalColumn {
+            table
+            name
+            storage: cell_str(rows, i, 2, "type")?
+            mandatory: cell_bool(rows, i, 3, "attnotnull")?
+            primary: cell_i64(rows, i, 4, "pk")?
+        })
+    }
+    flatline.workflow.verify_journal_columns(columns, "BIGINT", "BOOLEAN", legacy)?
+    if !dedupe {
+        fail flatline.workflow.StoreError.InvalidState { detail: "missing unique constraint on workflows.dedupe_key" }
+    }
+}

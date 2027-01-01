@@ -1,0 +1,59 @@
+namespace flatline.example.demo
+
+/// This demo recognises exactly the order.fulfillment definition shipped by
+/// the 0.1.0 writer. Never infer a binding from the latest deployed handler.
+priv fn bind_historical_orders() needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let retained: u64 = 0
+    loop {
+        let page = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+            workflow_type: .Some(WORKFLOW_TYPE)
+            definition_version: .Some(0)
+            limit: std.u64.saturating_add(64, retained)
+        })?
+        if page.len() <= retained {
+            return
+        }
+        retained = 0
+        for old in page {
+            // An interrupted first submit carries no authoritative input. A quarantined
+            // run was deliberately fenced. Neither can be released by a historical import.
+            let fenced = old.revision == 0
+            let history = flatline.workflow.Store.audit_log(old.workflow_id)?
+            for entry in history {
+                if (entry.kind == .DefinitionMigrated && entry.event_name == "workflow_quarantined")
+                    || (entry.kind == .TransitionRejected && entry.event_name == "legacy_input_blocked")
+                {
+                    fenced = true
+                }
+            }
+            if fenced {
+                retained += 1
+                continue
+            }
+            if inspect_order_v1(old, history)? is .Some(problem) {
+                flatline.workflow.Store.append_audit(old.workflow_id, flatline.workflow.AuditEntry {
+                    workflow_id: old.workflow_id.clone()
+                    revision: old.revision
+                    seq: 0
+                    at_ns: flatline.workflow.lease_clock_ns()?
+                    kind: .TransitionRejected
+                    event_name: "legacy_input_blocked"
+                    detail: std.json.encode(problem)
+                }, .Some(0))?
+                retained += 1
+                continue
+            }
+            flatline.workflow.Store.migrate_definition(flatline.workflow.DefinitionMigration {
+                workflow_id: old.workflow_id.clone()
+                workflow_type: WORKFLOW_TYPE
+                expected_revision: old.revision
+                expected_definition: 0
+                target_definition: 1
+                accepted_events: ["activity.succeeded", "activity.failed", "activity.dead_letter", "activity.unknown_outcome"]
+                accepted_activities: ["reserve_inventory", "charge_payment", "ship_order", "refund_payment", "release_inventory"]
+                operator: "flatline-demo"
+                evidence_ref: "cli-v0.1.0/order.fulfillment/v1"
+            })?
+        }
+    }
+}

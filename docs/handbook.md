@@ -2,6 +2,8 @@
 
 Flatline 0.1.1 uses Blood 0.0.28. Begin with one failure a user would notice. If a publishing tool accepts a report but the reply disappears, what stops another worker from publishing it again?
 
+For a failure to test, browse the [open workflow engine issues](workflow-engine-issues.md). Each report links to its upstream tracker and suggests a Flatline regression. The [core reliability plan](core-reliability.md) records implementation status and evidence.
+
 ## Install the Flatline CLI
 
 ```sh

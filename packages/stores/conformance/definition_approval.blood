@@ -1,0 +1,114 @@
+namespace flatline.store.conformance
+
+@derive(Copy)
+priv struct ApprovalRule {
+    required: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum ApprovalEvent { Approve }
+
+@derive(Copy, Eq, Show)
+priv enum ApprovalCommand { Publish }
+
+impl flatline.state.Machine<u32, ApprovalEvent, ApprovalCommand> for ApprovalRule {
+    fn initial(_m: ApprovalRule) -> u32 { 0 }
+
+    fn step(m: ApprovalRule, count: u32, _event: ApprovalEvent)
+        -> flatline.state.Transition<u32, ApprovalCommand> {
+        if count >= m.required {
+            return flatline.state.ignore(count, "already approved")
+        }
+        if count + 1 == m.required {
+            return flatline.state.accept(count + 1, [ApprovalCommand.Publish])
+        }
+        flatline.state.accept_quiet(count + 1)
+    }
+
+    fn events(m: ApprovalRule, count: u32, mut events: Vec<ApprovalEvent>) {
+        if count < m.required {
+            events.push(ApprovalEvent.Approve)
+        }
+    }
+
+    fn event_name(_m: ApprovalRule, _event: ApprovalEvent) -> str { "approve" }
+}
+
+priv fn approve_document(id: str, required: u32)
+    -> flatline.workflow.AppliedTransition<u32, ApprovalCommand> needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.apply_event(
+        ApprovalRule { required }, id, 1, ApprovalEvent.Approve,
+        flatline.workflow.ApplyEventOptions { definition_version: required },
+        { _version, raw => raw.clone() },
+        { _cmd => flatline.workflow.CommandSpec {
+            queue: "approval"
+            activity_name: "publish"
+            payload_json: "{}"
+            retry_profile: .Some(flatline.workflow.RetryProfile {
+                version: 1, base_ns: 1, max_ns: 1, max_retries: 3,
+                jitter: .Fixed, on_exhausted: .SendToDeadLetter
+            })
+        } },
+    )?
+}
+
+/// Create two runs with identical type, state schema, revision and state, but
+/// different approval rules. Persist both before opening the next worker.
+pub fn verify_approval_setup() needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError } {
+    for version in [1u32, 2u32] {
+        let _ = flatline.workflow.init_workflow_deduped(
+            ApprovalRule { required: version }, "approval-$version", 1,
+            flatline.workflow.InitWorkflowOptions {
+                workflow_type: "document"
+                definition_version: version
+            },
+        )?
+    }
+    let first = flatline.workflow.Store.load_workflow("approval-1")?
+    let second = flatline.workflow.Store.load_workflow("approval-2")?
+    assert first.state_json == second.state_json && first.schema_version == second.schema_version
+    assert first.revision == second.revision && first.workflow_type == second.workflow_type
+    assert first.definition_version == 1 && second.definition_version == 2
+}
+
+/// The same approval must publish exactly once on v1 and await a second vote on v2.
+pub fn verify_approval_handlers() needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError } {
+    for version in [1u32, 2u32] {
+        let id = "approval-$version"
+        let original = flatline.workflow.Store.load_workflow(id)?
+        let audit = flatline.workflow.Store.audit_log(id)?
+        assert (try approve_document(id, 3 - version)) is .Err(.Store(.InvalidState { .. }))
+        assert flatline.workflow.Store.load_workflow(id)? == original
+        assert flatline.workflow.Store.audit_log(id)? == audit
+        assert flatline.workflow.Store.list_intents(id)? == []
+        let first = approve_document(id, version)?
+        assert first.scheduled_keys.len() == if version == 1 { 1u64 } else { 0u64 }
+    }
+    assert approve_document("approval-2", 2)?.scheduled_keys.len() == 1
+    assert approve_document("approval-1", 1)?.scheduled_keys.is_empty()
+    assert approve_document("approval-2", 2)?.scheduled_keys.is_empty()
+}
+
+/// Verify the commands and journal after the second reopen.
+pub fn verify_approval_journal() needs {
+    flatline.workflow.Store, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.KeyError } {
+    for version in [1u32, 2u32] {
+        let id = "approval-$version"
+        let env = flatline.workflow.Store.load_workflow(id)?
+        assert env.definition_version == version && env.schema_version == 1
+        assert env.revision == version.to_u64()
+        let work = flatline.workflow.Store.list_intents(id)?
+        assert work.len() == 1
+        assert work[0].idempotency_key == flatline.workflow.new_idempotency_key(id, version.to_u64(), 0, "publish")?
+        let audit = flatline.workflow.Store.audit_log(id)?
+        assert audit.len() == 2 + version.to_u64()
+        assert audit[0].kind == .Initialized && audit[1].kind == .TransitionAccepted
+        assert audit[version.to_u64()].kind == .TransitionAccepted
+        assert audit[version.to_u64() + 1].kind == .TransitionIgnored
+    }
+}

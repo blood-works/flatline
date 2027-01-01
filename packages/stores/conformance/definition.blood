@@ -1,0 +1,131 @@
+namespace flatline.store.conformance
+
+/// Simulate a version change after a command is scheduled, before it is leased.
+pub fn verify_definition_migration() needs {
+    flatline.workflow.Store, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    seed_protocol_fixture(1)?
+    let original = flatline.workflow.Store.load_workflow(PROTO_WF_ID)?
+    let command = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+    let old_log = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    let forged = original.clone()
+    forged.definition_version = 2
+    forged.revision += 1
+    assert (try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: original.revision
+        next: forged
+        audit: flatline.workflow.AuditEntry {
+            seq: 0, revision: 2, at_ns: 5, workflow_id: PROTO_WF_ID, kind: .TransitionAccepted
+        }
+    })) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == old_log
+    let request = flatline.workflow.DefinitionMigration {
+        workflow_id: PROTO_WF_ID
+        workflow_type: original.workflow_type.clone()
+        expected_revision: original.revision
+        expected_definition: 1
+        target_definition: 2
+        operator: "test-operator"
+        accepted_events: ["confirm", "renamed", "activity.succeeded", "activity.failed", "activity.dead_letter", "activity.unknown_outcome"]
+        accepted_activities: ["charge"]
+        evidence_ref: "approved-compatibility-17"
+    }
+    flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+        workflow_id: PROTO_WF_ID, timer_id: "due", event_name: "confirm", fire_at_ns: 5, kind: .OneShot
+    })?
+    let incompatible = request.clone()
+    incompatible.accepted_events = ["renamed", "activity.succeeded", "activity.failed", "activity.dead_letter", "activity.unknown_outcome"]
+    assert (try flatline.workflow.Store.migrate_definition(incompatible)) is .Err(.InvalidState { .. })
+    incompatible.accepted_events = request.accepted_events.clone()
+    incompatible.accepted_activities = ["renamed-command"]
+    assert (try flatline.workflow.Store.migrate_definition(incompatible)) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.load_workflow(PROTO_WF_ID)? == original
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == old_log
+    flatline.workflow.Store.migrate_definition(request)?
+    assert (try flatline.workflow.Store.migrate_definition(request)) is .Err(.Conflict { .. })
+    let migrated = flatline.workflow.Store.load_workflow(PROTO_WF_ID)?
+    assert migrated.definition_version == 2 && migrated.revision == original.revision + 1
+    assert migrated.state_json == original.state_json && migrated.schema_version == original.schema_version
+    assert flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)? == command
+    let log = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    assert log.len() == old_log.len() + 1
+    assert log[old_log.len()].kind == .DefinitionMigrated
+    assert log[old_log.len()].detail == std.json.encode(request)
+
+    // Two readers can inspect the same revision before either posts its
+    // diagnostic. Preserve other evidence, including ordinary repeated events.
+    let note = flatline.workflow.AuditEntry {
+        workflow_id: PROTO_WF_ID, revision: migrated.revision, seq: 0, at_ns: 7,
+        kind: .TransitionRejected, event_name: "input_blocked", detail: "field absent"
+    }
+    let stale = note.clone()
+    stale.revision = original.revision
+    assert (try flatline.workflow.Store.append_audit(PROTO_WF_ID, stale, .Some(2))) is .Err(.Conflict { .. })
+    assert (try flatline.workflow.Store.append_audit(PROTO_WF_ID, note, .Some(1))) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == log
+    flatline.workflow.Store.append_audit(PROTO_WF_ID, note, .Some(2))?
+    let other = note.clone()
+    other.detail = "another field"
+    flatline.workflow.Store.append_audit(PROTO_WF_ID, other, .Some(2))?
+    note.at_ns = 8
+    flatline.workflow.Store.append_audit(PROTO_WF_ID, note, .Some(2))?
+    let reviewed = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    assert reviewed.len() == log.len() + 2
+    assert reviewed[log.len()].detail == "field absent" && reviewed[log.len()].at_ns == 7
+    assert reviewed[log.len() + 1].detail == "another field"
+    flatline.workflow.Store.append_audit(PROTO_WF_ID, note)?
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)?.len() == log.len() + 3
+}
+
+/// Reopen first. A delayed worker cannot claim the migrated command, signal or timer.
+pub fn verify_definition_claims() needs {
+    flatline.workflow.Store, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    let wf = flatline.workflow.Store.load_workflow(PROTO_WF_ID)?
+    assert wf.definition_version == 2 && wf.revision == 2
+    assert flatline.workflow.Store.list_workflows(flatline.workflow.Filter { definition_version: .Some(1) })? == []
+    assert flatline.workflow.Store.list_workflows(flatline.workflow.Filter { definition_version: .Some(2) })? == [wf.clone()]
+    assert (try flatline.workflow.Store.claim_intent(PROTO_INTENT_KEY, "old", 1, 100)) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.claim_next_due(PROTO_QUEUE, "old", 1, 100)? == .None
+    assert flatline.workflow.Store.claim_due_timers(10, 1)? == []
+    assert flatline.workflow.Store.claim_due_timers(10, 1, 2)?.len() == 1
+    assert flatline.workflow.Store.claim_pending_signals(.None, "old", 10, 100, 1)? == []
+    let signals = flatline.workflow.Store.claim_pending_signals(.Some(PROTO_WF_ID), "new", 10, 1_000_000_000, 1, 2)?
+    assert signals.len() == 1 && signals[0].signal_name == "confirm"
+    let req = flatline.workflow.DefinitionMigration {
+        workflow_id: PROTO_WF_ID, workflow_type: wf.workflow_type.clone(),
+        expected_revision: 2, expected_definition: 2, target_definition: 3,
+        accepted_events: ["activity.succeeded", "activity.failed", "activity.dead_letter", "activity.unknown_outcome"]
+        accepted_activities: ["charge"]
+        operator: "test-operator", evidence_ref: "approved-compatibility-18"
+    }
+    assert (try flatline.workflow.Store.migrate_definition(req)) is .Err(.InvalidState { .. })
+    flatline.workflow.Store.ack_signal(signals[0], 12)?
+    let renamed = flatline.workflow.SignalRecord {
+        workflow_id: PROTO_WF_ID, signal_id: "upgrade-input", signal_name: "renamed"
+    }
+    assert flatline.workflow.Store.enqueue_signal(renamed)?
+    assert (try flatline.workflow.Store.migrate_definition(req)) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.load_workflow(PROTO_WF_ID)? == wf
+    let next = flatline.workflow.Store.claim_pending_signals(.Some(PROTO_WF_ID), "new", 13, 1_000_000_000, 1, 2)?
+    assert next.len() == 1 && next[0].signal_name == "renamed"
+    flatline.workflow.Store.ack_signal(next[0], 14)?
+    assert !flatline.workflow.Store.enqueue_signal(renamed)?
+    assert flatline.workflow.Store.claim_pending_signals(.Some(PROTO_WF_ID), "new", 15, 1_000_000_000, 1, 2)? == []
+    let .Some(claimed) = flatline.workflow.Store.claim_next_due(PROTO_QUEUE, "new", 1, 30_000_000_000, 2)? else {
+        assert false
+        return
+    }
+    assert claimed.attempt == 1 && claimed.idempotency_key == PROTO_INTENT_KEY
+    assert (try flatline.workflow.Store.migrate_definition(req)) is .Err(.InvalidState { .. })
+    let parked = claimed.clone()
+    parked.status = .UnknownOutcome
+    flatline.workflow.Store.update_intent(1, "new", parked, flatline.workflow.AuditEntry {
+        workflow_id: PROTO_WF_ID, seq: 0, revision: 2, at_ns: 12, kind: .ActivityUnknownOutcome
+    })?
+    let before = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+    flatline.workflow.Store.migrate_definition(req)?
+    assert flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)? == before
+    assert before.status == .UnknownOutcome && before.attempt == 1
+    assert flatline.workflow.Store.claim_next_due(PROTO_QUEUE, "newer", 12, 300, 3)? == .None
+}

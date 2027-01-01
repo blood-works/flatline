@@ -1,0 +1,84 @@
+namespace flatline.store.pg
+
+// C031. Request shutdown on the claim-return boundary, after the actual
+// PostgreSQL transaction committed and before the runner receives its ticket.
+priv layer Store.StopAtClaim(
+    move stop: std.tasks.CancelSource,
+): flatline.workflow.Store needs { flatline.workflow.Store } {
+    defer std.tasks.CancelSource.close(move stop)
+
+    fn claim_next_due(
+        queue: str, owner: str, now_ns: u64, lease_ttl_ns: u64, definition_version: u32,
+    ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        let reply = flatline.workflow.Store.claim_next_due(queue, owner, now_ns, lease_ttl_ns, definition_version)?
+        stop.cancel()
+        reply
+    }
+    ..
+}
+
+priv layer UncertainCharge(move calls: std.sync.Shared<std.sync.Mutex<u64>>): flatline.runner.ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> { .None }
+    fn execute(_ctx: flatline.runner.ActivityContext) -> flatline.runner.ActivityOutcome {
+        std.sync.Shared.with_mutex(calls) { mut n => n = n + 1 }
+        .UnknownOutcome { reason: "reply lost" }
+    }
+}
+
+@tag("pg")
+test "pg shutdown before claim delivery drains one uncertain charge and never reclaims it" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_claim_stop")?
+        let calls = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        {
+            let store = open_pg_pool(url, 8)?
+            defer Store.close(move store)
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            provide {
+                Store.Postgres(store)
+                Store.StopAtClaim(stop.share())
+                UncertainCharge(calls.share())
+                PgE2eDriver(std.tasks.CancelSource.new())
+            } {
+                flatline.store.conformance.seed_protocol_fixture(1)?
+                let stats = flatline.runner.run_until_cancelled(flatline.runner.Config {
+                    worker_id: "worker"
+                    queues: [flatline.runner.QueueConfig {
+                        queue: "proto-q", max_concurrency: 1, retry_policy: pg_test_retry_policy()?,
+                        lease_ttl_ns: 30_000_000_000, heartbeat_interval_ns: 5_000_000_000,
+                    }]
+                }, stop)?
+                assert stats.claimed == 1 && stats.unknown_outcomes == 1
+                assert stats.succeeded == 0 && stats.retried == 0
+            }
+            assert store.stats().in_use == 0
+        }
+        assert std.sync.Shared.with_mutex(calls) { mut n => n } == 1
+        for _pass in 0..2 {
+            let reopened = Store.open_url(url)?
+            defer Store.close(move reopened)
+            provide { Store.Postgres(reopened) } {
+                let intent = flatline.workflow.Store.load_intent("8:wf-proto/1/0/6:charge")?
+                assert intent.status == .UnknownOutcome && intent.error_detail == "reply lost"
+                assert intent.attempt == 1 && intent.lease_owner.is_empty()
+                assert flatline.workflow.Store.recover_expired(.None, std.u64.MAX, 10)? == []
+                assert flatline.workflow.Store.claim_next_due("proto-q", "worker", 1, 100)? == .None
+                let history = flatline.workflow.Store.audit_log("wf-proto")?
+                assert history.len() == 3 && history[2].kind == .ActivityUnknownOutcome
+            }
+        }
+    }
+}

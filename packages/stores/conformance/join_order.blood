@@ -1,0 +1,105 @@
+namespace flatline.store.conformance
+
+// Order 0 cancels before reporting, 1 reports before cancelling,
+// 2 completes normally and 3 tries to close the parent before child cancellation.
+// 4 loses the provider receipt before reporting. 5 leaves the activity pending.
+pub fn join_order_setup(order: u64) needs { flatline.workflow.Store, std.test.Asserts, std.sys.Clock }
+    fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError } {
+    open_receiver("lot")?
+    register_batch_child("inspection", "lot", "check")?
+    flatline.workflow.Store.create_barrier(flatline.workflow.BatchBarrier {
+        parent_workflow_id: "lot", barrier_id: "check", total: 1,
+        required_children: ["inspection"], completion_event: "release",
+    })?
+    assert (try close_receiver("lot", .Completed, .None)) is .Err(.InvalidState { .. })
+    if order >= 4 {
+        let env = flatline.workflow.Store.load_workflow("inspection")?
+        env.revision = 1
+        let key = flatline.workflow.new_idempotency_key("inspection", 1, 0, "assay")?
+        flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+            expected_revision: 0, next: env,
+            intents: [flatline.workflow.ActivityIntent {
+                idempotency_key: key.clone(), workflow_id: "inspection", workflow_revision: 1,
+                cmd_index: 0, queue: PROTO_QUEUE, activity_name: "assay", payload_json: "{}", status: .Pending,
+            }],
+            audit: flatline.workflow.AuditEntry {
+                seq: 0, workflow_id: "inspection", revision: 1, at_ns: wall_now_ns(), kind: .TransitionAccepted,
+            },
+        })?
+        if order == 4 {
+            let ticket = flatline.workflow.begin_activity(key, "worker", PROTO_LEASE_TTL_NS)?
+            let parked = flatline.workflow.mark_unknown_outcome(move ticket, "lost receipt")?
+            assert parked.status == .UnknownOutcome
+        }
+    }
+    if order == 0 {
+        close_receiver("inspection", .Cancelled, .None)?
+        let refused = try flatline.workflow.complete_child_workflow("check", "inspection", .Succeeded)
+        assert refused is .Err(.Store(.InvalidState { .. }))
+        assert !flatline.workflow.Store.load_barrier("check")?.completed
+        let failure = flatline.workflow.complete_child_workflow("check", "inspection", .Failed)?
+        assert failure.failed == 1 && failure.succeeded == 0
+    } else if order == 2 {
+        close_receiver("inspection", .Completed, .None)?
+        let valid = flatline.workflow.complete_child_workflow("check", "inspection", .Succeeded)?
+        assert valid.completed && valid.succeeded == 1
+    } else {
+        let before = flatline.workflow.Store.load_barrier("check")?
+        let refused = try flatline.workflow.complete_child_workflow("check", "inspection", .Succeeded)
+        assert refused is .Err(.Store(.InvalidState { .. }))
+        assert flatline.workflow.Store.load_barrier("check")? == before
+        if order == 1 { close_receiver("inspection", .Cancelled, .None)? }
+    }
+}
+
+pub fn join_order_reopen(order: u64, stage: u64) needs { flatline.workflow.Store, std.test.Asserts, std.sys.Clock }
+    fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    let barrier = flatline.workflow.Store.load_barrier("check")?
+    if order == 0 || order == 2 {
+        assert barrier.completed && barrier.revision == 1
+        assert barrier.succeeded == (if order == 0 { 0u64 } else { 1u64 })
+        if stage == 1 {
+            let ready = flatline.workflow.claim_signals(.Some("lot"), "worker", 30_000_000_000, 2)?
+            assert ready.len() == 1 && ready[0].payload_json == std.json.encode(barrier)
+            let decision = if barrier.failed == 0 { flatline.workflow.Closure.Completed } else { flatline.workflow.Closure.Cancelled }
+            close_receiver("lot", decision, .Some(ready[0].clone()))?
+        }
+    } else {
+        assert !barrier.completed && barrier.revision == 0 && barrier.succeeded == 0 && barrier.failed == 0
+        assert flatline.workflow.claim_signals(.Some("lot"), "worker", 30_000_000_000, 2)?.is_empty()
+        assert (try close_receiver("lot", .Completed, .None)) is .Err(.InvalidState { .. })
+        if order == 3 && stage == 1 { close_receiver("inspection", .Cancelled, .None)? }
+        let repeat = try flatline.workflow.complete_child_workflow("check", "inspection", .Succeeded)
+        assert repeat is .Err(.Store(.InvalidState { .. }))
+        assert flatline.workflow.Store.load_barrier("check")? == barrier
+    }
+    let child = flatline.workflow.Store.load_workflow("inspection")?
+    let parent = flatline.workflow.Store.load_workflow("lot")?
+    if order >= 4 {
+        assert child.closure == .Open && child.revision == 1
+        let work = flatline.workflow.Store.list_intents("inspection")?
+        assert work.len() == 1
+        if order == 4 { assert work[0].status == .UnknownOutcome && work[0].attempt == 1 }
+        else { assert work[0].status == .Pending && work[0].attempt == 0 }
+    } else {
+        assert child.closure == (if order == 2 { flatline.workflow.Closure.Completed } else { flatline.workflow.Closure.Cancelled })
+    }
+    if order == 0 || order == 2 {
+        assert parent.closure == (if order == 0 { flatline.workflow.Closure.Cancelled } else { flatline.workflow.Closure.Completed })
+        assert flatline.workflow.Store.audit_log("lot")?.len() == 3
+    } else {
+        assert parent.closure == .Open && parent.revision == 0
+        assert flatline.workflow.Store.audit_log("lot")?.len() == 1
+    }
+}
+
+test "memory named child report and cancellation order" {
+    for order in 0u64..6 {
+        let store = flatline.workflow.MemoryStore.new()
+        defer flatline.workflow.MemoryStore.close(move store)
+        provide { std.sys.Clock.Live, flatline.workflow.Store.Memory(store.handle()) } {
+            join_order_setup(order)?
+            for stage in 1u64..3 { join_order_reopen(order, stage)? }
+        }
+    }
+}

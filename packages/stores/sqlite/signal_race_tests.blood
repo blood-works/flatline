@@ -1,0 +1,54 @@
+namespace flatline.store.sqlite
+
+test "sqlite signal arrival races workflow closure and competing public writers after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("flatline-signal-writers")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("start.db")?
+        let winners: Vec<(str, bool)> = []
+        {
+            let store = Store.open(path)?
+            defer Store.close(move store)
+            let peer = Store.open(path)?
+            defer Store.close(move peer)
+            provide { Store.Sqlite(store.handle()) } {
+                flatline.store.conformance.open_receiver("other")?
+                for id in ["equal", "distinct", "name", "payload", "recipient", "complete", "cancel", "migrate"] {
+                    flatline.store.conformance.open_receiver(id)?
+                    let ready = std.tasks.CancelSource.new()
+                    defer std.tasks.CancelSource.close(move ready)
+                    let go = std.tasks.CancelSource.new()
+                    defer std.tasks.CancelSource.close(move go)
+                    scope {
+                        let task = fork {
+                            let started = ready.share()
+                            defer std.tasks.CancelSource.close(move started)
+                            let gate = go.share()
+                            defer std.tasks.CancelSource.close(move gate)
+                            let message = flatline.store.conformance.race_message(id, false)
+                            started.cancel()
+                            let racing = gate.token().wait_timeout(5000000000)
+                            let submitted = try flatline.workflow.Store.enqueue_signal(message)
+                            (racing, submitted)
+                        }
+                        let (started, other) = provide { Store.Sqlite(peer.handle()) } {
+                            let available = ready.token().wait_timeout(5000000000)
+                            go.cancel()
+                            let result = try flatline.store.conformance.compete_with_arrival(id)
+                            (available, result)
+                        }
+                        let (racing, arrival) = std.tasks.Task.join_ok(move task)
+                        assert started && racing
+                        let first = flatline.store.conformance.record_arrival_winner(id, arrival, other)
+                        winners.push((id.clone(), first))
+                    }
+                }
+            }
+        }
+        let reopened = Store.open(path)?
+        defer Store.close(move reopened)
+        provide { Store.Sqlite(reopened.handle()) } {
+            flatline.store.conformance.inspect_arrival_winners(winners)?
+        }
+    }
+}

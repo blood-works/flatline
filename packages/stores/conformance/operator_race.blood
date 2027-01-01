@@ -1,0 +1,161 @@
+namespace flatline.store.conformance
+
+@derive(Copy)
+priv struct DeliveryWindow {}
+
+@derive(Copy, Eq, Show)
+priv enum DeliveryEvent { Dispatch, Expire }
+
+impl flatline.state.Machine<u64, DeliveryEvent, ShippingCommand> for DeliveryWindow {
+    fn initial(_m: DeliveryWindow) -> u64 { 0 }
+    fn step(_m: DeliveryWindow, state: u64, event: DeliveryEvent)
+        -> flatline.state.Transition<u64, ShippingCommand> {
+        if state != 0 { return flatline.state.ignore(state, "window closed") }
+        match event {
+            .Dispatch => flatline.state.accept(1, [ShippingCommand.Ship, ShippingCommand.Notify])
+            .Expire => flatline.state.accept(2, [ShippingCommand.Notify])
+        }
+    }
+    fn events(_m: DeliveryWindow, state: u64, mut events: Vec<DeliveryEvent>) {
+        if state == 0 {
+            events.push(.Dispatch)
+            events.push(.Expire)
+        }
+    }
+    fn event_name(_m: DeliveryWindow, e: DeliveryEvent) -> str { std.text.show(e) }
+}
+
+priv fn deliver_window(id: str, signal: flatline.workflow.SignalRecord) -> Vec<str>
+    needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.WorkflowError } {
+    let event = if signal.signal_name == "dispatch" { DeliveryEvent.Dispatch } else { DeliveryEvent.Expire }
+    let result = flatline.workflow.apply_event<DeliveryWindow, u64, DeliveryEvent, ShippingCommand>(
+        DeliveryWindow {}, id, 1, event, flatline.workflow.ApplyEventOptions { ack_signal: .Some(signal.clone()) },
+        { _v, raw => raw.clone() }, shipping_command,
+    )?
+    assert result.revision == 1
+    result.scheduled_keys
+}
+
+/// A late sweep stamps the notification at poll time. The oldest accepted
+/// message wins, with bytewise signal ID order breaking ties in one claim.
+pub fn verify_timed_dispatch() needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    let now = wall_now_ns()
+    for (id, prefix, age, timer_first, dispatch_wins) in [
+        ("early", "z", 1u64, false, true),
+        ("equal-a", "a", 0u64, false, true),
+        ("equal-b", "a", 0u64, true, true),
+        ("equal-c", "z", 0u64, false, false),
+        ("equal-d", "z", 0u64, true, false),
+    ] {
+        let _ = flatline.workflow.init_workflow<DeliveryWindow, u64, DeliveryEvent, ShippingCommand>(
+            DeliveryWindow {}, id, 1,
+        )?
+        flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+            workflow_id: id.clone(), timer_id: id.clone(), kind: .OneShot, event_name: "expire", fire_at_ns: now - 2
+        })?
+        let dispatch = flatline.workflow.SignalRecord {
+            signal_id: "$prefix-$id", workflow_id: id.clone(), signal_name: "dispatch", created_at_ns: now - age
+        }
+        if !timer_first { assert flatline.workflow.Store.enqueue_signal(dispatch)? }
+        let due = flatline.workflow.Store.claim_due_timers(now, 2)?
+        assert due.len() == 1 && due[0].timer_id == id
+        if timer_first { assert flatline.workflow.Store.enqueue_signal(dispatch)? }
+        let pair = flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "worker", now, PROTO_LEASE_TTL_NS, 2)?
+        assert pair.len() == 2
+        let winner = pair[0].clone()
+        let loser = pair[1].clone()
+        assert winner.signal_name == (if dispatch_wins { "dispatch" } else { "expire" })
+        assert loser.signal_name == (if dispatch_wins { "expire" } else { "dispatch" })
+        let keys = deliver_window(id, winner)?
+        let work = flatline.workflow.Store.list_intents(id)?
+        if dispatch_wins {
+            assert work.len() == 2
+            assert work[0].cmd_index == 0 && work[0].activity_name == "ship" && work[0].payload_json == "1"
+            assert work[1].cmd_index == 1 && work[1].activity_name == "notify" && work[1].payload_json == "2"
+            assert keys == [work[0].idempotency_key.clone(), work[1].idempotency_key.clone()]
+        } else {
+            assert work.len() == 1 && work[0].cmd_index == 0
+            assert work[0].activity_name == "notify" && work[0].payload_json == "2"
+            assert keys == [work[0].idempotency_key.clone()]
+        }
+        assert deliver_window(id, loser)?.is_empty()
+        let env = flatline.workflow.Store.load_workflow(id)?
+        assert env.revision == 1 && env.state_json == (if dispatch_wins { "1" } else { "2" })
+        assert flatline.workflow.Store.list_intents(id)? == work
+        assert flatline.workflow.Store.claim_pending_signals(
+            .Some(id.clone()), "replacement", now + PROTO_LEASE_TTL_NS + 1, PROTO_LEASE_TTL_NS, 2,
+        )?.is_empty()
+    }
+}
+
+pub fn exhaust_reviewed_command() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    seed_protocol_fixture(wall_now_ns())?
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        1, 1, 1, .Range { min_bps: 10000, max_bps: 10000 },
+    ) catch { _ => fail flatline.workflow.StoreError.InvalidState { detail: "invalid retry schedule" } }
+    for attempt in [1u64, 2u64] {
+        let ticket = flatline.workflow.begin_activity(PROTO_INTENT_KEY, "worker", PROTO_LEASE_TTL_NS)?
+        let row = flatline.workflow.fail_activity(move ticket, policy, true, .SendToDeadLetter, "offline", 7, .None)?
+        assert row.retry_attempt == 1 && row.attempt == attempt
+        if attempt == 1 {
+            assert row.status == .Pending
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+        } else {
+            assert row.status == .DeadLetter
+        }
+    }
+    flatline.workflow.Store.set_queue_paused(PROTO_QUEUE, true, wall_now_ns())?
+}
+
+pub fn resume_reviewed_command() -> flatline.workflow.ReviewedAttempt
+    needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    assert flatline.workflow.Store.is_queue_paused(PROTO_QUEUE)?
+    flatline.workflow.Store.set_queue_paused(PROTO_QUEUE, false, wall_now_ns())?
+    assert flatline.workflow.Store.claim_next_due(PROTO_QUEUE, "resume", wall_now_ns(), PROTO_LEASE_TTL_NS)? == .None
+    let page = flatline.workflow.review_page(.DeadLetter, .Some(PROTO_WF_ID), .None, .None, 2)?
+    assert page.items.len() == 1 && page.items[0].attempt == 2 && page.items[0].retry_attempt == 1
+    flatline.workflow.reviewed_attempts(page.items)[0].clone()
+}
+
+pub fn competing_replay(row: flatline.workflow.ReviewedAttempt, actor: str)
+    -> flatline.workflow.ActivityIntent needs { flatline.workflow.Store, std.sys.Clock }
+    fails { flatline.workflow.StoreError } {
+    flatline.workflow.replay_reviewed(row, .Some(PROTO_QUEUE), "restored",
+        flatline.workflow.OperatorEvidence { actor: actor.clone(), reference: "case-$actor" }, wall_now_ns())?
+}
+
+pub fn verify_single_replay(actor: str) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, std.json.Bad } {
+    let replayed = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+    assert replayed.status == .Pending && replayed.attempt == 2 && replayed.retry_attempt == 0
+    let audit = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    let decisions: u64 = 0
+    for entry in audit {
+        if entry.kind == .DeadLetterReplayed {
+            let decision = std.json.decode<flatline.workflow.OperatorDecision>(entry.detail)?
+            assert entry.idempotency_key == PROTO_INTENT_KEY && decision.expected_attempt == 2
+            assert decision.evidence.actor == actor && decision.evidence.reference == "case-$actor"
+            assert decision.outcome == "dead_letter_replayed" && decision.reason == "restored"
+            decisions += 1
+        }
+    }
+    assert decisions == 1
+    let ticket = flatline.workflow.begin_activity(PROTO_INTENT_KEY, "worker", PROTO_LEASE_TTL_NS)?
+    let uncertain = flatline.workflow.mark_unknown_outcome(move ticket, "reply lost")?
+    assert uncertain.attempt == 3 && uncertain.status == .UnknownOutcome
+    let before = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    let reviewed = flatline.workflow.reviewed_attempts([uncertain.clone()])
+    assert (try competing_replay(reviewed[0], "other")) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.claim_next_due(PROTO_QUEUE, "retry", wall_now_ns(), PROTO_LEASE_TTL_NS)? == .None
+    assert flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)? == uncertain
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == before
+    let notices = flatline.workflow.Store.claim_pending_signals(.Some(PROTO_WF_ID), "observe", wall_now_ns(), PROTO_LEASE_TTL_NS, 5)?
+    assert notices.len() == 2
+    assert notices[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
+    assert notices[1].signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+}

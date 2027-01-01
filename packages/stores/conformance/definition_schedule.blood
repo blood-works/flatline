@@ -1,0 +1,56 @@
+namespace flatline.store.conformance
+
+/// A cold worker must use the persisted missed-tick rule for each timer.
+pub fn seed_definition_schedules() needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    let _ = flatline.workflow.init_workflow_deduped(
+        ApprovalRule { required: 1 }, "schedule-probe", 1,
+        flatline.workflow.InitWorkflowOptions { workflow_type: "clock" },
+    )?
+    for (id, kind) in [
+        ("catch", flatline.workflow.TimerKind.Cron { expr: "*/5 * * * *", missed: .CatchUp }),
+        ("once", flatline.workflow.TimerKind.OneShot),
+        ("skip", flatline.workflow.TimerKind.Cron { expr: "*/5 * * * *", missed: .SkipToNext }),
+    ] {
+        flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+            workflow_id: "schedule-probe", timer_id: id.clone(), event_name: "tick", kind: kind.clone(),
+            payload_json: r#"{"memo":"\u0000\n⚙"}"#, fire_at_ns: 300_000_000_000
+        })?
+    }
+}
+
+/// Resume after UTC 00:15 and drain three outstanding five-minute ticks.
+pub fn verify_missed_schedules() needs {
+    flatline.workflow.Store, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    let resume = 1_000_000_000_000u64
+    let rows = flatline.workflow.Store.claim_due_timers(resume, 8)?
+    assert rows.len() == 3
+    assert rows[0].timer_id == "catch" && rows[0].fire_at_ns == 600_000_000_000
+    assert rows[1].timer_id == "once" && rows[1].status == .Fired
+    assert rows[2].timer_id == "skip" && rows[2].fire_at_ns == 1_200_000_000_000
+    for deadline in [900_000_000_000u64, 1_200_000_000_000u64] {
+        let due = flatline.workflow.Store.claim_due_timers(resume, 8)?
+        assert due.len() == 1 && due[0].timer_id == "catch" && due[0].fire_at_ns == deadline
+    }
+    assert flatline.workflow.Store.claim_due_timers(resume, 8)? == []
+}
+
+/// Reopen once more just before UTC 00:20. Both recurring timers are due
+/// exactly on the boundary. Repeating the sweep must produce no extra tick.
+pub fn verify_resumed_schedules() needs {
+    flatline.workflow.Store, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    let next = 1_200_000_000_000u64
+    assert flatline.workflow.Store.claim_due_timers(next - 1, 8)? == []
+    let rows = flatline.workflow.Store.claim_due_timers(next, 8)?
+    assert rows.len() == 2 && rows[0].timer_id == "catch" && rows[1].timer_id == "skip"
+    for timer in rows {
+        assert timer.fire_at_ns == 1_500_000_000_000
+    }
+    assert flatline.workflow.Store.claim_due_timers(next + 1, 8)? == []
+    let signals = flatline.workflow.Store.claim_pending_signals(.Some("schedule-probe"), "worker", next + 1, 1000, 10)?
+    assert signals.len() == 7
+    for signal in signals {
+        assert signal.signal_name == "tick" && signal.payload_json == r#"{"memo":"\u0000\n⚙"}"#
+    }
+}

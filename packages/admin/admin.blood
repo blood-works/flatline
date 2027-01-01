@@ -5,16 +5,6 @@ priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
     if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
 }
 
-priv fn cmp_u64(a: u64, b: u64) -> Ordering {
-    if a < b {
-        Ordering.Less
-    } else if a > b {
-        Ordering.Greater
-    } else {
-        Ordering.Equal
-    }
-}
-
 priv fn require_non_empty(field: str, value: str) fails { Error } {
     if value.is_empty() {
         fail Error.BadRequest { detail: "$field must not be empty" }
@@ -29,35 +19,6 @@ priv fn validate_json_text(field: str, raw: str) fails { Error } {
     }
     if !cursor.at_end() {
         fail Error.BadRequest { detail: "invalid JSON for $field: trailing content after JSON value" }
-    }
-}
-
-priv fn sort_and_cap_intents(mut intents: Vec<flatline.workflow.ActivityIntent>, limit: u64) {
-    intents.sort_by { a, b =>
-        cmp_u64(a.updated_at_ns, b.updated_at_ns)
-            .then(std.text.cmp(a.idempotency_key, b.idempotency_key))
-    }
-    if intents.len() > limit {
-        intents.truncate(limit)
-    }
-}
-
-priv fn collect_unknown_for_workflow(
-    workflow_id: str,
-    queue: Option<str>,
-    mut out: Vec<flatline.workflow.ActivityIntent>,
-) needs { flatline.workflow.Store } fails { Error } {
-    let intents = flatline.workflow.Store.list_intents(workflow_id) catch {
-        err => fail map_store_err(err)
-    }
-    for intent in intents {
-        if intent.status != flatline.workflow.ActivityStatus.UnknownOutcome {
-            continue
-        }
-        if queue is .Some(q) && intent.queue != q {
-            continue
-        }
-        out.push(intent.clone())
     }
 }
 
@@ -97,12 +58,12 @@ pub service Api {
     /// List `DeadLetter` activity intents filtered by optional queue and limit.
     @http.get(path: "/intents/dead-letters", description: "List dead-lettered activity intents")
     @http.query_struct(query)
-    fn list_dead_letters(query: DeadLetterQuery) -> Vec<flatline.workflow.ActivityIntent> fails { Error }
+    fn list_dead_letters(query: DeadLetterQuery) -> flatline.workflow.ReviewPage fails { Error }
 
-    /// List `UnknownOutcome` activity intents for a workflow or across a bounded workflow scan.
+    /// List `UnknownOutcome` activity intents for one workflow or all matching queues with keyset pagination.
     @http.get(path: "/intents/unknown-outcomes", description: "List activity intents in UnknownOutcome status")
     @http.query_struct(query)
-    fn list_unknown_outcomes(query: UnknownOutcomeQuery) -> Vec<flatline.workflow.ActivityIntent> fails { Error }
+    fn list_unknown_outcomes(query: UnknownOutcomeQuery) -> flatline.workflow.ReviewPage fails { Error }
 
     /// Explicitly reconcile an `UnknownOutcome` activity intent and enqueue its canonical outbox signal.
     @http.post(path: "/intents/reconcile", description: "Explicitly reconcile an UnknownOutcome activity intent")
@@ -210,50 +171,27 @@ pub layer Api.Live(charts: StatechartRegistry): Api needs { flatline.workflow.St
         }
     }
 
-    fn list_dead_letters(query: DeadLetterQuery) -> Vec<flatline.workflow.ActivityIntent> fails { Error } {
+    fn list_dead_letters(query: DeadLetterQuery) -> flatline.workflow.ReviewPage fails { Error } {
         if query.queue is .Some(q) {
             require_non_empty("queue", q)?
         }
         let limit = query.limit ?? DEFAULT_LIST_LIMIT
-        flatline.workflow.Store.list_dead_letters(query.queue, limit) catch {
+        flatline.workflow.review_page(.DeadLetter, .None, query.queue, query.cursor, limit) catch {
             err => fail map_store_err(err)
         }
     }
 
-    fn list_unknown_outcomes(query: UnknownOutcomeQuery) -> Vec<flatline.workflow.ActivityIntent> fails { Error } {
+    fn list_unknown_outcomes(query: UnknownOutcomeQuery) -> flatline.workflow.ReviewPage fails { Error } {
         if query.queue is .Some(q) {
             require_non_empty("queue", q)?
         }
         let limit = query.limit ?? DEFAULT_LIST_LIMIT
-        let scan_limit = query.scan_limit ?? DEFAULT_SCAN_LIMIT
-        let out: Vec<flatline.workflow.ActivityIntent> = []
-
-        if query.workflow_id is .Some(wf_id) {
-            require_non_empty("workflow_id", wf_id)?
-            let _ = flatline.workflow.Store.load_workflow(wf_id) catch {
-                err => fail map_store_err(err)
-            }
-            if limit == 0 {
-                return out
-            }
-            collect_unknown_for_workflow(wf_id, query.queue, mut out)?
-            sort_and_cap_intents(mut out, limit)
-            return out
+        if query.workflow_id is .Some(id) {
+            require_non_empty("workflow_id", id)?
         }
-
-        if limit == 0 || scan_limit == 0 {
-            return out
-        }
-        let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
-            limit: scan_limit
-        }) catch {
+        flatline.workflow.review_page(.UnknownOutcome, query.workflow_id, query.queue, query.cursor, limit) catch {
             err => fail map_store_err(err)
         }
-        for wf in workflows {
-            collect_unknown_for_workflow(wf.workflow_id, query.queue, mut out)?
-        }
-        sort_and_cap_intents(mut out, limit)
-        out
     }
 
     fn reconcile_intent(req: ReconcileRequest) -> flatline.workflow.ActivityIntent fails { Error } {
@@ -263,8 +201,10 @@ pub layer Api.Live(charts: StatechartRegistry): Api needs { flatline.workflow.St
         }
         flatline.workflow.Store.reconcile_intent_record(
             req.idempotency_key,
+            req.expected_attempt,
             req.outcome,
             wall_now_ns(),
+            req.evidence,
         ) catch {
             err => fail map_store_err(err)
         }
@@ -274,8 +214,10 @@ pub layer Api.Live(charts: StatechartRegistry): Api needs { flatline.workflow.St
         require_non_empty("idempotency_key", req.idempotency_key)?
         flatline.workflow.Store.replay_dead_letter(
             req.idempotency_key,
+            req.expected_attempt,
             wall_now_ns(),
             req.reason,
+            req.evidence,
         ) catch {
             err => fail map_store_err(err)
         }
@@ -285,25 +227,32 @@ pub layer Api.Live(charts: StatechartRegistry): Api needs { flatline.workflow.St
         if req.queue is .Some(q) {
             require_non_empty("queue", q)?
         }
-        let candidates = flatline.workflow.Store.list_dead_letters(req.queue, req.limit) catch {
-            err => fail map_store_err(err)
-        }
         if req.dry_run {
+            let page = flatline.workflow.review_page(.DeadLetter, .None, req.queue, req.cursor, req.limit) catch {
+                err => fail map_store_err(err)
+            }
             return BulkReplayResponse {
-                replayed: candidates
+                reviewed: flatline.workflow.reviewed_attempts(page.items)
+                next_cursor: page.next_cursor
+                replayed: page.items
                 skipped: []
                 dry_run: true
             }
         }
+        if req.cursor.is_some() {
+            fail Error.BadRequest { detail: "a cursor is only valid on a dry run" }
+        }
+        let .Some(evidence) = req.evidence else {
+            fail Error.BadRequest { detail: "provide replay evidence" }
+        }
+        flatline.workflow.validate_replay_selection(req.reviewed, req.limit, evidence) catch {
+            err => fail map_store_err(err)
+        }
         let now_ns = wall_now_ns()
         let replayed: Vec<flatline.workflow.ActivityIntent> = []
         let skipped: Vec<BulkReplaySkipped> = []
-        for item in candidates {
-            let res = try flatline.workflow.Store.replay_dead_letter(
-                item.idempotency_key,
-                now_ns,
-                req.reason,
-            )
+        for item in req.reviewed {
+            let res = try flatline.workflow.replay_reviewed(item, req.queue, req.reason, evidence, now_ns)
             match res {
                 .Ok(updated) => replayed.push(updated)
                 .Err(err) => skipped.push(BulkReplaySkipped {
@@ -313,6 +262,8 @@ pub layer Api.Live(charts: StatechartRegistry): Api needs { flatline.workflow.St
             }
         }
         BulkReplayResponse {
+            reviewed: req.reviewed.clone()
+            next_cursor: .None
             replayed
             skipped
             dry_run: false

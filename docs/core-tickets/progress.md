@@ -1,0 +1,118 @@
+# Core roadmap progress
+
+[Sign-off checklist](../core-reliability.md#execution-checklist) · [P0 tests and gaps](../p0-coverage.md) · [Ticket index](README.md#ticket-index) · [Issue register](../workflow-engine-issues.md)
+
+**P0 closed locally on 1 January 2027.** The [original results](p0-2027-01-01.json) cover isolated migration. The [follow-up review](../core-reliability.md#p0-follow-up) and [uncached rerun](p0-b7cc645b264a.json) confirm both fixes on Flatline 0.1.1 with Blood 0.0.28. [P1 closed locally](../p1-coverage.md) for bounded sequential runs and lifetime retention. [Restart under competing load](../p1-coverage.md#restart-failures-under-concurrent-load) remains unresolved. [P2 local evidence](../p2-coverage.md) covers three of six tickets. See the [combined test inventory](qualification-2027-01-01.json) for the uncached results. Independent histories and review remain open. The same implementation thread now maintains both records. The independent observations below remain dated separately. Apply the [closure checks](../core-reliability.md#closing-a-workstream) before signing off a ticket.
+
+<!-- summary -->
+| Stage | Signed off | Remaining tickets | Register cases |
+| --- | ---: | --- | ---: |
+| [P0](p0.md) | 22/22 | — | 74 |
+| [P1](p1.md) | 6/6 | — | 23 |
+| [P2](p2.md) | 3/6 | [32](p2.md#fl-32), [33](p2.md#fl-33), [34](p2.md#fl-34) | 0 |
+| [P3](p3.md) | 0/6 | [35](p3.md#fl-35), [36](p3.md#fl-36), [37](p3.md#fl-37), [38](p3.md#fl-38), [39](p3.md#fl-39), [40](p3.md#fl-40) | 3 |
+| [Release](release.md) | 0/3 | [41](release.md#fl-41), [42](release.md#fl-42), [43](release.md#fl-43) | 0 |
+<!-- end summary -->
+
+## Restart follow-up on 1 January 2027
+
+Flatline 0.1.1 with Blood 0.0.28 · [Build and failures](../p1-coverage.md#restart-failures-under-concurrent-load). The counts above refer to the signed builds.
+
+- [x] Preserve the two incomplete runs and distinguish each focused rerun from a complete comparison.
+- [x] Reproduce SQLite writer contention. Verify refusal, unchanged journal, recovery and a second restart with both abandoned attempts still parked.
+- [x] Run eight workers against 128 workflows on both stores with the revised diagnostic worker.
+- [x] Verify the [128 and 256 workflow schedules](../p1-coverage.md#sequential-rerun-on-the-reviewed-engine) in sequence with the original deadlines on worker `89e7a2c1db7b91`. The [P1 results](p1-d455580e41f0.json) retain the failed attempts separately.
+- [x] Repeat all 16 schedules on diagnostic worker `c3f992cf505578` and validate the [128](restart-diagnostic-128.jsonl) and [256](restart-diagnostic-256.jsonl) workflow reports.
+- [x] Run [15 controlled comparisons](../p1-coverage.md#controlled-pressure-comparison) with separate lock, CPU and write loads. All passed with the same diagnostic binary and deadlines.
+- [x] Repeat those three schedules under [combined pressure](../p1-coverage.md#combined-pressure-comparison) with the same binary and deadlines. All passed.
+- [ ] The original [refusals and deadlines](restart-contention-2027-01-01.json) remain unexplained. Require a reproducible workload and repeated runs before adopting a capacity limit.
+
+## Sign-off history
+
+Append a row for each closure or reopening. Record the date, ticket, decision, source, versions, scope and evidence. Keep earlier decisions when later tests change the result. Run `python3 docs/core-tickets/progress.py --write` to refresh the summary from the plan. Run without flags to check the summary, decisions and case assignments. Run `python3 docs/core-tickets/test_progress.py` to check that missing and misassigned entries are caught.
+
+| Date | Ticket | Decision | Evidence |
+| --- | --- | --- | --- |
+| 2026-12-31 | FL-01 | Closed locally | [Immutable dispatch](../core-reliability.md#p01--preserve-original-inputs-and-commands--closed-locally) on Flatline 0.1.1 and Blood 0.0.28. Original command preserved across stores. Removing the payload check at `1fa8911e595906` failed all three. Atomic creation remains separate. |
+| 2026-12-31 | FL-03 | Closed locally | [Lease verification](../core-reliability.md#p02-verification-on-31-december-2026) on Flatline 0.1.1 and Blood 0.0.28 at `e4263ab79309ca`. Includes both databases, guarded runs, upgrade tests and seven deliberate faults. |
+| 2026-12-31 | FL-02 | Closed locally | [Atomic starts and retries](../core-reliability.md#local-integration-log--31-december-2026) on Flatline 0.1.1 and Blood 0.0.28. A real completed order, collisions, a lost response and historical starts passed on both stores. Core at `7a272b792bd57b` passed 167 offline and 33 live. Native workspace at `595691503b6b9c` passed 1,861 offline and 35 live, uncached. |
+| 2026-12-31 | FL-04 | Closed locally | Reserved IDs, duplicate content and rollback verified. Changed payment results park. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-05 | Closed locally | Expired claims and earlier generations cannot acknowledge, even under reused worker names. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-06 | Closed locally | Unsupported inputs remain recoverable. Closure drains or refuses. Reuse and handover are unsupported. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-07 | Closed locally | Six orders, five wait windows and two active outcomes per store. Wrong-wait and elapsed-clock mutations failed. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-08 | Closed locally | Reviewed attempts, atomic rollback and competing decisions passed. The operator API returned 1,001 rows in two pages. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-09 | Closed locally | Restore at ticks 1 and 11 preserved operation identity through the independent registry. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-10 | Closed locally | Four states and twelve inputs checked. Five individual changes detected. Amount domain sampled. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-11 | Closed locally | Invalid initial and restored shipment refused. The invariant mutation failed. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-12 | Closed locally | Ignored and rejected state, same-state acceptance and command order checked independently. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-13 | Closed locally | Named membership and closure required. Count-only barriers keep their separate contract. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-14 | Closed locally | Five compensation cases per store. Substituting the reservation receipt for the payment failed on both. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-15 | Closed locally | 47 current and 27 historical write interruptions per store. Committed reply loss and double reopen checked. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-16 | Closed locally | Ambiguous sends remained parked. The synthetic receiver counted one accepted payment per generation scenario. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-17 | Closed locally | Approval versions, unavailable handlers and stale migrations covered. Definition mismatch removal failed across stores. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-18 | Closed locally | Offline upgrade only. Old pools can still write if allowed access. Both stores rejected the active-protocol mutation. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2026-12-31 | FL-19 | Closed locally | Historical application bindings, schedules and retry limits verified. Substitution of worker defaults failed. [Local evidence](../core-reliability.md#local-integration-log--31-december-2026) · Flatline 0.1.1, Blood 0.0.28, `1fbc21be7962de`. |
+| 2027-01-01 | FL-20 | Closed locally | Historical upgrades passed 61 named results and 42 fault scenarios per store. Reviewed U01–U12 for the isolated 0.1.0 upgrade. The shared legacy writer remains unsafe. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `54013e1d194986`. |
+| 2027-01-01 | FL-21 | Closed locally | Matching source passed all required local core, workspace, guarded and explicit VM selections. Hosted CI remains due before merge. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `54013e1d194986`. |
+| 2027-01-01 | FL-22 | Closed locally | Trace checks linked 74 P0 cases and 12 upgrades. Removing a mapping or just the shared C006 assertion failed. Local automated review only. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `54013e1d194986`. |
+| 2027-01-01 | FL-23 | Closed locally | Bounded worker progress, late callbacks, shutdown and backoff passed. Overdue signal redelivery yielded to existing work. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `85768934f5fd21`. |
+| 2027-01-01 | FL-24 | Closed locally | Both queues progressed in eight bounded restart trials. A missing schedule and a deliberately stalled queue failed validation. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `023e35f25b0dea`. |
+| 2027-01-01 | FL-25 | Closed locally | Retained IDs, receipts, lease recoveries and ages survived four backup restores on writer `286c9898de22ae`. Physical deletion is unsupported. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `6ecd6d3213dad0`. |
+| 2027-01-01 | FL-26 | Closed locally | Queued and delayed withdrawals retained their decisions. Both adapters refused key replacement after restore. A possibly dispatched charge stays subject to review. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `6ecd6d3213dad0`. |
+| 2027-01-01 | FL-27 | Closed locally | Compared both stores at 1, 8 and 32 workers on `023e35f25b0dea`. Plans and latency tails are workload-specific. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `6ecd6d3213dad0`. |
+| 2027-01-01 | FL-28 | Closed locally | All 23 operational cases are indexed. The 15 state VM cases and seven paired mutation checks passed. Search limits and action paths are explicit. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `6ecd6d3213dad0`. |
+| 2027-01-01 | FL-29 | Closed locally | Bounded soaks and paired simulation replays passed. The 256-workflow trials measured both stores. Large targets remain provisional. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `6d5885f76b9fca`. |
+| 2027-01-01 | FL-30 | Closed locally | A shared queue model covered 42 states. An overlapping review was legal. Early retry, stale success and a claim during pause failed. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `6d5885f76b9fca`. |
+| 2027-01-01 | FL-31 | Closed locally | The stalled queue was detected at tick four. Four durable order histories matched the single-capture ledger through review. [Local evidence](../core-reliability.md#local-integration-log--1-january-2027) · Flatline 0.1.1, Blood 0.0.28, `6d5885f76b9fca`. |
+
+## Local follow-up on 1 January 2027
+
+- **FL-32 remains open.** [Both writers](../p2-coverage.md#same-backup-on-two-writers) agreed at ten decisions after restoring a common backup on each store. The new record corrects the reported clock and detects seven changes per adapter. Independent application histories are still required.
+- **FL-33 and FL-34 remain open.** [Provider and review checks](trial-kit/README.md) passed locally, including refusals for extra requests and premature review. The journal exports are constructed. Human trials and reconciliation are outstanding.
+
+- **FL-33 installation check.** Three matching offline archives and two clean local installs passed the [public API rehearsal](../p2-coverage.md#clean-installation-rehearsal) on file SQLite and PostgreSQL 16.16. The first preview failure and correction are recorded. The two installs used the same test author and dependency cache.
+
+- **FL-32 and FL-34 evidence check.** A [combined review](trial-review.md) now catches matching histories that omit provider effects. The [local tests](../p2-coverage.md#matching-the-histories-to-the-provider) use synthetic histories and leave both sign-offs open.
+
+## Independent checks on 31 December 2026
+
+Flatline 0.1.1 development with Blood 0.0.28. All observations below use file SQLite and disposable PostgreSQL 16.16. See the [fixture instructions and source hashes](upgrade-probes/follow-up.md). The boxes in this section track individual observations only.
+
+- [x] **FL-04 · U05 and U10** Reproduce a shipment against a different queued receipt and verify the repair. Both stores now park changed and missing results once with no shipment. The original result ships once. [Before](upgrade-probes/receipt-98b312.jsonl) · [After](upgrade-probes/receipt-e14f6c.jsonl)
+- [x] **FL-04 · U10** Check the demo's exact result comparison. Both stores parked the same payment ID with different whitespace in the nested result. [Scope and control](upgrade-probes/follow-up.md#fl-04--payment-notification-after-upgrade)
+- [x] **FL-07 · C004 and C006** Deliver the duplicate payment wake and losing timeout with fulfilment in flight. Both stores retained the winning revision and one attempt. Settlement and worker loss produced the expected distinct outcomes. [Four observations](upgrade-probes/active-wake.jsonl)
+- [x] **FL-19 and FL-20 · U03 and U10** Resume a never-claimed charge. Both controls completed on attempt one. Four inconsistent inputs per store remained unbound at attempt zero with one review record. [Ten observations](upgrade-probes/pending-98b312.jsonl)
+- [x] **FL-19 · U01 and U10** Reopen a parked charge alongside a healthy order. Eight inconsistent histories per store remained unbound with a single review record. Every uncertain charge stayed parked on attempt one. [Eighteen observations](upgrade-probes/order-98b312.jsonl)
+- [x] **FL-20 · U03 and C053** Stop the historical executor before the synthetic send. Both stores retained attempt one for review after expiry. Explicit confirmation allowed attempt two and one shipment. [Two observations with controls](upgrade-probes/pre-send.jsonl)
+- [x] **FL-20 · U03** Resume a paused worker after expiry. Verify a late receipt and a retired sender separately. [Returning worker checks](upgrade-probes/follow-up.md#returning-workers-and-late-receipts)
+- [x] **FL-07 · C005 and C007** The implementation team recorded five wait schedules per store, including process loss after the snapshot write and before the audit. The replacement consumed the cancellation once. [Integrated checks](../core-reliability.md#local-integration-log--31-december-2026)
+- [x] **FL-07 · C010** The resumed runner fired just the overdue timer while elapsed time was frozen. Switching to elapsed time broke the first poll. [Runner evidence](../core-reliability.md#local-integration-log--31-december-2026)
+
+## Historical order follow-up on 31 December 2026
+
+- [x] **FL-19 · C054** Two orders shared a reservation on a changed historical copy. After the repair only the owner shipped against it. [Before](upgrade-probes/reservations-e14f6c.jsonl) · [After](upgrade-probes/reservations-7dac0e.jsonl)
+- [x] **FL-09 and FL-19 · U10** Reproduce two successful synthetic payment instructions for one order. Verify neither can dispatch after the repair. Missing, moved, mismatched and future commands also received one diagnostic each. [Before](upgrade-probes/commands-e14f6c.jsonl) · [After](upgrade-probes/commands-7dac0e.jsonl)
+- [x] **FL-20 · U11** Preserve the unreadable snapshot and unsupported version on isolated orders across two reopens. Other orders still completed. [Observations](upgrade-probes/reservations-7dac0e.jsonl)
+- [x] **FL-19 · U10** The paid order with a copied receipt stayed unbound and the legitimate operator review shipped once on both databases. [Before](upgrade-probes/shipping-c0207b.jsonl) · [After](upgrade-probes/shipping-282be9.jsonl)
+- [x] **FL-04, FL-09, FL-19 and FL-20** Repeat all four historical order fixtures on one isolated revision. [Matching candidate evidence](upgrade-probes/follow-up.md#same-build-verification)
+
+## Journal activation on 31 December 2026
+
+- [x] **FL-18 and FL-20 · C098 and U11** At `282be957cbdefe` all 15 client interruptions on each store preserved the historical orders and the parked payment. Recovery finished the bindings once. Two further opens left the journal unchanged. [First run](upgrade-probes/migration-282be9.jsonl) · [All 30 repeated at `826b5727604227`](upgrade-probes/migration-826b57.jsonl) · [Scope and replay](upgrade-probes/follow-up.md#journal-activation-and-concurrent-review)
+- [x] **FL-19 and FL-20 · U11** Reproduce and repair duplicate review records on concurrent import. The resumed importer wrote a second diagnostic on both stores at `282be957cbdefe`. At `826b5727604227` each of the six runs kept exactly one record, an unbound order and charge attempt zero through two further opens. [Before](upgrade-probes/bind-race-282be9.jsonl) · [After](upgrade-probes/bind-race-826b57.jsonl)
+
+## Integrated evidence on 31 December 2026
+
+The [implementation log](../core-reliability.md#local-integration-log--31-december-2026) records these separate selections on Flatline 0.1.1 and Blood 0.0.28. They overlap and use different sources. None changes the sign-off table on its own.
+
+- [x] **FL-04 and FL-07** The historical fault matrix passed 72/72 with `2620f6456286e0` and the historical writer `5791c2a1b1f751`. This includes the occupied public approval both before and after processing.
+- [x] **FL-05** At `ada4ebb99341f0` both adapters passed 4/4 after holding a lock beyond lease expiry. Substituting the earlier clock reading broke the check on each store.
+- [x] **FL-06** At `1fbc21be7962de` receipt and repeated-owner tests passed 5/5 offline and 2/2 live. Only the new definition could claim the message. A duplicate did not revive it.
+- [x] **FL-08** At `d964940475f760` the operator API returned 1,001 parked charges in two pages and agreed with direct reads. This checks seeded data, pagination and persistence through two opens.
+- [x] **FL-16 · C030 and C034** At `22399dbeb47e96` a late timeout left the replacement lease intact and only one of two workers obtained the due retry. The selection passed 5/5 offline and 2/2 live.
+
+## Returning workers on 31 December 2026
+
+- [x] **FL-18 · C096** Confirm the need for offline isolation. A running 0.1.0 process resumed the queue on a shared v2 journal. A separate restored journal remained unchanged on both stores. [Four controls](upgrade-probes/old-pool-826b57.jsonl)
+- [x] **FL-16 and FL-20 · U03 and U12** The paused old sender emitted a request after lease recovery. An accepted receipt settled attempt one. Only an explicit negative review after rejection and shutdown permitted attempt two. One payment was accepted in each measured run. [Clean candidate](upgrade-probes/late-sender-826b57.jsonl) · [Separate request counts](upgrade-probes/late-receiver-842977.jsonl)
+- [ ] **FL-16, FL-18 and FL-20** Verify isolation beyond the synthetic receiver. The legacy writer ignores new protocol markers. This test does not make shared upgrades safe or cover a changed operation key across historical versions.

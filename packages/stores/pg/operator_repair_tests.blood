@@ -1,0 +1,82 @@
+namespace flatline.store.pg
+
+@tag("pg")
+test "pg operator repair and quarantine preserve evidence after two reopens" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Test
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_repair")?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        {
+            let store = open_pg_pool(url, 2)?
+            defer Store.close(move store)
+            store.injected_clock = true
+            let _ = pg_store_exec_raw(
+                store,
+                "CREATE FUNCTION abort_start() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''start interrupted''; END;'",
+                [],
+            )?
+            provide { Store.Postgres(store) } {
+                flatline.store.conformance.seed_operator_repair()?
+                let _ = pg_store_exec_raw(
+                    store,
+                    "CREATE TRIGGER stop_correction AFTER INSERT ON audit_log FOR EACH ROW WHEN (NEW.kind = 'ActivityReconciled') EXECUTE FUNCTION abort_start()", [],
+                )?
+                let row = flatline.workflow.Store.list_intents("release")?[0].clone()
+                scope {
+                    let worker = fork {
+                        try flatline.workflow.Store.claim_intent(row.idempotency_key, "racing", 0, 1000000000)
+                    }
+                    let verification = try flatline.store.conformance.verify_rollback_release()
+                    let attempted = std.tasks.Task.join_ok(move worker)
+                    assert attempted is .Err(.NotClaimable { .. })
+                    assert verification.is_ok()
+                }
+                let _ = pg_store_exec_raw(store, "DROP TRIGGER stop_correction ON audit_log", [])?
+                let _ = flatline.workflow.reconcile_intent(
+                    row.idempotency_key, 1, .ConfirmedNotExecuted,
+                    flatline.workflow.OperatorEvidence {
+                        actor: "reviewer", reference: "case-17", late_effect_excluded: true
+                    },
+                )?
+                let next = flatline.workflow.Store.claim_intent(row.idempotency_key, "current", 0, 1000000000)?
+                assert next.attempt == 2 && next.payload_json == row.payload_json
+            }
+        }
+        let restored = prepare_isolated_pg_url(require_pg_url(), "flatline_t_repair_copy")?
+        {
+            let store = open_pg_pool(restored, 2)?
+            defer Store.close(move store)
+            store.injected_clock = true
+            for table in ["workflows", "intents", "signals", "timers", "audit_log"] {
+                let _ = pg_store_exec_raw(store, "INSERT INTO $table SELECT * FROM flatline_t_repair.$table", [])?
+            }
+            provide { Store.Postgres(store) } {
+                flatline.store.conformance.restore_operator_copy()?
+            }
+        }
+        for second in [false, true] {
+            let store = open_pg_pool(restored, 2)?
+            defer Store.close(move store)
+            store.injected_clock = true
+            provide { Store.Postgres(store) } {
+                flatline.store.conformance.verify_operator_repair(second)?
+            }
+        }
+        let store = open_pg_pool(url, 2)?
+        defer Store.close(move store)
+        provide { Store.Postgres(store) } {
+            assert flatline.workflow.Store.load_workflow("copy")?.definition_version == 0
+            assert flatline.workflow.Store.list_intents("copy")?[0].attempt == 0
+        }
+    }
+}

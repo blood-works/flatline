@@ -1,0 +1,194 @@
+namespace flatline.store.conformance
+
+priv fn repair_evidence() -> flatline.workflow.OperatorEvidence {
+    flatline.workflow.OperatorEvidence {
+        actor: "reviewer", reference: "case-17", late_effect_excluded: true
+    }
+}
+
+priv fn repair_binding(id: str, rev: u64, from_version: u32) needs { flatline.workflow.Store }
+    fails { flatline.workflow.StoreError } {
+    flatline.workflow.Store.migrate_definition(flatline.workflow.DefinitionMigration {
+        workflow_id: id.clone()
+        workflow_type: "purchase"
+        expected_revision: rev
+        expected_definition: from_version
+        target_definition: 2
+        accepted_events: ["submitted", "expiry", "activity.succeeded", "activity.failed", "activity.dead_letter", "activity.unknown_outcome"]
+        accepted_activities: ["reserve"]
+        operator: "reviewer"
+        evidence_ref: "handler-compatibility-17"
+    })?
+}
+
+priv fn cancel_reviewed_purchase(result: Option<flatline.workflow.SignalRecord>)
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let next = flatline.workflow.Store.load_workflow("cancelled")?
+    next.closure = .Cancelled
+    next.status_tag = "Cancelled"
+    next.revision = 2
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 1
+        next
+        ack_signal: result.clone()
+        audit: flatline.workflow.AuditEntry {
+            seq: 0, workflow_id: "cancelled", revision: 2, at_ns: wall_now_ns(),
+            kind: .TransitionAccepted, event_name: "cancel"
+        }
+    })?
+}
+
+/// Drain the notifications before testing the incident itself as the sole
+/// remaining obstacle to cancellation. A request to cancel is not a receipt.
+priv fn cancel_after_review() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    let id = "cancelled"
+    let _ = submit_purchase(id, id, 10000, "submission-cancelled")?
+    let item = flatline.workflow.Store.list_intents(id)?[0].clone()
+    let ticket = flatline.workflow.begin_activity(item.idempotency_key, "lost", PROTO_LEASE_TTL_NS)?
+    let parked = flatline.workflow.mark_unknown_outcome(move ticket, "lost receipt")?
+    let claims = flatline.workflow.claim_signals(.Some(id.clone()), "reviewer", PROTO_LEASE_TTL_NS, 3)?
+    assert claims.len() == 2
+    for claim in claims { flatline.workflow.ack_signal(claim)? }
+    assert flatline.workflow.cancel_timer("due-cancelled")?
+    let history = flatline.workflow.Store.audit_log(id)?
+    assert (try cancel_reviewed_purchase(.None)) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.audit_log(id)? == history
+    assert flatline.workflow.Store.load_workflow(id)?.closure == .Open
+    assert flatline.workflow.review_page(.UnknownOutcome, .Some(id.clone()), .None, .None, 1)?.items == [parked.clone()]
+    let _ = flatline.workflow.reconcile_intent(
+        item.idempotency_key, parked.attempt, .ConfirmedFailed { detail: "reservation declined" }, repair_evidence(),
+    )?
+    let results = flatline.workflow.claim_signals(.Some(id.clone()), "reviewer", PROTO_LEASE_TTL_NS, 2)?
+    assert results.len() == 1 && results[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED
+    cancel_reviewed_purchase(.Some(results[0].clone()))?
+    repair_binding(id, 2, 1)?
+}
+
+pub fn seed_operator_repair() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    cancel_after_review()?
+    for id in ["parked", "resolved", "release", "corrupt", "copy", "unrelated"] {
+        let _ = submit_purchase(id, id, 10000, "submission-$id")?
+    }
+    for id in ["parked", "resolved", "release"] {
+        let row = flatline.workflow.Store.list_intents(id)?[0].clone()
+        let ticket = flatline.workflow.begin_activity(row.idempotency_key, "lost", PROTO_LEASE_TTL_NS)?
+        let parked = flatline.workflow.mark_unknown_outcome(move ticket, "lost receipt")?
+        if id == "resolved" {
+            let _ = flatline.workflow.reconcile_intent(
+                row.idempotency_key, parked.attempt,
+                .ConfirmedSucceeded { output_json: "{}" }, repair_evidence(),
+            )?
+        }
+        if id != "release" {
+            repair_binding(id, 1, 1)?
+        }
+    }
+    let damaged = flatline.workflow.Store.load_workflow("corrupt")?
+    damaged.state_json = "{broken"
+    damaged.revision += 1
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 1
+        next: damaged
+        audit: flatline.workflow.AuditEntry {
+            seq: 0, workflow_id: "corrupt", revision: 2, at_ns: wall_now_ns(), kind: .TransitionAccepted
+        }
+    })?
+    flatline.workflow.quarantine_workflow("corrupt", 2, repair_evidence())?
+    // The recovered copy has a verified snapshot and needs an explicit compatible binding.
+    flatline.workflow.quarantine_workflow("copy", 1, repair_evidence())?
+}
+
+/// The source remains fenced. Bind only a verified, isolated journal copy.
+pub fn restore_operator_copy() needs { flatline.workflow.Store, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    let copied = flatline.workflow.Store.load_workflow("copy")?
+    assert copied.definition_version == 0 && copied.state_json == "10000"
+    let blocked = flatline.workflow.Store.list_intents("copy")?[0].clone()
+    assert blocked.status == .Pending && blocked.attempt == 0
+    assert (try flatline.workflow.Store.claim_intent(blocked.idempotency_key, "unmapped", 0, 1000))
+        is .Err(.InvalidState { .. })
+    repair_binding("copy", 2, 0)?
+}
+
+pub fn verify_operator_repair(after_second_open: bool)
+    needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.StoreError, std.json.Bad } {
+    let cancelled = flatline.workflow.Store.load_workflow("cancelled")?
+    assert cancelled.closure == .Cancelled && cancelled.definition_version == 2 && cancelled.revision == 3
+    let commands = flatline.workflow.Store.list_intents("cancelled")?
+    assert commands.len() == 1 && commands[0].status == .Failed && commands[0].attempt == 1
+    let key = commands[0].idempotency_key
+    assert flatline.workflow.Store.load_intent(key)? == commands[0]
+    for status in [flatline.workflow.ActivityStatus.UnknownOutcome, .DeadLetter] {
+        assert flatline.workflow.review_page(status, .Some("cancelled"), .None, .None, 1)?.items.is_empty()
+    }
+    let receipts = flatline.workflow.Store.audit_log("cancelled")?
+    let end = receipts.len()
+    assert receipts[end - 1].kind == .DefinitionMigrated && receipts[end - 2].event_name == "cancel"
+    assert receipts[end - 3].kind == .ActivityReconciled && receipts[end - 3].idempotency_key == key
+    let review = std.json.decode<flatline.workflow.OperatorDecision>(receipts[end - 3].detail)?
+    assert review.expected_attempt == 1 && review.outcome == "confirmed_failed" && review.evidence == repair_evidence()
+    assert (try flatline.workflow.reconcile_intent(key, 1, .ConfirmedNotExecuted, repair_evidence())).is_err()
+    assert flatline.workflow.Store.audit_log("cancelled")? == receipts
+    for id in ["parked", "resolved"] {
+        let row = flatline.workflow.Store.list_intents(id)?[0].clone()
+        let direct = flatline.workflow.Store.load_intent(row.idempotency_key)?
+        let page = flatline.workflow.review_page(.UnknownOutcome, .Some(id.clone()), .None, .None, 1)?
+        assert direct == row && direct.attempt == 1
+        assert flatline.workflow.Store.load_workflow(id)?.definition_version == 2
+        if id == "parked" {
+            assert direct.status == .UnknownOutcome && page.items == [direct.clone()]
+        } else {
+            assert direct.status == .Succeeded && page.items.is_empty()
+            let audit = flatline.workflow.Store.audit_log(id)?
+            let receipt = audit[audit.len() - 2].clone()
+            assert receipt.kind == .ActivityReconciled && receipt.idempotency_key == direct.idempotency_key
+            let decision = std.json.decode<flatline.workflow.OperatorDecision>(receipt.detail)?
+            assert decision.expected_attempt == direct.attempt && decision.evidence == repair_evidence()
+        }
+        assert (try flatline.workflow.replay_dead_letter(row.idempotency_key, 1, "obsolete", repair_evidence())).is_err()
+        assert flatline.workflow.Store.load_intent(row.idempotency_key)? == row
+    }
+    let release = flatline.workflow.Store.list_intents("release")?[0].clone()
+    assert release.status == .InFlight && release.attempt == 2 && release.payload_json == "10000"
+    let release_log = flatline.workflow.Store.audit_log("release")?
+    let decisions: u64 = 0
+    for entry in release_log {
+        if entry.kind == .ActivityReconciled {
+            let accepted = std.json.decode<flatline.workflow.OperatorDecision>(entry.detail)?
+            assert accepted.expected_attempt == 1 && accepted.evidence == repair_evidence()
+            decisions += 1
+        }
+    }
+    assert decisions == 1
+    let env = flatline.workflow.Store.load_workflow("corrupt")?
+    assert env.state_json == "{broken" && env.definition_version == 0
+    let history = flatline.workflow.Store.audit_log("corrupt")?
+    let last = history[history.len() - 1].clone()
+    assert last.event_name == "workflow_quarantined" && last.detail.contains("case-17")
+    let bad = flatline.workflow.Store.list_intents("corrupt")?[0].clone()
+    assert (try flatline.workflow.Store.claim_intent(bad.idempotency_key, "old", 0, 1000)) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.claim_pending_signals(.Some("corrupt"), "old", 0, 1000, 1)?.is_empty()
+    if after_second_open {
+        let repaired = flatline.workflow.Store.list_intents("copy")?[0].clone()
+        assert (try flatline.workflow.Store.claim_intent(repaired.idempotency_key, "old", 0, 1000)) is .Err(.InvalidState { .. })
+        let ready = flatline.workflow.Store.claim_next_due("default", "current", wall_now_ns(), PROTO_LEASE_TTL_NS, 2)?
+        assert ready is .Some(item) && item.workflow_id == "copy" && item.attempt == 1
+        let other = flatline.workflow.Store.list_intents("unrelated")?[0].clone()
+        let claimed = flatline.workflow.Store.claim_intent(other.idempotency_key, "other", 0, PROTO_LEASE_TTL_NS)?
+        assert claimed.attempt == 1
+    }
+}
+
+pub fn verify_rollback_release() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    let row = flatline.workflow.Store.list_intents("release")?[0].clone()
+    assert row.status == .UnknownOutcome && row.attempt == 1
+    let log = flatline.workflow.Store.audit_log("release")?
+    let failed = try flatline.workflow.reconcile_intent(row.idempotency_key, 1, .ConfirmedNotExecuted, repair_evidence())
+    assert failed is .Err(.Store(.Backend { .. }))
+    assert flatline.workflow.Store.load_intent(row.idempotency_key)? == row
+    assert flatline.workflow.Store.audit_log("release")? == log
+}

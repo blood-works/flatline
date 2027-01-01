@@ -128,14 +128,14 @@ export const handbook = {
         {
           "name": "flatline.cli.OperatorSnapshot",
           "kind": "struct",
-          "sig": "pub struct flatline.cli.OperatorSnapshot {\n    pub workflows: Vec<flatline.workflow.SnapshotEnvelope>\n    pub dead_letters: Vec<flatline.workflow.ActivityIntent>\n    pub unknown_outcomes: Vec<flatline.workflow.ActivityIntent>\n    pub watched_barrier: Option<flatline.workflow.BatchBarrier>\n}",
+          "sig": "pub struct flatline.cli.OperatorSnapshot {\n    pub workflows: Vec<flatline.workflow.SnapshotEnvelope>\n    pub dead_letters: Vec<flatline.workflow.ActivityIntent>\n    pub unknown_outcomes: Vec<flatline.workflow.ActivityIntent>\n    pub more_dead_letters: bool = false\n    pub more_unknown: bool = false\n    pub watched_barrier: Option<flatline.workflow.BatchBarrier>\n}",
           "file": "apps/cli/tui_app.blood",
           "doc": "Immutable point-in-time snapshot loaded from `flatline.workflow.Store` for the operator TUI."
         },
         {
           "name": "flatline.cli.OperatorState",
           "kind": "struct",
-          "sig": "pub struct flatline.cli.OperatorState {\n    pub workflows: Vec<flatline.workflow.SnapshotEnvelope> = []\n    pub dead_letters: Vec<flatline.workflow.ActivityIntent> = []\n    pub unknown_outcomes: Vec<flatline.workflow.ActivityIntent> = []\n    pub watched_barrier: Option<flatline.workflow.BatchBarrier> = .None\n    pub active_tab: OperatorTab = .Workflows\n    pub selected_idx: u64 = 0\n    pub status_banner: Option<str> = .None\n    pub queue_filter: Option<str> = .None\n    pub barrier_id: Option<str> = .None\n}",
+          "sig": "pub struct flatline.cli.OperatorState {\n    pub evidence: Option<flatline.workflow.OperatorEvidence> = .None\n    pub workflows: Vec<flatline.workflow.SnapshotEnvelope> = []\n    pub dead_letters: Vec<flatline.workflow.ActivityIntent> = []\n    pub unknown_outcomes: Vec<flatline.workflow.ActivityIntent> = []\n    pub more_dead_letters: bool = false\n    pub more_unknown: bool = false\n    pub watched_barrier: Option<flatline.workflow.BatchBarrier> = .None\n    pub active_tab: OperatorTab = .Workflows\n    pub selected_idx: u64 = 0\n    pub status_banner: Option<str> = .None\n    pub queue_filter: Option<str> = .None\n    pub barrier_id: Option<str> = .None\n}",
           "file": "apps/cli/tui_app.blood",
           "doc": "Retained UI state for the Flatline operator TUI dashboard."
         },
@@ -149,14 +149,14 @@ export const handbook = {
         {
           "name": "flatline.cli.StoreCommand",
           "kind": "enum",
-          "sig": "pub enum flatline.cli.StoreCommand {\n    Refresh\n    ReconcileNotExecuted { idempotency_key: str }\n    ReconcileFailed { idempotency_key: str, detail: str }\n    BulkReplayDlq { queue: Option<str> }\n}",
+          "sig": "pub enum flatline.cli.StoreCommand {\n    Refresh\n    ReconcileNotExecuted { idempotency_key: str, expected_attempt: u64, evidence: flatline.workflow.OperatorEvidence }\n    ReconcileFailed { idempotency_key: str, expected_attempt: u64, detail: str, evidence: flatline.workflow.OperatorEvidence }\n    BulkReplayDlq { reviewed: Vec<flatline.workflow.ReviewedAttempt>, evidence: flatline.workflow.OperatorEvidence }\n}",
           "file": "apps/cli/tui_app.blood",
           "doc": "Asynchronous store commands emitted by the pure TUI reducer and executed on the background worker fiber."
         },
         {
           "name": "flatline.cli.Subcommand",
           "kind": "enum",
-          "sig": "pub enum flatline.cli.Subcommand {\n    Recommend {\n        external_effects: bool = false\n        concurrent: bool = false\n        in_memory: bool = false\n        durable: bool = false\n        json: bool = false\n        task: Vec<str>\n    }\n    Init {\n        profile: str = \"state\"\n        project: str = \".\"\n        dry_run: bool = false\n        json: bool = false\n    }\n    Catalogue {\n        action: str\n        query: str\n        format: Option<str> = .None\n        industry: Option<str> = .None\n        pattern: Option<str> = .None\n        evidence: Option<str> = .None\n        level: Option<str> = .None\n        offset: Option<u64> = .None\n        limit: Option<u64> = .None\n    }\n    Workflows {\n        workflow_type: Option<str> = .None\n        status_tag: Option<str> = .None\n        parent_workflow_id: Option<str> = .None\n        limit: u64 = 100\n    }\n    Inspect {\n        workflow_id: str\n    }\n    Barrier {\n        barrier_id: str\n    }\n    Dlq {\n        queue: Option<str> = .None\n        limit: u64 = 100\n    }\n    Unknown {\n        workflow_id: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n        scan_limit: u64 = 1000\n    }\n    Reconcile {\n        idempotency_key: str\n        outcome: str\n        output_json: str = \"\"\n        detail: str = \"\"\n    }\n    Replay {\n        idempotency_key: str\n        reason: str = \"\"\n    }\n    ReplayDlq {\n        queue: Option<str> = .None\n        limit: u64 = 100\n        reason: str = \"\"\n        dry_run: bool = false\n    }\n    QueuePause {\n        queue: str\n    }\n    QueueResume {\n        queue: str\n    }\n    QueueStatus {\n        queue: str\n    }\n    Tui {\n        queue: Option<str> = .None\n        barrier_id: Option<str> = .None\n    }\n}",
+          "sig": "pub enum flatline.cli.Subcommand {\n    Recommend {\n        external_effects: bool = false\n        concurrent: bool = false\n        in_memory: bool = false\n        durable: bool = false\n        json: bool = false\n        task: Vec<str>\n    }\n    Init {\n        profile: str = \"state\"\n        project: str = \".\"\n        dry_run: bool = false\n        json: bool = false\n    }\n    Catalogue {\n        action: str\n        query: str\n        format: Option<str> = .None\n        industry: Option<str> = .None\n        pattern: Option<str> = .None\n        evidence: Option<str> = .None\n        level: Option<str> = .None\n        offset: Option<u64> = .None\n        limit: Option<u64> = .None\n    }\n    Workflows {\n        workflow_type: Option<str> = .None\n        status_tag: Option<str> = .None\n        parent_workflow_id: Option<str> = .None\n        limit: u64 = 100\n    }\n    Inspect {\n        workflow_id: str\n    }\n    Barrier {\n        barrier_id: str\n    }\n    Dlq {\n        cursor: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n    }\n    Unknown {\n        cursor: Option<str> = .None\n        workflow_id: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n    }\n    Reconcile {\n        actor: str\n        evidence: str\n        late_effect_excluded: bool = false\n        idempotency_key: str\n        expected_attempt: u64\n        outcome: str\n        output_json: str = \"\"\n        detail: str = \"\"\n    }\n    Replay {\n        actor: str\n        evidence: str\n        expected_attempt: u64\n        idempotency_key: str\n        reason: str = \"\"\n    }\n    ReplayDlq {\n        actor: str = \"\"\n        evidence: str = \"\"\n        reviewed: str = \"\"\n        cursor: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n        reason: str = \"\"\n        dry_run: bool = false\n    }\n    QueuePause {\n        queue: str\n    }\n    QueueResume {\n        queue: str\n    }\n    QueueStatus {\n        queue: str\n    }\n    Tui {\n        actor: str = \"\"\n        evidence: str = \"\"\n        late_effect_excluded: bool = false\n        queue: Option<str> = .None\n        barrier_id: Option<str> = .None\n    }\n}",
           "file": "apps/cli/commands.blood",
           "doc": "Development and operator subcommands supported by `flatline`."
         },
@@ -219,7 +219,7 @@ export const handbook = {
         {
           "name": "flatline.cli.run_tui",
           "kind": "fn",
-          "sig": "pub fn flatline.cli.run_tui( queue_filter: Option<str>, barrier_id: Option<str>, ) -> u8 needs { flatline.workflow.Store, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, }",
+          "sig": "pub fn flatline.cli.run_tui( queue_filter: Option<str>, barrier_id: Option<str>, evidence: flatline.workflow.OperatorEvidence, ) -> u8 needs { flatline.workflow.Store, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, }",
           "file": "apps/cli/tui_app.blood",
           "doc": "Run the interactive `pkg/tui` operator dashboard with a background `Store` worker fiber."
         },
@@ -254,7 +254,7 @@ export const handbook = {
         {
           "name": "flatline.example.demo.Args",
           "kind": "struct",
-          "sig": "pub struct flatline.example.demo.Args {\n    pub sqlite: Option<str> = .None\n    pub pg: Option<str> = .None\n    pub port: u16 = 8080\n    pub seed_demo: bool = false\n}",
+          "sig": "pub struct flatline.example.demo.Args {\n    pub sqlite: Option<str> = .None\n    pub pg: Option<str> = .None\n    pub port: u16 = 8080\n    pub seed_demo: bool = false\n    pub upgrade_v1_offline: bool = false\n}",
           "file": "apps/demo/main.blood",
           "doc": "Command-line flags for the runnable `flatline-demo` example service."
         },
@@ -1087,7 +1087,7 @@ export const handbook = {
         {
           "name": "flatline.admin.Api",
           "kind": "service",
-          "sig": "pub service flatline.admin.Api {\n    fn list_workflows(query: WorkflowListQuery) -> Vec<flatline.workflow.SnapshotEnvelope> fails { Error }\n    fn inspect_workflow(workflow_id: str) -> WorkflowDetail fails { Error }\n    fn workflow_audit(workflow_id: str) -> Vec<flatline.workflow.AuditEntry> fails { Error }\n    fn workflow_statechart(workflow_id: str) -> StatechartResponse fails { Error }\n    fn list_statecharts() -> Vec<str>\n    fn get_statechart(workflow_type: str) -> StatechartResponse fails { Error }\n    fn get_barrier(barrier_id: str) -> flatline.workflow.BatchBarrier fails { Error }\n    fn list_dead_letters(query: DeadLetterQuery) -> Vec<flatline.workflow.ActivityIntent> fails { Error }\n    fn list_unknown_outcomes(query: UnknownOutcomeQuery) -> Vec<flatline.workflow.ActivityIntent> fails { Error }\n    fn reconcile_intent(req: ReconcileRequest) -> flatline.workflow.ActivityIntent fails { Error }\n    fn replay_dead_letter(req: ReplayRequest) -> flatline.workflow.ActivityIntent fails { Error }\n    fn replay_dead_letters_bulk(req: BulkReplayRequest) -> BulkReplayResponse fails { Error }\n    fn queue_status(queue: str) -> QueueStatusResponse fails { Error }\n    fn pause_queue(queue: str) -> QueueStatusResponse fails { Error }\n    fn resume_queue(queue: str) -> QueueStatusResponse fails { Error }\n}",
+          "sig": "pub service flatline.admin.Api {\n    fn list_workflows(query: WorkflowListQuery) -> Vec<flatline.workflow.SnapshotEnvelope> fails { Error }\n    fn inspect_workflow(workflow_id: str) -> WorkflowDetail fails { Error }\n    fn workflow_audit(workflow_id: str) -> Vec<flatline.workflow.AuditEntry> fails { Error }\n    fn workflow_statechart(workflow_id: str) -> StatechartResponse fails { Error }\n    fn list_statecharts() -> Vec<str>\n    fn get_statechart(workflow_type: str) -> StatechartResponse fails { Error }\n    fn get_barrier(barrier_id: str) -> flatline.workflow.BatchBarrier fails { Error }\n    fn list_dead_letters(query: DeadLetterQuery) -> flatline.workflow.ReviewPage fails { Error }\n    fn list_unknown_outcomes(query: UnknownOutcomeQuery) -> flatline.workflow.ReviewPage fails { Error }\n    fn reconcile_intent(req: ReconcileRequest) -> flatline.workflow.ActivityIntent fails { Error }\n    fn replay_dead_letter(req: ReplayRequest) -> flatline.workflow.ActivityIntent fails { Error }\n    fn replay_dead_letters_bulk(req: BulkReplayRequest) -> BulkReplayResponse fails { Error }\n    fn queue_status(queue: str) -> QueueStatusResponse fails { Error }\n    fn pause_queue(queue: str) -> QueueStatusResponse fails { Error }\n    fn resume_queue(queue: str) -> QueueStatusResponse fails { Error }\n}",
           "file": "packages/admin/admin.blood",
           "doc": "Embeddable `@derive(http.Api)` HTTP/JSON administrative service for Flatline workflows."
         },
@@ -1101,14 +1101,14 @@ export const handbook = {
         {
           "name": "flatline.admin.BulkReplayRequest",
           "kind": "struct",
-          "sig": "pub struct flatline.admin.BulkReplayRequest {\n    pub queue: Option<str> = .None\n    pub limit: u64 = 100\n    pub reason: str = \"\"\n    pub dry_run: bool = false\n}",
+          "sig": "pub struct flatline.admin.BulkReplayRequest {\n    pub reviewed: Vec<flatline.workflow.ReviewedAttempt> = []\n    pub evidence: Option<flatline.workflow.OperatorEvidence> = .None\n    pub cursor: Option<str> = .None\n    pub queue: Option<str> = .None\n    pub limit: u64 = 100\n    pub reason: str = \"\"\n    pub dry_run: bool = false\n}",
           "file": "packages/admin/types.blood",
           "doc": "Request body for `POST /v1/intents/replay-bulk`."
         },
         {
           "name": "flatline.admin.BulkReplayResponse",
           "kind": "struct",
-          "sig": "pub struct flatline.admin.BulkReplayResponse {\n    pub replayed: Vec<flatline.workflow.ActivityIntent>\n    pub skipped: Vec<BulkReplaySkipped>\n    pub dry_run: bool\n}",
+          "sig": "pub struct flatline.admin.BulkReplayResponse {\n    pub reviewed: Vec<flatline.workflow.ReviewedAttempt>\n    pub next_cursor: Option<str>\n    pub replayed: Vec<flatline.workflow.ActivityIntent>\n    pub skipped: Vec<BulkReplaySkipped>\n    pub dry_run: bool\n}",
           "file": "packages/admin/types.blood",
           "doc": "Response payload for `POST /v1/intents/replay-bulk`."
         },
@@ -1127,16 +1127,9 @@ export const handbook = {
           "doc": "Default maximum number of items returned by paginated admin listing endpoints."
         },
         {
-          "name": "flatline.admin.DEFAULT_SCAN_LIMIT",
-          "kind": "const",
-          "sig": "pub const flatline.admin.DEFAULT_SCAN_LIMIT: u64",
-          "file": "packages/admin/types.blood",
-          "doc": "Default maximum number of workflows scanned during global `UnknownOutcome` discovery."
-        },
-        {
           "name": "flatline.admin.DeadLetterQuery",
           "kind": "struct",
-          "sig": "pub struct flatline.admin.DeadLetterQuery {\n    pub queue: Option<str> = .None\n    pub limit: Option<u64> = .None\n}",
+          "sig": "pub struct flatline.admin.DeadLetterQuery {\n    pub cursor: Option<str> = .None\n    pub queue: Option<str> = .None\n    pub limit: Option<u64> = .None\n}",
           "file": "packages/admin/types.blood",
           "doc": "Query parameters for `GET /v1/intents/dead-letters`."
         },
@@ -1157,14 +1150,14 @@ export const handbook = {
         {
           "name": "flatline.admin.ReconcileRequest",
           "kind": "struct",
-          "sig": "pub struct flatline.admin.ReconcileRequest {\n    pub idempotency_key: str\n    pub outcome: flatline.workflow.ReconciliationOutcome\n}",
+          "sig": "pub struct flatline.admin.ReconcileRequest {\n    pub evidence: flatline.workflow.OperatorEvidence\n    pub idempotency_key: str\n    pub expected_attempt: u64\n    pub outcome: flatline.workflow.ReconciliationOutcome\n}",
           "file": "packages/admin/types.blood",
           "doc": "Request body for `POST /v1/intents/reconcile`."
         },
         {
           "name": "flatline.admin.ReplayRequest",
           "kind": "struct",
-          "sig": "pub struct flatline.admin.ReplayRequest {\n    pub idempotency_key: str\n    pub reason: str = \"\"\n}",
+          "sig": "pub struct flatline.admin.ReplayRequest {\n    pub expected_attempt: u64\n    pub evidence: flatline.workflow.OperatorEvidence\n    pub idempotency_key: str\n    pub reason: str = \"\"\n}",
           "file": "packages/admin/types.blood",
           "doc": "Request body for `POST /v1/intents/replay`."
         },
@@ -1227,7 +1220,7 @@ export const handbook = {
         {
           "name": "flatline.admin.UnknownOutcomeQuery",
           "kind": "struct",
-          "sig": "pub struct flatline.admin.UnknownOutcomeQuery {\n    pub workflow_id: Option<str> = .None\n    pub queue: Option<str> = .None\n    pub limit: Option<u64> = .None\n    pub scan_limit: Option<u64> = .None\n}",
+          "sig": "pub struct flatline.admin.UnknownOutcomeQuery {\n    pub cursor: Option<str> = .None\n    pub workflow_id: Option<str> = .None\n    pub queue: Option<str> = .None\n    pub limit: Option<u64> = .None\n}",
           "file": "packages/admin/types.blood",
           "doc": "Query parameters for `GET /v1/intents/unknown-outcomes`."
         },
@@ -1647,7 +1640,7 @@ export const handbook = {
         {
           "name": "flatline.runner.ActivityContext",
           "kind": "struct",
-          "sig": "pub struct flatline.runner.ActivityContext {\n    pub idempotency_key: str\n    pub workflow_id: str\n    pub queue: str\n    pub activity_name: str\n    pub payload_json: str\n    pub initial_progress_json: str\n    pub attempt: u64\n    pub retry_attempt: u64\n    pub lease_owner: str\n}",
+          "sig": "pub struct flatline.runner.ActivityContext {\n    pub definition_version: u32\n    pub idempotency_key: str\n    pub workflow_id: str\n    pub queue: str\n    pub activity_name: str\n    pub payload_json: str\n    pub initial_progress_json: str\n    pub attempt: u64\n    pub retry_attempt: u64\n    pub lease_owner: str\n}",
           "file": "packages/runner/types.blood",
           "doc": "Execution context passed to an `ActivityExecutor` while the runner owns `DispatchTicket`."
         },
@@ -1682,7 +1675,7 @@ export const handbook = {
         {
           "name": "flatline.runner.ActivityExecutor",
           "kind": "service",
-          "sig": "pub shareable service flatline.runner.ActivityExecutor {\n    fn execute(ctx: ActivityContext) -> ActivityOutcome\n}",
+          "sig": "pub shareable service flatline.runner.ActivityExecutor {\n    fn dispatch_refusal(env: flatline.workflow.SnapshotEnvelope) -> Option<str>\n    fn execute(ctx: ActivityContext) -> ActivityOutcome\n}",
           "file": "packages/runner/types.blood",
           "doc": "Host-provided activity execution hook invoked by runner workers."
         },
@@ -1696,7 +1689,7 @@ export const handbook = {
         {
           "name": "flatline.runner.Config",
           "kind": "struct",
-          "sig": "pub struct flatline.runner.Config {\n    pub worker_id: str\n    pub queues: Vec<QueueConfig>\n    pub reaper_interval_ns: u64 = 5_000_000_000\n    pub reaper_batch_limit: u64 = 64\n    pub timer_interval_ns: u64 = 1_000_000_000\n    pub timer_batch_limit: u64 = 64\n    pub signal_interval_ns: u64 = 100_000_000\n    pub signal_lease_ttl_ns: u64 = 30_000_000_000\n    pub signal_batch_limit: u64 = 64\n}",
+          "sig": "pub struct flatline.runner.Config {\n    pub handlers: Vec<HandlerRegistration> = []\n    pub definition_version: u32 = 1\n    pub worker_id: str\n    pub queues: Vec<QueueConfig>\n    pub reaper_interval_ns: u64 = 5_000_000_000\n    pub reaper_batch_limit: u64 = 64\n    pub timer_interval_ns: u64 = 1_000_000_000\n    pub timer_batch_limit: u64 = 64\n    pub signal_interval_ns: u64 = 100_000_000\n    pub signal_lease_ttl_ns: u64 = 30_000_000_000\n    pub signal_batch_limit: u64 = 64\n}",
           "file": "packages/runner/types.blood",
           "doc": "Multi-queue worker runtime configuration."
         },
@@ -1708,9 +1701,16 @@ export const handbook = {
           "doc": "Outcome summary produced by executing a single claimed `DispatchTicket`."
         },
         {
+          "name": "flatline.runner.HandlerRegistration",
+          "kind": "struct",
+          "sig": "pub struct flatline.runner.HandlerRegistration {\n    pub scope: str\n    pub workflow_type: str\n    pub definition_version: u32\n    pub handler_id: str\n}",
+          "file": "packages/runner/types.blood",
+          "doc": "One handler in a worker's startup manifest."
+        },
+        {
           "name": "flatline.runner.QueueConfig",
           "kind": "struct",
-          "sig": "pub struct flatline.runner.QueueConfig {\n    pub queue: str\n    pub max_concurrency: u64 = 4\n    pub lease_ttl_ns: u64 = 30_000_000_000\n    pub heartbeat_interval_ns: u64 = 10_000_000_000\n    pub max_execution_ns: u64 = 0\n    pub retry_policy: flatline.workflow.RetryPolicy\n    pub failure_action: flatline.workflow.FailureAction = .SendToDeadLetter\n    pub rate_limit: Option<ratelimit.Config> = .None\n    pub retry_budget: Option<RetryBudgetConfig> = .None\n    pub poll_interval_ns: u64 = 100_000_000\n}",
+          "sig": "pub struct flatline.runner.QueueConfig {\n    pub definition_version: u32 = 1\n    pub queue: str\n    pub max_concurrency: u64 = 4\n    pub lease_ttl_ns: u64 = 30_000_000_000\n    pub heartbeat_interval_ns: u64 = 10_000_000_000\n    pub max_execution_ns: u64 = 0\n    pub retry_policy: flatline.workflow.RetryPolicy\n    pub failure_action: flatline.workflow.FailureAction = .SendToDeadLetter\n    pub rate_limit: Option<ratelimit.Config> = .None\n    pub retry_budget: Option<RetryBudgetConfig> = .None\n    pub poll_interval_ns: u64 = 100_000_000\n}",
           "file": "packages/runner/types.blood",
           "doc": "Configuration for a single work queue hosted by the runner."
         },
@@ -1727,6 +1727,13 @@ export const handbook = {
           "sig": "pub enum flatline.runner.RunnerError {\n    InvalidConfig { detail: str }\n    Workflow(flatline.workflow.WorkflowError)\n}",
           "file": "packages/runner/types.blood",
           "doc": "Errors returned by runner configuration validation and workflow execution."
+        },
+        {
+          "name": "flatline.runner.SignalDisposition",
+          "kind": "enum",
+          "sig": "pub enum flatline.runner.SignalDisposition {\n    Committed\n    Handled\n    Unsupported\n}",
+          "file": "packages/runner/types.blood",
+          "doc": "Drivers must distinguish a committed transition from a recognised event with no state change."
         },
         {
           "name": "flatline.runner.SignalPumpResult",
@@ -1752,7 +1759,7 @@ export const handbook = {
         {
           "name": "flatline.runner.WorkflowDriver",
           "kind": "service",
-          "sig": "pub shareable service flatline.runner.WorkflowDriver {\n    fn deliver_signal(\n        workflow_id: str,\n        workflow_type: str,\n        signal: flatline.workflow.SignalRecord,\n    ) fails { flatline.workflow.WorkflowError }\n}",
+          "sig": "pub shareable service flatline.runner.WorkflowDriver {\n    fn deliver_signal(\n        workflow_id: str,\n        workflow_type: str,\n        signal: flatline.workflow.SignalRecord,\n    ) -> SignalDisposition fails { flatline.workflow.WorkflowError }\n}",
           "file": "packages/runner/types.blood",
           "doc": "Host-provided workflow signal dispatch hook invoked by the runner signal pump."
         },
@@ -1780,14 +1787,14 @@ export const handbook = {
         {
           "name": "flatline.runner.run_signal_pump_once",
           "kind": "fn",
-          "sig": "pub fn flatline.runner.run_signal_pump_once( owner: str, lease_ttl_ns: u64, limit: u64, ) -> SignalPumpResult needs { flatline.workflow.Store, WorkflowDriver, std.sys.Clock, } fails { RunnerError }",
+          "sig": "pub fn flatline.runner.run_signal_pump_once( owner: str, lease_ttl_ns: u64, limit: u64, definition_version: u32 = 1, ) -> SignalPumpResult needs { flatline.workflow.Store, WorkflowDriver, std.sys.Clock, } fails { RunnerError }",
           "file": "packages/runner/maintenance.blood",
           "doc": "Claim up to `limit` pending or lease-expired signals for `owner` and dispatch each one to `WorkflowDriver.deliver_signal` with per-signal error isolation."
         },
         {
           "name": "flatline.runner.run_timer_sweep_once",
           "kind": "fn",
-          "sig": "pub fn flatline.runner.run_timer_sweep_once( limit: u64, ) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { RunnerError }",
+          "sig": "pub fn flatline.runner.run_timer_sweep_once( limit: u64, definition_version: u32 = 1, ) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { RunnerError }",
           "file": "packages/runner/maintenance.blood",
           "doc": "Fire up to `limit` due one-shot or cron timers and return the number of fired timers."
         },
@@ -1797,6 +1804,13 @@ export const handbook = {
           "sig": "pub fn flatline.runner.run_until_cancelled( config: Config, shutdown: std.tasks.CancelSource, ) -> Stats needs { flatline.workflow.Store, ActivityExecutor, WorkflowDriver, std.sys.Clock, std.tasks.Tasks, } fails { RunnerError }",
           "file": "packages/runner/runtime.blood",
           "doc": "Run bounded multi-queue activity workers together with lease-reaper, timer/cron-sweeper, and signal-pump loops until `shutdown` is cancelled or a fatal `RunnerError` occurs."
+        },
+        {
+          "name": "flatline.runner.validate_handlers",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.validate_handlers(handlers: Vec<HandlerRegistration>) fails { RunnerError }",
+          "file": "packages/runner/types.blood",
+          "doc": "Validate the whole manifest before dispatch."
         },
         {
           "name": "flatline.runner.validate_runner_config",
@@ -3059,6 +3073,13 @@ export const handbook = {
           "doc": "Return the canonical status tag string for a `BatchParentPhase`."
         },
         {
+          "name": "flatline.sim.core.check_flow_snapshot",
+          "kind": "fn",
+          "sig": "pub fn flatline.sim.core.check_flow_snapshot(env: flatline.workflow.SnapshotEnvelope) -> Option<str>",
+          "file": "packages/sim-core/flows.blood",
+          "doc": "Worker binding for the five supported simulation definitions."
+        },
+        {
           "name": "flatline.sim.core.default_queue_configs",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.default_queue_configs( poll_interval_ns: u64, rate_limit_per_sec: u64, ) -> Vec<flatline.runner.QueueConfig> fails { schedule.Error }",
@@ -3355,7 +3376,7 @@ export const handbook = {
         {
           "name": "flatline.state.RunTrace",
           "kind": "struct",
-          "sig": "pub struct flatline.state.RunTrace<S, Cmd> {\n    pub final_state: S\n    pub steps: Vec<StepRecord<S, Cmd>>\n    pub commands: Vec<Cmd>\n}",
+          "sig": "pub struct flatline.state.RunTrace<S, Cmd> {\n    pub violation: Option<InvariantViolation> = .None\n    pub final_state: S\n    pub steps: Vec<StepRecord<S, Cmd>>\n    pub commands: Vec<Cmd>\n}",
           "file": "packages/state/machine.blood",
           "doc": "Full trace of running a sequence of events against a `Machine`."
         },
@@ -3416,11 +3437,25 @@ export const handbook = {
           "doc": "Construct an accepted transition with no emitted commands."
         },
         {
+          "name": "flatline.state.first_violation",
+          "kind": "fn",
+          "sig": "pub fn flatline.state.first_violation<M: Machine<S, E, Cmd>, S, E, Cmd>( m: M, state: S, ) -> Option<InvariantViolation>",
+          "file": "packages/state/machine.blood",
+          "doc": "The model checks all violations."
+        },
+        {
           "name": "flatline.state.ignore",
           "kind": "fn",
           "sig": "pub fn flatline.state.ignore<S, Cmd>(move state: S, reason: str) -> Transition<S, Cmd>",
           "file": "packages/state/machine.blood",
           "doc": "Construct an ignored transition preserving the current state."
+        },
+        {
+          "name": "flatline.state.normalized_step",
+          "kind": "fn",
+          "sig": "pub fn flatline.state.normalized_step<M: Machine<S, E, Cmd>, S: std.Clone, E, Cmd>( m: M, source: S, event: E, ) -> Transition<S, Cmd>",
+          "file": "packages/state/machine.blood",
+          "doc": "Evaluate one machine step using the source state for every no-op."
         },
         {
           "name": "flatline.state.reject",
@@ -3451,6 +3486,13 @@ export const handbook = {
       "caps": "[.Clock]",
       "entries": [
         {
+          "name": "flatline.store.conformance.Inspection",
+          "kind": "enum",
+          "sig": "pub enum flatline.store.conformance.Inspection {\n    Pass\n    Reject\n    Cancel\n}",
+          "file": "packages/stores/conformance/membership.blood",
+          "doc": ""
+        },
+        {
           "name": "flatline.store.conformance.IntentProtocolModel",
           "kind": "struct",
           "sig": "pub struct flatline.store.conformance.IntentProtocolModel {\n    pub max_attempts: u64 = 3\n}",
@@ -3460,7 +3502,7 @@ export const handbook = {
         {
           "name": "flatline.store.conformance.ProtoAction",
           "kind": "enum",
-          "sig": "pub enum flatline.store.conformance.ProtoAction {\n    ClaimA\n    ClaimB\n    Pause\n    Resume\n    HeartbeatOk\n    HeartbeatStale\n    ExpireLease\n    Recover\n    CompleteOk\n    CompleteStale\n    ExhaustToDlq\n    ReplayDlq\n    ReconcileOk\n    ReconcileNotExec\n    ReconcileFail\n}",
+          "sig": "pub enum flatline.store.conformance.ProtoAction {\n    ClaimA\n    ClaimB\n    Pause\n    Resume\n    HeartbeatOk\n    HeartbeatStale\n    ExpireLease\n    Recover\n    CompleteOk\n    CompleteStale\n    ExhaustToDlq\n    ReplayDlq\n    ReconcileOk\n    ReconcileNotExec\n    ReconcileFail\n    ReconcileStale\n}",
           "file": "packages/stores/conformance/conformance.blood",
           "doc": "Protocol actions exercised against both `IntentProtocolModel` and concrete `Store` implementations."
         },
@@ -3479,11 +3521,144 @@ export const handbook = {
           "doc": "Abstract durable lifecycle status of an `ActivityIntent` in the formal `Store` protocol model."
         },
         {
+          "name": "flatline.store.conformance.check_inspection_start",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.check_inspection_start( manifest: flatline.workflow.BatchBarrier, first: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>, second: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>, wait: Result<(), flatline.workflow.StoreError>, ) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/membership.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.check_order_catalogue",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.check_order_catalogue(reopened: bool) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/fault_catalogue.blood",
+          "doc": "Every case runs in its own journal row from the independently reached source."
+        },
+        {
           "name": "flatline.store.conformance.check_protocol_transition",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.check_protocol_transition( prev: ProtoState, action: ProtoAction, next: ProtoState, mut broken: Vec<verify.FailureId>, )",
           "file": "packages/stores/conformance/conformance.blood",
           "doc": "Check relational transition invariants on `(prev, action, next)` pairs, including forbidding non-reconciliation exits from `UnknownOutcome` and monotonic `attempt`."
+        },
+        {
+          "name": "flatline.store.conformance.close_receiver",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.close_receiver( id: str, closure: flatline.workflow.Closure, signal: Option<flatline.workflow.SignalRecord>, ) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/closure.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.compete_with_arrival",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.compete_with_arrival(id: str) -> bool needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/signal_race.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.competing_replay",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.competing_replay(row: flatline.workflow.ReviewedAttempt, actor: str) -> flatline.workflow.ActivityIntent needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/operator_race.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.exhaust_reviewed_command",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.exhaust_reviewed_command() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/operator_race.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.finish_inspection",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.finish_inspection( review: Inspection, stage: u64, stale: Option<flatline.workflow.SignalRecord>, ) -> Option<flatline.workflow.SignalRecord> needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/membership.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.inspect_arrival_winners",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.inspect_arrival_winners(winners: Vec<(str, bool)>) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/signal_race.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.inspect_closure",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.inspect_closure(now: u64) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/closure.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.inspect_payment_signal",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.inspect_payment_signal(occupied: bool) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.KeyError }",
+          "file": "packages/stores/conformance/signal_identity.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.inspect_shipment",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.inspect_shipment() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/invariants.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.inspection_result",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.inspection_result(review: Inspection) -> flatline.workflow.ChildOutcome",
+          "file": "packages/stores/conformance/membership.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.join_order_reopen",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.join_order_reopen(order: u64, stage: u64) needs { flatline.workflow.Store, std.test.Asserts, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/join_order.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.join_order_setup",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.join_order_setup(order: u64) needs { flatline.workflow.Store, std.test.Asserts, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError }",
+          "file": "packages/stores/conformance/join_order.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.occupy_payment_signal",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.occupy_payment_signal() -> bool needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError }",
+          "file": "packages/stores/conformance/signal_identity.blood",
+          "doc": "Try to suppress A's payment completion by sending its generated ID to B."
+        },
+        {
+          "name": "flatline.store.conformance.open_receiver",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.open_receiver(id: str) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/closure.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.prepare_closure",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.prepare_closure() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/closure.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.prepare_inspection",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.prepare_inspection(review: Inspection) -> flatline.workflow.BatchBarrier needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/membership.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.progress_schedule",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.progress_schedule(inspect: bool) -> ( flatline.workflow.ActivityIntent, Vec<flatline.workflow.AuditEntry>, Vec<flatline.workflow.SignalRecord>, ) needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/fault_progress.blood",
+          "doc": ""
         },
         {
           "name": "flatline.store.conformance.protocol_spec",
@@ -3493,6 +3668,195 @@ export const handbook = {
           "doc": "Construct an exact `verify.Spec` for `IntentProtocolModel` bounded at `max_attempts`."
         },
         {
+          "name": "flatline.store.conformance.purchase_cut_points",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.purchase_cut_points() -> Vec<(str, str, str)>",
+          "file": "packages/stores/conformance/start.blood",
+          "doc": "Abort the SQL transaction after each durable write, including both audit rows."
+        },
+        {
+          "name": "flatline.store.conformance.race_message",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.race_message(id: str, rival: bool) -> flatline.workflow.SignalRecord",
+          "file": "packages/stores/conformance/signal_race.blood",
+          "doc": "Two independently scheduled calls share the public signal ID."
+        },
+        {
+          "name": "flatline.store.conformance.record_arrival_winner",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.record_arrival_winner( id: str, arrival: Result<bool, flatline.workflow.StoreError>, other: Result<bool, flatline.workflow.StoreError>, ) -> bool needs { std.test.Asserts }",
+          "file": "packages/stores/conformance/signal_race.blood",
+          "doc": "Keep the actual winning call outside the journal to check it independently after restart."
+        },
+        {
+          "name": "flatline.store.conformance.record_expired_delivery",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.record_expired_delivery() needs { flatline.workflow.Store, std.test.Asserts, std.sys.Clock, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError }",
+          "file": "packages/stores/conformance/definition_boundaries.blood",
+          "doc": "The second input commits after the expiry."
+        },
+        {
+          "name": "flatline.store.conformance.record_expiring_decision",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.record_expiring_decision() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/definition_boundaries.blood",
+          "doc": "Persist a command-free decision just before expiry."
+        },
+        {
+          "name": "flatline.store.conformance.reject_unsafe_shipment",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.reject_unsafe_shipment() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/invariants.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.repeated_owner",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.repeated_owner() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/fault_progress.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.request_inspection",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.request_inspection(input: str, batch: str) -> flatline.workflow.CreateWorkflowResult needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/membership.blood",
+          "doc": "Start the same inspection from two producers."
+        },
+        {
+          "name": "flatline.store.conformance.restore_operator_copy",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.restore_operator_copy() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/operator_repair.blood",
+          "doc": "The source remains fenced."
+        },
+        {
+          "name": "flatline.store.conformance.resume_reviewed_command",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.resume_reviewed_command() -> flatline.workflow.ReviewedAttempt needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/operator_race.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.resume_shipment",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.resume_shipment() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/invariants.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.seed_definition_schedules",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.seed_definition_schedules() needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/definition_schedule.blood",
+          "doc": "A cold worker must use the persisted missed-tick rule for each timer."
+        },
+        {
+          "name": "flatline.store.conformance.seed_operator_repair",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.seed_operator_repair() needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/operator_repair.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.seed_protocol_fixture",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.seed_protocol_fixture(now_ns: u64) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/conformance.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.start_inspection",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.start_inspection(review: Inspection, manifest: flatline.workflow.BatchBarrier) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/membership.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.submit_purchase",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.submit_purchase(key: str, id: str, amount: u64, signal_id: str) -> flatline.workflow.CreateWorkflowResult needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/start.blood",
+          "doc": "The candidate ID, timers and signal IDs are derived locally, outside request identity."
+        },
+        {
+          "name": "flatline.store.conformance.verify_aborted_purchase",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_aborted_purchase() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/start.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.verify_approval_handlers",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_approval_handlers() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/definition_approval.blood",
+          "doc": "The same approval must publish exactly once on v1 and await a second vote on v2."
+        },
+        {
+          "name": "flatline.store.conformance.verify_approval_journal",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_approval_journal() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.KeyError }",
+          "file": "packages/stores/conformance/definition_approval.blood",
+          "doc": "Verify the commands and journal after the second reopen."
+        },
+        {
+          "name": "flatline.store.conformance.verify_approval_setup",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_approval_setup() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/definition_approval.blood",
+          "doc": "Create two runs with identical type, state schema, revision and state, but different approval rules."
+        },
+        {
+          "name": "flatline.store.conformance.verify_blocked_protocol",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_blocked_protocol() needs { flatline.workflow.Store, std.test.Asserts }",
+          "file": "packages/stores/conformance/protocol.blood",
+          "doc": "An already open worker must stop at every read or write boundary."
+        },
+        {
+          "name": "flatline.store.conformance.verify_definition_claims",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_definition_claims() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/definition.blood",
+          "doc": "Reopen first."
+        },
+        {
+          "name": "flatline.store.conformance.verify_definition_migration",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_definition_migration() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/definition.blood",
+          "doc": "Simulate a version change after a command is scheduled, before it is leased."
+        },
+        {
+          "name": "flatline.store.conformance.verify_exhausted_attempt",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_exhausted_attempt() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/lease_clock.blood",
+          "doc": "The caller seeds a pending activity at the largest representable attempt."
+        },
+        {
+          "name": "flatline.store.conformance.verify_expired_delivery",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_expired_delivery() needs { flatline.workflow.Store, std.test.Asserts, std.sys.Clock, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, std.json.Bad }",
+          "file": "packages/stores/conformance/definition_boundaries.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.verify_lease_clock",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_lease_clock() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/lease_clock.blood",
+          "doc": "Exercise a paused client with stale and future readings against a store bound to Clock.Test."
+        },
+        {
+          "name": "flatline.store.conformance.verify_legacy_signal_rollback",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_legacy_signal_rollback() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/signal_identity.blood",
+          "doc": "Occupied engine IDs from an earlier writer are ambiguous even if already processed."
+        },
+        {
           "name": "flatline.store.conformance.verify_memory_store_conforms",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_memory_store_conforms() needs { std.test.Asserts }",
@@ -3500,11 +3864,137 @@ export const handbook = {
           "doc": "Prove via pure `verify.Spec.conform` that `Store.Memory` matches every reachable state, transition, and refusal of `IntentProtocolModel`."
         },
         {
+          "name": "flatline.store.conformance.verify_missed_schedules",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_missed_schedules() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/definition_schedule.blood",
+          "doc": "Resume after UTC 00:15 and drain three outstanding five-minute ticks."
+        },
+        {
+          "name": "flatline.store.conformance.verify_operator_attempts",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_operator_attempts() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/operator.blood",
+          "doc": "Exercise an operator reviewing one dead letter twice, followed by two ambiguous attempts."
+        },
+        {
+          "name": "flatline.store.conformance.verify_operator_cursor",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_operator_cursor() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError }",
+          "file": "packages/stores/conformance/operator.blood",
+          "doc": "Park four more intents on the same tick and remove the last seen row before continuing."
+        },
+        {
+          "name": "flatline.store.conformance.verify_operator_history",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_operator_history() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, std.json.Bad }",
+          "file": "packages/stores/conformance/operator.blood",
+          "doc": "Read the evidence after restart, including the winning decision, with a separate check of every notification left by the trace."
+        },
+        {
+          "name": "flatline.store.conformance.verify_operator_repair",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_operator_repair(after_second_open: bool) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError, std.json.Bad }",
+          "file": "packages/stores/conformance/operator_repair.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.verify_public_signal_identity",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_public_signal_identity() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.KeyError }",
+          "file": "packages/stores/conformance/signal_identity.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.verify_purchase_keys",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_purchase_keys() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/start.blood",
+          "doc": "Empty keys never create a durable record."
+        },
+        {
+          "name": "flatline.store.conformance.verify_purchase_race",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_purchase_race( key: str, left: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.WorkflowError>, right: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.WorkflowError>, ) needs { std.test.Asserts }",
+          "file": "packages/stores/conformance/start.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.verify_purchase_repeat",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_purchase_repeat(key: str, closed: bool) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/start.blood",
+          "doc": "Run after reopening."
+        },
+        {
+          "name": "flatline.store.conformance.verify_purchase_rollback",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_purchase_rollback() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/start.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.verify_resumed_schedules",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_resumed_schedules() needs { flatline.workflow.Store, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/definition_schedule.blood",
+          "doc": "Reopen once more just before UTC 00:20."
+        },
+        {
+          "name": "flatline.store.conformance.verify_retry_restart",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_retry_restart(expected: u64) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/definition_retry.blood",
+          "doc": "A replacement worker has a zero retry ceiling and a different exhaustion action."
+        },
+        {
+          "name": "flatline.store.conformance.verify_rollback_release",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_rollback_release() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/operator_repair.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.verify_signal_delivery_claim",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_signal_delivery_claim() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/signal_identity.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.verify_single_replay",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_single_replay(actor: str) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, std.json.Bad }",
+          "file": "packages/stores/conformance/operator_race.blood",
+          "doc": ""
+        },
+        {
           "name": "flatline.store.conformance.verify_store_conformance",
           "kind": "fn",
           "sig": "pub fn flatline.store.conformance.verify_store_conformance( reset_store: () -> (), ) needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts, }",
           "file": "packages/stores/conformance/conformance.blood",
           "doc": "Run the complete reusable `Store` conformance suite against any `Store` layer: 1."
+        },
+        {
+          "name": "flatline.store.conformance.verify_timed_dispatch",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_timed_dispatch() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/operator_race.blood",
+          "doc": "A late sweep stamps the notification at poll time."
+        },
+        {
+          "name": "flatline.store.conformance.verify_transition_agreement",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_transition_agreement() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts, } fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError }",
+          "file": "packages/stores/conformance/fault_agreement.blood",
+          "doc": "Check malformed and valid no-ops, real approval and ordered command emission."
+        },
+        {
+          "name": "flatline.store.conformance.verify_transition_reopen",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.verify_transition_reopen() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/conformance/fault_agreement.blood",
+          "doc": "Recheck the actual rows after destroying the original adapter and reopening."
         }
       ]
     },
@@ -3551,21 +4041,21 @@ export const handbook = {
         {
           "name": "flatline.store.pg.Store.from_pool",
           "kind": "fn",
-          "sig": "pub fn flatline.store.pg.Store.from_pool( move pool: sql.pg.Pool, ) -> Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, } fails { flatline.workflow.StoreError }",
+          "sig": "pub fn flatline.store.pg.Store.from_pool( move pool: sql.pg.Pool, isolated_v1: bool = false, ) -> Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/pg/store.blood",
           "doc": "Wrap an existing `sql.pg.Pool` and idempotently initialize the Flatline PostgreSQL schema, closing `pool` cleanly if initialization fails."
         },
         {
           "name": "flatline.store.pg.Store.open",
           "kind": "fn",
-          "sig": "pub fn flatline.store.pg.Store.open( config: sql.pg.PoolConfig, ) -> Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, } fails { flatline.workflow.StoreError }",
+          "sig": "pub fn flatline.store.pg.Store.open( config: sql.pg.PoolConfig, isolated_v1: bool = false, ) -> Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/pg/store.blood",
           "doc": "Validate `config`, open a bounded `sql.pg.Pool`, and idempotently initialize the Flatline PostgreSQL schema."
         },
         {
           "name": "flatline.store.pg.Store.open_url",
           "kind": "fn",
-          "sig": "pub fn flatline.store.pg.Store.open_url( url: str, ) -> Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, } fails { flatline.workflow.StoreError }",
+          "sig": "pub fn flatline.store.pg.Store.open_url( url: str, isolated_v1: bool = false, ) -> Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/pg/store.blood",
           "doc": "Parse `url` via `pg.Config.from_url`, open a default-sized `sql.pg.Pool`, and idempotently initialize the Flatline PostgreSQL schema."
         },
@@ -3579,7 +4069,7 @@ export const handbook = {
         {
           "name": "flatline.store.pg.init_schema",
           "kind": "fn",
-          "sig": "pub fn flatline.store.pg.init_schema(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error }",
+          "sig": "pub fn flatline.store.pg.init_schema(mut conn: pg.Conn, isolated_v1: bool = false) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/pg/schema.blood",
           "doc": "Idempotently initialize the Flatline PostgreSQL schema (`schema_meta`, all 8 domain tables, uniqueness constraints, and composite indexes) inside a transaction serialized by `pg_advisory_xact_lock`."
         },
@@ -3621,7 +4111,7 @@ export const handbook = {
         {
           "name": "flatline.store.sqlite.Store.Sqlite",
           "kind": "layer",
-          "sig": "pub layer flatline.store.sqlite.Store.Sqlite( move handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, ): flatline.workflow.Store needs { std.sys.Fs }",
+          "sig": "pub layer flatline.store.sqlite.Store.Sqlite( move handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, ): flatline.workflow.Store needs { std.sys.Fs, std.sys.Clock }",
           "file": "packages/stores/sqlite/store.blood",
           "doc": "Durable SQLite `flatline.workflow.Store` layer backed by `pkg/bsqlite`."
         },
@@ -3649,7 +4139,7 @@ export const handbook = {
         {
           "name": "flatline.store.sqlite.Store.open",
           "kind": "fn",
-          "sig": "pub fn flatline.store.sqlite.Store.open(path: str) -> Store needs { std.sys.Fs } fails { flatline.workflow.StoreError }",
+          "sig": "pub fn flatline.store.sqlite.Store.open(path: str, isolated_v1: bool = false) -> Store needs { std.sys.Fs } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/sqlite/store.blood",
           "doc": "Open (or create) a file-backed `Store` at `path` with verified WAL mode, `synchronous = FULL`, a 5-second busy timeout, and idempotent Flatline schema initialization."
         },
@@ -3663,7 +4153,7 @@ export const handbook = {
         {
           "name": "flatline.store.sqlite.init_schema",
           "kind": "fn",
-          "sig": "pub fn flatline.store.sqlite.init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error }",
+          "sig": "pub fn flatline.store.sqlite.init_schema(mut db: bsqlite.Database, isolated_v1: bool = false) needs { std.sys.Fs } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/sqlite/schema.blood",
           "doc": "Idempotently initialize the Flatline SQLite schema (`schema_meta`, all 8 domain tables, uniqueness constraints, and composite indexes) inside an immediate transaction."
         },
@@ -3782,7 +4272,7 @@ export const handbook = {
         {
           "name": "flatline.workflow.ActivityIntent",
           "kind": "struct",
-          "sig": "pub struct flatline.workflow.ActivityIntent {\n    pub idempotency_key: str\n    pub workflow_id: str\n    pub workflow_revision: u64\n    pub cmd_index: u64\n    pub queue: str = \"default\"\n    pub priority: i32 = 0\n    pub activity_name: str\n    pub payload_json: str\n    pub status: ActivityStatus\n    pub attempt: u64 = 0\n    pub retry_attempt: u64 = 0\n    pub lease_owner: str = \"\"\n    pub lease_expires_at_ns: u64 = 0\n    pub next_attempt_at_ns: u64 = 0\n    pub progress_json: str = \"\"\n    pub output_json: str = \"\"\n    pub error_detail: str = \"\"\n    pub created_at_ns: u64 = 0\n    pub updated_at_ns: u64 = 0\n}",
+          "sig": "pub struct flatline.workflow.ActivityIntent {\n    pub idempotency_key: str\n    pub workflow_id: str\n    pub workflow_revision: u64\n    pub cmd_index: u64\n    pub queue: str = \"default\"\n    pub priority: i32 = 0\n    pub activity_name: str\n    pub payload_json: str\n    pub retry_profile: Option<RetryProfile> = .None\n    pub status: ActivityStatus\n    pub attempt: u64 = 0\n    pub retry_attempt: u64 = 0\n    pub lease_owner: str = \"\"\n    pub lease_expires_at_ns: u64 = 0\n    pub next_attempt_at_ns: u64 = 0\n    pub progress_json: str = \"\"\n    pub output_json: str = \"\"\n    pub error_detail: str = \"\"\n    pub created_at_ns: u64 = 0\n    pub updated_at_ns: u64 = 0\n}",
           "file": "packages/workflow/intent.blood",
           "doc": "Durable activity intent record persisted alongside a workflow transition."
         },
@@ -3803,7 +4293,7 @@ export const handbook = {
         {
           "name": "flatline.workflow.ApplyEventOptions",
           "kind": "struct",
-          "sig": "pub struct flatline.workflow.ApplyEventOptions {\n    pub status_tag: str = \"\"\n    pub ack_signal_id: Option<str> = .None\n    pub timers: Vec<TimerRecord> = []\n    pub cancel_timer_ids: Vec<str> = []\n    pub barrier: Option<BatchBarrier> = .None\n}",
+          "sig": "pub struct flatline.workflow.ApplyEventOptions {\n    pub closure: Closure = .Open\n    pub definition_version: u32 = 1\n    pub status_tag: str = \"\"\n    pub ack_signal: Option<SignalRecord> = .None\n    pub timers: Vec<TimerRecord> = []\n    pub cancel_timer_ids: Vec<str> = []\n    pub barrier: Option<BatchBarrier> = .None\n}",
           "file": "packages/workflow/engine.blood",
           "doc": "Optional coordination updates committed atomically alongside an applied workflow event."
         },
@@ -3817,16 +4307,23 @@ export const handbook = {
         {
           "name": "flatline.workflow.AuditKind",
           "kind": "enum",
-          "sig": "pub enum flatline.workflow.AuditKind {\n    Initialized\n    Deduplicated\n    TransitionAccepted\n    TransitionIgnored\n    TransitionRejected\n    ActivityScheduled\n    ActivityHeartbeated\n    ActivityCompleted\n    ActivityRetryScheduled\n    ActivityFailed\n    ActivityDeadLettered\n    DeadLetterReplayed\n    ActivityUnknownOutcome\n    LeaseRecovered\n    ActivityReconciled\n    TimerScheduled\n    TimerFired\n    TimerCancelled\n    SignalEnqueued\n    SignalProcessed\n    BarrierCreated\n    BarrierUpdated\n    BarrierCompleted\n    QueuePaused\n    QueueResumed\n}",
+          "sig": "pub enum flatline.workflow.AuditKind {\n    Initialized\n    Deduplicated\n    TransitionAccepted\n    TransitionIgnored\n    TransitionRejected\n    ActivityScheduled\n    ActivityHeartbeated\n    ActivityCompleted\n    ActivityRetryScheduled\n    ActivityFailed\n    ActivityDeadLettered\n    DeadLetterReplayed\n    ActivityUnknownOutcome\n    LeaseRecovered\n    ActivityReconciled\n    TimerScheduled\n    TimerFired\n    TimerCancelled\n    SignalEnqueued\n    SignalProcessed\n    SignalParked\n    BarrierCreated\n    BarrierUpdated\n    BarrierCompleted\n    QueuePaused\n    QueueResumed\n    DefinitionMigrated\n}",
           "file": "packages/workflow/envelope.blood",
           "doc": "Classification of an immutable workflow audit trail event."
         },
         {
           "name": "flatline.workflow.BatchBarrier",
           "kind": "struct",
-          "sig": "pub struct flatline.workflow.BatchBarrier {\n    pub barrier_id: str\n    pub parent_workflow_id: str\n    pub completion_event: str\n    pub total: u64\n    pub succeeded: u64 = 0\n    pub failed: u64 = 0\n    pub dead_lettered: u64 = 0\n    pub revision: u64 = 0\n    pub completed: bool = false\n    pub created_at_ns: u64 = 0\n    pub updated_at_ns: u64 = 0\n}",
+          "sig": "pub struct flatline.workflow.BatchBarrier {\n    pub barrier_id: str\n    pub parent_workflow_id: str\n    pub completion_event: str\n    pub total: u64\n    pub required_children: Vec<str> = []\n    pub succeeded: u64 = 0\n    pub failed: u64 = 0\n    pub dead_lettered: u64 = 0\n    pub revision: u64 = 0\n    pub completed: bool = false\n    pub created_at_ns: u64 = 0\n    pub updated_at_ns: u64 = 0\n}",
           "file": "packages/workflow/coordination.blood",
           "doc": "Durable fan-out/fan-in barrier tracking converging child workflow outcomes."
+        },
+        {
+          "name": "flatline.workflow.ChildMembership",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.ChildMembership",
+          "file": "packages/workflow/child.blood",
+          "doc": "A barrier can aggregate external reports until its children are registered."
         },
         {
           "name": "flatline.workflow.ChildOutcome",
@@ -3836,16 +4333,23 @@ export const handbook = {
           "doc": "Converging terminal or dead-letter outcome reported by a child workflow to a `BatchBarrier`."
         },
         {
+          "name": "flatline.workflow.Closure",
+          "kind": "enum",
+          "sig": "pub enum flatline.workflow.Closure {\n    Open\n    Completed\n    Cancelled\n}",
+          "file": "packages/workflow/envelope.blood",
+          "doc": "An explicit run boundary, independent of application-defined status tags."
+        },
+        {
           "name": "flatline.workflow.CommandSpec",
           "kind": "struct",
-          "sig": "pub struct flatline.workflow.CommandSpec {\n    pub queue: str = \"default\"\n    pub priority: i32 = 0\n    pub activity_name: str\n    pub payload_json: str\n}",
+          "sig": "pub struct flatline.workflow.CommandSpec {\n    pub queue: str = \"default\"\n    pub priority: i32 = 0\n    pub activity_name: str\n    pub payload_json: str\n    pub retry_profile: Option<RetryProfile> = .None\n}",
           "file": "packages/workflow/engine.blood",
           "doc": "Durable activity dispatch specification produced by encoding a state machine command."
         },
         {
           "name": "flatline.workflow.CommitTransitionRequest",
           "kind": "struct",
-          "sig": "pub struct flatline.workflow.CommitTransitionRequest {\n    pub expected_revision: u64\n    pub next: SnapshotEnvelope\n    pub intents: Vec<ActivityIntent> = []\n    pub timers: Vec<TimerRecord> = []\n    pub cancel_timer_ids: Vec<str> = []\n    pub barrier: Option<BatchBarrier> = .None\n    pub ack_signal_id: Option<str> = .None\n    pub audit: AuditEntry\n}",
+          "sig": "pub struct flatline.workflow.CommitTransitionRequest {\n    pub expected_revision: u64\n    pub next: SnapshotEnvelope\n    pub intents: Vec<ActivityIntent> = []\n    pub timers: Vec<TimerRecord> = []\n    pub cancel_timer_ids: Vec<str> = []\n    pub barrier: Option<BatchBarrier> = .None\n    pub ack_signal: Option<SignalRecord> = .None\n    pub audit: AuditEntry\n}",
           "file": "packages/workflow/store.blood",
           "doc": "Atomic state transition bundle committed against an expected workflow revision."
         },
@@ -3871,6 +4375,13 @@ export const handbook = {
           "doc": "Policy governing how missed cron ticks are handled after worker or store downtime."
         },
         {
+          "name": "flatline.workflow.DefinitionMigration",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.DefinitionMigration {\n    pub workflow_id: str\n    pub workflow_type: str\n    pub expected_revision: u64\n    pub expected_definition: u32\n    pub target_definition: u32\n    pub operator: str\n    pub evidence_ref: str\n    pub quarantine: bool = false\n    pub accepted_events: Vec<str> = []\n    pub accepted_activities: Vec<str> = []\n}",
+          "file": "packages/workflow/definition.blood",
+          "doc": "Compare-and-swap request to bind a verified legacy definition or migrate a run."
+        },
+        {
           "name": "flatline.workflow.DispatchTicket",
           "kind": "struct",
           "sig": "pub linear struct flatline.workflow.DispatchTicket",
@@ -3890,6 +4401,13 @@ export const handbook = {
           "sig": "pub fn flatline.workflow.DispatchTicket.attempt(t: DispatchTicket) -> u64",
           "file": "packages/workflow/intent.blood",
           "doc": "Return the strictly monotonic worker fencing attempt token."
+        },
+        {
+          "name": "flatline.workflow.DispatchTicket.definition_version",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.DispatchTicket.definition_version(t: DispatchTicket) -> u32",
+          "file": "packages/workflow/intent.blood",
+          "doc": "The worker must execute the definition for which the ticket was issued."
         },
         {
           "name": "flatline.workflow.DispatchTicket.idempotency_key",
@@ -3971,16 +4489,23 @@ export const handbook = {
         {
           "name": "flatline.workflow.Filter",
           "kind": "struct",
-          "sig": "pub struct flatline.workflow.Filter {\n    pub workflow_type: Option<str> = .None\n    pub status_tag: Option<str> = .None\n    pub parent_workflow_id: Option<str> = .None\n    pub limit: u64 = 100\n}",
+          "sig": "pub struct flatline.workflow.Filter {\n    pub workflow_type: Option<str> = .None\n    pub definition_version: Option<u32> = .None\n    pub status_tag: Option<str> = .None\n    pub parent_workflow_id: Option<str> = .None\n    pub limit: u64 = 100\n}",
           "file": "packages/workflow/store.blood",
           "doc": "Filter criteria for querying workflows from a `Store`."
         },
         {
           "name": "flatline.workflow.InitWorkflowOptions",
           "kind": "struct",
-          "sig": "pub struct flatline.workflow.InitWorkflowOptions {\n    pub workflow_type: str = \"\"\n    pub parent_workflow_id: str = \"\"\n    pub barrier_id: str = \"\"\n    pub dedupe_key: Option<str> = .None\n    pub status_tag: str = \"\"\n}",
+          "sig": "pub struct flatline.workflow.InitWorkflowOptions {\n    pub definition_version: u32 = 1\n    pub workflow_type: str = \"\"\n    pub parent_workflow_id: str = \"\"\n    pub barrier_id: str = \"\"\n    pub dedupe_key: Option<str> = .None\n    pub status_tag: str = \"\"\n}",
           "file": "packages/workflow/engine.blood",
           "doc": "Optional metadata and deduplication configuration for workflow creation."
+        },
+        {
+          "name": "flatline.workflow.JournalProtocol",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.JournalProtocol {\n    pub schema_version: str = \"\"\n    pub reader_version: str = \"\"\n    pub writer_version: str = \"\"\n    pub active_protocol: str = \"\"\n    pub migration_state: str = \"\"\n}",
+          "file": "packages/workflow/protocol.blood",
+          "doc": "The database schema and engine protocol evolve separately from a workflow's business definition."
         },
         {
           "name": "flatline.workflow.KeyError",
@@ -4060,6 +4585,20 @@ export const handbook = {
           "doc": "Create a new empty fault-injectable in-memory store."
         },
         {
+          "name": "flatline.workflow.OperatorDecision",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.OperatorDecision {\n    pub expected_attempt: u64\n    pub outcome: str\n    pub evidence: OperatorEvidence\n    pub reason: str = \"\"\n}",
+          "file": "packages/workflow/operator.blood",
+          "doc": "AuditEntry already supplies the key, workflow, revision, sequence and decision time."
+        },
+        {
+          "name": "flatline.workflow.OperatorEvidence",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.OperatorEvidence {\n    pub actor: str\n    pub reference: str\n    pub late_effect_excluded: bool = false\n}",
+          "file": "packages/workflow/operator.blood",
+          "doc": "The caller identifies the decision maker and a redacted, durable evidence reference."
+        },
+        {
           "name": "flatline.workflow.ReconciliationOutcome",
           "kind": "enum",
           "sig": "pub enum flatline.workflow.ReconciliationOutcome {\n    ConfirmedSucceeded { output_json: str }\n    ConfirmedNotExecuted\n    ConfirmedFailed { detail: str }\n}",
@@ -4072,6 +4611,13 @@ export const handbook = {
           "sig": "pub enum flatline.workflow.RetryDecision {\n    RetryAt { delay_ns: u64, next_at_ns: u64, next_retry_attempt: u64 }\n    Exhausted { reason: ExhaustedReason }\n}",
           "file": "packages/workflow/retry.blood",
           "doc": "Deterministic outcome computed when evaluating a `RetryPolicy`."
+        },
+        {
+          "name": "flatline.workflow.RetryJitter",
+          "kind": "enum",
+          "sig": "pub enum flatline.workflow.RetryJitter {\n    Fixed\n    Full\n    Equal\n}",
+          "file": "packages/workflow/definition_retry.blood",
+          "doc": "A wire contract independent of the private representation of schedule.Schedule."
         },
         {
           "name": "flatline.workflow.RetryPolicy",
@@ -4109,6 +4655,41 @@ export const handbook = {
           "doc": "Evaluate the next retry decision and spend `cost` from `budget` only if the schedule continues."
         },
         {
+          "name": "flatline.workflow.RetryProfile",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.RetryProfile {\n    pub version: u32\n    pub base_ns: u64\n    pub max_ns: u64\n    pub max_retries: u64\n    pub jitter: RetryJitter\n    pub on_exhausted: FailureAction\n    pub retry_before_ns: Option<u64> = .None\n}",
+          "file": "packages/workflow/definition_retry.blood",
+          "doc": "A durable exponential schedule."
+        },
+        {
+          "name": "flatline.workflow.RetryProfile.policy",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.RetryProfile.policy(profile: RetryProfile) -> RetryPolicy fails { StoreError }",
+          "file": "packages/workflow/definition_retry.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.ReviewCursor",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.ReviewCursor {\n    pub updated_at_ns: u64\n    pub idempotency_key: str\n    pub status: ActivityStatus\n    pub workflow_id: Option<str>\n    pub queue: Option<str>\n}",
+          "file": "packages/workflow/operator.blood",
+          "doc": "Exclusive keyset position."
+        },
+        {
+          "name": "flatline.workflow.ReviewPage",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.ReviewPage {\n    pub items: Vec<ActivityIntent>\n    pub truncated: bool\n    pub next_cursor: Option<str>\n}",
+          "file": "packages/workflow/operator.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.ReviewedAttempt",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.ReviewedAttempt {\n    pub idempotency_key: str\n    pub expected_attempt: u64\n}",
+          "file": "packages/workflow/operator.blood",
+          "doc": "A bulk replay must name the exact rows and attempts the operator inspected."
+        },
+        {
           "name": "flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER",
           "kind": "const",
           "sig": "pub const flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER: str",
@@ -4139,7 +4720,7 @@ export const handbook = {
         {
           "name": "flatline.workflow.SignalRecord",
           "kind": "struct",
-          "sig": "pub struct flatline.workflow.SignalRecord {\n    pub signal_id: str\n    pub workflow_id: str\n    pub signal_name: str\n    pub payload_json: str = \"\"\n    pub status: SignalStatus = .Pending\n    pub lease_owner: str = \"\"\n    pub lease_expires_at_ns: u64 = 0\n    pub created_at_ns: u64 = 0\n    pub processed_at_ns: u64 = 0\n}",
+          "sig": "pub struct flatline.workflow.SignalRecord {\n    pub signal_id: str\n    pub workflow_id: str\n    pub signal_name: str\n    pub payload_json: str = \"\"\n    pub status: SignalStatus = .Pending\n    pub lease_owner: str = \"\"\n    pub lease_expires_at_ns: u64 = 0\n    pub created_at_ns: u64 = 0\n    pub claim_generation: u64 = 0\n    pub claimed_at_ns: u64 = 0\n    pub processed_by: str = \"\"\n    pub processed_at_ns: u64 = 0\n}",
           "file": "packages/workflow/coordination.blood",
           "doc": "Durable idempotent signal delivered to wake or notify a workflow."
         },
@@ -4153,28 +4734,35 @@ export const handbook = {
         {
           "name": "flatline.workflow.SignalStatus",
           "kind": "enum",
-          "sig": "pub enum flatline.workflow.SignalStatus {\n    Pending\n    InFlight\n    Processed\n}",
+          "sig": "pub enum flatline.workflow.SignalStatus {\n    Pending\n    InFlight\n    Processed\n    Parked\n}",
           "file": "packages/workflow/coordination.blood",
           "doc": "Durable lease and delivery status of a `SignalRecord`."
         },
         {
           "name": "flatline.workflow.SnapshotEnvelope",
           "kind": "struct",
-          "sig": "pub struct flatline.workflow.SnapshotEnvelope {\n    pub workflow_id: str\n    pub workflow_type: str = \"\"\n    pub parent_workflow_id: str = \"\"\n    pub barrier_id: str = \"\"\n    pub dedupe_key: str = \"\"\n    pub status_tag: str = \"\"\n    pub schema_version: u32\n    pub revision: u64\n    pub state_json: str\n    pub created_at_ns: u64 = 0\n    pub updated_at_ns: u64 = 0\n}",
+          "sig": "pub struct flatline.workflow.SnapshotEnvelope {\n    pub workflow_id: str\n    pub workflow_type: str = \"\"\n    pub parent_workflow_id: str = \"\"\n    pub barrier_id: str = \"\"\n    pub dedupe_key: str = \"\"\n    pub status_tag: str = \"\"\n    pub closure: Closure = .Open\n    pub definition_version: u32 = 1\n    pub schema_version: u32\n    pub revision: u64\n    pub state_json: str\n    pub created_at_ns: u64 = 0\n    pub updated_at_ns: u64 = 0\n}",
           "file": "packages/workflow/envelope.blood",
           "doc": "Versioned durable workflow snapshot envelope persisted by a `Store`."
         },
         {
+          "name": "flatline.workflow.StartWorkflowRequest",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.StartWorkflowRequest {\n    pub initial: SnapshotEnvelope\n    pub initialized: AuditEntry\n    pub first: CommitTransitionRequest\n    pub identity: str\n    pub signals: Vec<SignalRecord>\n}",
+          "file": "packages/workflow/start.blood",
+          "doc": "Sealed, typed first event and all of its effects."
+        },
+        {
           "name": "flatline.workflow.Store",
           "kind": "service",
-          "sig": "pub shareable service flatline.workflow.Store {\n    fn create_workflow(\n        env: SnapshotEnvelope,\n        dedupe_key: Option<str>,\n        audit: AuditEntry,\n    ) -> CreateWorkflowResult fails { StoreError }\n    fn load_workflow(workflow_id: str) -> SnapshotEnvelope fails { StoreError }\n    fn find_by_dedupe_key(dedupe_key: str) -> Option<str> fails { StoreError }\n    fn list_workflows(filter: Filter) -> Vec<SnapshotEnvelope> fails { StoreError }\n    fn commit_transition(req: CommitTransitionRequest) fails { StoreError }\n    fn commit_noop_transition(\n        workflow_id: str,\n        expected_revision: u64,\n        ack_signal_id: Option<str>,\n        audit: AuditEntry,\n        now_ns: u64,\n    ) fails { StoreError }\n    fn append_audit(workflow_id: str, audit: AuditEntry) fails { StoreError }\n    fn audit_log(workflow_id: str) -> Vec<AuditEntry> fails { StoreError }\n    fn load_intent(idempotency_key: str) -> ActivityIntent fails { StoreError }\n    fn list_intents(workflow_id: str) -> Vec<ActivityIntent> fails { StoreError }\n    fn list_dead_letters(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError }\n    fn claim_intent(\n        idempotency_key: str,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n    ) -> ActivityIntent fails { StoreError }\n    fn claim_next_due(\n        queue: str,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n    ) -> Option<ActivityIntent> fails { StoreError }\n    fn heartbeat_intent(\n        idempotency_key: str,\n        expected_attempt: u64,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        progress_json: Option<str>,\n    ) -> ActivityIntent fails { StoreError }\n    fn update_intent(\n        expected_attempt: u64,\n        expected_owner: str,\n        intent: ActivityIntent,\n        audit: AuditEntry,\n    ) fails { StoreError }\n    fn reconcile_intent_record(\n        idempotency_key: str,\n        outcome: ReconciliationOutcome,\n        now_ns: u64,\n    ) -> ActivityIntent fails { StoreError }\n    fn replay_dead_letter(\n        idempotency_key: str,\n        now_ns: u64,\n        reason: str,\n    ) -> ActivityIntent fails { StoreError }\n    fn recover_expired(\n        workflow_id: Option<str>,\n        now_ns: u64,\n        limit: u64,\n    ) -> Vec<ActivityIntent> fails { StoreError }\n    fn set_queue_paused(queue: str, paused: bool, now_ns: u64) fails { StoreError }\n    fn is_queue_paused(queue: str) -> bool fails { StoreError }\n    fn schedule_timer(timer: TimerRecord) fails { StoreError }\n    fn cancel_timer(timer_id: str, now_ns: u64) -> bool fails { StoreError }\n    fn claim_due_timers(now_ns: u64, limit: u64) -> Vec<TimerRecord> fails { StoreError }\n    fn enqueue_signal(signal: SignalRecord) -> bool fails { StoreError }\n    fn claim_pending_signals(\n        workflow_id: Option<str>,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        limit: u64,\n    ) -> Vec<SignalRecord> fails { StoreError }\n    fn ack_signal(signal_id: str, now_ns: u64) fails { StoreError }\n    fn create_barrier(barrier: BatchBarrier) fails { StoreError }\n    fn record_child_outcome(\n        barrier_id: str,\n        child_workflow_id: str,\n        outcome: ChildOutcome,\n        now_ns: u64,\n    ) -> BatchBarrier fails { StoreError }\n    fn load_barrier(barrier_id: str) -> BatchBarrier fails { StoreError }\n}",
+          "sig": "pub shareable service flatline.workflow.Store {\n    fn start_workflow(req: StartWorkflowRequest) -> CreateWorkflowResult fails { StoreError }\n    fn create_workflow(\n        env: SnapshotEnvelope,\n        dedupe_key: Option<str>,\n        audit: AuditEntry,\n    ) -> CreateWorkflowResult fails { StoreError }\n    fn load_workflow(workflow_id: str) -> SnapshotEnvelope fails { StoreError }\n    fn find_by_dedupe_key(dedupe_key: str) -> Option<str> fails { StoreError }\n    fn list_workflows(filter: Filter) -> Vec<SnapshotEnvelope> fails { StoreError }\n    fn pending_delivery(now_ns: u64) -> Option<str> fails { StoreError }\n    fn migrate_definition(req: DefinitionMigration) fails { StoreError }\n    fn commit_transition(req: CommitTransitionRequest) fails { StoreError }\n    fn commit_noop_transition(\n        workflow_id: str,\n        expected_revision: u64,\n        ack_signal: Option<SignalRecord>,\n        audit: AuditEntry,\n        now_ns: u64,\n    ) fails { StoreError }\n    fn append_audit(workflow_id: str, audit: AuditEntry) fails { StoreError }\n    fn audit_log(workflow_id: str) -> Vec<AuditEntry> fails { StoreError }\n    fn load_intent(idempotency_key: str) -> ActivityIntent fails { StoreError }\n    fn list_intents(workflow_id: str) -> Vec<ActivityIntent> fails { StoreError }\n    fn list_dead_letters(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError }\n    fn list_unknown_outcomes(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError }\n    fn review_page(\n        status: ActivityStatus,\n        workflow_id: Option<str>,\n        queue: Option<str>,\n        after: Option<ReviewCursor>,\n        limit: u64,\n    ) -> Vec<ActivityIntent> fails { StoreError }\n    fn claim_intent(\n        idempotency_key: str,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        definition_version: u32 = 1,\n    ) -> ActivityIntent fails { StoreError }\n    fn claim_next_due(\n        queue: str,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        definition_version: u32 = 1,\n    ) -> Option<ActivityIntent> fails { StoreError }\n    fn heartbeat_intent(\n        idempotency_key: str,\n        expected_attempt: u64,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        progress_json: Option<str>,\n    ) -> ActivityIntent fails { StoreError }\n    fn update_intent(\n        expected_attempt: u64,\n        expected_owner: str,\n        intent: ActivityIntent,\n        audit: AuditEntry,\n    ) fails { StoreError }\n    fn reconcile_intent_record(\n        idempotency_key: str,\n        expected_attempt: u64,\n        outcome: ReconciliationOutcome,\n        now_ns: u64,\n        evidence: OperatorEvidence,\n    ) -> ActivityIntent fails { StoreError }\n    fn replay_dead_letter(\n        idempotency_key: str,\n        expected_attempt: u64,\n        now_ns: u64,\n        reason: str,\n        evidence: OperatorEvidence,\n    ) -> ActivityIntent fails { StoreError }\n    fn recover_expired(\n        workflow_id: Option<str>,\n        now_ns: u64,\n        limit: u64,\n    ) -> Vec<ActivityIntent> fails { StoreError }\n    fn set_queue_paused(queue: str, paused: bool, now_ns: u64) fails { StoreError }\n    fn is_queue_paused(queue: str) -> bool fails { StoreError }\n    fn schedule_timer(timer: TimerRecord) fails { StoreError }\n    fn cancel_timer(timer_id: str, now_ns: u64) -> bool fails { StoreError }\n    fn claim_due_timers(now_ns: u64, limit: u64, definition_version: u32 = 1) -> Vec<TimerRecord> fails { StoreError }\n    fn enqueue_signal(signal: SignalRecord) -> bool fails { StoreError }\n    fn claim_pending_signals(\n        workflow_id: Option<str>,\n        owner: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n        limit: u64,\n        definition_version: u32 = 1,\n    ) -> Vec<SignalRecord> fails { StoreError }\n    fn ack_signal(claim: SignalRecord, now_ns: u64, confirm_only: bool = false) fails { StoreError }\n    fn create_barrier(barrier: BatchBarrier) fails { StoreError }\n    fn record_child_outcome(\n        barrier_id: str,\n        child_workflow_id: str,\n        outcome: ChildOutcome,\n        now_ns: u64,\n    ) -> BatchBarrier fails { StoreError }\n    fn load_barrier(barrier_id: str) -> BatchBarrier fails { StoreError }\n}",
           "file": "packages/workflow/store.blood",
           "doc": "Multi-worker durable workflow storage service protocol."
         },
         {
           "name": "flatline.workflow.Store.Memory",
           "kind": "layer",
-          "sig": "pub layer flatline.workflow.Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store",
+          "sig": "pub layer flatline.workflow.Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store needs { std.sys.Clock }",
           "file": "packages/workflow/store.blood",
           "doc": "Fault-injectable in-memory `Store` layer backed by `std.BTreeMap`."
         },
@@ -4216,9 +4804,16 @@ export const handbook = {
         {
           "name": "flatline.workflow.ack_signal",
           "kind": "fn",
-          "sig": "pub fn flatline.workflow.ack_signal(signal_id: str) needs { Store, std.sys.Clock } fails { WorkflowError }",
+          "sig": "pub fn flatline.workflow.ack_signal(claim: SignalRecord) needs { Store, std.sys.Clock } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
           "doc": "Mark a durable signal `Processed` so it will no longer be claimed or reclaimed."
+        },
+        {
+          "name": "flatline.workflow.apply_dead_letter_replay",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.apply_dead_letter_replay( mut next: ActivityIntent, expected_attempt: u64, now_ns: u64, reason: str, evidence: OperatorEvidence, ) -> str fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": "Reset the retry schedule without resetting the worker fencing token."
         },
         {
           "name": "flatline.workflow.apply_event",
@@ -4228,9 +4823,16 @@ export const handbook = {
           "doc": "Apply one domain event to a durable workflow, committing accepted transitions atomically with intents and coordination updates."
         },
         {
+          "name": "flatline.workflow.apply_reconciliation",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.apply_reconciliation( mut next: ActivityIntent, expected_attempt: u64, outcome: ReconciliationOutcome, now_ns: u64, evidence: OperatorEvidence, ) -> str fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": "Resolve exactly the attempt for which the caller obtained evidence."
+        },
+        {
           "name": "flatline.workflow.begin_activity",
           "kind": "fn",
-          "sig": "pub fn flatline.workflow.begin_activity( idempotency_key: str, owner: str, lease_ttl_ns: u64, ) -> DispatchTicket needs { Store, std.sys.Clock } fails { WorkflowError }",
+          "sig": "pub fn flatline.workflow.begin_activity( idempotency_key: str, owner: str, lease_ttl_ns: u64, definition_version: u32 = 1, ) -> DispatchTicket needs { Store, std.sys.Clock } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
           "doc": "Claim a specific ready pending activity intent by idempotency key and return its linear `DispatchTicket`."
         },
@@ -4244,16 +4846,23 @@ export const handbook = {
         {
           "name": "flatline.workflow.claim_next_activity",
           "kind": "fn",
-          "sig": "pub fn flatline.workflow.claim_next_activity( queue: str, owner: str, lease_ttl_ns: u64, ) -> Option<DispatchTicket> needs { Store, std.sys.Clock } fails { WorkflowError }",
+          "sig": "pub fn flatline.workflow.claim_next_activity( queue: str, owner: str, lease_ttl_ns: u64, definition_version: u32 = 1, ) -> Option<DispatchTicket> needs { Store, std.sys.Clock } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
           "doc": "Claim the highest-priority due pending activity intent from `queue`, returning a linear `DispatchTicket` if any is available."
         },
         {
           "name": "flatline.workflow.claim_signals",
           "kind": "fn",
-          "sig": "pub fn flatline.workflow.claim_signals( workflow_id: Option<str>, owner: str, lease_ttl_ns: u64, limit: u64, ) -> Vec<SignalRecord> needs { Store, std.sys.Clock } fails { WorkflowError }",
+          "sig": "pub fn flatline.workflow.claim_signals( workflow_id: Option<str>, owner: str, lease_ttl_ns: u64, limit: u64, definition_version: u32 = 1, ) -> Vec<SignalRecord> needs { Store, std.sys.Clock } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
           "doc": "Claim pending or lease-expired durable signals for delivery with lease duration `lease_ttl_ns`."
+        },
+        {
+          "name": "flatline.workflow.closure_name",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.closure_name(value: Closure) -> str",
+          "file": "packages/workflow/closure.blood",
+          "doc": ""
         },
         {
           "name": "flatline.workflow.complete_activity",
@@ -4284,11 +4893,32 @@ export const handbook = {
           "doc": "Persist a new parent-child `BatchBarrier`."
         },
         {
+          "name": "flatline.workflow.creation_identity",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.creation_identity(env: SnapshotEnvelope) -> str",
+          "file": "packages/workflow/child.blood",
+          "doc": "Store the original creation request separately from the evolving snapshot."
+        },
+        {
           "name": "flatline.workflow.dead_letter_activity",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.dead_letter_activity( move ticket: DispatchTicket, reason: str, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
           "doc": "Consume `ticket` and move the activity directly to `DeadLetter` with `reason`."
+        },
+        {
+          "name": "flatline.workflow.decode_members",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.decode_members(raw: str) -> Vec<str> fails { StoreError }",
+          "file": "packages/workflow/child.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.decode_retry_profile",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.decode_retry_profile(raw: str) -> Option<RetryProfile> fails { StoreError }",
+          "file": "packages/workflow/definition_retry.blood",
+          "doc": "An empty field denotes the original handler-defined schedule."
         },
         {
           "name": "flatline.workflow.decode_snapshot",
@@ -4303,6 +4933,20 @@ export const handbook = {
           "sig": "pub fn flatline.workflow.decode_snapshot_with_upcast<S: std.Json>( env: SnapshotEnvelope, target_version: u32, upcast: (u32, str) -> str fails E, ) -> S fails { EnvelopeError, E }",
           "file": "packages/workflow/envelope.blood",
           "doc": "Decode `env.state_json` into `S`, rejecting future schema versions and running `upcast` for older versions."
+        },
+        {
+          "name": "flatline.workflow.dispatch_refusal",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.dispatch_refusal<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd>( m: M, env: SnapshotEnvelope, schema_version: u32, ) -> Option<str>",
+          "file": "packages/workflow/engine.blood",
+          "doc": "Decode a run before resuming external activity."
+        },
+        {
+          "name": "flatline.workflow.encode_retry_profile",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.encode_retry_profile(profile: Option<RetryProfile>) -> str",
+          "file": "packages/workflow/definition_retry.blood",
+          "doc": ""
         },
         {
           "name": "flatline.workflow.encode_snapshot",
@@ -4347,6 +4991,34 @@ export const handbook = {
           "doc": "Initialize a new workflow with optional metadata and idempotent business-key deduplication."
         },
         {
+          "name": "flatline.workflow.intent_outbox_signal",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.intent_outbox_signal( intent: ActivityIntent, created_at_ns: u64, ) -> Option<SignalRecord> fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.journal_index",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.journal_index(name: str, table: str, definition: str) -> str",
+          "file": "packages/workflow/protocol.blood",
+          "doc": "Canonicalise just the index key expression and table, since the two SQL engines print schema qualifiers, USING btree and implicit ASC differently."
+        },
+        {
+          "name": "flatline.workflow.journal_marker",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.journal_marker(mut info: JournalProtocol, key: str, value: str)",
+          "file": "packages/workflow/protocol.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.lease_clock_ns",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.lease_clock_ns() -> u64 needs { std.sys.Clock } fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": "UTC at the decision point for single-host stores and deterministic simulations."
+        },
+        {
           "name": "flatline.workflow.load_state",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.load_state<S: std.Json>( workflow_id: str, target_version: u32, upcast: (u32, str) -> str fails E, ) -> (u64, S) needs { Store } fails { WorkflowError, E }",
@@ -4359,6 +5031,13 @@ export const handbook = {
           "sig": "pub fn flatline.workflow.mark_unknown_outcome( move ticket: DispatchTicket, reason: str, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
           "doc": "Consume `ticket` and mark the activity `UnknownOutcome` so explicit reconciliation is required before any retry."
+        },
+        {
+          "name": "flatline.workflow.needs_journal_install",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.needs_journal_install(info: JournalProtocol, isolated_v1: bool) -> bool fails { StoreError }",
+          "file": "packages/workflow/protocol.blood",
+          "doc": "Only a completely unpopulated database may be bootstrapped without a marker."
         },
         {
           "name": "flatline.workflow.new_barrier_signal_id",
@@ -4396,6 +5075,13 @@ export const handbook = {
           "doc": "Construct a deterministic, length-prefixed outbox signal ID for a fired durable timer."
         },
         {
+          "name": "flatline.workflow.next_claim",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.next_claim(cur: ActivityIntent, owner: str, now_ns: u64, ttl_ns: u64) -> ActivityIntent fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": "Reject an exhausted token before modifying a row."
+        },
+        {
           "name": "flatline.workflow.next_cron_fire_ns",
           "kind": "fn",
           "sig": "pub fn flatline.workflow.next_cron_fire_ns( expr: str, prev_fire_at_ns: u64, now_ns: u64, missed: CronMissedPolicy, ) -> Option<u64> fails { CoordinationError }",
@@ -4403,18 +5089,67 @@ export const handbook = {
           "doc": "Compute the next UTC cron firing timestamp applying `missed` tick policy relative to `prev_fire_at_ns` and `now_ns`."
         },
         {
+          "name": "flatline.workflow.parse_closure",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.parse_closure(value: str) -> Closure fails { StoreError }",
+          "file": "packages/workflow/closure.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.plan_child_report",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.plan_child_report( current: BatchBarrier, previous: Option<ChildOutcome>, outcome: ChildOutcome, now_ns: u64, ) -> Option<(BatchBarrier, bool, Option<SignalRecord>)> fails { StoreError }",
+          "file": "packages/workflow/child.blood",
+          "doc": "Return no change for an identical repeat, including after completion."
+        },
+        {
+          "name": "flatline.workflow.plan_definition_migration",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.plan_definition_migration( current: SnapshotEnvelope, req: DefinitionMigration, busy: bool, now_ns: u64, ) -> (SnapshotEnvelope, AuditEntry) fails { StoreError }",
+          "file": "packages/workflow/definition.blood",
+          "doc": "Validate a locked snapshot and produce the only permitted change and receipt."
+        },
+        {
+          "name": "flatline.workflow.plan_recovery",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.plan_recovery( current: ActivityIntent, now_ns: u64, ) -> Option<(ActivityIntent, SignalRecord)> fails { StoreError }",
+          "file": "packages/workflow/store.blood",
+          "doc": "The store chooses and locks candidates."
+        },
+        {
           "name": "flatline.workflow.poll_due_timers",
           "kind": "fn",
-          "sig": "pub fn flatline.workflow.poll_due_timers(limit: u64) -> Vec<TimerRecord> needs { Store, std.sys.Clock } fails { WorkflowError }",
+          "sig": "pub fn flatline.workflow.poll_due_timers(limit: u64, definition_version: u32 = 1) -> Vec<TimerRecord> needs { Store, std.sys.Clock } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
           "doc": "Fire due durable timers up to `limit`, atomically emitting outbox signals and advancing cron timers."
         },
         {
+          "name": "flatline.workflow.prepare_intent_update",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.prepare_intent_update( cur: ActivityIntent, expected_attempt: u64, expected_owner: str, intent: ActivityIntent, decision_ns: u64, ) -> ActivityIntent fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": "Decide a worker update under the row lock using the store clock."
+        },
+        {
+          "name": "flatline.workflow.quarantine_workflow",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.quarantine_workflow( workflow_id: str, expected_revision: u64, evidence: OperatorEvidence, ) needs { Store } fails { StoreError }",
+          "file": "packages/workflow/definition.blood",
+          "doc": "Fence claims using the raw journal envelope."
+        },
+        {
+          "name": "flatline.workflow.query_unknown_outcomes",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.query_unknown_outcomes( workflow_id: Option<str>, queue: Option<str>, limit: u64, ) -> Vec<ActivityIntent> needs { Store } fails { StoreError }",
+          "file": "packages/workflow/store.blood",
+          "doc": "Look up parked work globally or within one workflow."
+        },
+        {
           "name": "flatline.workflow.reconcile_intent",
           "kind": "fn",
-          "sig": "pub fn flatline.workflow.reconcile_intent( idempotency_key: str, outcome: ReconciliationOutcome, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
+          "sig": "pub fn flatline.workflow.reconcile_intent( idempotency_key: str, expected_attempt: u64, outcome: ReconciliationOutcome, evidence: OperatorEvidence, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
-          "doc": "Explicitly resolve an `UnknownOutcome` activity intent based on external verification."
+          "doc": "Explicitly resolve an `UnknownOutcome` activity intent using evidence for exactly the expected attempt."
         },
         {
           "name": "flatline.workflow.recover_expired_intents",
@@ -4424,11 +5159,60 @@ export const handbook = {
           "doc": "Sweep expired `InFlight` activity leases into `UnknownOutcome` and emit outbox signals atomically."
         },
         {
+          "name": "flatline.workflow.recovery_audit",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.recovery_audit(intent: ActivityIntent) -> AuditEntry",
+          "file": "packages/workflow/store.blood",
+          "doc": ""
+        },
+        {
           "name": "flatline.workflow.replay_dead_letter",
           "kind": "fn",
-          "sig": "pub fn flatline.workflow.replay_dead_letter( idempotency_key: str, reason: str, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
+          "sig": "pub fn flatline.workflow.replay_dead_letter( idempotency_key: str, expected_attempt: u64, reason: str, evidence: OperatorEvidence, ) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
           "doc": "Re-queue a `DeadLetter` activity intent with a fresh retry schedule while preserving monotonic `attempt` fencing."
+        },
+        {
+          "name": "flatline.workflow.replay_reviewed",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.replay_reviewed( row: ReviewedAttempt, queue: Option<str>, reason: str, evidence: OperatorEvidence, now_ns: u64, ) -> ActivityIntent needs { Store } fails { StoreError }",
+          "file": "packages/workflow/operator.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.require_definition",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.require_definition(actual: u32, expected: u32) fails { StoreError }",
+          "file": "packages/workflow/definition.blood",
+          "doc": "Version zero fences historical runs awaiting mapping and quarantined runs."
+        },
+        {
+          "name": "flatline.workflow.require_definition_binding",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.require_definition_binding(req: DefinitionMigration, kind: str, name: str) fails { StoreError }",
+          "file": "packages/workflow/definition.blood",
+          "doc": "The target declares the exact names it can still consume, including old names retained as aliases."
+        },
+        {
+          "name": "flatline.workflow.require_open",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.require_open(value: Closure) fails { StoreError }",
+          "file": "packages/workflow/closure.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.review_page",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.review_page( status: ActivityStatus, workflow_id: Option<str>, queue: Option<str>, cursor: Option<str>, limit: u64, ) -> ReviewPage needs { Store } fails { StoreError }",
+          "file": "packages/workflow/operator.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.reviewed_attempts",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.reviewed_attempts(items: Vec<ActivityIntent>) -> Vec<ReviewedAttempt>",
+          "file": "packages/workflow/operator.blood",
+          "doc": ""
         },
         {
           "name": "flatline.workflow.schedule_timer",
@@ -4443,22 +5227,162 @@ export const handbook = {
           "sig": "pub fn flatline.workflow.send_signal( req: SignalRequest, ) -> bool needs { Store, std.sys.Clock } fails { WorkflowError }",
           "file": "packages/workflow/engine.blood",
           "doc": "Idempotently enqueue a durable signal for `req.workflow_id`, returning `true` if newly inserted."
+        },
+        {
+          "name": "flatline.workflow.should_ack_signal",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.should_ack_signal( current: SignalRecord, claim: SignalRecord, workflow_id: str, decision_ns: u64, direct: bool, ) -> bool fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": "A repeated direct acknowledgement of the same delivery is harmless."
+        },
+        {
+          "name": "flatline.workflow.start_workflow",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.start_workflow<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd, Input: std.Json>( m: M, workflow_id: str, schema_version: u32, options: InitWorkflowOptions, input: Input, to_event: Input -> Ev, effects: ApplyEventOptions, signals: Vec<SignalRequest>, encode_cmd: Cmd -> CommandSpec, ) -> CreateWorkflowResult needs { Store, std.sys.Clock } fails { WorkflowError }",
+          "file": "packages/workflow/start.blood",
+          "doc": "Commit a typed, accepted first decision and its effects under one business key."
+        },
+        {
+          "name": "flatline.workflow.validate_active_lease",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_active_lease( cur: ActivityIntent, expected_attempt: u64, owner: str, now_ns: u64, ) fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": "Check the persisted lease before renewal or settlement, even before recovery."
+        },
+        {
+          "name": "flatline.workflow.validate_barrier",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_barrier(barrier: BatchBarrier) fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.validate_closure",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_closure(req: CommitTransitionRequest, outstanding: bool) fails { StoreError }",
+          "file": "packages/workflow/closure.blood",
+          "doc": "Closure drains accepted deliveries, outstanding activities and unresolved child results."
+        },
+        {
+          "name": "flatline.workflow.validate_definition_transition",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_definition_transition( current_version: u32, current_type: str, req: CommitTransitionRequest, ) fails { StoreError }",
+          "file": "packages/workflow/definition.blood",
+          "doc": "Ordinary transitions cannot change handler identity or impersonate migration."
+        },
+        {
+          "name": "flatline.workflow.validate_initial_intent",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_initial_intent(intent: ActivityIntent) fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.validate_initial_signal",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_initial_signal(signal: SignalRecord) fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.validate_intent_fields",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_intent_fields(intent: ActivityIntent) fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.validate_lease_args",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_lease_args(owner: str, lease_ttl_ns: u64) fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.validate_machine_state",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_machine_state<M: flatline.state.Machine<S, Ev, Cmd>, S, Ev, Cmd>( m: M, state: S, workflow_id: str, definition: u32, revision: u64, event: str, ) fails { StoreError }",
+          "file": "packages/workflow/engine.blood",
+          "doc": "Typed execution boundary."
+        },
+        {
+          "name": "flatline.workflow.validate_membership",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_membership(child: ChildMembership) fails { StoreError }",
+          "file": "packages/workflow/child.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.validate_named_children",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_named_children(b: BatchBarrier) fails { StoreError }",
+          "file": "packages/workflow/child.blood",
+          "doc": "Named prerequisites bind to exact run IDs."
+        },
+        {
+          "name": "flatline.workflow.validate_operator_evidence",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_operator_evidence(evidence: OperatorEvidence) fails { StoreError }",
+          "file": "packages/workflow/operator.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.validate_replay_selection",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_replay_selection( reviewed: Vec<ReviewedAttempt>, limit: u64, evidence: OperatorEvidence, ) fails { StoreError }",
+          "file": "packages/workflow/operator.blood",
+          "doc": "Validate the entire selection before replaying any item."
+        },
+        {
+          "name": "flatline.workflow.validate_reporter",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_reporter( b: BatchBarrier, id: str, outcome: ChildOutcome, closure: Closure, ) fails { StoreError }",
+          "file": "packages/workflow/child.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.validate_signal_duplicate",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_signal_duplicate(stored: SignalRecord, incoming: SignalRecord) fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": "A public retry can observe an existing delivery but cannot replace its input."
+        },
+        {
+          "name": "flatline.workflow.validate_timer",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.validate_timer(timer: TimerRecord) fails { StoreError }",
+          "file": "packages/workflow/store_rules.blood",
+          "doc": ""
+        },
+        {
+          "name": "flatline.workflow.verify_definition_command",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.verify_definition_command( recorded: ActivityIntent, revision: u64, index: u64, proposed: CommandSpec, ) fails { StoreError }",
+          "file": "packages/workflow/definition.blood",
+          "doc": "Check a candidate command against an immutable historical operation before binding a handler."
+        },
+        {
+          "name": "flatline.workflow.verify_journal_indexes",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.verify_journal_indexes(ddl: str, actual: Vec<str>) fails { StoreError }",
+          "file": "packages/workflow/protocol.blood",
+          "doc": "Derive the expected indexes from each store's own static DDL."
         }
       ]
     }
   ],
-  "publisher": "namespace flatline.workflow\n\n@derive(Copy, Eq, Show, std.Json)\npriv enum Publication { Draft, Waiting, Published }\n\n@derive(Copy, Eq, Show)\npriv enum PublicationEvent { Approve, Receipt }\n\n@derive(Copy, Eq, Show)\npriv enum Tool { Publish }\n\n@derive(Copy)\npriv struct Publisher {}\n\nimpl flatline.state.Machine<Publication, PublicationEvent, Tool> for Publisher {\n    fn initial(_m: Publisher) -> Publication {\n        Publication.Draft\n    }\n\n    fn step(_m: Publisher, s: Publication, e: PublicationEvent)\n        -> flatline.state.Transition<Publication, Tool> {\n        match e {\n            .Approve if s == Publication.Draft =>\n                flatline.state.accept(Publication.Waiting, [Tool.Publish])\n            .Receipt if s == Publication.Waiting =>\n                flatline.state.accept_quiet(Publication.Published)\n            .Approve => flatline.state.ignore(s, \"already approved\")\n            .Receipt => flatline.state.reject(s, \"no outstanding request\")\n        }\n    }\n\n    fn events(_m: Publisher, s: Publication, mut out: Vec<PublicationEvent>) {\n        match s {\n            .Draft => out.push(PublicationEvent.Approve)\n            .Waiting => out.push(PublicationEvent.Receipt)\n            .Published => {}\n        }\n    }\n\n    fn event_name(_m: Publisher, e: PublicationEvent) -> str {\n        std.text.show(e)\n    }\n}\n\ntest \"one tool call for two approvals\" {\n    let trace = flatline.state.run_events(\n        Publisher {}, Publication.Draft,\n        [PublicationEvent.Approve, PublicationEvent.Approve],\n    )\n    assert trace.final_state == Publication.Waiting\n    assert trace.commands == [Tool.Publish]\n}\n\npriv fn publish_event(event: PublicationEvent)\n    -> AppliedTransition<Publication, Tool>\n    needs { Store, std.sys.Clock } fails { WorkflowError } {\n    apply_event(\n        Publisher {}, \"report-42\", 1, event, ApplyEventOptions {},\n        { _version, raw => raw.clone() },\n        { _cmd => CommandSpec {\n            queue: \"reports\"\n            activity_name: \"publish\"\n            payload_json: r#\"{\"report\":42,\"version\":1}\"#\n        } },\n    )?\n}\n\ntest \"lost tool reply requires a verified receipt\" {\n    let store = MemoryStore.new()\n    defer MemoryStore.close(move store)\n    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {\n        let _ = init_workflow(Publisher {}, \"report-42\", 1)?\n        let approved = publish_event(PublicationEvent.Approve)?\n        assert approved.scheduled_keys.len() == 1\n        let key = approved.scheduled_keys[0].clone()\n        let ticket = begin_activity(key, \"worker-a\", 5_000_000_000)?\n        let parked = mark_unknown_outcome(move ticket, \"reply lost\")?\n        assert parked.status == ActivityStatus.UnknownOutcome\n        let duplicate = publish_event(PublicationEvent.Approve)?\n        assert duplicate.scheduled_keys.is_empty()\n        let next = claim_next_activity(\"reports\", \"worker-b\", 5_000_000_000)?\n        match move next {\n            .None => {}\n            .Some(unexpected) => {\n                let _ = mark_unknown_outcome(move unexpected, \"unexpected claim\")?\n                assert false\n            }\n        }\n\n        // Fixture: the publisher confirmed this exact key and version.\n        let confirmed = reconcile_intent(key, ReconciliationOutcome.ConfirmedSucceeded {\n            output_json: r#\"{\"receipt\":\"receipt-42-v1\"}\"#\n        })?\n        assert confirmed.attempt == 1\n        assert confirmed.status == ActivityStatus.Succeeded\n        let result = publish_event(PublicationEvent.Receipt)?\n        assert result.scheduled_keys.is_empty()\n        let (_, state) = load_state<Publication>(\"report-42\", 1, { _v, raw => raw.clone() })?\n        assert state == Publication.Published\n    }\n}",
+  "publisher": "namespace flatline.workflow\n\n@derive(Copy, Eq, Show, std.Json)\npriv enum Publication { Draft, Waiting, Published }\n\n@derive(Copy, Eq, Show)\npriv enum PublicationEvent { Approve, Receipt }\n\n@derive(Copy, Eq, Show)\npriv enum Tool { Publish }\n\n@derive(Copy)\npriv struct Publisher {}\n\nimpl flatline.state.Machine<Publication, PublicationEvent, Tool> for Publisher {\n    fn initial(_m: Publisher) -> Publication {\n        Publication.Draft\n    }\n\n    fn step(_m: Publisher, s: Publication, e: PublicationEvent)\n        -> flatline.state.Transition<Publication, Tool> {\n        match e {\n            .Approve if s == Publication.Draft =>\n                flatline.state.accept(Publication.Waiting, [Tool.Publish])\n            .Receipt if s == Publication.Waiting =>\n                flatline.state.accept_quiet(Publication.Published)\n            .Approve => flatline.state.ignore(s, \"already approved\")\n            .Receipt => flatline.state.reject(s, \"no outstanding request\")\n        }\n    }\n\n    fn events(_m: Publisher, s: Publication, mut out: Vec<PublicationEvent>) {\n        match s {\n            .Draft => out.push(PublicationEvent.Approve)\n            .Waiting => out.push(PublicationEvent.Receipt)\n            .Published => {}\n        }\n    }\n\n    fn event_name(_m: Publisher, e: PublicationEvent) -> str {\n        std.text.show(e)\n    }\n}\n\ntest \"one tool call for two approvals\" {\n    let trace = flatline.state.run_events(\n        Publisher {}, Publication.Draft,\n        [PublicationEvent.Approve, PublicationEvent.Approve],\n    )\n    assert trace.final_state == Publication.Waiting\n    assert trace.commands == [Tool.Publish]\n}\n\npriv fn publish_event(event: PublicationEvent)\n    -> AppliedTransition<Publication, Tool>\n    needs { Store, std.sys.Clock } fails { WorkflowError } {\n    apply_event(\n        Publisher {}, \"report-42\", 1, event, ApplyEventOptions {},\n        { _version, raw => raw.clone() },\n        { _cmd => CommandSpec {\n            queue: \"reports\"\n            activity_name: \"publish\"\n            payload_json: r#\"{\"report\":42,\"version\":1}\"#\n        } },\n    )?\n}\n\ntest \"lost tool reply requires a verified receipt\" {\n    let store = MemoryStore.new()\n    defer MemoryStore.close(move store)\n    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {\n        let _ = init_workflow(Publisher {}, \"report-42\", 1)?\n        let approved = publish_event(PublicationEvent.Approve)?\n        assert approved.scheduled_keys.len() == 1\n        let key = approved.scheduled_keys[0].clone()\n        let ticket = begin_activity(key, \"worker-a\", 5_000_000_000)?\n        let parked = mark_unknown_outcome(move ticket, \"reply lost\")?\n        assert parked.status == ActivityStatus.UnknownOutcome\n        let duplicate = publish_event(PublicationEvent.Approve)?\n        assert duplicate.scheduled_keys.is_empty()\n        let next = claim_next_activity(\"reports\", \"worker-b\", 5_000_000_000)?\n        match move next {\n            .None => {}\n            .Some(unexpected) => {\n                let _ = mark_unknown_outcome(move unexpected, \"unexpected claim\")?\n                assert false\n            }\n        }\n\n        // Fixture: the publisher confirmed this exact key and version.\n        let confirmed = reconcile_intent(key, parked.attempt, ReconciliationOutcome.ConfirmedSucceeded {\n            output_json: r#\"{\"receipt\":\"receipt-42-v1\"}\"#\n        }, OperatorEvidence { actor: \"publisher-reviewer\", reference: \"receipt-42-v1\" })?\n        assert confirmed.attempt == 1\n        assert confirmed.status == ActivityStatus.Succeeded\n        let result = publish_event(PublicationEvent.Receipt)?\n        assert result.scheduled_keys.is_empty()\n        let (_, state) = load_state<Publication>(\"report-42\", 1, { _v, raw => raw.clone() })?\n        assert state == Publication.Published\n    }\n}",
   "replay": {
     "PaymentSagaMachine": "    fn step(\n        _m: PaymentSagaMachine,\n        s: PaymentSagaState,\n        e: PaymentSagaEvent,\n    ) -> flatline.state.Transition<PaymentSagaState, PaymentSagaCmd> {\n        match e {\n            .Submit { transfer_id, from_account, to_account, amount, clearing_sla_ns } => {\n                if s.phase != PaymentPhase.Pending {\n                    return flatline.state.ignore(s.clone(), \"payment already submitted\")\n                }\n                if is_blank_text(transfer_id)\n                    || amount == 0\n                    || from_account >= BANK_ACCOUNT_COUNT\n                    || to_account >= BANK_ACCOUNT_COUNT\n                    || from_account == to_account\n                {\n                    return flatline.state.reject(s.clone(), \"invalid payment transfer parameters\")\n                }\n                let sla = if clearing_sla_ns == 0 { PAYMENT_CLEARING_SLA_NS } else { clearing_sla_ns }\n                let next = PaymentSagaState {\n                    phase: PaymentPhase.Debiting\n                    transfer_id: transfer_id.clone()\n                    from_account\n                    to_account\n                    amount\n                    clearing_sla_ns: sla\n                    saga: flatline.patterns.SagaTracker.new()\n                }\n                flatline.state.accept(\n                    move next,\n                    [PaymentSagaCmd.DebitSource {\n                        transfer_id: transfer_id.clone()\n                        from_account\n                        amount\n                    }],\n                )\n            }\n            .DebitOutcomeUnknown { idempotency_key } => {\n                if s.phase != PaymentPhase.Debiting {\n                    return flatline.state.ignore(s.clone(), \"unexpected DebitOutcomeUnknown\")\n                }\n                let next = s.clone()\n                next.unknown_intent_key = idempotency_key.clone()\n                flatline.state.accept_quiet(move next)\n            }\n            .DebitSucceeded { debit_ref } => {\n                if s.phase != PaymentPhase.Debiting {\n                    return flatline.state.ignore(s.clone(), \"unexpected DebitSucceeded\")\n                }\n                if is_blank_text(debit_ref) {\n                    return flatline.state.reject(s.clone(), \"debit_ref must not be blank\")\n                }\n                let next = s.clone()\n                let rec = try next.saga.record_completed(PaymentStep.DebitSource)\n                match rec {\n                    .Ok(()) => {\n                        next.debit_ref = debit_ref.clone()\n                        next.unknown_intent_key = \"\"\n                        next.phase = PaymentPhase.Crediting\n                        flatline.state.accept(\n                            move next,\n                            [PaymentSagaCmd.CreditDestination {\n                                transfer_id: s.transfer_id.clone()\n                                to_account: s.to_account\n                                amount: s.amount\n                            }],\n                        )\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n            .DebitFailed { reason } => {\n                if s.phase != PaymentPhase.Debiting {\n                    return flatline.state.ignore(s.clone(), \"unexpected DebitFailed\")\n                }\n                let next = s.clone()\n                start_payment_compensation(s.clone(), move next, reason, \"debit failed\")\n            }\n            .CreditOutcomeUnknown { idempotency_key } => {\n                if s.phase != PaymentPhase.Crediting {\n                    return flatline.state.ignore(s.clone(), \"unexpected CreditOutcomeUnknown\")\n                }\n                let next = s.clone()\n                next.unknown_intent_key = idempotency_key.clone()\n                flatline.state.accept_quiet(move next)\n            }\n            .CreditSucceeded { credit_ref } => {\n                if s.phase != PaymentPhase.Crediting {\n                    return flatline.state.ignore(s.clone(), \"unexpected CreditSucceeded\")\n                }\n                if is_blank_text(credit_ref) {\n                    return flatline.state.reject(s.clone(), \"credit_ref must not be blank\")\n                }\n                let next = s.clone()\n                let rec = try next.saga.record_completed(PaymentStep.CreditDestination)\n                match rec {\n                    .Ok(()) => {\n                        next.credit_ref = credit_ref.clone()\n                        next.unknown_intent_key = \"\"\n                        next.phase = PaymentPhase.Clearing\n                        next.clearing_submitted = false\n                        flatline.state.accept(\n                            move next,\n                            [PaymentSagaCmd.SettleExternalClearing {\n                                transfer_id: s.transfer_id.clone()\n                                to_account: s.to_account\n                                amount: s.amount\n                            }],\n                        )\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n            .CreditFailed { reason } => {\n                if s.phase != PaymentPhase.Crediting {\n                    return flatline.state.ignore(s.clone(), \"unexpected CreditFailed\")\n                }\n                let next = s.clone()\n                start_payment_compensation(s.clone(), move next, reason, \"credit failed\")\n            }\n            .ClearingOutcomeUnknown { idempotency_key } => {\n                if s.phase != PaymentPhase.Clearing || s.clearing_submitted {\n                    return flatline.state.ignore(s.clone(), \"unexpected ClearingOutcomeUnknown\")\n                }\n                let next = s.clone()\n                next.unknown_intent_key = idempotency_key.clone()\n                flatline.state.accept_quiet(move next)\n            }\n            .ClearingSubmitted { clearing_ref } => {\n                if s.phase != PaymentPhase.Clearing || s.clearing_submitted {\n                    return flatline.state.ignore(s.clone(), \"unexpected ClearingSubmitted\")\n                }\n                if is_blank_text(clearing_ref) {\n                    return flatline.state.reject(s.clone(), \"clearing_ref must not be blank\")\n                }\n                let next = s.clone()\n                next.clearing_ref = clearing_ref.clone()\n                next.clearing_submitted = true\n                next.unknown_intent_key = \"\"\n                next.sla_timer_id = \"clearing_sla:${s.transfer_id}\"\n                flatline.state.accept_quiet(move next)\n            }\n            .ClearingFailed { reason } => {\n                if s.phase != PaymentPhase.Clearing || s.clearing_submitted {\n                    return flatline.state.ignore(s.clone(), \"unexpected ClearingFailed\")\n                }\n                let next = s.clone()\n                start_payment_compensation(s.clone(), move next, reason, \"clearing submission failed\")\n            }\n            .ClearingSettled => {\n                if s.phase != PaymentPhase.Clearing || !s.clearing_submitted {\n                    return flatline.state.ignore(s.clone(), \"clearing webhook ignored outside active clearing\")\n                }\n                let next = s.clone()\n                let rec = try next.saga.record_completed(PaymentStep.ExternalClearing)\n                match rec {\n                    .Ok(()) => {\n                        let done = try next.saga.mark_completed()\n                        match done {\n                            .Ok(()) => {\n                                next.sla_timer_id = \"\"\n                                next.phase = PaymentPhase.Settled\n                                flatline.state.accept_quiet(move next)\n                            }\n                            .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                        }\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n            .ClearingRejected { reason } => {\n                if s.phase != PaymentPhase.Clearing || !s.clearing_submitted {\n                    return flatline.state.ignore(s.clone(), \"clearing rejection ignored outside active clearing\")\n                }\n                let next = s.clone()\n                start_payment_compensation(s.clone(), move next, reason, \"external clearing rejected\")\n            }\n            .ClearingSlaExpired => {\n                if s.phase != PaymentPhase.Clearing || !s.clearing_submitted {\n                    return flatline.state.ignore(s.clone(), \"clearing sla expired after clearing resolved\")\n                }\n                let next = s.clone()\n                start_payment_compensation(s.clone(), move next, \"clearing_sla_expired\", \"clearing_sla_expired\")\n            }\n            .CompensationSucceeded { step } => {\n                if s.phase != PaymentPhase.Compensating {\n                    return flatline.state.ignore(s.clone(), \"unexpected CompensationSucceeded\")\n                }\n                let next = s.clone()\n                let comp = try next.saga.complete_compensation(step)\n                match comp {\n                    .Ok(.Compensate(next_step)) => {\n                        let .Some(cmd) = payment_comp_cmd(next, next_step) else {\n                            return flatline.state.reject(s.clone(), \"unsupported next compensation step\")\n                        }\n                        next.phase = PaymentPhase.Compensating\n                        flatline.state.accept(move next, [move cmd])\n                    }\n                    .Ok(.AllCompensated) => {\n                        next.phase = PaymentPhase.Compensated\n                        flatline.state.accept_quiet(move next)\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n            .CompensationFailed { step, reason } => {\n                if s.phase != PaymentPhase.Compensating {\n                    return flatline.state.ignore(s.clone(), \"unexpected CompensationFailed\")\n                }\n                let next = s.clone()\n                let why = non_blank_reason(reason, \"payment compensation failed\")\n                let esc = try next.saga.escalate_compensation(step, why)\n                match esc {\n                    .Ok(()) => {\n                        next.phase = PaymentPhase.Escalated\n                        flatline.state.accept_quiet(move next)\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n        }\n    }",
     "OrderFulfillmentMachine": "    fn step(\n        _m: OrderFulfillmentMachine,\n        s: OrderFulfillmentState,\n        e: OrderFulfillmentEvent,\n    ) -> flatline.state.Transition<OrderFulfillmentState, OrderFulfillmentCmd> {\n        match e {\n            .Submit { order_id, sku_id, quantity, amount_cents } => {\n                if s.phase != OrderPhase.Pending {\n                    return flatline.state.ignore(s.clone(), \"order already submitted\")\n                }\n                if is_blank_text(order_id) || sku_id >= SKU_COUNT || quantity == 0 || amount_cents == 0 {\n                    return flatline.state.reject(s.clone(), \"invalid order submission\")\n                }\n                let next = OrderFulfillmentState {\n                    phase: OrderPhase.Reserving\n                    order_id: order_id.clone()\n                    sku_id\n                    quantity\n                    amount_cents\n                    saga: flatline.patterns.SagaTracker.new()\n                }\n                flatline.state.accept(\n                    move next,\n                    [OrderFulfillmentCmd.ReserveStock {\n                        order_id: order_id.clone()\n                        sku_id\n                        quantity\n                    }],\n                )\n            }\n            .StockReserved { reservation_id } => {\n                if s.phase != OrderPhase.Reserving {\n                    return flatline.state.ignore(s.clone(), \"unexpected StockReserved\")\n                }\n                if is_blank_text(reservation_id) {\n                    return flatline.state.reject(s.clone(), \"reservation_id must not be blank\")\n                }\n                let next = s.clone()\n                let rec = try next.saga.record_completed(OrderStep.ReserveStock)\n                match rec {\n                    .Ok(()) => {\n                        next.reservation_id = reservation_id.clone()\n                        next.phase = OrderPhase.Authorizing\n                        flatline.state.accept(\n                            move next,\n                            [OrderFulfillmentCmd.AuthorizeCard {\n                                order_id: s.order_id.clone()\n                                amount_cents: s.amount_cents\n                            }],\n                        )\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n            .StockFailed { reason } => {\n                if s.phase != OrderPhase.Reserving {\n                    return flatline.state.ignore(s.clone(), \"unexpected StockFailed\")\n                }\n                let next = s.clone()\n                start_order_compensation(s.clone(), move next, reason, \"stock reservation failed\")\n            }\n            .CardOutcomeUnknown { idempotency_key } => {\n                if s.phase != OrderPhase.Authorizing {\n                    return flatline.state.ignore(s.clone(), \"unexpected CardOutcomeUnknown\")\n                }\n                let next = s.clone()\n                next.unknown_intent_key = idempotency_key.clone()\n                flatline.state.accept_quiet(move next)\n            }\n            .CardAuthorized { auth_id } => {\n                if s.phase != OrderPhase.Authorizing {\n                    return flatline.state.ignore(s.clone(), \"unexpected CardAuthorized\")\n                }\n                if is_blank_text(auth_id) {\n                    return flatline.state.reject(s.clone(), \"auth_id must not be blank\")\n                }\n                let next = s.clone()\n                let rec = try next.saga.record_completed(OrderStep.AuthorizeCard)\n                match rec {\n                    .Ok(()) => {\n                        next.auth_id = auth_id.clone()\n                        next.unknown_intent_key = \"\"\n                        next.phase = OrderPhase.Shipping\n                        flatline.state.accept(\n                            move next,\n                            [OrderFulfillmentCmd.ShipOrder {\n                                order_id: s.order_id.clone()\n                                reservation_id: s.reservation_id.clone()\n                            }],\n                        )\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n            .CardFailed { reason } => {\n                if s.phase != OrderPhase.Authorizing {\n                    return flatline.state.ignore(s.clone(), \"unexpected CardFailed\")\n                }\n                let next = s.clone()\n                start_order_compensation(s.clone(), move next, reason, \"card authorization failed\")\n            }\n            .OrderShipped { tracking_id } => {\n                if s.phase != OrderPhase.Shipping {\n                    return flatline.state.ignore(s.clone(), \"unexpected OrderShipped\")\n                }\n                if is_blank_text(tracking_id) {\n                    return flatline.state.reject(s.clone(), \"tracking_id must not be blank\")\n                }\n                let next = s.clone()\n                let rec = try next.saga.record_completed(OrderStep.ShipOrder)\n                match rec {\n                    .Ok(()) => {\n                        let done = try next.saga.mark_completed()\n                        match done {\n                            .Ok(()) => {\n                                next.tracking_id = tracking_id.clone()\n                                next.phase = OrderPhase.Completed\n                                flatline.state.accept_quiet(move next)\n                            }\n                            .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                        }\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n            .ShipFailed { reason } => {\n                if s.phase != OrderPhase.Shipping {\n                    return flatline.state.ignore(s.clone(), \"unexpected ShipFailed\")\n                }\n                let next = s.clone()\n                start_order_compensation(s.clone(), move next, reason, \"shipping failed\")\n            }\n            .CompensationSucceeded { step } => {\n                if s.phase != OrderPhase.Compensating {\n                    return flatline.state.ignore(s.clone(), \"unexpected CompensationSucceeded\")\n                }\n                let next = s.clone()\n                let comp = try next.saga.complete_compensation(step)\n                match comp {\n                    .Ok(.Compensate(next_step)) => {\n                        let .Some(cmd) = order_comp_cmd(next, next_step) else {\n                            return flatline.state.reject(s.clone(), \"unsupported next order compensation step\")\n                        }\n                        next.phase = OrderPhase.Compensating\n                        flatline.state.accept(move next, [move cmd])\n                    }\n                    .Ok(.AllCompensated) => {\n                        next.phase = OrderPhase.Compensated\n                        flatline.state.accept_quiet(move next)\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n            .CompensationFailed { step, reason } => {\n                if s.phase != OrderPhase.Compensating {\n                    return flatline.state.ignore(s.clone(), \"unexpected CompensationFailed\")\n                }\n                let next = s.clone()\n                let why = non_blank_reason(reason, \"order compensation failed\")\n                let esc = try next.saga.escalate_compensation(step, why)\n                match esc {\n                    .Ok(()) => {\n                        next.phase = OrderPhase.Escalated\n                        flatline.state.accept_quiet(move next)\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n        }\n    }",
     "DocPipelineMachine": "    fn step(\n        _m: DocPipelineMachine,\n        s: DocPipelineState,\n        e: DocPipelineEvent,\n    ) -> flatline.state.Transition<DocPipelineState, DocPipelineCmd> {\n        match e {\n            .Submit { doc_id, fast_confidence_bps, fallback_confidence_bps, review_sla_ns } => {\n                if s.phase != DocPhase.Pending {\n                    return flatline.state.ignore(s.clone(), \"doc already submitted\")\n                }\n                if is_blank_text(doc_id) || fast_confidence_bps > 10_000 || fallback_confidence_bps > 10_000 {\n                    return flatline.state.reject(s.clone(), \"invalid doc pipeline parameters\")\n                }\n                let sla = if review_sla_ns == 0 { DOC_REVIEW_SLA_NS } else { review_sla_ns }\n                let next = DocPipelineState {\n                    phase: DocPhase.OcrFast\n                    doc_id: doc_id.clone()\n                    fast_confidence_bps\n                    fallback_confidence_bps\n                    review_sla_ns: sla\n                    ocr_tier: 0\n                }\n                flatline.state.accept(\n                    move next,\n                    [DocPipelineCmd.OcrFast {\n                        doc_id: doc_id.clone()\n                        confidence_bps: fast_confidence_bps\n                    }],\n                )\n            }\n            .OcrCompleted { tier, confidence_bps, text } => {\n                let expected_tier: u8 = match s.phase {\n                    .OcrFast => 0\n                    .OcrFallback => 1\n                    _ => return flatline.state.ignore(s.clone(), \"unexpected OcrCompleted\")\n                }\n                if tier != expected_tier {\n                    return flatline.state.ignore(s.clone(), \"ocr tier mismatch\")\n                }\n                let route_res = try flatline.patterns.evaluate_confidence_route<DocStage>(\n                    doc_confidence_policy(),\n                    DocStage.Ocr,\n                    .Some(DocStage.Index),\n                    tier,\n                    confidence_bps,\n                )\n                let route = match route_res {\n                    .Ok(d) => d\n                    .Err(err) => return flatline.state.reject(s.clone(), std.text.show(err))\n                }\n                let next = s.clone()\n                next.last_confidence_bps = confidence_bps\n                next.extracted_text = text.clone()\n\n                match route {\n                    .Advance(DocStage.Index) => {\n                        next.phase = DocPhase.Indexing\n                        flatline.state.accept(\n                            move next,\n                            [DocPipelineCmd.IndexDoc {\n                                doc_id: s.doc_id.clone()\n                                text: text.clone()\n                            }],\n                        )\n                    }\n                    .FallbackTier { tier: next_tier, .. } => {\n                        next.phase = DocPhase.OcrFallback\n                        next.ocr_tier = next_tier\n                        flatline.state.accept(\n                            move next,\n                            [DocPipelineCmd.OcrFallback {\n                                doc_id: s.doc_id.clone()\n                                confidence_bps: s.fallback_confidence_bps\n                            }],\n                        )\n                    }\n                    .EscalateHuman { .. } => {\n                        next.phase = DocPhase.HumanReview\n                        next.sla_timer_id = \"doc_sla:${s.doc_id}\"\n                        flatline.state.accept_quiet(move next)\n                    }\n                    .DeadLetter { reason } => {\n                        next.phase = DocPhase.Rejected\n                        next.failure_reason = reason.clone()\n                        flatline.state.accept_quiet(move next)\n                    }\n                    _ => flatline.state.reject(s.clone(), \"unsupported doc route decision\")\n                }\n            }\n            .OcrFailed { reason } => {\n                if s.phase != DocPhase.OcrFast && s.phase != DocPhase.OcrFallback {\n                    return flatline.state.ignore(s.clone(), \"unexpected OcrFailed\")\n                }\n                let next = s.clone()\n                next.phase = DocPhase.Escalated\n                next.failure_reason = non_blank_reason(reason, \"ocr failed\")\n                flatline.state.accept_quiet(move next)\n            }\n            .HumanApproved { reviewer, approved_text } => {\n                if s.phase != DocPhase.HumanReview {\n                    return flatline.state.ignore(s.clone(), \"doc not waiting for human review\")\n                }\n                let next = s.clone()\n                next.phase = DocPhase.Indexing\n                next.reviewer = non_blank_reason(reviewer, \"operator\")\n                let approved = non_blank_reason(approved_text, s.extracted_text)\n                next.extracted_text = approved.clone()\n                next.sla_timer_id = \"\"\n                flatline.state.accept(\n                    move next,\n                    [DocPipelineCmd.IndexDoc {\n                        doc_id: s.doc_id.clone()\n                        text: approved\n                    }],\n                )\n            }\n            .HumanRejected { reviewer, reason } => {\n                if s.phase != DocPhase.HumanReview {\n                    return flatline.state.ignore(s.clone(), \"doc not waiting for human review\")\n                }\n                let next = s.clone()\n                next.phase = DocPhase.Rejected\n                next.reviewer = non_blank_reason(reviewer, \"operator\")\n                next.sla_timer_id = \"\"\n                next.failure_reason = non_blank_reason(reason, \"human_rejected\")\n                flatline.state.accept_quiet(move next)\n            }\n            .HumanReviewSlaExpired => {\n                if s.phase != DocPhase.HumanReview {\n                    return flatline.state.ignore(s.clone(), \"sla expired after human review resolved\")\n                }\n                let next = s.clone()\n                next.phase = DocPhase.Escalated\n                next.sla_timer_id = \"\"\n                next.failure_reason = \"human_review_sla_expired\"\n                flatline.state.accept_quiet(move next)\n            }\n            .IndexSucceeded { index_id } => {\n                if s.phase != DocPhase.Indexing {\n                    return flatline.state.ignore(s.clone(), \"unexpected IndexSucceeded\")\n                }\n                if is_blank_text(index_id) {\n                    return flatline.state.reject(s.clone(), \"index_id must not be blank\")\n                }\n                let next = s.clone()\n                next.phase = DocPhase.Indexed\n                next.index_id = index_id.clone()\n                flatline.state.accept_quiet(move next)\n            }\n            .IndexFailed { reason } => {\n                if s.phase != DocPhase.Indexing {\n                    return flatline.state.ignore(s.clone(), \"unexpected IndexFailed\")\n                }\n                let next = s.clone()\n                next.phase = DocPhase.Escalated\n                next.failure_reason = non_blank_reason(reason, \"index failed\")\n                flatline.state.accept_quiet(move next)\n            }\n        }\n    }",
     "BatchParentMachine": "    fn step(\n        _m: BatchParentMachine,\n        s: BatchParentState,\n        e: BatchParentEvent,\n    ) -> flatline.state.Transition<BatchParentState, BatchParentCmd> {\n        match e {\n            .Submit { batch_id, barrier_id, expected_children } => {\n                if s.phase != BatchParentPhase.Pending {\n                    return flatline.state.ignore(s.clone(), \"batch already submitted\")\n                }\n                if is_blank_text(batch_id) || is_blank_text(barrier_id) || expected_children == 0 {\n                    return flatline.state.reject(s.clone(), \"invalid batch submission parameters\")\n                }\n                let tracker_res = try flatline.patterns.BatchTracker.new(expected_children)\n                let tracker = match tracker_res {\n                    .Ok(t) => t\n                    .Err(err) => return flatline.state.reject(s.clone(), std.text.show(err))\n                }\n                let next = BatchParentState {\n                    phase: BatchParentPhase.Ingesting\n                    batch_id: batch_id.clone()\n                    barrier_id: barrier_id.clone()\n                    expected_children\n                    tracker\n                }\n                flatline.state.accept(\n                    move next,\n                    [BatchParentCmd.PrepareBatch {\n                        batch_id: batch_id.clone()\n                        barrier_id: barrier_id.clone()\n                        expected_children\n                    }],\n                )\n            }\n            .BatchPrepared => {\n                if s.phase != BatchParentPhase.Ingesting {\n                    return flatline.state.ignore(s.clone(), \"batch already prepared\")\n                }\n                let next = s.clone()\n                let wait_res = try next.tracker.begin_waiting(s.expected_children)\n                match wait_res {\n                    .Ok(()) => {\n                        next.phase = BatchParentPhase.WaitingBarrier\n                        flatline.state.accept_quiet(move next)\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n            .PrepareFailed { reason } => {\n                if s.phase != BatchParentPhase.Ingesting {\n                    return flatline.state.ignore(s.clone(), \"unexpected PrepareFailed\")\n                }\n                let next = s.clone()\n                next.phase = BatchParentPhase.Escalated\n                next.failure_reason = non_blank_reason(reason, \"prepare_batch failed\")\n                flatline.state.accept_quiet(move next)\n            }\n            .BarrierReported(report) => {\n                if s.phase != BatchParentPhase.WaitingBarrier && s.phase != BatchParentPhase.CompletedPartial {\n                    return flatline.state.ignore(s.clone(), \"barrier report ignored in current phase\")\n                }\n                let next = s.clone()\n                let apply_res = try next.tracker.apply_barrier_report(report)\n                match apply_res {\n                    .Ok(true) => {\n                        next.phase = if next.tracker.is_fully_converged() {\n                            BatchParentPhase.Converged\n                        } else {\n                            BatchParentPhase.CompletedPartial\n                        }\n                        flatline.state.accept_quiet(move next)\n                    }\n                    .Ok(false) => flatline.state.ignore(s.clone(), \"duplicate barrier report redelivery\")\n                    .Err(flatline.patterns.BatchError.StaleRevision { .. }) => {\n                        flatline.state.ignore(s.clone(), \"stale out-of-order barrier revision\")\n                    }\n                    .Err(err) => flatline.state.reject(s.clone(), std.text.show(err))\n                }\n            }\n        }\n    }",
-    "reconcile_intent": "test \"reconcile ConfirmedNotExecuted preserves retry_attempt and fences stale worker\" {\n    let store = MemoryStore.new()\n    defer MemoryStore.close(move store)\n    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {\n        std.sys.Clock.Test.advance(std.time.seconds(1))\n        let _ = init_workflow(DocWfMachine {}, \"wf-cne\", 1)?\n        let applied = apply_event(\n            DocWfMachine {},\n            \"wf-cne\",\n            1,\n            DocWfEvent.Start,\n            ApplyEventOptions {},\n            { _v, raw => raw.clone() },\n            { cmd => encode_doc_cmd(cmd) },\n        )?\n        let key = applied.scheduled_keys[0].clone()\n\n        let ticket_a = begin_activity(key, \"worker-a\", 5_000_000_000)?\n        assert ticket_a.attempt() == 1\n        assert ticket_a.retry_attempt() == 0\n        drop_ticket_for_crash_sim(move ticket_a)\n\n        std.sys.Clock.Test.advance(std.time.seconds(6))\n        let recovered = recover_expired_intents(.Some(\"wf-cne\"), 16)?\n        assert recovered.len() == 1\n        assert recovered[0].status == ActivityStatus.UnknownOutcome\n\n        let reconciled = reconcile_intent(key, ReconciliationOutcome.ConfirmedNotExecuted)?\n        assert reconciled.status == ActivityStatus.Pending\n        assert reconciled.attempt == 1\n        assert reconciled.retry_attempt == 0\n\n        let ticket_b = begin_activity(key, \"worker-b\", 5_000_000_000)?\n        assert ticket_b.attempt() == 2\n        assert ticket_b.retry_attempt() == 0\n\n        let loaded_res = try Store.load_intent(key)\n        match move loaded_res {\n            .Ok(stale_payload) => {\n                stale_payload.status = ActivityStatus.Succeeded\n                stale_payload.attempt = 1\n                let stale_res = try Store.update_intent(\n                    1,\n                    \"worker-a\",\n                    stale_payload,\n                    make_test_audit(\"wf-cne\", 1, wall_now_ns(), AuditKind.ActivityCompleted, \"stale\"),\n                )\n                assert stale_res == .Err(StoreError.StaleAttempt {\n                    expected_attempt: 1\n                    actual_attempt: 2\n                })\n            }\n            .Err(err) => {\n                drop_ticket_for_crash_sim(move ticket_b)\n                fail err\n            }\n        }\n\n        let completed = complete_activity(move ticket_b, \"{\\\"ok\\\":true}\")?\n        assert completed.status == ActivityStatus.Succeeded\n        assert completed.attempt == 2\n        assert completed.retry_attempt == 0\n    }\n}",
+    "reconcile_intent": "test \"reconcile ConfirmedNotExecuted preserves retry_attempt and fences stale worker\" {\n    let store = MemoryStore.new()\n    defer MemoryStore.close(move store)\n    provide { std.sys.Clock.Test, Store.Memory(store.handle()) } {\n        std.sys.Clock.Test.advance(std.time.seconds(1))\n        let _ = init_workflow(DocWfMachine {}, \"wf-cne\", 1)?\n        let applied = apply_event(\n            DocWfMachine {},\n            \"wf-cne\",\n            1,\n            DocWfEvent.Start,\n            ApplyEventOptions {},\n            { _v, raw => raw.clone() },\n            { cmd => encode_doc_cmd(cmd) },\n        )?\n        let key = applied.scheduled_keys[0].clone()\n\n        let ticket_a = begin_activity(key, \"worker-a\", 5_000_000_000)?\n        assert ticket_a.attempt() == 1\n        assert ticket_a.retry_attempt() == 0\n        drop_ticket_for_crash_sim(move ticket_a)\n\n        std.sys.Clock.Test.advance(std.time.seconds(6))\n        let recovered = recover_expired_intents(.Some(\"wf-cne\"), 16)?\n        assert recovered.len() == 1\n        assert recovered[0].status == ActivityStatus.UnknownOutcome\n\n        let reconciled = reconcile_intent(key, recovered[0].attempt, ReconciliationOutcome.ConfirmedNotExecuted, OperatorEvidence { actor: \"fixture\", reference: \"test-review\", late_effect_excluded: true })?\n        assert reconciled.status == ActivityStatus.Pending\n        assert reconciled.attempt == 1\n        assert reconciled.retry_attempt == 0\n\n        let ticket_b = begin_activity(key, \"worker-b\", 5_000_000_000)?\n        assert ticket_b.attempt() == 2\n        assert ticket_b.retry_attempt() == 0\n\n        let loaded_res = try Store.load_intent(key)\n        match move loaded_res {\n            .Ok(stale_payload) => {\n                stale_payload.status = ActivityStatus.Succeeded\n                stale_payload.attempt = 1\n                let stale_res = try Store.update_intent(\n                    1,\n                    \"worker-a\",\n                    stale_payload,\n                    make_test_audit(\"wf-cne\", 1, wall_now_ns(), AuditKind.ActivityCompleted, \"stale\"),\n                )\n                assert stale_res == .Err(StoreError.StaleAttempt {\n                    expected_attempt: 1\n                    actual_attempt: 2\n                })\n            }\n            .Err(err) => {\n                drop_ticket_for_crash_sim(move ticket_b)\n                fail err\n            }\n        }\n\n        let completed = complete_activity(move ticket_b, \"{\\\"ok\\\":true}\")?\n        assert completed.status == ActivityStatus.Succeeded\n        assert completed.attempt == 2\n        assert completed.retry_attempt == 0\n    }\n}",
     "SagaTracker": "test \"SagaTracker executes exact LIFO reverse compensation, handles zero-step rollback, and round-trips through JSON\" {\n    // 1. Zero-step rollback transitions directly to Compensated.\n    let zero = flatline.patterns.SagaTracker.new<TransferStep>()\n    assert zero.phase == flatline.patterns.SagaPhase.Running\n    assert !zero.is_terminal()\n    assert zero.remaining_compensations() == 0\n    assert zero.pending_compensation() == .None\n    assert_no_violations(zero)\n\n    let zero_res = zero.begin_compensation(\"validation_failed\")?\n    assert zero_res == flatline.patterns.SagaCompensationStep.AllCompensated\n    assert zero.phase == flatline.patterns.SagaPhase.Compensated\n    assert zero.is_terminal()\n    assert zero.remaining_compensations() == 0\n    assert zero.pending_compensation() == .None\n    assert zero.failure_reason == \"validation_failed\"\n    assert_no_violations(zero)\n\n    // 2. Three-step forward progress followed by exact LIFO reverse compensation.\n    let tracker = flatline.patterns.SagaTracker.new<TransferStep>()\n    tracker.record_completed(TransferStep.Reserve)?\n    assert tracker.remaining_compensations() == 1\n    tracker.record_completed(TransferStep.Debit)?\n    assert tracker.remaining_compensations() == 2\n    tracker.record_completed(TransferStep.Journal)?\n    assert tracker.remaining_compensations() == 3\n    assert !tracker.is_terminal()\n    assert tracker.pending_compensation() == .None\n\n    let first = tracker.begin_compensation(\"accounting_rejected\")?\n    assert first == flatline.patterns.SagaCompensationStep.Compensate(TransferStep.Journal)\n    assert tracker.phase == flatline.patterns.SagaPhase.Compensating\n    assert !tracker.is_terminal()\n    assert tracker.remaining_compensations() == 3\n    assert tracker.pending_compensation() == .Some(TransferStep.Journal)\n    assert tracker.failure_reason == \"accounting_rejected\"\n    assert_no_violations(tracker)\n\n    // JSON round-trip mid-compensation.\n    let mid_json = std.json.encode<flatline.patterns.SagaTracker<TransferStep>>(tracker)\n    let mid_decoded = std.json.decode<flatline.patterns.SagaTracker<TransferStep>>(mid_json)?\n    assert mid_decoded == tracker\n\n    let second = tracker.complete_compensation(TransferStep.Journal)?\n    assert second == flatline.patterns.SagaCompensationStep.Compensate(TransferStep.Debit)\n    assert tracker.phase == flatline.patterns.SagaPhase.Compensating\n    assert tracker.remaining_compensations() == 2\n    assert tracker.pending_compensation() == .Some(TransferStep.Debit)\n    assert_no_violations(tracker)\n\n    let third = tracker.complete_compensation(TransferStep.Debit)?\n    assert third == flatline.patterns.SagaCompensationStep.Compensate(TransferStep.Reserve)\n    assert tracker.phase == flatline.patterns.SagaPhase.Compensating\n    assert tracker.remaining_compensations() == 1\n    assert tracker.pending_compensation() == .Some(TransferStep.Reserve)\n    assert_no_violations(tracker)\n\n    let done = tracker.complete_compensation(TransferStep.Reserve)?\n    assert done == flatline.patterns.SagaCompensationStep.AllCompensated\n    assert tracker.phase == flatline.patterns.SagaPhase.Compensated\n    assert tracker.is_terminal()\n    assert tracker.remaining_compensations() == 0\n    assert tracker.pending_compensation() == .None\n    assert tracker.completed_steps.is_empty()\n    let expected_order: Vec<TransferStep> = [\n        TransferStep.Journal,\n        TransferStep.Debit,\n        TransferStep.Reserve,\n    ]\n    assert tracker.compensated_steps == expected_order\n    assert_no_violations(tracker)\n\n    // JSON round-trip after completion of compensation.\n    let final_json = std.json.encode<flatline.patterns.SagaTracker<TransferStep>>(tracker)\n    let final_decoded = std.json.decode<flatline.patterns.SagaTracker<TransferStep>>(final_json)?\n    assert final_decoded == tracker\n    assert !std.text.show(tracker).is_empty()\n\n    // 3. Happy-path completion with non-Copy `str` StepId.\n    let str_saga = flatline.patterns.SagaTracker.new<str>()\n    str_saga.record_completed(\"reserve-wallet\")?\n    str_saga.record_completed(\"debit-wallet\")?\n    str_saga.mark_completed()?\n    assert str_saga.phase == flatline.patterns.SagaPhase.Completed\n    assert str_saga.is_terminal()\n    assert str_saga.remaining_compensations() == 0\n    assert str_saga.pending_compensation() == .None\n    assert_no_violations(str_saga)\n\n    let str_json = std.json.encode<flatline.patterns.SagaTracker<str>>(str_saga)\n    let str_decoded = std.json.decode<flatline.patterns.SagaTracker<str>>(str_json)?\n    assert str_decoded == str_saga\n\n    // Also verify LIFO compensation with non-Copy `str` StepId.\n    let str_comp = flatline.patterns.SagaTracker.new<str>()\n    str_comp.record_completed(\"step-a\")?\n    str_comp.record_completed(\"step-b\")?\n    let sc1 = str_comp.begin_compensation(\"downstream_error\")?\n    assert sc1 == flatline.patterns.SagaCompensationStep.Compensate(\"step-b\")\n    let sc2 = str_comp.complete_compensation(\"step-b\")?\n    assert sc2 == flatline.patterns.SagaCompensationStep.Compensate(\"step-a\")\n    let sc3 = str_comp.complete_compensation(\"step-a\")?\n    assert sc3 == flatline.patterns.SagaCompensationStep.AllCompensated\n    assert str_comp.phase == flatline.patterns.SagaPhase.Compensated\n    assert_no_violations(str_comp)\n}"
   },
   "sandbox": {
     "crash_pod_slot": "priv fn crash_pod_slot(\n    mut slot: ActivePodSlot,\n    mut s_state: Session,\n    tick: u64,\n    next_seq_in: u64,\n    emit_visual: bool,\n    mut events: Vec<VisualEvent>,\n    reason_override: Option<str>,\n) -> (bool, u64) needs { flatline.workflow.Store, std.sys.Clock } {\n    let next_seq = next_seq_in\n    let taken = std.mem.replace(mut slot.ticket, .None)\n    let .Some(ticket) = move taken else {\n        return (false, next_seq)\n    }\n    let wf_id = ticket.workflow_id()\n    let key = ticket.idempotency_key()\n    let activity = ticket.activity_name()\n    let queue = ticket.queue()\n    let payload = ticket.payload_json()\n\n    let after_effect = match reason_override {\n        .Some(_) => false\n        .None => s_state.rng.chance_pct(50)\n    }\n    if after_effect {\n        let res = execute_world_intent(s_state.world, key, activity, payload)\n        let ok = res.is_ok()\n        next_seq = std.u64.saturating_add(next_seq, 1)\n        if emit_visual {\n            events.push(VisualEvent.ExternalEffectApplied {\n                seq: next_seq\n                tick\n                workflow_id: wf_id.clone()\n                activity: activity.clone()\n                target_label: tactical_target_label(activity, payload)\n                succeeded: ok\n            })\n        }\n    }\n\n    let reason = match reason_override {\n        .Some(r) => r\n        .None => if after_effect {\n            \"simulated pod crash after external effect\"\n        } else {\n            \"simulated pod crash before external effect\"\n        }\n    }\n    match try flatline.workflow.mark_unknown_outcome(move ticket, reason) {\n        .Ok(_) => {}\n        .Err(err) => {\n            record_chaos_event(\n                mut s_state,\n                \"[WARN] mark_unknown_outcome failed on ${slot.node_name}: ${std.text.show(err)}\",\n            )\n        }\n    }\n    slot.ticks_remaining = 0\n    slot.crashed_cooldown = 2\n    s_state.hard_crashes_injected = std.u64.saturating_add(s_state.hard_crashes_injected, 1)\n\n    if reason_override is .None {\n        next_seq = std.u64.saturating_add(next_seq, 1)\n        if emit_visual {\n            events.push(VisualEvent.PodCrashed {\n                seq: next_seq\n                tick\n                pod_idx: slot.pod_idx\n                queue\n                workflow_id: wf_id.clone()\n                activity: activity.clone()\n                after_effect\n            })\n        }\n        record_chaos_event(mut s_state, \"[CRASH] ${slot.node_name} killed on $activity -> UnknownOutcome\")\n    }\n    next_seq = std.u64.saturating_add(next_seq, 1)\n    if emit_visual {\n        events.push(VisualEvent.UnknownShieldRaised {\n            seq: next_seq\n            tick\n            workflow_id: wf_id\n            idempotency_key: key\n            activity\n        })\n    }\n    (true, next_seq)\n}",
-    "run_interactive_reconcile_and_replay": "priv fn run_interactive_reconcile_and_replay(\n    mut s: InteractiveSession,\n    mut events: Vec<VisualEvent>,\n) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {\n    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {\n        limit: SIM_LIST_LIMIT\n    }) catch {\n        err => fail Error.Store(err)\n    }\n    let reconciled_now: u64 = 0\n    for env in workflows {\n        let intents = flatline.workflow.Store.list_intents(env.workflow_id) catch {\n            err => fail Error.Store(err)\n        }\n        for intent in intents {\n            if intent.status != flatline.workflow.ActivityStatus.UnknownOutcome {\n                continue\n            }\n            let (outcome, resolution) = match s.session.world.check_execution(intent.idempotency_key) {\n                .Some(exec) => match exec.truth {\n                    .Succeeded => (\n                        flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {\n                            output_json: exec.output_json\n                        },\n                        \"confirmed_succeeded\",\n                    )\n                    .Failed => (\n                        flatline.workflow.ReconciliationOutcome.ConfirmedFailed {\n                            detail: exec.error_detail\n                        },\n                        \"confirmed_failed\",\n                    )\n                    .NotExecuted => (\n                        flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,\n                        \"confirmed_not_executed\",\n                    )\n                }\n                .None => (\n                    flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,\n                    \"confirmed_not_executed\",\n                )\n            }\n            let _ = flatline.workflow.reconcile_intent(intent.idempotency_key, outcome) catch {\n                err => fail Error.Workflow(err)\n            }\n            s.session.reconciliations = std.u64.saturating_add(s.session.reconciliations, 1)\n            reconciled_now = std.u64.saturating_add(reconciled_now, 1)\n            let seq = next_event_seq(mut s)\n            push_visual_event(\n                s,\n                mut events,\n                VisualEvent.ReconcilerProbed {\n                    seq\n                    tick: s.session.tick\n                    workflow_id: env.workflow_id.clone()\n                    idempotency_key: intent.idempotency_key.clone()\n                    resolution\n                },\n            )\n        }\n    }\n    if reconciled_now > 0 {\n        record_chaos_event(\n            mut s.session,\n            \"[RECONCILE] verified & resumed $reconciled_now intent(s) from world truth\",\n        )\n    }\n\n    let dlqs = flatline.workflow.Store.list_dead_letters(.None, 64) catch {\n        err => fail Error.Store(err)\n    }\n    let dlq_replayed_now: u64 = 0\n    for dlq in dlqs {\n        let _ = flatline.workflow.replay_dead_letter(\n            dlq.idempotency_key,\n            \"interactive_operator_replay\",\n        ) catch {\n            err => fail Error.Workflow(err)\n        }\n        s.session.dlq_replays = std.u64.saturating_add(s.session.dlq_replays, 1)\n        dlq_replayed_now = std.u64.saturating_add(dlq_replayed_now, 1)\n        let seq = next_event_seq(mut s)\n        push_visual_event(\n            s,\n            mut events,\n            VisualEvent.DlqReplayed {\n                seq\n                tick: s.session.tick\n                workflow_id: dlq.workflow_id.clone()\n                idempotency_key: dlq.idempotency_key.clone()\n            },\n        )\n    }\n    if dlq_replayed_now > 0 {\n        record_chaos_event(\n            mut s.session,\n            \"[DLQ] replayed $dlq_replayed_now dead-letter intent(s) back to Pending\",\n        )\n    }\n}"
+    "run_interactive_reconcile_and_replay": "priv fn run_interactive_reconcile_and_replay(\n    mut s: InteractiveSession,\n    mut events: Vec<VisualEvent>,\n) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {\n    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {\n        limit: SIM_LIST_LIMIT\n    }) catch {\n        err => fail Error.Store(err)\n    }\n    let reconciled_now: u64 = 0\n    for env in workflows {\n        let intents = flatline.workflow.Store.list_intents(env.workflow_id) catch {\n            err => fail Error.Store(err)\n        }\n        for intent in intents {\n            if intent.status != flatline.workflow.ActivityStatus.UnknownOutcome {\n                continue\n            }\n            let (outcome, resolution) = match s.session.world.check_execution(intent.idempotency_key) {\n                .Some(exec) => match exec.truth {\n                    .Succeeded => (\n                        flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {\n                            output_json: exec.output_json\n                        },\n                        \"confirmed_succeeded\",\n                    )\n                    .Failed => (\n                        flatline.workflow.ReconciliationOutcome.ConfirmedFailed {\n                            detail: exec.error_detail\n                        },\n                        \"confirmed_failed\",\n                    )\n                    .NotExecuted => (\n                        flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,\n                        \"confirmed_not_executed\",\n                    )\n                }\n                .None => (\n                    flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,\n                    \"confirmed_not_executed\",\n                )\n            }\n            let _ = flatline.workflow.reconcile_intent(intent.idempotency_key, intent.attempt, outcome, flatline.workflow.OperatorEvidence { actor: \"simulation\", reference: \"external-world\", late_effect_excluded: true }) catch {\n                err => fail Error.Workflow(err)\n            }\n            s.session.reconciliations = std.u64.saturating_add(s.session.reconciliations, 1)\n            reconciled_now = std.u64.saturating_add(reconciled_now, 1)\n            let seq = next_event_seq(mut s)\n            push_visual_event(\n                s,\n                mut events,\n                VisualEvent.ReconcilerProbed {\n                    seq\n                    tick: s.session.tick\n                    workflow_id: env.workflow_id.clone()\n                    idempotency_key: intent.idempotency_key.clone()\n                    resolution\n                },\n            )\n        }\n    }\n    if reconciled_now > 0 {\n        record_chaos_event(\n            mut s.session,\n            \"[RECONCILE] verified & resumed $reconciled_now intent(s) from world truth\",\n        )\n    }\n\n    let dlqs = flatline.workflow.Store.list_dead_letters(.None, 64) catch {\n        err => fail Error.Store(err)\n    }\n    let dlq_replayed_now: u64 = 0\n    for dlq in dlqs {\n        let _ = flatline.workflow.replay_dead_letter(\n            dlq.idempotency_key,\n            dlq.attempt,\n            \"interactive_operator_replay\",\n            flatline.workflow.OperatorEvidence { actor: \"simulation\", reference: \"replay-policy\" },\n        ) catch {\n            err => fail Error.Workflow(err)\n        }\n        s.session.dlq_replays = std.u64.saturating_add(s.session.dlq_replays, 1)\n        dlq_replayed_now = std.u64.saturating_add(dlq_replayed_now, 1)\n        let seq = next_event_seq(mut s)\n        push_visual_event(\n            s,\n            mut events,\n            VisualEvent.DlqReplayed {\n                seq\n                tick: s.session.tick\n                workflow_id: dlq.workflow_id.clone()\n                idempotency_key: dlq.idempotency_key.clone()\n            },\n        )\n    }\n    if dlq_replayed_now > 0 {\n        record_chaos_event(\n            mut s.session,\n            \"[DLQ] replayed $dlq_replayed_now dead-letter intent(s) back to Pending\",\n        )\n    }\n}"
   },
-  "machine": "namespace flatline.state\n\n/// Result of an accepted state transition: the next state and emitted commands.\n@derive(Eq, Show)\npub struct Decision<S, Cmd> {\n    pub next: S\n    pub commands: Vec<Cmd>\n}\n\n/// Outcome of applying an event to a state machine.\n@derive(Eq, Show)\npub enum Transition<S, Cmd> {\n    Accepted(Decision<S, Cmd>)\n    Ignored { state: S, reason: str = \"\" }\n    Rejected { state: S, reason: str }\n}\n\n/// A named state invariant violation reported by `Machine.check_invariants`.\n@derive(Eq, Show)\npub struct InvariantViolation {\n    pub name: str\n    pub detail: str = \"\"\n}\n\n/// One recorded step in a `RunTrace`.\n@derive(Eq, Show)\npub struct StepRecord<S, Cmd> {\n    pub event_name: str\n    pub transition: Transition<S, Cmd>\n}\n\n/// Full trace of running a sequence of events against a `Machine`.\n@derive(Eq, Show)\npub struct RunTrace<S, Cmd> {\n    pub final_state: S\n    pub steps: Vec<StepRecord<S, Cmd>>\n    pub commands: Vec<Cmd>\n}\n\n/// Pure, deterministic state transition contract.\npub trait Machine<S, E, Cmd> {\n    fn initial(m: Self) -> S from {}\n    fn step(m: Self, s: S, e: E) -> Transition<S, Cmd> from {}\n    fn events(m: Self, s: S, mut out: Vec<E>)\n    fn event_name(m: Self, e: E) -> str\n    fn check_invariants(_m: Self, _s: S, mut _out: Vec<InvariantViolation>) {}\n}\n\n/// Construct an accepted transition with emitted commands.\npub fn accept<S, Cmd>(move next: S, move commands: Vec<Cmd>) -> Transition<S, Cmd> {\n    Transition.Accepted(Decision { next, commands })\n}\n\n/// Construct an accepted transition with no emitted commands.\npub fn accept_quiet<S, Cmd>(move next: S) -> Transition<S, Cmd> {\n    Transition.Accepted(Decision { next, commands: [] })\n}\n\n/// Construct an ignored transition preserving the current state.\npub fn ignore<S, Cmd>(move state: S, reason: str) -> Transition<S, Cmd> {\n    Transition.Ignored { state, reason: reason.clone() }\n}\n\n/// Construct a rejected transition preserving the current state.\npub fn reject<S, Cmd>(move state: S, reason: str) -> Transition<S, Cmd> {\n    Transition.Rejected { state, reason: reason.clone() }\n}\n\n/// Return true if the transition was accepted.\npub fn Transition.is_accepted<S, Cmd>(t: Transition<S, Cmd>) -> bool {\n    t is .Accepted(_)\n}\n\n/// Return true if the transition was ignored.\npub fn Transition.is_ignored<S, Cmd>(t: Transition<S, Cmd>) -> bool {\n    t is .Ignored { .. }\n}\n\n/// Return true if the transition was rejected.\npub fn Transition.is_rejected<S, Cmd>(t: Transition<S, Cmd>) -> bool {\n    t is .Rejected { .. }\n}\n\n/// Clone and return the state carried by any transition outcome.\npub fn Transition.state_cloned<S: std.Clone, Cmd>(t: Transition<S, Cmd>) -> S {\n    match t {\n        .Accepted(d) => d.next.clone()\n        .Ignored { state, .. } => state.clone()\n        .Rejected { state, .. } => state.clone()\n    }\n}\n\n/// Run a slice of events sequentially from `start`, collecting all step records and emitted commands.\npub fn run_events<M: Machine<S, E, Cmd>, S: std.Clone, E, Cmd: std.Clone>(\n    m: M,\n    start: S,\n    events: [E],\n) -> RunTrace<S, Cmd> {\n    let current = start.clone()\n    let steps: Vec<StepRecord<S, Cmd>> = Vec.with_capacity(events.len())\n    let commands: Vec<Cmd> = []\n\n    for e in events {\n        let name = m.event_name(e)\n        let transition = m.step(current, e)\n        match transition {\n            .Accepted(d) => {\n                current = d.next.clone()\n                commands.append_cloned(d.commands)\n            }\n            .Ignored { .. } | .Rejected { .. } => {}\n        }\n        steps.push(StepRecord { event_name: name, transition })\n    }\n\n    RunTrace { final_state: current, steps, commands }\n}\n"
+  "machine": "namespace flatline.state\n\n/// Result of an accepted state transition: the next state and emitted commands.\n@derive(Eq, Show)\npub struct Decision<S, Cmd> {\n    pub next: S\n    pub commands: Vec<Cmd>\n}\n\n/// Outcome of applying an event to a state machine.\n@derive(Eq, Show)\npub enum Transition<S, Cmd> {\n    Accepted(Decision<S, Cmd>)\n    Ignored { state: S, reason: str = \"\" }\n    Rejected { state: S, reason: str }\n}\n\n/// A named state invariant violation reported by `Machine.check_invariants`.\n@derive(Eq, Show)\npub struct InvariantViolation {\n    pub name: str\n    pub detail: str = \"\"\n}\n\n/// One recorded step in a `RunTrace`.\n@derive(Eq, Show)\npub struct StepRecord<S, Cmd> {\n    pub event_name: str\n    pub transition: Transition<S, Cmd>\n}\n\n/// Full trace of running a sequence of events against a `Machine`.\n@derive(Eq, Show)\npub struct RunTrace<S, Cmd> {\n    /// A violation stops execution before the offending step or any later event.\n    pub violation: Option<InvariantViolation> = .None\n    pub final_state: S\n    pub steps: Vec<StepRecord<S, Cmd>>\n    pub commands: Vec<Cmd>\n}\n\n/// Pure, deterministic state transition contract.\npub trait Machine<S, E, Cmd> {\n    fn initial(m: Self) -> S from {}\n    fn step(m: Self, s: S, e: E) -> Transition<S, Cmd> from {}\n    fn events(m: Self, s: S, mut out: Vec<E>)\n    fn event_name(m: Self, e: E) -> str\n    fn check_invariants(_m: Self, _s: S, mut _out: Vec<InvariantViolation>) {}\n}\n\n/// Construct an accepted transition with emitted commands.\npub fn accept<S, Cmd>(move next: S, move commands: Vec<Cmd>) -> Transition<S, Cmd> {\n    Transition.Accepted(Decision { next, commands })\n}\n\n/// Construct an accepted transition with no emitted commands.\npub fn accept_quiet<S, Cmd>(move next: S) -> Transition<S, Cmd> {\n    Transition.Accepted(Decision { next, commands: [] })\n}\n\n/// Construct an ignored transition preserving the current state.\npub fn ignore<S, Cmd>(move state: S, reason: str) -> Transition<S, Cmd> {\n    Transition.Ignored { state, reason: reason.clone() }\n}\n\n/// Construct a rejected transition preserving the current state.\npub fn reject<S, Cmd>(move state: S, reason: str) -> Transition<S, Cmd> {\n    Transition.Rejected { state, reason: reason.clone() }\n}\n\n/// Return true if the transition was accepted.\npub fn Transition.is_accepted<S, Cmd>(t: Transition<S, Cmd>) -> bool {\n    t is .Accepted(_)\n}\n\n/// Return true if the transition was ignored.\npub fn Transition.is_ignored<S, Cmd>(t: Transition<S, Cmd>) -> bool {\n    t is .Ignored { .. }\n}\n\n/// Return true if the transition was rejected.\npub fn Transition.is_rejected<S, Cmd>(t: Transition<S, Cmd>) -> bool {\n    t is .Rejected { .. }\n}\n\n/// Clone and return the state carried by any transition outcome.\npub fn Transition.state_cloned<S: std.Clone, Cmd>(t: Transition<S, Cmd>) -> S {\n    match t {\n        .Accepted(d) => d.next.clone()\n        .Ignored { state, .. } => state.clone()\n        .Rejected { state, .. } => state.clone()\n    }\n}\n\n/// Evaluate one machine step using the source state for every no-op.\n/// Use this boundary when inspecting results outside run_events. A machine's\n/// raw step implementation can supply an inconsistent state with a reason.\n/// Only accepted decisions can replace state or emit commands.\npub fn normalized_step<M: Machine<S, E, Cmd>, S: std.Clone, E, Cmd>(\n    m: M,\n    source: S,\n    event: E,\n) -> Transition<S, Cmd> {\n    let result = m.step(source, event)\n    match move result {\n        .Accepted(decision) => .Accepted(move decision)\n        .Ignored { reason, .. } => .Ignored { state: source.clone(), reason }\n        .Rejected { reason, .. } => .Rejected { state: source.clone(), reason }\n    }\n}\n\n/// The model checks all violations. Execution stops at the first named violation.\npub fn first_violation<M: Machine<S, E, Cmd>, S, E, Cmd>(\n    m: M, state: S,\n) -> Option<InvariantViolation> {\n    let issues: Vec<InvariantViolation> = []\n    m.check_invariants(state, mut issues)\n    if issues.is_empty() { .None } else { .Some(issues[0].clone()) }\n}\n\n/// Run a slice of events sequentially from `start`, collecting all step records and emitted commands.\npub fn run_events<M: Machine<S, E, Cmd>, S: std.Clone, E, Cmd: std.Clone>(\n    m: M,\n    start: S,\n    events: [E],\n) -> RunTrace<S, Cmd> {\n    let current = start.clone()\n    let steps: Vec<StepRecord<S, Cmd>> = Vec.with_capacity(events.len())\n    let commands: Vec<Cmd> = []\n\n    let violation = first_violation<M, S, E, Cmd>(m, current)\n    for e in events {\n        if violation.is_some() { break }\n        let name = m.event_name(e)\n        let transition = normalized_step<M, S, E, Cmd>(m, current, e)\n        match transition {\n            .Accepted(d) => {\n                violation = first_violation<M, S, E, Cmd>(m, d.next)\n                if violation.is_some() { break }\n                current = d.next.clone()\n                commands.append_cloned(d.commands)\n            }\n            .Ignored { .. } | .Rejected { .. } => {}\n        }\n        steps.push(StepRecord { event_name: name, transition })\n    }\n\n    RunTrace { final_state: current, steps, commands, violation }\n}\n"
 };

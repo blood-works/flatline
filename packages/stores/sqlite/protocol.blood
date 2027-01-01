@@ -1,0 +1,90 @@
+namespace flatline.store.sqlite
+
+priv fn read_protocol(mut db: bsqlite.Database)
+    -> flatline.workflow.JournalProtocol needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rows = sql_query_params(mut db, "SELECT key, value FROM schema_meta", [])?
+    let marker = flatline.workflow.JournalProtocol {}
+    for row in 0..rows.len() {
+        flatline.workflow.journal_marker(
+            mut marker, cell_str(rows, row, 0, "key")?, cell_str(rows, row, 1, "value")?,
+        )
+    }
+    marker
+}
+
+priv fn check_protocol(mut db: bsqlite.Database) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let _ = flatline.workflow.needs_journal_install(read_protocol(mut db)?, false)?
+}
+
+priv fn prepare_journal(mut tx: bsqlite.Database, isolated_v1: bool)
+    needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let objects = sql_query_params(mut tx,
+        "SELECT name FROM sqlite_schema WHERE type = 'table' OR type = 'view'", [],
+    )?
+    let fresh = objects.is_empty()
+    if !fresh {
+        let names: Vec<str> = []
+        for row in 0..objects.len() {
+            names.push(cell_str(objects, row, 0, "name")?)
+        }
+        if !names.contains("schema_meta") {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "unmarked database. Requires schema 2. Inspect a backup before opening."
+            }
+        }
+        let install = flatline.workflow.needs_journal_install(read_protocol(mut tx)?, isolated_v1)?
+        for name in ["workflows", "intents", "timers", "signals", "audit_log", "barriers", "barrier_children", "queues"] {
+            if !names.contains(name) {
+                fail flatline.workflow.StoreError.InvalidState {
+                    detail: "missing journal table $name. Restore an intact backup."
+                }
+            }
+        }
+        if !install {
+            verify_layout(mut tx)?
+            return
+        }
+        verify_shape(mut tx, true)?
+    }
+
+    sql_exec(mut tx, SCHEMA_DDL)?
+    // Generation zero leases are historical. Only a fresh claim can consume them.
+    sql_exec(mut tx, "ALTER TABLE workflows ADD COLUMN definition_version INTEGER NOT NULL DEFAULT 0")?
+    sql_exec(mut tx, "ALTER TABLE workflows ADD COLUMN request_identity TEXT NOT NULL DEFAULT ''")?
+    sql_exec(mut tx, "ALTER TABLE intents ADD COLUMN retry_profile_json TEXT NOT NULL DEFAULT ''")?
+    sql_exec(mut tx, "ALTER TABLE barriers ADD COLUMN required_children_json TEXT NOT NULL DEFAULT '[]'")?
+    sql_exec(mut tx, "ALTER TABLE workflows ADD COLUMN closure TEXT NOT NULL DEFAULT 'Open'")?
+    sql_exec(mut tx, "ALTER TABLE signals ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT -9223372036854775808")?
+    sql_exec(mut tx, "ALTER TABLE signals ADD COLUMN claimed_at_ns INTEGER NOT NULL DEFAULT -9223372036854775808")?
+    sql_exec(mut tx, "ALTER TABLE signals ADD COLUMN processed_by TEXT NOT NULL DEFAULT ''")?
+    verify_layout(mut tx)?
+    if !fresh {
+        sql_exec(mut tx, "DELETE FROM schema_meta WHERE key = 'schema_version'")?
+    }
+    sql_exec(mut tx, "INSERT INTO schema_meta (key, value) VALUES ('schema_version','2'), ('reader_version','2'), ('writer_version','2'), ('active_protocol','2'), ('migration_state','active')")?
+    check_protocol(mut tx)?
+}
+
+priv fn verify_layout(mut tx: bsqlite.Database) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    verify_shape(mut tx, false)?
+    let _ = sql_query_params(mut tx, "SELECT $WORKFLOW_COLS, request_identity FROM workflows LIMIT 0", [])?
+    let _ = sql_query_params(mut tx, "SELECT $INTENT_COLS FROM intents LIMIT 0", [])?
+    let _ = sql_query_params(mut tx, "SELECT $SIGNAL_COLS FROM signals LIMIT 0", [])?
+    let _ = sql_query_params(mut tx, "SELECT $TIMER_COLS FROM timers LIMIT 0", [])?
+    let _ = sql_query_params(mut tx, "SELECT $BARRIER_COLS FROM barriers LIMIT 0", [])?
+    let _ = sql_query_params(mut tx, "SELECT barrier_id, child_workflow_id, outcome, updated_at_ns FROM barrier_children LIMIT 0", [])?
+    let _ = sql_query_params(mut tx, "SELECT queue, paused, updated_at_ns FROM queues LIMIT 0", [])?
+    let _ = sql_query_params(mut tx, "SELECT workflow_id, seq, revision, at_ns, kind, event_name, detail, idempotency_key FROM audit_log LIMIT 0", [])?
+    let indexes = sql_query_params(mut tx,
+        "SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'index' AND name LIKE 'idx_%' AND sql IS NOT NULL",
+        [],
+    )?
+    let actual: Vec<str> = []
+    for row in 0..indexes.len() {
+        actual.push(flatline.workflow.journal_index(
+            cell_str(indexes, row, 0, "name")?, cell_str(indexes, row, 1, "table")?,
+            cell_str(indexes, row, 2, "definition")?,
+        ))
+    }
+    flatline.workflow.verify_journal_indexes(SCHEMA_DDL, actual)?
+}

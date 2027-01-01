@@ -52,7 +52,17 @@ assert.equal(snippets.length, sources.length);
 snippets.forEach(([, excerpt], i) => assert.ok(read(sources[i]).includes(excerpt), "Stale skill example in " + sources[i]));
 
 const commands = new Set();
-for (const text of [consumer, engineering, read("docs/agents.md"), read("AGENTS.md").split("## Release compatibility")[0]]) {
+// The staged suite is a shell block with a disposable database prerequisite.
+// Validate its commands separately. Only run the compiler queries below.
+const [queries, staged] = read("AGENTS.md").split("## Staged testing for core engine changes");
+const core = staged.split("## Release compatibility")[0];
+assert.ok(core.includes("export BLOOD_NO_VERDICT_CACHE=1"));
+assert.ok(core.includes('export FLATLINE_PG_URL="${FLATLINE_PG_URL:?'));
+assert.deepEqual(core.match(/^ +blood .+$/gm)?.map(line => line.trim()), [
+  "blood --frozen test --skip-tag pg packages/state packages/workflow packages/runner packages/stores",
+  "blood --frozen test --tag pg packages/stores/pg",
+]);
+for (const text of [consumer, engineering, read("docs/agents.md"), queries]) {
   for (const [, block] of text.matchAll(/^```sh\n([\s\S]*?)\n```/gm)) {
     for (const line of block.split("\n")) {
       assert.match(line, /^blood (?:--frozen )?--json (guide|show|map|check|test) /);

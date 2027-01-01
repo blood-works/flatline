@@ -1,0 +1,363 @@
+namespace flatline.workflow
+
+pub fn validate_lease_args(owner: str, lease_ttl_ns: u64) fails { StoreError } {
+    if owner.is_empty() {
+        fail StoreError.InvalidState { detail: "lease owner must not be empty" }
+    }
+    if lease_ttl_ns == 0 {
+        fail StoreError.InvalidState { detail: "lease_ttl_ns must be greater than 0" }
+    }
+}
+
+pub fn validate_intent_fields(intent: ActivityIntent) fails { StoreError } {
+    if intent.idempotency_key.is_empty() {
+        fail StoreError.InvalidState { detail: "idempotency_key must not be empty" }
+    }
+    if intent.workflow_id.is_empty() {
+        fail StoreError.InvalidState { detail: "intent workflow_id must not be empty" }
+    }
+    if intent.queue.is_empty() {
+        fail StoreError.InvalidState { detail: "intent queue must not be empty" }
+    }
+    if intent.activity_name.is_empty() {
+        fail StoreError.InvalidState { detail: "intent activity_name must not be empty" }
+    }
+}
+
+pub fn validate_initial_intent(intent: ActivityIntent) fails { StoreError } {
+    validate_intent_fields(intent)?
+    if intent.retry_profile is .Some(profile) {
+        let _ = profile.policy()?
+    }
+    if intent.status != ActivityStatus.Pending {
+        fail StoreError.InvalidState { detail: "new intent must start in Pending status" }
+    }
+    if intent.attempt != 0 || intent.retry_attempt != 0 {
+        fail StoreError.InvalidState {
+            detail: "new intent must start with attempt 0 and retry_attempt 0"
+        }
+    }
+    if !intent.lease_owner.is_empty() || intent.lease_expires_at_ns != 0 {
+        fail StoreError.InvalidState { detail: "new intent must not carry an active lease" }
+    }
+}
+
+pub fn validate_timer(timer: TimerRecord) fails { StoreError } {
+    if timer.timer_id.is_empty() {
+        fail StoreError.InvalidState { detail: "timer_id must not be empty" }
+    }
+    if timer.workflow_id.is_empty() {
+        fail StoreError.InvalidState { detail: "timer workflow_id must not be empty" }
+    }
+    if timer.event_name.is_empty() {
+        fail StoreError.InvalidState { detail: "timer event_name must not be empty" }
+    }
+    if timer.status != TimerStatus.Scheduled {
+        fail StoreError.InvalidState { detail: "new timer must start in Scheduled status" }
+    }
+    match timer.kind {
+        .OneShot => {}
+        .Cron { expr, .. } => {
+            if timer.fire_at_ns > std.i64.MAX.to_u64() {
+                fail StoreError.InvalidState {
+                    detail: "cron timer fire_at_ns must not exceed i64 max"
+                }
+            }
+            let _ = compute_next_cron_ns(expr, 0) catch {
+                err => fail StoreError.InvalidState {
+                    detail: "invalid cron expression: ${std.text.show(err)}"
+                }
+            }
+        }
+    }
+}
+
+pub fn validate_initial_signal(signal: SignalRecord) fails { StoreError } {
+    // Only engine code may construct IDs in these three historical namespaces.
+    if std.text.starts_with(signal.signal_id, "intent:")
+        || std.text.starts_with(signal.signal_id, "timer:")
+        || std.text.starts_with(signal.signal_id, "barrier:")
+    {
+        fail StoreError.InvalidState { detail: "signal ID reserved for workflow notifications" }
+    }
+    if signal.signal_id.is_empty() {
+        fail StoreError.InvalidState { detail: "signal_id must not be empty" }
+    }
+    if signal.workflow_id.is_empty() {
+        fail StoreError.InvalidState { detail: "signal workflow_id must not be empty" }
+    }
+    if signal.signal_name.is_empty() {
+        fail StoreError.InvalidState { detail: "signal_name must not be empty" }
+    }
+    if signal.status != SignalStatus.Pending
+        || !signal.lease_owner.is_empty()
+        || signal.lease_expires_at_ns != 0
+        || signal.claim_generation != 0
+        || signal.claimed_at_ns != 0
+        || !signal.processed_by.is_empty()
+        || signal.processed_at_ns != 0
+    {
+        fail StoreError.InvalidState {
+            detail: "new signal must start in Pending status with empty lease and zero processed_at_ns"
+        }
+    }
+}
+
+pub fn validate_barrier(barrier: BatchBarrier) fails { StoreError } {
+    validate_named_children(barrier)?
+    if barrier.barrier_id.is_empty() {
+        fail StoreError.InvalidState { detail: "barrier_id must not be empty" }
+    }
+    if barrier.parent_workflow_id.is_empty() {
+        fail StoreError.InvalidState { detail: "parent_workflow_id must not be empty" }
+    }
+    if barrier.completion_event.is_empty() {
+        fail StoreError.InvalidState { detail: "completion_event must not be empty" }
+    }
+    if barrier.total == 0 {
+        fail StoreError.InvalidState { detail: "barrier total must be greater than 0" }
+    }
+    if barrier.succeeded != 0
+        || barrier.failed != 0
+        || barrier.dead_lettered != 0
+        || barrier.revision != 0
+        || barrier.completed
+    {
+        fail StoreError.InvalidState {
+            detail: "new barrier must start with zero counters, revision 0, and completed false"
+        }
+    }
+}
+
+pub fn intent_outbox_signal(
+    intent: ActivityIntent,
+    created_at_ns: u64,
+) -> Option<SignalRecord> fails { StoreError } {
+    new_intent_outbox_signal(intent, created_at_ns) catch {
+        err => fail StoreError.InvalidState { detail: std.text.show(err) }
+    }
+}
+
+/// UTC at the decision point for single-host stores and deterministic simulations.
+pub fn lease_clock_ns() -> u64 needs { std.sys.Clock } fails { StoreError } {
+    let t = std.sys.Clock.wall()
+    if t.ns < 0 {
+        fail StoreError.InvalidState { detail: "lease clock before Unix epoch" }
+    }
+    t.ns.to_u64()
+}
+
+/// Reject an exhausted token before modifying a row. Queue scans skip it.
+pub fn next_claim(cur: ActivityIntent, owner: str, now_ns: u64, ttl_ns: u64) -> ActivityIntent fails { StoreError } {
+    if cur.attempt == std.u64.MAX {
+        fail StoreError.InvalidState { detail: "activity attempt exhausted" }
+    }
+    if cur.next_attempt_at_ns > now_ns {
+        fail StoreError.NotReady {
+            idempotency_key: cur.idempotency_key.clone()
+            next_attempt_at_ns: cur.next_attempt_at_ns
+        }
+    }
+    let next = cur.clone()
+    next.status = ActivityStatus.InFlight
+    next.attempt = cur.attempt + 1
+    next.lease_owner = owner.clone()
+    next.lease_expires_at_ns = std.u64.saturating_add(now_ns, ttl_ns)
+    next.updated_at_ns = now_ns
+    next
+}
+
+/// Check the persisted lease before renewal or settlement, even before recovery.
+pub fn validate_active_lease(
+    cur: ActivityIntent,
+    expected_attempt: u64,
+    owner: str,
+    now_ns: u64,
+) fails { StoreError } {
+    if cur.attempt != expected_attempt {
+        fail StoreError.StaleAttempt { expected_attempt, actual_attempt: cur.attempt }
+    }
+    if cur.status != ActivityStatus.InFlight {
+        fail StoreError.InvalidState { detail: "intent is not in flight" }
+    }
+    if cur.lease_owner != owner {
+        fail StoreError.WrongLeaseOwner {
+            expected_owner: owner.clone()
+            actual_owner: cur.lease_owner.clone()
+        }
+    }
+    if now_ns < cur.updated_at_ns {
+        fail StoreError.InvalidState { detail: "lease clock moved backwards" }
+    }
+    if now_ns >= cur.lease_expires_at_ns {
+        fail StoreError.InvalidState { detail: "activity lease expired" }
+    }
+}
+
+/// Decide a worker update under the row lock using the store clock.
+/// Caller timestamps describe the event and cannot establish lease authority.
+pub fn prepare_intent_update(
+    cur: ActivityIntent,
+    expected_attempt: u64,
+    expected_owner: str,
+    intent: ActivityIntent,
+    decision_ns: u64,
+) -> ActivityIntent fails { StoreError } {
+    validate_intent_fields(intent)?
+    validate_active_lease(cur, expected_attempt, expected_owner, decision_ns)?
+    // The dispatch key refers to one immutable command, including its routing.
+    // A worker can report an outcome or schedule a retry, never replace the input.
+    if intent.idempotency_key != cur.idempotency_key
+        || intent.workflow_id != cur.workflow_id
+        || intent.workflow_revision != cur.workflow_revision
+        || intent.cmd_index != cur.cmd_index
+        || intent.activity_name != cur.activity_name
+        || intent.payload_json != cur.payload_json
+        || intent.retry_profile != cur.retry_profile
+        || intent.queue != cur.queue
+        || intent.priority != cur.priority
+        || intent.created_at_ns != cur.created_at_ns
+    {
+        fail StoreError.InvalidState { detail: "cannot change the original activity command" }
+    }
+    if intent.attempt != cur.attempt {
+        fail StoreError.InvalidState { detail: "intent attempt must match active attempt" }
+    }
+    if intent.status == ActivityStatus.InFlight {
+        fail StoreError.InvalidState { detail: "update_intent must transition out of InFlight" }
+    }
+
+    let next = intent.clone()
+    next.lease_owner = ""
+    next.lease_expires_at_ns = 0
+    next
+}
+
+/// Resolve exactly the attempt for which the caller obtained evidence.
+/// The store must keep the row locked through the audit and outbox writes.
+pub fn apply_reconciliation(
+    mut next: ActivityIntent,
+    expected_attempt: u64,
+    outcome: ReconciliationOutcome,
+    now_ns: u64,
+    evidence: OperatorEvidence,
+) -> str fails { StoreError } {
+    if next.status != ActivityStatus.UnknownOutcome {
+        // A second review of the same attempt conflicts with its accepted decision.
+        if next.attempt == expected_attempt && expected_attempt > 0
+            && (next.status == .Succeeded || next.status == .Failed || next.status == .Pending)
+        {
+            fail StoreError.AlreadyProcessed { key: next.idempotency_key.clone() }
+        }
+        fail StoreError.InvalidState { detail: "only UnknownOutcome intents can be reconciled" }
+    }
+    if next.attempt != expected_attempt {
+        fail StoreError.StaleAttempt { expected_attempt, actual_attempt: next.attempt }
+    }
+    next.lease_owner = ""
+    next.lease_expires_at_ns = 0
+    next.updated_at_ns = now_ns
+
+    let label = match outcome {
+        .ConfirmedSucceeded { output_json } => {
+            next.status = ActivityStatus.Succeeded
+            next.output_json = output_json.clone()
+            next.error_detail = ""
+            "confirmed_succeeded"
+        }
+        .ConfirmedNotExecuted => {
+            next.status = ActivityStatus.Pending
+            next.next_attempt_at_ns = now_ns
+            next.error_detail = ""
+            "confirmed_not_executed"
+        }
+        .ConfirmedFailed { detail } => {
+            next.status = ActivityStatus.Failed
+            next.error_detail = detail.clone()
+            "confirmed_failed"
+        }
+    }
+    decision_detail(expected_attempt, label, evidence, "")?
+}
+
+/// Reset the retry schedule without resetting the worker fencing token.
+pub fn apply_dead_letter_replay(
+    mut next: ActivityIntent,
+    expected_attempt: u64,
+    now_ns: u64,
+    reason: str,
+    evidence: OperatorEvidence,
+) -> str fails { StoreError } {
+    if next.status != ActivityStatus.DeadLetter {
+        fail StoreError.InvalidState { detail: "only DeadLetter intents can be replayed" }
+    }
+
+    if next.attempt != expected_attempt {
+        fail StoreError.StaleAttempt { expected_attempt, actual_attempt: next.attempt }
+    }
+    let detail = decision_detail(expected_attempt, "dead_letter_replayed", evidence, reason)?
+    next.status = ActivityStatus.Pending
+    next.retry_attempt = 0
+    next.lease_owner = ""
+    next.lease_expires_at_ns = 0
+    next.next_attempt_at_ns = now_ns
+    next.error_detail = ""
+    next.updated_at_ns = now_ns
+    detail
+}
+
+/// A public retry can observe an existing delivery but cannot replace its input.
+pub fn validate_signal_duplicate(stored: SignalRecord, incoming: SignalRecord) fails { StoreError } {
+    if stored.signal_id != incoming.signal_id || stored.workflow_id != incoming.workflow_id
+        || stored.signal_name != incoming.signal_name || stored.payload_json != incoming.payload_json
+    {
+        fail StoreError.AlreadyExists { key: incoming.signal_id.clone() }
+    }
+}
+
+/// A repeated direct acknowledgement of the same delivery is harmless.
+/// A transition, including a no-op, may consume that delivery only once.
+pub fn should_ack_signal(
+    current: SignalRecord,
+    claim: SignalRecord,
+    workflow_id: str,
+    decision_ns: u64,
+    direct: bool,
+) -> bool fails { StoreError } {
+    if current.workflow_id != workflow_id || claim.workflow_id != workflow_id {
+        fail StoreError.InvalidState { detail: "signal belongs to a different workflow" }
+    }
+    if current.status == .Processed && !direct {
+        fail StoreError.AlreadyProcessed { key: current.signal_id.clone() }
+    }
+    if claim.status != .InFlight || claim.claim_generation == 0
+        || current.claim_generation != claim.claim_generation || claim.lease_owner.is_empty()
+        || current.claimed_at_ns != claim.claimed_at_ns
+    {
+        fail StoreError.InvalidState { detail: "stale signal claim" }
+    }
+    validate_signal_duplicate(current, claim)?
+    if current.status == .Processed && current.processed_by == claim.lease_owner {
+        return false
+    }
+    if current.status != .InFlight || current.lease_owner != claim.lease_owner
+        || current.lease_expires_at_ns != claim.lease_expires_at_ns
+        || decision_ns < current.claimed_at_ns || decision_ns >= current.lease_expires_at_ns
+    {
+        fail StoreError.InvalidState { detail: "signal lease is no longer valid" }
+    }
+    true
+}
+
+/// An importer may report only on the exact workflow it inspected, including
+/// definition zero. Reject stale observations even if an old receipt exists.
+pub fn validate_audit_target(
+    workflow_id: str, audit: AuditEntry, expected_definition: u32, actual_definition: u32, revision: u64,
+) fails { StoreError } {
+    if audit.workflow_id != workflow_id || expected_definition != actual_definition {
+        fail StoreError.InvalidState { detail: "audit target or definition changed" }
+    }
+    if audit.revision != revision {
+        fail StoreError.Conflict { expected_revision: audit.revision, actual_revision: revision }
+    }
+}

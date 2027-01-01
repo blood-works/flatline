@@ -363,7 +363,7 @@ The 29 dedicated OFBiz lifecycle machines use reachable same-type `StatusValidCh
 A worker disappears after issuing a debit. Did it reach the ledger? Open `payments.account-transfer` and inspect the `DebitOutcomeUnknown` transition. The transfer stays in `Debiting`. The expired activity moves to `UnknownOutcome`. A replacement worker must leave the debit alone.
 
 1. Match the original operation key, accounts, amount and attempt to authoritative ledger evidence. Treat an empty result on a lagging replica as inconclusive.
-2. Serialise reconciliation decisions per key. Check the current attempt under exclusive ownership. The `reconcile_intent` API accepts a key and an outcome. It cannot check an expected attempt for you.
+2. Pass the attempt you verified to `reconcile_intent(key, expected_attempt, outcome)`. A stale attempt is rejected under the store lock. If the attempt changed, investigate again before making a new decision.
 3. Reconcile a confirmed debit with the original output. Only proof of non-execution that excludes a late commit permits reopening the same intent. Keep the case open if that proof is unavailable.
 4. Run the [reference test](../packages/sim-core/sim_flows_tests.blood) and add a test against your adapter. Simulate a committed debit followed by a lost reply. Check for one ledger debit, zero replacement debits and one credit after reconciliation.
 

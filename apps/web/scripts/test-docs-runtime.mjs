@@ -177,13 +177,14 @@ try {
   assert.ok(orders.every((o) => o.workflow_id === "order:agent-42"));
   assert.equal(JSON.parse(local("Inspect the resulting workflow", origin)).envelope.workflow_id, "order:agent-42");
 
-  const [intent] = await (await fetch(admin + "/intents/unknown-outcomes")).json();
+  const { items: [intent] } = await (await fetch(admin + "/intents/unknown-outcomes")).json();
   assert.equal(intent.workflow_id, "order:demo-crash-1");
   assert.equal(intent.attempt, 1);
   const payment_id = "pay-reconciled-demo-crash-1";
   const receipt = await fetch(admin + "/intents/reconcile", {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ idempotency_key: intent.idempotency_key,
+    body: JSON.stringify({ idempotency_key: intent.idempotency_key, expected_attempt: intent.attempt,
+      evidence: { actor: "docs-demo", reference: payment_id, late_effect_excluded: false },
       outcome: { ConfirmedSucceeded: { output_json: JSON.stringify({ payment_id }) } } }),
   });
   assert.equal((await receipt.json()).status, "Succeeded");
@@ -235,7 +236,19 @@ try {
   const { curlSnippet, tsSnippet } = inspectorExamples(workflow_id);
   const [detail, parked] = runExample(curlSnippet, portal).trim().split(/\n+/).map((line) => JSON.parse(line));
   assert.equal(detail.envelope.workflow_id, workflow_id);
-  assert.ok(Array.isArray(parked));
+  assert.ok(Array.isArray(parked.items));
+  assert.equal(typeof parked.truncated, "boolean");
+  if (parked.truncated) {
+    assert.equal(typeof parked.next_cursor, "string");
+    assert.ok(parked.next_cursor.length > 0);
+  } else {
+    assert.equal(parked.next_cursor ?? null, null);
+  }
+  for (const item of parked.items) {
+    assert.equal(item.workflow_id, workflow_id);
+    assert.equal(item.status, "UnknownOutcome");
+    assert.ok(item.idempotency_key && item.attempt > 0);
+  }
   // Resolve browser-relative URLs against the same local portal under Node.
   run(process.execPath, ["--input-type=module-typescript", "-e",
     `const fetch = (path: string) => globalThis.fetch(new URL(path, "${portal}"));\n` + tsSnippet]);

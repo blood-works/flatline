@@ -48,7 +48,9 @@ export const queue = excerpt("apps/demo/server.blood", "Configure the payments q
 
 export const paymentReceipt = excerpt("apps/demo/demo_tests.blood", "Record the simulated receipt in the test",
 `let reconciled = admin_client.reconcile_intent(flatline.admin.ReconcileRequest {
+    evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
     idempotency_key: unknown_intent.idempotency_key.clone()
+    expected_attempt: unknown_intent.attempt
     outcome: .ConfirmedSucceeded {
         output_json: r#"{"payment_id":"pay-reconciled-ord-crash-1"}"#
     }
@@ -152,13 +154,15 @@ assert marked.error_detail == "socket reset after POST"`);
 export const receipt = excerpt("packages/workflow/workflow_tests.blood", "Attach the verified extraction result",
 `let reconciled = reconcile_intent(
     key,
+    recovered[0].attempt,
     ReconciliationOutcome.ConfirmedSucceeded { output_json: "{\\"pages\\":4}" },
+    OperatorEvidence { actor: "fixture", reference: "test-review" },
 )?
 assert reconciled.status == ActivityStatus.Succeeded
 assert reconciled.output_json == "{\\"pages\\":4}"`);
 
 export const fence = excerpt("packages/workflow/workflow_tests.blood", "Allow a fresh claim only after verification",
-`let reconciled = reconcile_intent(key, ReconciliationOutcome.ConfirmedNotExecuted)?
+`let reconciled = reconcile_intent(key, recovered[0].attempt, ReconciliationOutcome.ConfirmedNotExecuted, OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true })?
 assert reconciled.status == ActivityStatus.Pending
 assert reconciled.attempt == 1
 assert reconciled.retry_attempt == 0
@@ -236,19 +240,22 @@ assert esc_edge.requires_human()
 assert !esc_edge.is_terminal()`);
 
 export const signalLease = excerpt("packages/workflow/workflow_tests.blood", "Reclaim the same signal at expiry",
-`let claimed1 = Store.claim_pending_signals(.Some("wf-sig"), "w1", 100, 500, 10)?
+`std.sys.Clock.Test.advance(std.time.nanos(100))
+let claimed1 = Store.claim_pending_signals(.Some("wf-sig"), "w1", 100, 500, 10)?
 assert claimed1.len() == 1
 assert claimed1[0].signal_id == "sig-1"
 assert claimed1[0].status == SignalStatus.InFlight
 assert claimed1[0].lease_owner == "w1"
 assert claimed1[0].lease_expires_at_ns == 600
 
+std.sys.Clock.Test.advance(std.time.nanos(499))
 let before_expiry = Store.claim_pending_signals(.Some("wf-sig"), "w2", 599, 500, 10)?
 assert before_expiry.is_empty()
 
 assert (try Store.claim_pending_signals(.Some("wf-sig"), "w2", 600, 0, 10))
     is .Err(.InvalidState { .. })
 
+std.sys.Clock.Test.advance(std.time.nanos(1))
 let reclaimed = Store.claim_pending_signals(.Some("wf-sig"), "w2", 600, 500, 10)?
 assert reclaimed.len() == 1
 assert reclaimed[0].signal_id == "sig-1"
@@ -274,7 +281,7 @@ let sigs1 = claim_signals(.Some("wf-parent"), "pump", 5_000_000_000, 10)?
 assert sigs1.len() == 1
 assert sigs1[0].signal_id == new_barrier_signal_id("bar-e2e", 1)?
 assert sigs1[0].signal_name == "BatchDone"
-ack_signal(sigs1[0].signal_id)?
+ack_signal(sigs1[0])?
 
 let b3 = complete_child_workflow("bar-e2e", "child-2", ChildOutcome.Succeeded)?
 assert b3.succeeded == 2

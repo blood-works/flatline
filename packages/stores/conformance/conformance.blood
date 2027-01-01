@@ -52,6 +52,7 @@ pub enum ProtoAction {
     ReconcileOk
     ReconcileNotExec
     ReconcileFail
+    ReconcileStale
 }
 
 /// Finite-state `pkg/verify` specification of Flatline's `Store` intent fencing, pause, recovery, DLQ, and outbox protocol.
@@ -154,6 +155,7 @@ impl verify.Model<ProtoState, ProtoAction> for IntentProtocolModel {
                 out.push(ProtoAction.ReconcileOk)
                 out.push(ProtoAction.ReconcileNotExec)
                 out.push(ProtoAction.ReconcileFail)
+                out.push(ProtoAction.ReconcileStale)
             }
             .Succeeded | .Failed => {
                 out.push(ProtoAction.ClaimA)
@@ -217,7 +219,7 @@ impl verify.Model<ProtoState, ProtoAction> for IntentProtocolModel {
                 }
             }
             .HeartbeatOk => {
-                if s.status == ProtoStatus.InFlight {
+                if s.status == ProtoStatus.InFlight && !s.lease_expired {
                     .Some(ProtoState {
                         status: s.status
                         attempt: s.attempt
@@ -260,7 +262,7 @@ impl verify.Model<ProtoState, ProtoAction> for IntentProtocolModel {
                 }
             }
             .CompleteOk => {
-                if s.status == ProtoStatus.InFlight {
+                if s.status == ProtoStatus.InFlight && !s.lease_expired {
                     .Some(ProtoState {
                         status: ProtoStatus.Succeeded
                         attempt: s.attempt
@@ -273,9 +275,10 @@ impl verify.Model<ProtoState, ProtoAction> for IntentProtocolModel {
                     .None
                 }
             }
+            .ReconcileStale => .None
             .CompleteStale => .None
             .ExhaustToDlq => {
-                if s.status == ProtoStatus.InFlight {
+                if s.status == ProtoStatus.InFlight && !s.lease_expired {
                     .Some(ProtoState {
                         status: ProtoStatus.DeadLetter
                         attempt: s.attempt
@@ -424,6 +427,7 @@ impl verify.Named<ProtoAction> for IntentProtocolModel {
             .ReconcileOk => "ReconcileOk"
             .ReconcileNotExec => "ReconcileNotExec"
             .ReconcileFail => "ReconcileFail"
+            .ReconcileStale => "ReconcileStale"
         }
     }
 }
@@ -445,6 +449,11 @@ pub fn check_protocol_transition(
                 verify.FailureKind.Custom("no_claim_from_unknown"),
             )
         )
+    }
+    if prev.lease_expired && (action is .HeartbeatOk | .CompleteOk | .ExhaustToDlq) {
+        broken.push(verify.FailureId.invariant(
+            "expired_worker_fenced", verify.FailureKind.Custom("expired_worker_fenced"),
+        ))
     }
     if next.attempt < prev.attempt {
         broken.push(
@@ -489,7 +498,7 @@ priv fn proto_status_from_activity(status: flatline.workflow.ActivityStatus) -> 
     }
 }
 
-priv fn seed_protocol_fixture(now_ns: u64) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+pub fn seed_protocol_fixture(now_ns: u64) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
     let init_env = flatline.workflow.SnapshotEnvelope {
         workflow_id: PROTO_WF_ID
         workflow_type: "proto.workflow"
@@ -648,7 +657,7 @@ priv fn drain_new_outbox_signals(
             }
         }
         seen_signals.insert(sig.signal_id.clone(), true)
-        flatline.workflow.Store.ack_signal(sig.signal_id, now_ns)?
+        flatline.workflow.Store.ack_signal(sig, now_ns)?
         added = std.u64.saturating_add(added, 1)
     }
     added
@@ -726,7 +735,8 @@ priv fn apply_store_action(
             match res {
                 .Ok(_) => {}
                 .Err(err) => match err {
-                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight => {
+                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight
+                        || now_ns >= cur.lease_expires_at_ns => {
                         fail verify.Refused {}
                     }
                     _ => fail err
@@ -809,7 +819,8 @@ priv fn apply_store_action(
             match res {
                 .Ok(()) => {}
                 .Err(err) => match err {
-                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight => {
+                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight
+                        || now_ns >= cur.lease_expires_at_ns => {
                         fail verify.Refused {}
                     }
                     _ => fail err
@@ -897,7 +908,8 @@ priv fn apply_store_action(
             match res {
                 .Ok(()) => {}
                 .Err(err) => match err {
-                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight => {
+                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.InFlight
+                        || now_ns >= cur.lease_expires_at_ns => {
                         fail verify.Refused {}
                     }
                     _ => fail err
@@ -908,8 +920,10 @@ priv fn apply_store_action(
             let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
             let res = try flatline.workflow.Store.replay_dead_letter(
                 PROTO_INTENT_KEY,
+                cur.attempt,
                 now_ns,
                 "operator replay",
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
             )
             match res {
                 .Ok(_) => {}
@@ -921,19 +935,37 @@ priv fn apply_store_action(
                 }
             }
         }
-        .ReconcileOk => {
+        .ReconcileStale => {
             let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let stale = std.u64.saturating_sub(cur.attempt, 1)
             let res = try flatline.workflow.Store.reconcile_intent_record(
-                PROTO_INTENT_KEY,
-                flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
-                    output_json: r#"{"reconciled":true}"#
-                },
-                now_ns,
+                PROTO_INTENT_KEY, stale, .ConfirmedNotExecuted, now_ns,
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true },
             )
             match res {
                 .Ok(_) => {}
                 .Err(err) => match err {
-                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.UnknownOutcome => {
+                    .StaleAttempt { expected_attempt, actual_attempt }
+                        if expected_attempt == stale && actual_attempt == cur.attempt => fail verify.Refused {}
+                    _ => fail err
+                }
+            }
+        }
+        .ReconcileOk => {
+            let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+            let res = try flatline.workflow.Store.reconcile_intent_record(
+                PROTO_INTENT_KEY,
+                cur.attempt,
+                flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
+                    output_json: r#"{"reconciled":true}"#
+                },
+                now_ns,
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
+            )
+            match res {
+                .Ok(_) => {}
+                .Err(err) => match err {
+                    .InvalidState { .. } | .AlreadyProcessed { .. } if cur.status != flatline.workflow.ActivityStatus.UnknownOutcome => {
                         fail verify.Refused {}
                     }
                     _ => fail err
@@ -944,13 +976,15 @@ priv fn apply_store_action(
             let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
             let res = try flatline.workflow.Store.reconcile_intent_record(
                 PROTO_INTENT_KEY,
+                cur.attempt,
                 flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,
                 now_ns,
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true },
             )
             match res {
                 .Ok(_) => {}
                 .Err(err) => match err {
-                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.UnknownOutcome => {
+                    .InvalidState { .. } | .AlreadyProcessed { .. } if cur.status != flatline.workflow.ActivityStatus.UnknownOutcome => {
                         fail verify.Refused {}
                     }
                     _ => fail err
@@ -961,15 +995,17 @@ priv fn apply_store_action(
             let cur = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
             let res = try flatline.workflow.Store.reconcile_intent_record(
                 PROTO_INTENT_KEY,
+                cur.attempt,
                 flatline.workflow.ReconciliationOutcome.ConfirmedFailed {
                     detail: "confirmed failed externally"
                 },
                 now_ns,
+                flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
             )
             match res {
                 .Ok(_) => {}
                 .Err(err) => match err {
-                    .InvalidState { .. } if cur.status != flatline.workflow.ActivityStatus.UnknownOutcome => {
+                    .InvalidState { .. } | .AlreadyProcessed { .. } if cur.status != flatline.workflow.ActivityStatus.UnknownOutcome => {
                         fail verify.Refused {}
                     }
                     _ => fail err
@@ -996,109 +1032,130 @@ priv struct MemorySut {
 
 impl verify.Sut<ProtoState, ProtoAction> for MemorySut {
     fn reset(mut sut: MemorySut) {
-        sut.now_ns = PROTO_START_NS
-        sut.outbox_count = 0
-        sut.seen_signals = std.BTreeMap.new()
-        sut.unexpected_error = false
-        let store = flatline.workflow.MemoryStore.new()
-        let seed_res: Result<(), flatline.workflow.StoreError> =
-            provide { flatline.workflow.Store.Memory(store.handle()) } {
-                try seed_protocol_fixture(sut.now_ns)
-            }
-        sut.state = flatline.workflow.MemoryStore.into_state(move store)
-        if seed_res.is_err() {
-            sut.unexpected_error = true
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.nanos(PROTO_START_NS))
+            memory_reset(mut sut)
         }
     }
 
     fn apply(mut sut: MemorySut, a: ProtoAction) fails { verify.Refused } {
-        if a == ProtoAction.ExpireLease {
-            let st = std.mem.replace(mut sut.state, flatline.workflow.MemoryState.new())
-            let store = flatline.workflow.MemoryStore.from_state(move st)
-            let obs_res: Result<ProtoState, flatline.workflow.StoreError> =
-                provide { flatline.workflow.Store.Memory(store.handle()) } {
-                    try observe_store_state(sut.now_ns, sut.outbox_count)
-                }
-            sut.state = flatline.workflow.MemoryStore.into_state(move store)
-            match obs_res {
-                .Ok(obs) => {
-                    if obs.status != ProtoStatus.InFlight || obs.lease_expired {
-                        fail verify.Refused {}
-                    }
-                    sut.now_ns = std.u64.saturating_add(sut.now_ns, PROTO_LEASE_EXPIRE_ADVANCE_NS)
-                    return
-                }
-                .Err(_err) => {
-                    sut.unexpected_error = true
-                    return
-                }
-            }
-        }
-
-        let st = std.mem.replace(mut sut.state, flatline.workflow.MemoryState.new())
-        let store = flatline.workflow.MemoryStore.from_state(move st)
-        let outcome: SutStepOutcome =
-            provide { flatline.workflow.Store.Memory(store.handle()) } {
-                try {
-                    apply_store_action(a, sut.now_ns)?
-                    let added = drain_new_outbox_signals(sut.now_ns, mut sut.seen_signals)?
-                    sut.outbox_count = std.u64.saturating_add(sut.outbox_count, added)
-                    SutStepOutcome.Applied
-                } catch {
-                    verify.Refused {} => SutStepOutcome.Refused
-                    flatline.workflow.StoreError.NotFound { .. }
-                    | flatline.workflow.StoreError.AlreadyExists { .. }
-                    | flatline.workflow.StoreError.AlreadyProcessed { .. }
-                    | flatline.workflow.StoreError.Conflict { .. }
-                    | flatline.workflow.StoreError.StaleAttempt { .. }
-                    | flatline.workflow.StoreError.WrongLeaseOwner { .. }
-                    | flatline.workflow.StoreError.NotReady { .. }
-                    | flatline.workflow.StoreError.NotClaimable { .. }
-                    | flatline.workflow.StoreError.QueuePaused { .. }
-                    | flatline.workflow.StoreError.InvalidState { .. }
-                    | flatline.workflow.StoreError.FaultInjected { .. }
-                    | flatline.workflow.StoreError.Backend { .. } => SutStepOutcome.StoreFailed
-                }
-            }
-        sut.state = flatline.workflow.MemoryStore.into_state(move store)
-        match outcome {
-            .Applied => {}
-            .Refused => fail verify.Refused {}
-            .StoreFailed => {
-                // Unexpected StoreError: do not mask as Refused; poison observe() so both
-                // legal transitions (ConformDrift) and illegal actions (ConformAccepted) fail loudly.
-                sut.unexpected_error = true
-            }
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.nanos(sut.now_ns))
+            memory_apply(mut sut, a)?
         }
     }
 
     fn observe(sut: MemorySut) -> ProtoState {
-        if sut.unexpected_error {
-            return ProtoState {
-                status: ProtoStatus.Failed
-                attempt: 0
-                retry_attempt: 0
-                paused: false
-                lease_expired: false
-                outbox_count: std.u64.MAX
-            }
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.nanos(sut.now_ns))
+            memory_observe(sut)
         }
-        let store = flatline.workflow.MemoryStore.from_state(sut.state.clone())
-        defer flatline.workflow.MemoryStore.close(move store)
+    }
+}
+
+priv fn memory_reset(mut sut: MemorySut) needs { std.sys.Clock } {
+    sut.now_ns = PROTO_START_NS
+    sut.outbox_count = 0
+    sut.seen_signals = std.BTreeMap.new()
+    sut.unexpected_error = false
+    let store = flatline.workflow.MemoryStore.new()
+    let seed_res: Result<(), flatline.workflow.StoreError> =
+        provide { flatline.workflow.Store.Memory(store.handle()) } {
+            try seed_protocol_fixture(sut.now_ns)
+        }
+    sut.state = flatline.workflow.MemoryStore.into_state(move store)
+    if seed_res.is_err() {
+        sut.unexpected_error = true
+    }
+}
+
+priv fn memory_apply(mut sut: MemorySut, a: ProtoAction) needs { std.sys.Clock } fails { verify.Refused } {
+    if a == ProtoAction.ExpireLease {
+        let st = std.mem.replace(mut sut.state, flatline.workflow.MemoryState.new())
+        let store = flatline.workflow.MemoryStore.from_state(move st)
         let obs_res: Result<ProtoState, flatline.workflow.StoreError> =
             provide { flatline.workflow.Store.Memory(store.handle()) } {
                 try observe_store_state(sut.now_ns, sut.outbox_count)
             }
+        sut.state = flatline.workflow.MemoryStore.into_state(move store)
         match obs_res {
-            .Ok(s) => s
-            .Err(_err) => ProtoState {
-                status: ProtoStatus.Failed
-                attempt: 0
-                retry_attempt: 0
-                paused: false
-                lease_expired: false
-                outbox_count: std.u64.MAX
+            .Ok(obs) => {
+                if obs.status != ProtoStatus.InFlight || obs.lease_expired {
+                    fail verify.Refused {}
+                }
+                sut.now_ns = std.u64.saturating_add(sut.now_ns, PROTO_LEASE_EXPIRE_ADVANCE_NS)
+                return
             }
+            .Err(_err) => {
+                sut.unexpected_error = true
+                return
+            }
+        }
+    }
+
+    let st = std.mem.replace(mut sut.state, flatline.workflow.MemoryState.new())
+    let store = flatline.workflow.MemoryStore.from_state(move st)
+    let outcome: SutStepOutcome =
+        provide { flatline.workflow.Store.Memory(store.handle()) } {
+            try {
+                apply_store_action(a, sut.now_ns)?
+                let added = drain_new_outbox_signals(sut.now_ns, mut sut.seen_signals)?
+                sut.outbox_count = std.u64.saturating_add(sut.outbox_count, added)
+                SutStepOutcome.Applied
+            } catch {
+                verify.Refused {} => SutStepOutcome.Refused
+                flatline.workflow.StoreError.NotFound { .. }
+                | flatline.workflow.StoreError.AlreadyExists { .. }
+                | flatline.workflow.StoreError.AlreadyProcessed { .. }
+                | flatline.workflow.StoreError.Conflict { .. }
+                | flatline.workflow.StoreError.StaleAttempt { .. }
+                | flatline.workflow.StoreError.WrongLeaseOwner { .. }
+                | flatline.workflow.StoreError.NotReady { .. }
+                | flatline.workflow.StoreError.NotClaimable { .. }
+                | flatline.workflow.StoreError.QueuePaused { .. }
+                | flatline.workflow.StoreError.InvalidState { .. }
+                | flatline.workflow.StoreError.FaultInjected { .. }
+                | flatline.workflow.StoreError.Backend { .. } => SutStepOutcome.StoreFailed
+            }
+        }
+    sut.state = flatline.workflow.MemoryStore.into_state(move store)
+    match outcome {
+        .Applied => {}
+        .Refused => fail verify.Refused {}
+        .StoreFailed => {
+            // Unexpected StoreError: do not mask as Refused; poison observe() so both
+            // legal transitions (ConformDrift) and illegal actions (ConformAccepted) fail loudly.
+            sut.unexpected_error = true
+        }
+    }
+}
+
+priv fn memory_observe(sut: MemorySut) -> ProtoState needs { std.sys.Clock } {
+    if sut.unexpected_error {
+        return ProtoState {
+            status: ProtoStatus.Failed
+            attempt: 0
+            retry_attempt: 0
+            paused: false
+            lease_expired: false
+            outbox_count: std.u64.MAX
+        }
+    }
+    let store = flatline.workflow.MemoryStore.from_state(sut.state.clone())
+    defer flatline.workflow.MemoryStore.close(move store)
+    let obs_res: Result<ProtoState, flatline.workflow.StoreError> =
+        provide { flatline.workflow.Store.Memory(store.handle()) } {
+            try observe_store_state(sut.now_ns, sut.outbox_count)
+        }
+    match obs_res {
+        .Ok(s) => s
+        .Err(_err) => ProtoState {
+            status: ProtoStatus.Failed
+            attempt: 0
+            retry_attempt: 0
+            paused: false
+            lease_expired: false
+            outbox_count: std.u64.MAX
         }
     }
 }
@@ -1554,16 +1611,17 @@ priv fn verify_dedupe_and_commit_conformance(
         signal_name: "KeepSig"
         created_at_ns: t0
     })) == .Ok(true)
-    match (try flatline.workflow.Store.claim_pending_signals(
+    let .Ok(conflict_claims) = (try flatline.workflow.Store.claim_pending_signals(
         .Some("wf-dedupe-1"),
         "w-conflict",
         t0,
         2_000_000_000,
         10,
-    )) {
-        .Ok(rows) => assert rows.len() == 1
-        .Err(_err) => assert false
+    )) else {
+        assert false
+        return
     }
+    assert conflict_claims.len() == 1
 
     let conflict_intent = flatline.workflow.ActivityIntent {
         idempotency_key: "11:wf-dedupe-1/1/99/8:rollback"
@@ -1603,7 +1661,7 @@ priv fn verify_dedupe_and_commit_conformance(
             timers: [conflict_timer]
             cancel_timer_ids: ["tmr-keep-on-conflict"]
             barrier: .Some(conflict_barrier)
-            ack_signal_id: .Some("sig-keep-on-conflict")
+            ack_signal: .Some(conflict_claims[0].clone())
             audit: commit_audit.clone()
         }
     )
@@ -1628,7 +1686,8 @@ priv fn verify_dedupe_and_commit_conformance(
     // Keep-timer is still Scheduled (cancelling it returns true)
     assert (try flatline.workflow.Store.cancel_timer("tmr-keep-on-conflict", t0)) == .Ok(true)
     // Keep-signal was NOT marked Processed (reclaimable once its lease expires)
-    let t_sig_reclaim = std.u64.saturating_add(t0, 3_000_000_000)
+    std.sys.Clock.Test.advance(std.time.seconds(3))
+    let t_sig_reclaim = wall_now_ns()
     match (try flatline.workflow.Store.claim_pending_signals(
         .Some("wf-dedupe-1"),
         "w-reclaim",
@@ -1639,7 +1698,7 @@ priv fn verify_dedupe_and_commit_conformance(
         .Ok(rows) => {
             assert rows.len() == 1
             assert rows[0].signal_id == "sig-keep-on-conflict"
-            assert (try flatline.workflow.Store.ack_signal("sig-keep-on-conflict", t_sig_reclaim)).is_ok()
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t_sig_reclaim)).is_ok()
         }
         .Err(_err) => assert false
     }
@@ -2030,6 +2089,7 @@ priv fn verify_dedupe_and_commit_conformance(
         }
     )).is_ok()
     let t_fifo = std.u64.saturating_add(t0, 10)
+    std.sys.Clock.Test.advance(std.time.nanos(10))
     let expected_fifo_order = [
         "11:wf-dedupe-1/2/3/5:z_due",
         "11:wf-dedupe-1/2/2/5:z_old",
@@ -2357,7 +2417,7 @@ priv fn verify_timers_and_cron_conformance(
             let ids: Vec<str> = []
             for s in sigs {
                 ids.push(s.signal_id.clone())
-                assert (try flatline.workflow.Store.ack_signal(s.signal_id, t_down)).is_ok()
+                assert (try flatline.workflow.Store.ack_signal(s, t_down)).is_ok()
             }
             assert ids.contains(s_once)
             assert ids.contains(s_skip)
@@ -2517,9 +2577,12 @@ priv fn verify_leased_signals_conformance(
         .Err(_err) => assert false
     }
 
+    let .Ok(deliveries) = reclaimed else { assert false
+        return
+    }
     // Explicit ack prevents future reclaim (and is idempotent)
-    assert (try flatline.workflow.Store.ack_signal("sig-reclaim", t_reclaim)).is_ok()
-    assert (try flatline.workflow.Store.ack_signal("sig-reclaim", t_reclaim)).is_ok()
+    assert (try flatline.workflow.Store.ack_signal(deliveries[0], t_reclaim)).is_ok()
+    assert (try flatline.workflow.Store.ack_signal(deliveries[0], t_reclaim)).is_ok()
     std.sys.Clock.Test.advance(std.time.seconds(10))
     let after_ack = try flatline.workflow.Store.claim_pending_signals(
         .Some("wf-sig"),
@@ -2530,7 +2593,7 @@ priv fn verify_leased_signals_conformance(
     )
     assert after_ack == .Ok([])
 
-    // Atomic ack_signal_id inside commit_transition
+    // Atomic ack_signal inside commit_transition
     let t_sig2 = wall_now_ns()
     let sig2 = flatline.workflow.SignalRecord {
         signal_id: "sig-atomic-ack"
@@ -2552,6 +2615,9 @@ priv fn verify_leased_signals_conformance(
         .Err(_err) => assert false
     }
 
+    let .Ok(atomic_claims) = claimed2 else { assert false
+        return
+    }
     let atomic_ack = try flatline.workflow.Store.commit_transition(
         flatline.workflow.CommitTransitionRequest {
             expected_revision: 0
@@ -2564,7 +2630,7 @@ priv fn verify_leased_signals_conformance(
                 created_at_ns: t0
                 updated_at_ns: t_sig2
             }
-            ack_signal_id: .Some("sig-atomic-ack")
+            ack_signal: .Some(atomic_claims[0].clone())
             audit: flatline.workflow.AuditEntry {
                 seq: 0
                 workflow_id: "wf-sig"
@@ -2587,7 +2653,7 @@ priv fn verify_leased_signals_conformance(
     )
     assert after_atomic == .Ok([])
 
-    // Re-acking an already-Processed ack_signal_id in commit_transition must fail AlreadyProcessed without bumping revision
+    // Re-acking an already-Processed ack_signal in commit_transition must fail AlreadyProcessed without bumping revision
     let t_replay_sig = wall_now_ns()
     let double_spend = try flatline.workflow.Store.commit_transition(
         flatline.workflow.CommitTransitionRequest {
@@ -2601,7 +2667,7 @@ priv fn verify_leased_signals_conformance(
                 created_at_ns: t0
                 updated_at_ns: t_replay_sig
             }
-            ack_signal_id: .Some("sig-atomic-ack")
+            ack_signal: .Some(atomic_claims[0].clone())
             audit: flatline.workflow.AuditEntry {
                 seq: 0
                 workflow_id: "wf-sig"
@@ -2770,7 +2836,7 @@ priv fn verify_converging_barrier_conformance(
             assert rows.len() == 1
             assert rows[0].signal_id == sig_id
             assert rows[0].signal_name == "BatchReport"
-            assert (try flatline.workflow.Store.ack_signal(rows[0].signal_id, t0)).is_ok()
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t0)).is_ok()
         }
         _ => assert false
     }
@@ -2835,7 +2901,7 @@ priv fn verify_converging_barrier_conformance(
                 }
                 .Err(_err) => assert false
             }
-            assert (try flatline.workflow.Store.ack_signal(rows[0].signal_id, t_conv)).is_ok()
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t_conv)).is_ok()
         }
         _ => assert false
     }
@@ -2870,7 +2936,7 @@ priv fn verify_converging_barrier_conformance(
         (.Ok(rows), .Ok(sig_id)) => {
             assert rows.len() == 1
             assert rows[0].signal_id == sig_id
-            assert (try flatline.workflow.Store.ack_signal(rows[0].signal_id, t_conv)).is_ok()
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t_conv)).is_ok()
         }
         _ => assert false
     }
@@ -2893,6 +2959,58 @@ priv fn verify_converging_barrier_conformance(
 
     let loaded = try flatline.workflow.Store.load_barrier("bar-1")
     assert loaded == b_conv2
+}
+
+priv fn verify_immutable_dispatch(
+    reset_store: () -> (),
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    reset_store_and_clock(reset_store)
+    let now = wall_now_ns()
+    assert (try seed_protocol_fixture(now)).is_ok()
+    let claim = try flatline.workflow.Store.claim_intent(PROTO_INTENT_KEY, "worker-a", now, PROTO_LEASE_TTL_NS)
+    let .Ok(original) = claim else {
+        assert false
+        return
+    }
+    let before = try flatline.workflow.Store.audit_log(PROTO_WF_ID)
+    assert before.is_ok()
+    let audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: PROTO_WF_ID
+        revision: original.workflow_revision
+        at_ns: now
+        kind: flatline.workflow.AuditKind.ActivityCompleted
+        idempotency_key: PROTO_INTENT_KEY
+    }
+    let completed = original.clone()
+    completed.status = flatline.workflow.ActivityStatus.Succeeded
+    completed.output_json = r#"{"receipt":"paid"}"#
+    // A valid lease grants authority to settle only the original command.
+    for field in 0..8 {
+        let altered = completed.clone()
+        match field {
+            0 => altered.payload_json = r#"{"amount":999}"#
+            1 => altered.activity_name = "refund"
+            2 => altered.workflow_revision = 2
+            3 => altered.cmd_index = 1
+            4 => altered.queue = "another-queue"
+            5 => altered.priority = 9
+            6 => altered.created_at_ns = now + 1
+            _ => altered.workflow_id = "other-workflow"
+        }
+        assert (try flatline.workflow.Store.update_intent(1, "worker-a", altered, audit)) is .Err(.InvalidState { .. })
+        assert (try flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)) == claim
+        assert (try flatline.workflow.Store.audit_log(PROTO_WF_ID)) == before
+        assert (try flatline.workflow.Store.claim_pending_signals(.None, "observer", now, PROTO_LEASE_TTL_NS, 1)) == .Ok([])
+    }
+    assert (try flatline.workflow.Store.update_intent(1, "worker-a", completed, audit)).is_ok()
+    let seen = std.BTreeMap.new<str, bool>()
+    assert (try drain_new_outbox_signals(now, mut seen)) == .Ok(1)
 }
 
 priv fn verify_reconcile_preserves_retry_attempt_conformance(
@@ -2984,12 +3102,32 @@ priv fn verify_reconcile_preserves_retry_attempt_conformance(
         }
     }
 
+    // Evidence for a previous attempt must never resolve an uncertain write.
+    let before = try flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)
+    let audit_before = try flatline.workflow.Store.audit_log(PROTO_WF_ID)
+    assert before.is_ok() && audit_before.is_ok()
+    let stale_outcomes: Vec<flatline.workflow.ReconciliationOutcome> = [
+        .ConfirmedNotExecuted,
+        .ConfirmedSucceeded { output_json: "{}" },
+        .ConfirmedFailed { detail: "stale" },
+    ]
+    for outcome in stale_outcomes {
+        assert (try flatline.workflow.Store.reconcile_intent_record(
+            PROTO_INTENT_KEY, 1, outcome, t_exp,
+            flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true },
+        )) == .Err(flatline.workflow.StoreError.StaleAttempt { expected_attempt: 1, actual_attempt: 2 })
+    }
+    assert (try flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)) == before
+    assert (try flatline.workflow.Store.audit_log(PROTO_WF_ID)) == audit_before
+
     // Reconcile ConfirmedNotExecuted: must preserve retry_attempt == 2 (neither zeroed nor incremented)
     // and keep attempt == 2 monotonic.
     let reconciled = try flatline.workflow.Store.reconcile_intent_record(
         PROTO_INTENT_KEY,
+        2,
         flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,
         t_exp,
+        flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true },
     )
     match reconciled {
         .Ok(intent) => {
@@ -3088,16 +3226,17 @@ priv fn verify_noop_transition_conformance(
         created_at_ns: t0
     })) == .Ok(true)
 
-    match (try flatline.workflow.Store.claim_pending_signals(
+    let .Ok(noop_claims) = (try flatline.workflow.Store.claim_pending_signals(
         .Some("wf-noop"),
         "w1",
         t0,
         2_000_000_000,
         10,
-    )) {
-        .Ok(rows) => assert rows.len() == 2
-        .Err(_err) => assert false
+    )) else {
+        assert false
+        return
     }
+    assert noop_claims.len() == 2
 
     // Missing workflow -> NotFound
     assert (try flatline.workflow.Store.commit_noop_transition(
@@ -3114,11 +3253,11 @@ priv fn verify_noop_transition_conformance(
         t0,
     )) == .Err(flatline.workflow.StoreError.NotFound { key: "wf-missing" })
 
-    // Missing ack_signal_id -> NotFound without appending audit
+    // Missing ack_signal -> NotFound without appending audit
     assert (try flatline.workflow.Store.commit_noop_transition(
         "wf-noop",
         0,
-        .Some("sig-missing"),
+        .Some(flatline.workflow.SignalRecord { signal_id: "sig-missing", workflow_id: "wf-other", signal_name: "other" }),
         flatline.workflow.AuditEntry {
             seq: 0
             workflow_id: "wf-noop"
@@ -3137,7 +3276,7 @@ priv fn verify_noop_transition_conformance(
     assert (try flatline.workflow.Store.commit_noop_transition(
         "wf-noop",
         7,
-        .Some("sig-noop-conflict"),
+        .Some(noop_claims[1].clone()),
         flatline.workflow.AuditEntry {
             seq: 0
             workflow_id: "wf-noop"
@@ -3156,11 +3295,11 @@ priv fn verify_noop_transition_conformance(
         .Err(_err) => assert false
     }
 
-    // Cross-workflow ack_signal_id -> InvalidState; audit untouched and other workflow's signal still pending
+    // Cross-workflow ack_signal -> InvalidState; audit untouched and other workflow's signal still pending
     assert (try flatline.workflow.Store.commit_noop_transition(
         "wf-noop",
         0,
-        .Some("sig-noop-other"),
+        .Some(flatline.workflow.SignalRecord { signal_id: "sig-noop-other", workflow_id: "wf-other", signal_name: "other" }),
         flatline.workflow.AuditEntry {
             seq: 0
             workflow_id: "wf-noop"
@@ -3192,7 +3331,7 @@ priv fn verify_noop_transition_conformance(
     assert (try flatline.workflow.Store.commit_noop_transition(
         "wf-noop",
         0,
-        .Some("sig-noop-1"),
+        .Some(noop_claims[0].clone()),
         flatline.workflow.AuditEntry {
             seq: 0
             workflow_id: "wf-noop"
@@ -3238,7 +3377,7 @@ priv fn verify_noop_transition_conformance(
     assert (try flatline.workflow.Store.commit_noop_transition(
         "wf-noop",
         0,
-        .Some("sig-noop-1"),
+        .Some(noop_claims[0].clone()),
         flatline.workflow.AuditEntry {
             seq: 0
             workflow_id: "wf-noop"
@@ -3287,7 +3426,7 @@ priv fn verify_global_sweeps_and_isolation_conformance(
         )).is_ok()
     }
 
-    // Cross-workflow scoping enforcement in commit_transition (intents, timers, barrier, ack_signal_id, cancel_timer_ids)
+    // Cross-workflow scoping enforcement in commit_transition (intents, timers, barrier, ack_signal, cancel_timer_ids)
     assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
         signal_id: "sig-only-b"
         workflow_id: "wf-iso-b"
@@ -3376,11 +3515,11 @@ priv fn verify_global_sweeps_and_isolation_conformance(
     assert (try flatline.workflow.Store.load_barrier("bar-xwf-bad"))
         == .Err(flatline.workflow.StoreError.NotFound { key: "bar-xwf-bad" })
 
-    // 4. Cross-workflow ack_signal_id rejected + rolled back
+    // 4. Cross-workflow ack_signal rejected + rolled back
     assert (try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
         expected_revision: 0
         next: next_a.clone()
-        ack_signal_id: .Some("sig-only-b")
+        ack_signal: .Some(flatline.workflow.SignalRecord { signal_id: "sig-only-b", workflow_id: "wf-other", signal_name: "other" })
         audit: audit_a.clone()
     })) is .Err(.InvalidState { .. })
 
@@ -3411,7 +3550,7 @@ priv fn verify_global_sweeps_and_isolation_conformance(
         .Ok(rows) => {
             assert rows.len() == 1
             assert rows[0].signal_id == "sig-only-b"
-            assert (try flatline.workflow.Store.ack_signal("sig-only-b", t0)).is_ok()
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t0)).is_ok()
         }
         .Err(_err) => assert false
     }
@@ -3443,8 +3582,8 @@ priv fn verify_global_sweeps_and_isolation_conformance(
             assert rows.len() == 2
             assert rows[0].signal_id == "sig-g-a1"
             assert rows[1].signal_id == "sig-g-b1"
-            assert (try flatline.workflow.Store.ack_signal(rows[0].signal_id, t_sig)).is_ok()
-            assert (try flatline.workflow.Store.ack_signal(rows[1].signal_id, t_sig)).is_ok()
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t_sig)).is_ok()
+            assert (try flatline.workflow.Store.ack_signal(rows[1], t_sig)).is_ok()
         }
         .Err(_err) => assert false
     }
@@ -3452,7 +3591,7 @@ priv fn verify_global_sweeps_and_isolation_conformance(
         .Ok(rows) => {
             assert rows.len() == 1
             assert rows[0].signal_id == "sig-g-a2"
-            assert (try flatline.workflow.Store.ack_signal(rows[0].signal_id, t_sig)).is_ok()
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t_sig)).is_ok()
         }
         .Err(_err) => assert false
     }
@@ -3569,7 +3708,35 @@ priv fn verify_global_sweeps_and_isolation_conformance(
     assert (try flatline.workflow.Store.claim_intent(b_exp_1.idempotency_key, "w1", t0, 4_000_000_000)).is_ok()
     assert (try flatline.workflow.Store.claim_intent(a_exp_2.idempotency_key, "w1", t0, 5_000_000_000)).is_ok()
 
+    let boundary = std.u64.saturating_add(t0, 3_000_000_000)
+    std.sys.Clock.Test.advance(std.time.seconds(3))
+    let before_expiry = try flatline.workflow.Store.load_intent(a_exp_1.idempotency_key)
+    let before_audit = try flatline.workflow.Store.audit_log("wf-iso-a")
+    assert before_expiry.is_ok() && before_audit.is_ok()
+    assert (try flatline.workflow.Store.heartbeat_intent(
+        a_exp_1.idempotency_key, 1, "w1", boundary, PROTO_LEASE_TTL_NS, .Some("late"),
+    )) is .Err(.InvalidState { .. })
+    match before_expiry {
+        .Ok(item) => {
+            let late = item.clone()
+            late.status = flatline.workflow.ActivityStatus.Pending
+            late.updated_at_ns = boundary
+            assert (try flatline.workflow.Store.update_intent(1, "w1", late, flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-iso-a"
+                revision: 1
+                at_ns: boundary
+                kind: flatline.workflow.AuditKind.ActivityRetryScheduled
+                idempotency_key: a_exp_1.idempotency_key.clone()
+            })) is .Err(.InvalidState { .. })
+        }
+        .Err(_) => assert false
+    }
+    assert (try flatline.workflow.Store.load_intent(a_exp_1.idempotency_key)) == before_expiry
+    assert (try flatline.workflow.Store.audit_log("wf-iso-a")) == before_audit
+
     let t_exp = std.u64.saturating_add(t0, 10_000_000_000)
+    std.sys.Clock.Test.advance(std.time.seconds(7))
     assert (try flatline.workflow.Store.recover_expired(.None, t_exp, 0)) == .Ok([])
     match (try flatline.workflow.Store.recover_expired(.None, t_exp, 2)) {
         .Ok(rows) => {
@@ -3588,6 +3755,25 @@ priv fn verify_global_sweeps_and_isolation_conformance(
             assert rows[0].status == flatline.workflow.ActivityStatus.UnknownOutcome
         }
         .Err(_err) => assert false
+    }
+
+    // Global selection filters before limiting and breaks timestamp ties by key.
+    assert (try flatline.workflow.Store.list_unknown_outcomes(.None, 0)) == .Ok([])
+    assert (try flatline.workflow.Store.list_unknown_outcomes(.Some("missing"), 10)) == .Ok([])
+    match (try flatline.workflow.Store.list_unknown_outcomes(.None, 2)) {
+        .Ok(rows) => {
+            assert rows.len() == 2
+            assert rows[0].idempotency_key == a_exp_1.idempotency_key
+            assert rows[1].idempotency_key == a_exp_2.idempotency_key
+        }
+        .Err(_) => assert false
+    }
+    match (try flatline.workflow.Store.list_unknown_outcomes(.Some("q-beta"), 1)) {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].idempotency_key == a_exp_2.idempotency_key
+        }
+        .Err(_) => assert false
     }
 
     // Move 3 intents across two queues and two workflows to DeadLetter with ordered updated_at_ns
@@ -3670,7 +3856,7 @@ priv fn verify_global_sweeps_and_isolation_conformance(
 /// 2. `ConfirmedNotExecuted` reconciliation preserving non-zero `retry_attempt` and monotonic `attempt` fencing.
 /// 3. Workflow dedupe normalization/conflict, multi-workflow `list_workflows`, 5-channel `Conflict` rollback, priority+FIFO ordering, DLQ listing, and audit trail checks.
 /// 4. Durable one-shot/cron timers (`SkipToNext` vs `CatchUp`), timer validation, and atomic timer cancellation checks.
-/// 5. Leased signal validation, claim, lease-expiry reclaim, explicit ack, atomic `ack_signal_id`, and `AlreadyProcessed` double-spend prevention.
+/// 5. Leased signal validation, claim, lease-expiry reclaim, explicit ack, atomic `ack_signal`, and `AlreadyProcessed` double-spend prevention.
 /// 6. Atomic OCC-fenced `commit_noop_transition` checks (`Conflict`, cross-workflow `InvalidState`, `AlreadyProcessed`, rollback).
 /// 7. Global `.None` sweeps (`claim_pending_signals`, `recover_expired`, `list_dead_letters`) with `limit` and cross-workflow `commit_transition` scoping isolation.
 /// 8. Converging `BatchBarrier` (`DeadLettered -> Succeeded | Failed`, immutable `Succeeded`/`Failed`, atomic revisioned signals).
@@ -3682,6 +3868,7 @@ pub fn verify_store_conformance(
     std.sys.Clock.TestControl,
     std.test.Asserts,
 } {
+    verify_immutable_dispatch(reset_store)
     verify_protocol_trace_replay(reset_store)
     verify_reconcile_preserves_retry_attempt_conformance(reset_store)
     verify_dedupe_and_commit_conformance(reset_store)

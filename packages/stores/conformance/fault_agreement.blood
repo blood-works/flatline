@@ -1,0 +1,161 @@
+namespace flatline.store.conformance
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum ShippingState { AwaitingApproval, Approved, Shipped }
+
+@derive(Copy, Eq, Show)
+priv enum ShippingEvent { BadIgnore, BadReject, Ignore, Reject, Approve, Dispatch }
+
+@derive(Copy, Eq, Show)
+priv enum ShippingCommand { Ship, Notify }
+
+@derive(Copy)
+priv struct ShippingMachine {
+    allow_approval: bool = true
+}
+
+impl flatline.state.Machine<ShippingState, ShippingEvent, ShippingCommand> for ShippingMachine {
+    fn initial(_m: ShippingMachine) -> ShippingState { .AwaitingApproval }
+
+    fn step(m: ShippingMachine, s: ShippingState, e: ShippingEvent) -> flatline.state.Transition<ShippingState, ShippingCommand> {
+        match e {
+            // Malformed machine results deliberately carry a different state.
+            .BadIgnore => flatline.state.ignore(ShippingState.Approved, "duplicate")
+            .BadReject => flatline.state.reject(ShippingState.Approved, "invalid")
+            .Ignore => flatline.state.ignore(s, "duplicate")
+            .Reject => flatline.state.reject(s, "invalid")
+            .Approve if m.allow_approval && s == .AwaitingApproval => flatline.state.accept_quiet(ShippingState.Approved)
+            .Dispatch if s == .Approved => flatline.state.accept(ShippingState.Shipped, [ShippingCommand.Ship, ShippingCommand.Notify])
+            _ => flatline.state.reject(s, "not ready")
+        }
+    }
+
+    fn events(m: ShippingMachine, s: ShippingState, mut out: Vec<ShippingEvent>) {
+        out.push(ShippingEvent.BadIgnore)
+        out.push(ShippingEvent.BadReject)
+        out.push(ShippingEvent.Dispatch)
+        if m.allow_approval && s == .AwaitingApproval {
+            out.push(ShippingEvent.Approve)
+        }
+    }
+
+    fn event_name(_m: ShippingMachine, e: ShippingEvent) -> str { std.text.show(e) }
+}
+
+@derive(Copy)
+priv struct ExpectedStep {
+    event: ShippingEvent
+    audit: flatline.workflow.AuditKind
+    state: ShippingState = .AwaitingApproval
+    revision: u64 = 0
+}
+
+// Independent of Machine.step, the model and both run loops.
+priv fn shipping_trace() -> Vec<ExpectedStep> {
+    [
+        ExpectedStep { event: .BadIgnore, audit: .TransitionIgnored }
+        ExpectedStep { event: .Dispatch, audit: .TransitionRejected }
+        ExpectedStep { event: .BadReject, audit: .TransitionRejected }
+        ExpectedStep { event: .Dispatch, audit: .TransitionRejected }
+        ExpectedStep { event: .Ignore, audit: .TransitionIgnored }
+        ExpectedStep { event: .Reject, audit: .TransitionRejected }
+        ExpectedStep { event: .Approve, audit: .TransitionAccepted, state: .Approved, revision: 1 }
+        ExpectedStep { event: .Dispatch, audit: .TransitionAccepted, state: .Shipped, revision: 2 }
+    ]
+}
+
+priv fn shipping_command(c: ShippingCommand) -> flatline.workflow.CommandSpec {
+    match c {
+        .Ship => flatline.workflow.CommandSpec { activity_name: "ship", payload_json: "1" }
+        .Notify => flatline.workflow.CommandSpec { activity_name: "notify", payload_json: "2" }
+    }
+}
+
+priv fn check_shipping_result(
+    step: ExpectedStep,
+    result: flatline.state.Transition<ShippingState, ShippingCommand>,
+) needs { std.test.Asserts } {
+    assert result.state_cloned() == step.state
+    match result {
+        .Ignored { .. } => assert step.audit == .TransitionIgnored
+        .Rejected { .. } => assert step.audit == .TransitionRejected
+        .Accepted(d) => {
+            assert step.audit == .TransitionAccepted
+            if step.state == .Shipped {
+                assert d.commands == [ShippingCommand.Ship, ShippingCommand.Notify]
+            } else {
+                assert d.commands.is_empty()
+            }
+        }
+    }
+}
+
+priv fn verify_shipping_journal(
+    step: ExpectedStep,
+    index: u64,
+) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError } {
+    let env = flatline.workflow.Store.load_workflow("shipping")?
+    assert env.state_json == std.json.encode(step.state) && env.revision == step.revision
+    let audit = flatline.workflow.Store.audit_log("shipping")?
+    assert audit.len() == index + 2
+    let entry = audit[index + 1]
+    assert entry.kind == step.audit && entry.revision == step.revision
+    assert entry.event_name == std.text.show(step.event)
+    let intents = flatline.workflow.Store.list_intents("shipping")?
+    if step.state == .Shipped {
+        assert intents.len() == 2
+        assert intents[0].cmd_index == 0 && intents[0].activity_name == "ship" && intents[0].payload_json == "1"
+        assert intents[1].cmd_index == 1 && intents[1].activity_name == "notify" && intents[1].payload_json == "2"
+        assert intents[0].idempotency_key == "8:shipping/2/0/4:ship"
+        assert intents[1].idempotency_key == "8:shipping/2/1/6:notify"
+    } else {
+        assert intents.is_empty()
+    }
+}
+
+/// Check malformed and valid no-ops, real approval and ordered command emission.
+pub fn verify_transition_agreement() needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    let m = ShippingMachine {}
+    let _ = flatline.workflow.init_workflow<ShippingMachine, ShippingState, ShippingEvent, ShippingCommand>(m, "shipping", 1)?
+    let trace = shipping_trace()
+    for i in 0..trace.len() {
+        let step = trace[i]
+        let id = "approval-$i"
+        assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+            workflow_id: "shipping"
+            signal_id: id.clone()
+            signal_name: "event"
+        })?
+        let claims = flatline.workflow.claim_signals(.Some("shipping"), "worker", 30_000_000_000, 1)?
+        assert claims.len() == 1 && claims[0].signal_id == id
+        let options = flatline.workflow.ApplyEventOptions { ack_signal: .Some(claims[0].clone()) }
+        let result = flatline.workflow.apply_event<ShippingMachine, ShippingState, ShippingEvent, ShippingCommand>(
+            m, "shipping", 1, step.event, options, { _version, raw => raw.clone() }, shipping_command,
+        )?
+        assert result.revision == step.revision
+        if step.state == .Shipped {
+            assert result.scheduled_keys == ["8:shipping/2/0/4:ship", "8:shipping/2/1/6:notify"]
+        } else {
+            assert result.scheduled_keys.is_empty()
+        }
+        let duplicate = try flatline.workflow.Store.commit_noop_transition("shipping", step.revision,
+            .Some(claims[0].clone()), flatline.workflow.AuditEntry {
+                seq: 0, revision: step.revision, workflow_id: "shipping", at_ns: 1, kind: .TransitionIgnored,
+            }, 1)
+        assert duplicate is .Err(.AlreadyProcessed { .. })
+        verify_shipping_journal(step, i)?
+        check_shipping_result(step, result.transition)
+    }
+}
+
+/// Recheck the actual rows after destroying the original adapter and reopening.
+pub fn verify_transition_reopen() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError } {
+    let trace = shipping_trace()
+    verify_shipping_journal(trace[7], 7)?
+    let audit = flatline.workflow.Store.audit_log("shipping")?
+    for i in 0..trace.len() {
+        assert audit[i + 1].kind == trace[i].audit && audit[i + 1].revision == trace[i].revision
+    }
+}

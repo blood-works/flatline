@@ -403,6 +403,10 @@ test "merge accumulates all Stats counters" {
 }
 
 priv layer StubExecutor: ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
     fn execute(ctx: ActivityContext) -> ActivityOutcome {
         if ctx.is_cancelled() {
             return ActivityOutcome.UnknownOutcome { reason: "cancelled" }
@@ -426,7 +430,7 @@ priv layer StubDriver(move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Wor
         workflow_id: str,
         workflow_type: str,
         signal: flatline.workflow.SignalRecord,
-    ) fails { flatline.workflow.WorkflowError } {
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
         if workflow_id == "missing" {
             fail flatline.workflow.WorkflowError.Store(
                 flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
@@ -435,6 +439,7 @@ priv layer StubDriver(move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Wor
         std.sync.Shared.with_mutex(seen) { mut log =>
             log.push("$workflow_type:$workflow_id:${signal.signal_id}")
         }
+        .Handled
     }
 }
 
@@ -561,7 +566,7 @@ test "ActivityExecutor and WorkflowDriver services dispatch outcomes and signals
             workflow_id: "wf-1"
             signal_name: "activity.succeeded"
         }
-        WorkflowDriver.deliver_signal("wf-1", "doc_pipeline", sig)?
+        assert WorkflowDriver.deliver_signal("wf-1", "doc_pipeline", sig)? == .Handled
 
         let err_res = try WorkflowDriver.deliver_signal("missing", "doc_pipeline", sig)
         match err_res {
@@ -569,7 +574,7 @@ test "ActivityExecutor and WorkflowDriver services dispatch outcomes and signals
                 let wrapped = RunnerError.Workflow(wf_err)
                 assert !std.text.show(wrapped).is_empty()
             }
-            .Ok(()) => assert false
+            .Ok(_) => assert false
         }
     }
 
@@ -663,6 +668,10 @@ priv fn seed_workflow_with_intents(
 priv layer SlowCheckpointExecutor(
     move saw_cancelled: std.sync.Shared<std.sync.Mutex<bool>>,
 ): ActivityExecutor needs { std.tasks.Tasks } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
     fn execute(ctx: ActivityContext) -> ActivityOutcome {
         ctx.report_progress("{\"page\":10}")
         let cancelled = ctx.cancel_token().wait_timeout(7_000_000_000)
@@ -677,6 +686,10 @@ priv layer SlowCheckpointExecutor(
 priv layer LeaseLossFalseSuccessExecutor(
     move saw_cancelled: std.sync.Shared<std.sync.Mutex<bool>>,
 ): ActivityExecutor needs { std.tasks.Tasks } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
     fn execute(ctx: ActivityContext) -> ActivityOutcome {
         let cancelled = ctx.cancel_token().wait_timeout(15_000_000_000)
         std.sync.Shared.with_mutex(saw_cancelled) { mut flag =>
@@ -696,6 +709,10 @@ priv struct WedgedObservation {
 priv layer WedgedExecutor(
     move obs: std.sync.Shared<std.sync.Mutex<WedgedObservation>>,
 ): ActivityExecutor needs { std.tasks.Tasks, std.sys.Clock } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
     fn execute(ctx: ActivityContext) -> ActivityOutcome {
         let wait_cancelled = ctx.cancel_token().wait_timeout(20_000_000_000)
         let now_ns = test_wall_now_ns()
@@ -710,6 +727,10 @@ priv layer WedgedExecutor(
 }
 
 priv layer OutcomeRouterExecutor: ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
     fn execute(ctx: ActivityContext) -> ActivityOutcome {
         match ctx.activity_name {
             "ok" => ActivityOutcome.Succeeded { output_json: "{\"ok\":true}" }
@@ -811,6 +832,32 @@ test "background heartbeater keeps slow activity alive past 2x lease TTL and che
     }
 }
 
+// Admit dispatch, drop three renewals and restore the connection after expiry.
+priv layer Store.PartitionAfterDispatch(
+    move calls: std.sync.Shared<std.sync.Mutex<u64>>,
+): flatline.workflow.Store needs { flatline.workflow.Store } {
+    fn heartbeat_intent(
+        idempotency_key: str,
+        expected_attempt: u64,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        progress_json: Option<str>,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        let call = std.sync.Shared.with_mutex(calls) { mut n =>
+            n = n + 1
+            n
+        }
+        if call > 1 && call <= 4 {
+            fail flatline.workflow.StoreError.FaultInjected { op: "heartbeat_intent" }
+        }
+        flatline.workflow.Store.heartbeat_intent(
+            idempotency_key, expected_attempt, owner, now_ns, lease_ttl_ns, progress_json,
+        )?
+    }
+    ..
+}
+
 @tag("vm_only")
 test "lease loss during execution cancels ActivityContext and prevents false Succeeded commit" (seed: u64, mut _t: std.Tape) {
     let _ = seed
@@ -825,6 +872,7 @@ test "lease loss during execution cancels ActivityContext and prevents false Suc
         std.tasks.Tasks.Deterministic,
         std.tasks.SimClock,
         flatline.workflow.Store.Memory(store.handle()),
+        Store.PartitionAfterDispatch(std.sync.Shared.new_mutex(0u64)),
         LeaseLossFalseSuccessExecutor(saw_cancelled.share()),
     } {
         let keys = seed_workflow_with_intents("wf-loss", "ocr", ["partitioned_ocr"])?
@@ -835,11 +883,6 @@ test "lease loss during execution cancels ActivityContext and prevents false Suc
             assert false
             return
         }
-
-        // Simulate a network partition dropping the first 3 heartbeats so the lease expires at t=3s.
-        store.fail_next("heartbeat_intent")
-        store.fail_next("heartbeat_intent")
-        store.fail_next("heartbeat_intent")
 
         let queue_config = QueueConfig {
             queue: "ocr"
@@ -1366,6 +1409,10 @@ test "execute_claimed_ticket enforces RetryBudget and records success refill" {
 }
 
 priv layer DirectGuardSleepExecutor: ActivityExecutor needs { std.tasks.Tasks } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
     fn execute(ctx: ActivityContext) -> ActivityOutcome {
         let wait_ns: u64 = match ctx.activity_name {
             "sleep_2500ms" => 2_500_000_000
@@ -1523,7 +1570,7 @@ priv layer SignalIsolationDriver(
         workflow_id: str,
         workflow_type: str,
         signal: flatline.workflow.SignalRecord,
-    ) fails { flatline.workflow.WorkflowError } {
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
         let should_fail = std.sync.Shared.with_mutex(state) { mut st =>
             if workflow_id == st.fail_workflow_id {
                 true
@@ -1537,6 +1584,7 @@ priv layer SignalIsolationDriver(
                 flatline.workflow.StoreError.Backend { detail: "simulated driver failure" }
             )
         }
+        .Handled
     }
 }
 
@@ -1813,6 +1861,10 @@ priv fn start_doc_pipeline_workflow(
 }
 
 priv layer DocPipelineExecutor: ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
     fn execute(ctx: ActivityContext) -> ActivityOutcome {
         match ctx.activity_name {
             "run_ocr" => ActivityOutcome.Succeeded {
@@ -1829,6 +1881,10 @@ priv layer DocPipelineExecutor: ActivityExecutor {
 priv layer CountingPipelineExecutor(
     move calls: std.sync.Shared<std.sync.Mutex<u64>>,
 ): ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
     fn execute(ctx: ActivityContext) -> ActivityOutcome {
         std.sync.Shared.with_mutex(calls) { mut n =>
             n = std.u64.saturating_add(n, 1)
@@ -1879,7 +1935,7 @@ priv fn apply_doc_pipeline_signal(
         event,
         flatline.workflow.ApplyEventOptions {
             status_tag: next_tag
-            ack_signal_id: .Some(signal.signal_id.clone())
+            ack_signal: .Some(signal.clone())
         },
         { _ver, raw => raw.clone() },
         encode_doc_pipeline_cmd,
@@ -1898,8 +1954,9 @@ priv layer DocPipelineDriver: WorkflowDriver needs {
         workflow_id: str,
         workflow_type: str,
         signal: flatline.workflow.SignalRecord,
-    ) fails { flatline.workflow.WorkflowError } {
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
         let _ = apply_doc_pipeline_signal(workflow_id, workflow_type, signal)?
+        .Committed
     }
 }
 
@@ -1917,7 +1974,7 @@ priv layer NotifyingDocPipelineDriver(
         workflow_id: str,
         workflow_type: str,
         signal: flatline.workflow.SignalRecord,
-    ) fails { flatline.workflow.WorkflowError } {
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
         let became_completed = apply_doc_pipeline_signal(workflow_id, workflow_type, signal)?
         if became_completed {
             let reached = std.sync.Shared.with_mutex(completed_count) { mut n =>
@@ -1928,6 +1985,7 @@ priv layer NotifyingDocPipelineDriver(
                 all_done.cancel()
             }
         }
+        .Committed
     }
 }
 
@@ -1996,7 +2054,13 @@ test "run_reaper_once, run_timer_sweep_once, and run_signal_pump_once isolate pe
 
         // Signal pump claims both; signal #1 (wf-fail) errors, signal #2 (wf-ok) STILL delivers and acks.
         let r1 = run_signal_pump_once("pump-1", 5_000_000_000, 16)?
-        assert r1 == SignalPumpResult { claimed: 2, delivered: 1, failed: 1 }
+        assert r1 == SignalPumpResult {
+            claimed: 2, delivered: 1, failed: 1,
+            first_failure: .Some(SignalFailure {
+                workflow_id: "wf-fail", signal_id: flatline.workflow.new_intent_signal_id(fail_key, 1, "unknown_outcome")?,
+                claim_generation: 1, kind: .DriverError
+            })
+        }
 
         let log1 = std.sync.Shared.with_mutex(driver_state) { mut st => st.delivered.clone() }
         assert log1.len() == 1
@@ -2019,13 +2083,13 @@ test "run_reaper_once, run_timer_sweep_once, and run_signal_pump_once isolate pe
         assert log2.len() == 2
         assert log2[1].starts_with("pipeline.fail:wf-fail:activity.unknown_outcome:")
 
-        // Missing-workflow signal (Store.load_workflow NotFound) is also isolated from subsequent signals.
-        assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+        // Reject an absent receiver before accepting delivery. Other receivers still progress.
+        assert (try flatline.workflow.send_signal(flatline.workflow.SignalRequest {
             workflow_id: "wf-ghost"
             signal_id: "sig-missing-1"
             signal_name: "GhostEvent"
             payload_json: "{}"
-        })?
+        })) is .Err(.Store(.NotFound { .. }))
         std.sys.Clock.Test.advance(std.time.seconds(1))
         assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
             workflow_id: "wf-ok"
@@ -2034,7 +2098,7 @@ test "run_reaper_once, run_timer_sweep_once, and run_signal_pump_once isolate pe
             payload_json: "{}"
         })?
         let r4 = run_signal_pump_once("pump-3", 5_000_000_000, 16)?
-        assert r4 == SignalPumpResult { claimed: 2, delivered: 1, failed: 1 }
+        assert r4 == SignalPumpResult { claimed: 1, delivered: 1, failed: 0 }
 
         let log3 = std.sync.Shared.with_mutex(driver_state) { mut st => st.delivered.clone() }
         assert log3.len() == 3
@@ -2238,7 +2302,7 @@ test "run_until_cancelled reaps crashed activity to UnknownOutcome and resumes w
                 defer rec_stop.cancel()
 
                 // Wait for reaper -> UnknownOutcome and signal pump -> WaitingReconciliation.
-                let saw_waiting = false
+                let reviewed_attempt: u64 = 0
                 for _step in 0u64..100 {
                     let intent = flatline.workflow.Store.load_intent(key) catch {
                         err => fail flatline.workflow.WorkflowError.Store(err)
@@ -2251,19 +2315,21 @@ test "run_until_cancelled reaps crashed activity to UnknownOutcome and resumes w
                     if intent.status == flatline.workflow.ActivityStatus.UnknownOutcome
                         && st.stage == DocStage.WaitingReconciliation
                     {
-                        saw_waiting = true
+                        reviewed_attempt = intent.attempt
                         break
                     }
                     let _ = try std.tasks.sleep(std.time.millis(200))
                 }
-                assert saw_waiting
+                assert reviewed_attempt > 0
 
                 // Externally reconcile UnknownOutcome -> ConfirmedSucceeded.
                 let reconciled = flatline.workflow.reconcile_intent(
                     key,
+                    reviewed_attempt,
                     flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
                         output_json: "{\"ok\":true}"
                     },
+                    flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
                 )?
                 assert reconciled.status == flatline.workflow.ActivityStatus.Succeeded
 
@@ -2329,6 +2395,7 @@ test "run_until_cancelled validates config fail-fast and propagates fatal store 
         DocPipelineExecutor,
         DocPipelineDriver,
     } {
+        let began = std.sys.Clock.now()
         let bad_res = try run_until_cancelled(
             Config {
                 worker_id: "runner-bad"
@@ -2338,6 +2405,7 @@ test "run_until_cancelled validates config fail-fast and propagates fatal store 
         )
         assert bad_res is .Err(RunnerError.InvalidConfig { .. })
 
+        assert std.sys.Clock.now() == began && !shutdown.token().is_cancelled()
         store.fail_next("claim_next_due")
         let err_res = try run_until_cancelled(
             Config {
@@ -2364,6 +2432,10 @@ test "run_until_cancelled validates config fail-fast and propagates fatal store 
                 flatline.workflow.StoreError.FaultInjected { op: "claim_next_due" }
             )
         ))
+        // Long maintenance sleeps must be interrupted by the failed poll.
+        assert std.sys.Clock.now() - began < 1_000_000_000
+        assert flatline.workflow.Store.list_workflows(flatline.workflow.Filter {})?.is_empty()
+        assert shutdown.token().is_cancelled()
     }
 }
 
@@ -2518,10 +2590,16 @@ priv layer NoopWorkflowDriver: WorkflowDriver {
         _workflow_id: str,
         _workflow_type: str,
         _signal: flatline.workflow.SignalRecord,
-    ) fails { flatline.workflow.WorkflowError } {}
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        .Handled
+    }
 }
 
 priv layer BudgetRuntimeExecutor: ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
     fn execute(ctx: ActivityContext) -> ActivityOutcome {
         match ctx.activity_name {
             "flaky_always" => ActivityOutcome.RetryableFailure { detail: "always-retryable" }
@@ -2543,6 +2621,10 @@ priv layer DrainSleepExecutor(
     move saw_cancelled: std.sync.Shared<std.sync.Mutex<bool>>,
 ): ActivityExecutor needs { std.tasks.Tasks } {
     defer std.tasks.CancelSource.close(move started)
+
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
 
     fn execute(ctx: ActivityContext) -> ActivityOutcome {
         started.cancel()
@@ -3067,5 +3149,119 @@ test "run_until_cancelled drains mid-flight activity cleanly on shutdown without
         assert second.status == flatline.workflow.ActivityStatus.Pending
         assert second.attempt == 0
         assert second.lease_owner == ""
+    }
+}
+
+priv layer DispatchProbe(move calls: std.sync.Shared<std.sync.Mutex<u64>>): ActivityExecutor {
+    fn dispatch_refusal(env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        if env.workflow_type == "unpaid" { .Some("shipment_requires_payment") } else { .None }
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        std.sync.Shared.with_mutex(calls) { mut n =>
+            n = n + 1
+        }
+        ActivityOutcome.Succeeded { output_json: "{}" }
+    }
+}
+
+test "paused dispatch cannot invoke the executor after lease expiry" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide {
+        std.tasks.PoolTasks
+        std.sys.Clock.Test
+        flatline.workflow.Store.Memory(store.handle())
+        DispatchProbe(calls.share())
+    } {
+        let cfg = test_queue_config("ocr", test_retry_policy()?)
+        let keys = seed_workflow_with_intents("wf-paused", "ocr", ["charge"])?
+        let ticket = flatline.workflow.begin_activity(keys[0], "same-worker", 100)?
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        let report = execute_claimed_ticket(move ticket, cfg, .None, 1)?
+        assert report.lease_lost
+        assert std.sync.Shared.with_mutex(calls) { mut n => n } == 0
+        assert flatline.workflow.recover_expired_intents(.None, 1)?.len() == 1
+    }
+}
+
+priv layer RollbackExecutor: ActivityExecutor needs { std.sim.ClockCtrl } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        // Half a second of work, but the wall clock returns to its initial reading.
+        std.sim.ClockCtrl.advance(500_000_000)
+        std.sim.ClockCtrl.set_wall_skew(-500_000_000)
+        ActivityOutcome.Succeeded { output_json: "{}" }
+    }
+}
+
+test "wall clock rollback cannot hide a runner execution timeout" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide {
+        std.tasks.PoolTasks
+        std.sim.SimClockStore()
+        std.sim.SimClock
+        flatline.workflow.Store.Memory(store.handle())
+        RollbackExecutor
+    } {
+        std.sim.ClockCtrl.set_step(0)
+        std.sim.ClockCtrl.set_wall_base(10_000_000_000)
+        let cfg = test_queue_config("ocr", test_retry_policy()?)
+        cfg.max_execution_ns = 400_000_000
+        cfg.lease_ttl_ns = 3_000_000_000
+        cfg.heartbeat_interval_ns = 1_000_000_000
+        let keys = seed_workflow_with_intents("wf-rollback", "ocr", ["charge"])?
+        let ticket = flatline.workflow.begin_activity(keys[0], "worker", cfg.lease_ttl_ns)?
+        let initial = std.sys.Clock.wall()
+        let report = execute_claimed_ticket(move ticket, cfg, .None, 1)?
+        assert std.sys.Clock.wall() == initial
+        assert !report.lease_lost && report.final_status == .UnknownOutcome
+        assert flatline.workflow.Store.load_intent(keys[0])?.error_detail == "max_execution_ns exceeded"
+    }
+}
+
+// FL-07 / C010. Host suspension advances UTC without advancing elapsed time.
+priv layer SuspendedClock(utc: i64): std.sys.Clock {
+    fn now() -> u64 { 7 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: utc } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "first poll after suspension fires only overdue deadlines with elapsed time frozen" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { SuspendedClock(99), flatline.workflow.Store.Memory(store.handle()) } {
+        let _ = seed_workflow_with_intents("suspend", "orders", [])?
+        for due in [100u64, 201u64] {
+            flatline.workflow.schedule_timer(flatline.workflow.TimerRecord {
+                timer_id: "wake-$due", workflow_id: "suspend", event_name: "Wake",
+                kind: .OneShot, fire_at_ns: due, created_at_ns: 99, updated_at_ns: 99
+            })?
+        }
+        assert std.sys.Clock.now() == 7
+        assert run_timer_sweep_once(2)? == 0
+    }
+    provide { SuspendedClock(200), flatline.workflow.Store.Memory(store.handle()) } {
+        assert std.sys.Clock.now() == 7
+        assert run_timer_sweep_once(2)? == 1
+        assert run_timer_sweep_once(2)? == 0
+        let wakes = flatline.workflow.claim_signals(.Some("suspend"), "replacement", 10, 2)?
+        assert wakes.len() == 1
+        assert wakes[0].signal_id == flatline.workflow.new_timer_signal_id("wake-100", 100)?
+    }
+    provide { SuspendedClock(201), flatline.workflow.Store.Memory(store.handle()) } {
+        assert std.sys.Clock.now() == 7
+        assert run_timer_sweep_once(2)? == 1
+        let wakes = flatline.workflow.claim_signals(.Some("suspend"), "replacement", 10, 2)?
+        assert wakes.len() == 1
+        assert wakes[0].signal_id == flatline.workflow.new_timer_signal_id("wake-201", 201)?
+        assert run_timer_sweep_once(2)? == 0
     }
 }

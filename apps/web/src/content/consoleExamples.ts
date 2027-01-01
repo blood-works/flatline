@@ -35,8 +35,13 @@ curl -fsS "http://127.0.0.1:3000/api/live/admin/v1/intents/unknown-outcomes?work
 if (!res.ok) throw new Error("Intent lookup failed: " + res.status);
 
 // Verify each outcome against the provider before explicit reconciliation.
-const pending: Array<{ idempotency_key: string }> = await res.json();
-console.table(pending.map(intent => intent.idempotency_key));`;
+const page: {
+  items: Array<{ idempotency_key: string; attempt: number }>;
+  truncated: boolean;
+  next_cursor?: string;
+} = await res.json();
+console.table(page.items.map(({ idempotency_key, attempt }) => ({ idempotency_key, attempt })));
+if (page.truncated) console.info("Continue with the same filters and cursor", page.next_cursor);`;
 
   return { curlSnippet, tsSnippet };
 }
