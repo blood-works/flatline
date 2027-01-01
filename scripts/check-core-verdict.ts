@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 /** Reject an incomplete Blood test verdict before packaging a release. */
+import { readFileSync } from "node:fs";
 
 // A renamed or deleted safety regression must fail even when Blood's totals agree.
 // Keep cross-store scenarios paired to prevent dropping coverage on just one adapter.
@@ -357,6 +358,7 @@ export function check(
       passed.add(test.name);
     } else if (!quiet) {
       console.error(test.name, obs.detail, obs.rerun);
+      if (obs.stderr) console.error(obs.stderr);
     }
   }
 
@@ -411,6 +413,105 @@ export function check(
   }
 }
 
+export function mergeReports(
+  shards: readonly Record<string, any>[],
+  expectedSource: string,
+  expectedList?: Record<string, any> | null,
+): Record<string, any> {
+  if (shards.length === 0) {
+    throw new Error("Expected at least one verdict shard to merge");
+  }
+  const first = shards[0]!;
+  const release = first.release;
+  const guard = first.guard;
+  const requested_engine = first.requested_engine;
+  const seen = new Set<string>();
+  const choices: Array<Record<string, any>> = [];
+  const refusals: unknown[] = [];
+  const exclusions: Array<Record<string, unknown>> = [];
+  let picked = 0;
+  let executed = 0;
+  let passed = 0;
+  let failed = 0;
+  let skipped = 0;
+  let refused = 0;
+  let omitted = 0;
+  let cached = 0;
+
+  for (const shard of shards) {
+    if (sourceHash(shard) !== expectedSource) {
+      throw new Error("Shard test source differs from frozen check");
+    }
+    if (shard.listing !== false || shard.ok !== true) {
+      throw new Error("Shard verdict is incomplete or failed");
+    }
+    if (
+      shard.release !== release ||
+      shard.guard !== guard ||
+      shard.requested_engine !== requested_engine
+    ) {
+      throw new Error("Shard compiler mode or engine mismatch");
+    }
+    for (const item of shard.choices ?? []) {
+      if (seen.has(item.name)) {
+        throw new Error(`Duplicate test observation across shards: ${item.name}`);
+      }
+      seen.add(item.name);
+      choices.push(item);
+    }
+    if (Array.isArray(shard.refusals)) refusals.push(...shard.refusals);
+    if (Array.isArray(shard.exclusions)) exclusions.push(...shard.exclusions);
+    picked += Number(shard.picked ?? 0);
+    executed += Number(shard.executed ?? 0);
+    passed += Number(shard.passed ?? 0);
+    failed += Number(shard.failed ?? 0);
+    skipped += Number(shard.skipped ?? 0);
+    refused += Number(shard.refused ?? 0);
+    omitted += Number(shard.omitted ?? 0);
+    cached += Number(shard.cached ?? 0);
+  }
+
+  if (expectedList) {
+    if (sourceHash(expectedList) !== expectedSource) {
+      throw new Error("Expected test list source differs from frozen check");
+    }
+    if (expectedList.listing !== true || expectedList.ok !== true) {
+      throw new Error("Expected test list is invalid");
+    }
+    const expectedNames = new Set<string>(
+      (expectedList.choices ?? []).map((c: Record<string, any>) => String(c.name)),
+    );
+    const missing = [...expectedNames].filter((name) => !seen.has(name)).sort();
+    const extra = [...seen].filter((name) => !expectedNames.has(name)).sort();
+    if (missing.length > 0 || extra.length > 0) {
+      throw new Error(
+        `Sharded verdict coverage mismatch: missing=${missing.length} (${missing.slice(0, 3).join(", ")}), extra=${extra.length} (${extra.slice(0, 3).join(", ")})`,
+      );
+    }
+  }
+
+  return {
+    ok: shards.every((s) => s.ok === true),
+    head: expectedSource,
+    evaluated: expectedSource,
+    listing: false,
+    release,
+    guard,
+    requested_engine,
+    choices,
+    refusals,
+    exclusions,
+    picked,
+    executed,
+    passed,
+    failed,
+    skipped,
+    refused,
+    omitted,
+    cached,
+  };
+}
+
 if (import.meta.main) {
   try {
     const argv = process.argv.slice(2);
@@ -418,6 +519,8 @@ if (import.meta.main) {
     let release = false;
     let vmPreferred = false;
     let source: string | null = null;
+    const mergePaths: string[] = [];
+    let expectedListPath: string | null = null;
     for (let i = 0; i < argv.length; i++) {
       const arg = argv[i];
       if (arg === "--release") {
@@ -428,6 +531,16 @@ if (import.meta.main) {
         source = argv[++i] ?? null;
       } else if (arg.startsWith("--source=")) {
         source = arg.slice("--source=".length);
+      } else if (arg === "--merge") {
+        const p = argv[++i];
+        if (!p) throw new Error("--merge requires a file path");
+        mergePaths.push(p);
+      } else if (arg.startsWith("--merge=")) {
+        mergePaths.push(arg.slice("--merge=".length));
+      } else if (arg === "--expected-list") {
+        expectedListPath = argv[++i] ?? null;
+      } else if (arg.startsWith("--expected-list=")) {
+        expectedListPath = arg.slice("--expected-list=".length);
       } else if (!arg.startsWith("-") && backend === null) {
         backend = arg;
       } else {
@@ -438,8 +551,8 @@ if (import.meta.main) {
     if (!backend || !validBackends.has(backend)) {
       throw new Error(`Expected backend in ${[...validBackends].join(", ")}`);
     }
-    const report = JSON.parse(await Bun.stdin.text());
     if (backend === "source") {
+      const report = JSON.parse(await Bun.stdin.text());
       if (
         report.stage !== "check" ||
         report.ok !== true ||
@@ -453,6 +566,14 @@ if (import.meta.main) {
       if (!source) {
         throw new Error("a test verdict requires --source");
       }
+      const report =
+        mergePaths.length > 0
+          ? mergeReports(
+              mergePaths.map((p) => JSON.parse(readFileSync(p, "utf8"))),
+              source,
+              expectedListPath ? JSON.parse(readFileSync(expectedListPath, "utf8")) : null,
+            )
+          : JSON.parse(await Bun.stdin.text());
       check(report, backend as Backend, release, source, { vmPreferred });
     }
   } catch (error) {

@@ -5,6 +5,7 @@ import {
   type Backend,
   check,
   ENGINE_PROBE,
+  mergeReports,
   REQUIRED,
   SEEDED,
   STORE_CASES,
@@ -210,5 +211,44 @@ describe("core safety verdict", () => {
         expect(REQUIRED[backend].has(`flatline.store.${backend}.${backend} ${scenario}`)).toBe(true);
       }
     }
+  });
+
+  test("mergeReports combines disjoint release shards and rejects omissions, duplicates, and hash drift", () => {
+    const full = verdict("sqlite", true);
+    const mid = Math.floor(full.choices.length / 2);
+    const mkShard = (choices: any[]) => ({
+      ...full,
+      choices,
+      picked: choices.length,
+      executed: choices.length,
+      passed: choices.length,
+    });
+    const left = mkShard(full.choices.slice(0, mid));
+    const right = mkShard(full.choices.slice(mid));
+    const expectedList = {
+      ok: true,
+      listing: true,
+      head: HASH,
+      evaluated: HASH,
+      choices: full.choices.map((c: any) => ({ name: c.name })),
+    };
+
+    const merged = mergeReports([left, right], HASH, expectedList);
+    check(merged, "sqlite", true, HASH, QUIET);
+
+    // Duplicate across shards fails.
+    expect(() =>
+      mergeReports([left, mkShard([left.choices[0], ...right.choices])], HASH, expectedList),
+    ).toThrow(/Duplicate/);
+
+    // Missing test from expectedList fails.
+    expect(() =>
+      mergeReports([left, mkShard(right.choices.slice(1))], HASH, expectedList),
+    ).toThrow(/coverage mismatch/);
+
+    // Stale shard source hash fails.
+    expect(() =>
+      mergeReports([{ ...left, evaluated: "b".repeat(64) }, right], HASH, expectedList),
+    ).toThrow(/source/);
   });
 });
