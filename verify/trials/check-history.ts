@@ -152,6 +152,24 @@ export class ReceiptTrial extends Trial {
   }
 }
 
+function pyJsonDumpsSorted(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number") return JSON.stringify(value);
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => pyJsonDumpsSorted(v)).join(", ")}]`;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}: ${pyJsonDumpsSorted(v)}`).join(", ")}}`;
+  }
+  throw new Error(`Unsupported value in pyJsonDumpsSorted: ${typeof value}`);
+}
+
 export async function exercise(candidate: string, legacy: string, port: number): Promise<void> {
   let reference: Array<Record<string, any>> | null = null;
   let forkDigest: string | null = null;
@@ -178,7 +196,7 @@ export async function exercise(candidate: string, legacy: string, port: number):
           store,
           steps: trace.length,
           differences: mutations(trace),
-          digest: createHash("sha256").update(canonical(trace), "utf8").digest("hex"),
+          digest: createHash("sha256").update(pyJsonDumpsSorted(trace), "utf8").digest("hex"),
         };
         console.log(canonical(result));
       };
