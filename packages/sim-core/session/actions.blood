@@ -1,0 +1,417 @@
+namespace flatline.sim.core
+
+priv fn step_interactive_tick(
+    mut s: InteractiveSession,
+) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock, std.sim.ClockCtrl } fails { Error } {
+    std.sim.ClockCtrl.advance(effective_tick_advance_ns(s.session.config))
+    s.session.tick = std.u64.saturating_add(s.session.tick, 1)
+    let events: Vec<VisualEvent> = []
+
+    // 1. Retry deferred submissions and emit scenario-driven missions.
+    retry_pending_submissions(mut s.session)?
+    if s.scenario != ScenarioId.Sandbox {
+        let to_submit = compute_tick_submission_budget(mut s.session)
+        for _ in 0u64..to_submit {
+            let sub = make_next_submission(mut s.session)
+            let (family, label) = submission_family_label(sub)
+            maybe_arm_batch_dlq(mut s.session, sub)
+            let submit_res = dispatch_submission(sub) catch {
+                err => fail Error.Workflow(err)
+            }
+            record_tracked_id(mut s.session, submit_res.workflow_id)
+            s.session.top_level_submitted = std.u64.saturating_add(s.session.top_level_submitted, 1)
+            push_recent_submission(mut s.session, sub)
+            let seq = next_event_seq(mut s)
+            push_visual_event(
+                s,
+                mut events,
+                VisualEvent.MissionSpawned {
+                    seq
+                    tick: s.session.tick
+                    workflow_id: submit_res.workflow_id
+                    family
+                    label
+                },
+            )
+        }
+        if s.scenario == ScenarioId.CommsBlackout && s.session.tick % 12 == 0 {
+            simulate_hard_sigkill_crash_with_ttl(mut s.session, SIM_HARD_CRASH_LEASE_NS, true)?
+        }
+        if s.scenario == ScenarioId.EwStorm {
+            step_queue_pause_storm(mut s.session)?
+        }
+        if s.scenario == ScenarioId.EmpPowerCut && s.session.tick % 20 == 0 {
+            let _ = drop_all_active_pods_for_power_cut(mut s, mut events)
+        }
+        emit_store_delta_events(mut s, mut events)?
+    }
+
+    // 2. Reap expired leases -> UnknownOutcome and raise visible shields.
+    let recovered = flatline.workflow.recover_expired_intents(.None, 64) catch {
+        err => fail Error.Workflow(err)
+    }
+    for rec in recovered {
+        let seq = next_event_seq(mut s)
+        push_visual_event(
+            s,
+            mut events,
+            VisualEvent.UnknownShieldRaised {
+                seq
+                tick: s.session.tick
+                workflow_id: rec.workflow_id.clone()
+                idempotency_key: rec.idempotency_key.clone()
+                activity: rec.activity_name.clone()
+            },
+        )
+    }
+
+    // 3. Run timer sweep and signal pump using WorkflowDriver provided locally.
+    provide { Driver(s.session.world_handle()) } {
+        let _ = flatline.runner.run_timer_sweep_once(64) catch {
+            err => fail Error.Runner(err)
+        }
+        let _ = flatline.runner.run_signal_pump_once(
+            "interactive:signals",
+            INTERACTIVE_SIGNAL_LEASE_NS,
+            64,
+        ) catch {
+            err => fail Error.Runner(err)
+        }
+    }
+    emit_store_delta_events(mut s, mut events)?
+
+    // 4. Advance all 4 fixed Relay Pods holding real linear DispatchTickets.
+    let policy = make_default_retry_policy()
+    let emit_visual = s.session.config.enable_visual_events
+    let (seq0, dlq0) = step_pod_slot(
+        mut s.pod_0,
+        mut s.session,
+        policy.clone(),
+        s.session.tick,
+        s.event_seq,
+        emit_visual,
+        s.dlq_parked_total,
+        mut events,
+    )?
+    s.event_seq = seq0
+    s.dlq_parked_total = dlq0
+
+    let (seq1, dlq1) = step_pod_slot(
+        mut s.pod_1,
+        mut s.session,
+        policy.clone(),
+        s.session.tick,
+        s.event_seq,
+        emit_visual,
+        s.dlq_parked_total,
+        mut events,
+    )?
+    s.event_seq = seq1
+    s.dlq_parked_total = dlq1
+
+    let (seq2, dlq2) = step_pod_slot(
+        mut s.pod_2,
+        mut s.session,
+        policy.clone(),
+        s.session.tick,
+        s.event_seq,
+        emit_visual,
+        s.dlq_parked_total,
+        mut events,
+    )?
+    s.event_seq = seq2
+    s.dlq_parked_total = dlq2
+
+    let (seq3, dlq3) = step_pod_slot(
+        mut s.pod_3,
+        mut s.session,
+        policy,
+        s.session.tick,
+        s.event_seq,
+        emit_visual,
+        s.dlq_parked_total,
+        mut events,
+    )?
+    s.event_seq = seq3
+    s.dlq_parked_total = dlq3
+
+    // 5. Deliver external webhooks and pump outbox/signal transitions to workflows.
+    drive_interactive_webhooks(mut s, mut events)?
+    provide { Driver(s.session.world_handle()) } {
+        let _ = flatline.runner.run_signal_pump_once(
+            "interactive:signals",
+            INTERACTIVE_SIGNAL_LEASE_NS,
+            64,
+        ) catch {
+            err => fail Error.Runner(err)
+        }
+    }
+    emit_store_delta_events(mut s, mut events)?
+
+    // 6. Periodic reconciliation and DLQ replay (leaves UnknownShield visible for ~1-2 ticks).
+    if s.session.tick % 2 == 0 {
+        run_interactive_reconcile_and_replay(mut s, mut events)?
+        provide { Driver(s.session.world_handle()) } {
+            let _ = flatline.runner.run_signal_pump_once(
+                "interactive:signals",
+                INTERACTIVE_SIGNAL_LEASE_NS,
+                64,
+            ) catch {
+                err => fail Error.Runner(err)
+            }
+        }
+        emit_store_delta_events(mut s, mut events)?
+    }
+
+    // 7. Continuous 6-invariant verification on every interactive tick.
+    let found = verify_invariants(s.session.world, s.session.tracked_ids, s.session.tick, false)?
+    if !found.is_empty() {
+        for v in move found {
+            s.session.violations.push(move v)
+        }
+        record_chaos_event(mut s.session, "[VIOLATION] invariant breach at tick ${s.session.tick}")
+    }
+
+    build_frame_packet(mut s, move events)?
+}
+
+/// Advance the interactive simulation by one deterministic virtual tick, keeping real linear
+/// `DispatchTicket`s open across ticks inside `pod_0..pod_3` and returning the updated `FramePacket`.
+pub fn InteractiveSession.step_tick(
+    mut s: InteractiveSession,
+) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock, std.sim.ClockCtrl } fails { Error } {
+    step_interactive_tick(mut s)?
+}
+
+priv fn crash_interactive_pod(
+    mut s: InteractiveSession,
+    pod_idx: u64,
+) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let events: Vec<VisualEvent> = []
+    let emit_visual = s.session.config.enable_visual_events
+    let (crashed, next_seq) = match pod_idx {
+        0 => crash_pod_slot(mut s.pod_0, mut s.session, s.session.tick, s.event_seq, emit_visual, mut events, .None)
+        1 => crash_pod_slot(mut s.pod_1, mut s.session, s.session.tick, s.event_seq, emit_visual, mut events, .None)
+        2 => crash_pod_slot(mut s.pod_2, mut s.session, s.session.tick, s.event_seq, emit_visual, mut events, .None)
+        3 => crash_pod_slot(mut s.pod_3, mut s.session, s.session.tick, s.event_seq, emit_visual, mut events, .None)
+        _ => (false, s.event_seq)
+    }
+    s.event_seq = next_seq
+    if !crashed {
+        s.session.faults.trigger_crash_wave(1)
+        record_chaos_event(mut s.session, "[CRASH] pod #$pod_idx idle/out-of-range -> armed fallback")
+    }
+    build_frame_packet(mut s, move events)?
+}
+
+/// Crash the Relay Pod at `pod_idx` by consuming its real open linear `DispatchTicket` via
+/// `flatline.workflow.mark_unknown_outcome`, raising `UnknownShieldRaised`.
+/// Out-of-range or idle pod indices degrade safely by arming a 1-crash fallback wave.
+pub fn InteractiveSession.inject_crash_pod(
+    mut s: InteractiveSession,
+    pod_idx: u64,
+) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    crash_interactive_pod(mut s, pod_idx)?
+}
+
+/// Simulate a vault power cut by dropping volatile leases across all active Relay Pods
+/// via `flatline.workflow.mark_unknown_outcome` and emitting `VaultPowerCut`.
+pub fn InteractiveSession.inject_vault_power_cut(
+    mut s: InteractiveSession,
+) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let events: Vec<VisualEvent> = []
+    let _ = drop_all_active_pods_for_power_cut(mut s, mut events)
+    build_frame_packet(mut s, move events)?
+}
+
+priv fn inject_interactive_duplicate_webhook(
+    mut s: InteractiveSession,
+) -> FramePacket needs { flatline.workflow.Store } fails { Error } {
+    let events: Vec<VisualEvent> = []
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: SIM_LIST_LIMIT
+    }) catch {
+        err => fail Error.Store(err)
+    }
+
+    let decided_target: Option<(str, str)> = .None
+    let fallback_target: Option<(str, str)> = .None
+    for env in workflows {
+        if env.workflow_type != WF_PAYMENT_SAGA && env.workflow_type != WF_DOC_PIPELINE {
+            continue
+        }
+        if s.session.webhook_decided.contains(env.workflow_id) {
+            decided_target = .Some((env.workflow_id.clone(), env.workflow_type.clone()))
+            break
+        }
+        if fallback_target is .None {
+            fallback_target = .Some((env.workflow_id.clone(), env.workflow_type.clone()))
+        }
+    }
+
+    let target = if decided_target is .Some(_) { decided_target } else { fallback_target }
+    if target is .Some((wf_id, wf_type)) {
+        let (inserted, signal_name) = if wf_type == WF_PAYMENT_SAGA {
+            let ok = send_clearing_webhook(
+                wf_id,
+                "wh-clr:$wf_id:1",
+                true,
+                "",
+            ) catch {
+                err => fail Error.Workflow(err)
+            }
+            (ok, SIGNAL_CLEARING_WEBHOOK)
+        } else {
+            let ok = send_doc_review_webhook(
+                wf_id,
+                "wh-doc:$wf_id:1",
+                true,
+                "c2-operator",
+                "dup-webhook",
+            ) catch {
+                err => fail Error.Workflow(err)
+            }
+            (ok, SIGNAL_DOC_REVIEW_WEBHOOK)
+        }
+        if inserted {
+            s.session.webhook_decided.insert(wf_id.clone(), true)
+            s.session.world.record_consumer_delivery()
+        } else {
+            s.session.duplicate_webhooks_ignored = std.u64.saturating_add(
+                s.session.duplicate_webhooks_ignored,
+                1,
+            )
+        }
+        let seq = next_event_seq(mut s)
+        push_visual_event(
+            s,
+            mut events,
+            VisualEvent.WebhookDelivered {
+                seq
+                tick: s.session.tick
+                workflow_id: wf_id
+                signal_name
+                duplicate: !inserted
+            },
+        )
+    }
+    build_frame_packet(mut s, move events)?
+}
+
+/// Inject a duplicate webhook delivery against an existing payment or document workflow,
+/// preferring a workflow whose webhook has already been delivered and honoring the actual
+/// `inserted: bool` dedupe result (degrading cleanly when no matching workflow exists yet).
+pub fn InteractiveSession.inject_duplicate_webhook(
+    mut s: InteractiveSession,
+) -> FramePacket needs { flatline.workflow.Store } fails { Error } {
+    inject_interactive_duplicate_webhook(mut s)?
+}
+
+priv fn toggle_interactive_queue_pause(
+    mut s: InteractiveSession,
+    queue: str,
+) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let valid = for q in all_sim_queues() {
+        if q == queue {
+            break true
+        }
+    } else {
+        false
+    }
+    if !valid {
+        fail Error.InvalidConfig { detail: "unknown simulation queue '$queue'" }
+    }
+    let currently_paused = flatline.workflow.Store.is_queue_paused(queue) catch {
+        err => fail Error.Store(err)
+    }
+    let next_paused = !currently_paused
+    let now_ns = wall_now_ns()
+    set_queue_paused_tolerant(queue, next_paused, now_ns)?
+    let events: Vec<VisualEvent> = []
+    let seq = next_event_seq(mut s)
+    push_visual_event(
+        s,
+        mut events,
+        VisualEvent.QueueToggled {
+            seq
+            tick: s.session.tick
+            queue: queue.clone()
+            paused: next_paused
+        },
+    )
+    record_chaos_event(
+        mut s.session,
+        if next_paused { "[PAUSE] queue $queue paused" } else { "[PAUSE] queue $queue resumed" },
+    )
+    build_frame_packet(mut s, move events)?
+}
+
+/// Toggle pause/resume on a known simulation queue and emit `QueueToggled`.
+pub fn InteractiveSession.toggle_queue_pause(
+    mut s: InteractiveSession,
+    queue: str,
+) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    toggle_interactive_queue_pause(mut s, queue)?
+}
+
+priv fn spawn_interactive_mission(
+    mut s: InteractiveSession,
+    family_idx: u64,
+) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let events: Vec<VisualEvent> = []
+    let sub = make_submission_for_family(mut s.session, family_idx)
+    let (family, label) = submission_family_label(sub)
+    let submit_res = dispatch_submission(sub) catch {
+        err => fail Error.Workflow(err)
+    }
+    record_tracked_id(mut s.session, submit_res.workflow_id)
+    s.session.top_level_submitted = std.u64.saturating_add(s.session.top_level_submitted, 1)
+    push_recent_submission(mut s.session, sub)
+    let seq = next_event_seq(mut s)
+    push_visual_event(
+        s,
+        mut events,
+        VisualEvent.MissionSpawned {
+            seq
+            tick: s.session.tick
+            workflow_id: submit_res.workflow_id
+            family
+            label
+        },
+    )
+    emit_store_delta_events(mut s, mut events)?
+    build_frame_packet(mut s, move events)?
+}
+
+/// Spawn one new mission workflow for `family_idx % 4` (`Payment`, `Order`, `Doc`, `Batch`).
+pub fn InteractiveSession.spawn_mission(
+    mut s: InteractiveSession,
+    family_idx: u64,
+) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    spawn_interactive_mission(mut s, family_idx)?
+}
+
+/// Inspect a workflow's current JSON state, contiguous audit trail, and activity intent ledger.
+pub fn InteractiveSession.inspect_workflow(
+    _s: InteractiveSession,
+    workflow_id: str,
+) -> WorkflowInspectDetail needs { flatline.workflow.Store } fails { Error } {
+    let env = flatline.workflow.Store.load_workflow(workflow_id) catch {
+        err => fail Error.Store(err)
+    }
+    let audits = flatline.workflow.Store.audit_log(workflow_id) catch {
+        err => fail Error.Store(err)
+    }
+    let intents = flatline.workflow.Store.list_intents(workflow_id) catch {
+        err => fail Error.Store(err)
+    }
+    WorkflowInspectDetail {
+        workflow_id: env.workflow_id
+        workflow_type: env.workflow_type
+        status_tag: env.status_tag
+        revision: env.revision
+        state_json: env.state_json
+        audits
+        intents
+    }
+}

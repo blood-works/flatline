@@ -365,10 +365,10 @@ A worker disappears after issuing a debit. Did it reach the ledger? Open `paymen
 1. Match the original operation key, accounts, amount and attempt to authoritative ledger evidence. Treat an empty result on a lagging replica as inconclusive.
 2. Pass the attempt you verified to `reconcile_intent(key, expected_attempt, outcome)`. A stale attempt is rejected under the store lock. If the attempt changed, investigate again before making a new decision.
 3. Reconcile a confirmed debit with the original output. Only proof of non-execution that excludes a late commit permits reopening the same intent. Keep the case open if that proof is unavailable.
-4. Run the [reference test](../packages/sim-core/sim_flows_tests.blood) and add a test against your adapter. Simulate a committed debit followed by a lost reply. Check for one ledger debit, zero replacement debits and one credit after reconciliation.
+4. Run the [reference test](../packages/sim-core/tests/flows_e2e_tests.blood) and add a test against your adapter. Simulate a committed debit followed by a lost reply. Check for one ledger debit, zero replacement debits and one credit after reconciliation.
 
 ```sh
-blood --frozen test packages/sim-core/sim_flows_tests.blood -k "payment saga e2e"
+blood --frozen test packages/sim-core/tests/flows_e2e_tests.blood -k "payment saga e2e"
 ```
 
 ## Reading a record
@@ -424,7 +424,7 @@ Read `mirror.analytics-inventory` for a complete example. DynamoDB returns a las
 The [Smithy pagination trait](https://smithy.io/2.0/spec/behavior-traits.html#paginated-trait) and [Google pagination guidance](https://google.aip.dev/158) explain the API conventions. Each record links to the specific pinned operation model. The checkpoint and publication rules are local design decisions.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/patterns/page_tests.blood -k PageRule
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/patterns/tests/unit/page_tests.blood -k PageRule
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test apps/demo/tests/stacks/mirror_stack_tests.blood -k "InventoryMirror integration"
 ```
 
@@ -468,6 +468,6 @@ bun apps/web/scripts/test-catalogue-cli.mjs "$out/flatline"
 bun apps/web/scripts/export-systems.ts "$out/flatline" "$out/flatline-systems.zip"
 ```
 
-The reference check compares the four simulator graphs with the native export. The catalogue check decodes every embedded record, verifies the operation test vectors and exercises every documented path. The [Blood contract test](../packages/patterns/operation_tests.blood) iterates over every binding, including negative cases. The native CLI check runs in an empty directory. It compares every search row, documents at each block boundary and format samples covering every pattern and evidence type.
+The reference check compares the four simulator graphs with the native export. The catalogue check decodes every embedded record, verifies the operation test vectors and exercises every documented path. The [Blood contract test](../packages/patterns/tests/unit/operation_tests.blood) iterates over every binding, including negative cases. The native CLI check runs in an empty directory. It compares every search row, documents at each block boundary and format samples covering every pattern and evidence type.
 
 The [exporter](../apps/web/scripts/export-systems.ts) builds the offline reading pack from that binary. Open `README.md` to choose a system by industry or use `index.json` to find its bundle, test selector and component IDs. Each system directory contains Markdown, JSON and two Mermaid files. The archive includes the referenced source files and test fixtures. Run the tests inside the matching checkout.

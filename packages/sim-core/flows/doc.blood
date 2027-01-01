@@ -1,0 +1,423 @@
+namespace flatline.sim.core
+
+// =============================================================================
+// Flow 3: Confidence-Routed Document Ingestion Pipeline (WF_DOC_PIPELINE)
+// =============================================================================
+
+/// Coarse lifecycle phase of Flow 3 (`DocPipelineMachine`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, verify.Statechart)
+pub enum DocPhase {
+    @verify.Statechart(initial: true)
+    Pending
+    OcrFast
+    OcrFallback
+    HumanReview
+    Indexing
+    @verify.Statechart(terminal: true)
+    Indexed
+    @verify.Statechart(terminal: true)
+    Rejected
+    @verify.Statechart(terminal: true)
+    Escalated
+}
+
+/// Pipeline stages evaluated by `flatline.patterns.evaluate_confidence_route`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DocStage {
+    Ocr
+    Index
+}
+
+/// Durable state of a confidence-routed document ingestion workflow.
+@derive(Eq, Hash, Show, std.Json, verify.Statechart)
+pub struct DocPipelineState {
+    @verify.Statechart(phase: true)
+    pub phase: DocPhase = .Pending
+    pub doc_id: str = ""
+    pub fast_confidence_bps: u16 = 9_000
+    pub fallback_confidence_bps: u16 = 9_000
+    pub review_sla_ns: u64 = DOC_REVIEW_SLA_NS
+    pub ocr_tier: u8 = 0
+    pub last_confidence_bps: u16 = 0
+    pub extracted_text: str = ""
+    pub reviewer: str = ""
+    pub index_id: str = ""
+    pub sla_timer_id: str = ""
+    pub failure_reason: str = ""
+}
+
+/// Domain events applied to `DocPipelineMachine`.
+@derive(Eq, Show)
+pub enum DocPipelineEvent {
+    Submit {
+        doc_id: str
+        fast_confidence_bps: u16
+        fallback_confidence_bps: u16
+        review_sla_ns: u64 = DOC_REVIEW_SLA_NS
+    }
+    OcrCompleted { tier: u8, confidence_bps: u16, text: str }
+    OcrFailed { reason: str }
+    HumanApproved { reviewer: str, approved_text: str }
+    HumanRejected { reviewer: str, reason: str }
+    HumanReviewSlaExpired
+    IndexSucceeded { index_id: str }
+    IndexFailed { reason: str }
+}
+
+/// Side-effecting activity commands emitted by `DocPipelineMachine`.
+@derive(Eq, Show)
+pub enum DocPipelineCmd {
+    OcrFast { doc_id: str, confidence_bps: u16 }
+    OcrFallback { doc_id: str, confidence_bps: u16 }
+    IndexDoc { doc_id: str, text: str }
+}
+
+/// Pure, deterministic confidence-routed document pipeline state machine.
+@derive(Copy, Eq, Show)
+pub struct DocPipelineMachine {}
+
+/// Input parameters for submitting a new `DocPipelineMachine` workflow.
+@derive(Eq, Show, std.Json)
+pub struct DocPipelineSubmit {
+    pub doc_id: str
+    pub fast_confidence_bps: u16 = 9_200
+    pub fallback_confidence_bps: u16 = 9_000
+    pub review_sla_ns: u64 = DOC_REVIEW_SLA_NS
+    pub dedupe_key: Option<str> = .None
+}
+
+/// Return the confidence policy (`accept >= 8500 bps`, `escalate >= 5000 bps`, `max_tier = 1`).
+pub fn doc_confidence_policy() -> flatline.patterns.ConfidencePolicy {
+    flatline.patterns.ConfidencePolicy {
+        accept_bps: 8_500
+        escalate_bps: 5_000
+        max_tier: 1
+    }
+}
+
+/// Return the canonical status tag string for a `DocPhase`.
+pub fn doc_phase_tag(phase: DocPhase) -> str {
+    match phase {
+        .Pending => "Pending"
+        .OcrFast => "OcrFast"
+        .OcrFallback => "OcrFallback"
+        .HumanReview => "HumanReview"
+        .Indexing => "Indexing"
+        .Indexed => "Indexed"
+        .Rejected => "Rejected"
+        .Escalated => "Escalated"
+    }
+}
+
+impl flatline.state.Machine<DocPipelineState, DocPipelineEvent, DocPipelineCmd> for DocPipelineMachine {
+    fn initial(_m: DocPipelineMachine) -> DocPipelineState {
+        DocPipelineState {}
+    }
+
+    fn step(
+        _m: DocPipelineMachine,
+        s: DocPipelineState,
+        e: DocPipelineEvent,
+    ) -> flatline.state.Transition<DocPipelineState, DocPipelineCmd> {
+        match e {
+            .Submit { doc_id, fast_confidence_bps, fallback_confidence_bps, review_sla_ns } => {
+                if s.phase != DocPhase.Pending {
+                    return flatline.state.ignore(s.clone(), "doc already submitted")
+                }
+                if is_blank_text(doc_id) || fast_confidence_bps > 10_000 || fallback_confidence_bps > 10_000 {
+                    return flatline.state.reject(s.clone(), "invalid doc pipeline parameters")
+                }
+                let sla = if review_sla_ns == 0 { DOC_REVIEW_SLA_NS } else { review_sla_ns }
+                let next = DocPipelineState {
+                    phase: DocPhase.OcrFast
+                    doc_id: doc_id.clone()
+                    fast_confidence_bps
+                    fallback_confidence_bps
+                    review_sla_ns: sla
+                    ocr_tier: 0
+                }
+                flatline.state.accept(
+                    move next,
+                    [DocPipelineCmd.OcrFast {
+                        doc_id: doc_id.clone()
+                        confidence_bps: fast_confidence_bps
+                    }],
+                )
+            }
+            .OcrCompleted { tier, confidence_bps, text } => {
+                let expected_tier: u8 = match s.phase {
+                    .OcrFast => 0
+                    .OcrFallback => 1
+                    _ => return flatline.state.ignore(s.clone(), "unexpected OcrCompleted")
+                }
+                if tier != expected_tier {
+                    return flatline.state.ignore(s.clone(), "ocr tier mismatch")
+                }
+                let route_res = try flatline.patterns.evaluate_confidence_route<DocStage>(
+                    doc_confidence_policy(),
+                    DocStage.Ocr,
+                    .Some(DocStage.Index),
+                    tier,
+                    confidence_bps,
+                )
+                let route = match route_res {
+                    .Ok(d) => d
+                    .Err(err) => return flatline.state.reject(s.clone(), std.text.show(err))
+                }
+                let next = s.clone()
+                next.last_confidence_bps = confidence_bps
+                next.extracted_text = text.clone()
+
+                match route {
+                    .Advance(DocStage.Index) => {
+                        next.phase = DocPhase.Indexing
+                        flatline.state.accept(
+                            move next,
+                            [DocPipelineCmd.IndexDoc {
+                                doc_id: s.doc_id.clone()
+                                text: text.clone()
+                            }],
+                        )
+                    }
+                    .FallbackTier { tier: next_tier, .. } => {
+                        next.phase = DocPhase.OcrFallback
+                        next.ocr_tier = next_tier
+                        flatline.state.accept(
+                            move next,
+                            [DocPipelineCmd.OcrFallback {
+                                doc_id: s.doc_id.clone()
+                                confidence_bps: s.fallback_confidence_bps
+                            }],
+                        )
+                    }
+                    .EscalateHuman { .. } => {
+                        next.phase = DocPhase.HumanReview
+                        next.sla_timer_id = "doc_sla:${s.doc_id}"
+                        flatline.state.accept_quiet(move next)
+                    }
+                    .DeadLetter { reason } => {
+                        next.phase = DocPhase.Rejected
+                        next.failure_reason = reason.clone()
+                        flatline.state.accept_quiet(move next)
+                    }
+                    _ => flatline.state.reject(s.clone(), "unsupported doc route decision")
+                }
+            }
+            .OcrFailed { reason } => {
+                if s.phase != DocPhase.OcrFast && s.phase != DocPhase.OcrFallback {
+                    return flatline.state.ignore(s.clone(), "unexpected OcrFailed")
+                }
+                let next = s.clone()
+                next.phase = DocPhase.Escalated
+                next.failure_reason = non_blank_reason(reason, "ocr failed")
+                flatline.state.accept_quiet(move next)
+            }
+            .HumanApproved { reviewer, approved_text } => {
+                if s.phase != DocPhase.HumanReview {
+                    return flatline.state.ignore(s.clone(), "doc not waiting for human review")
+                }
+                let next = s.clone()
+                next.phase = DocPhase.Indexing
+                next.reviewer = non_blank_reason(reviewer, "operator")
+                let approved = non_blank_reason(approved_text, s.extracted_text)
+                next.extracted_text = approved.clone()
+                next.sla_timer_id = ""
+                flatline.state.accept(
+                    move next,
+                    [DocPipelineCmd.IndexDoc {
+                        doc_id: s.doc_id.clone()
+                        text: approved
+                    }],
+                )
+            }
+            .HumanRejected { reviewer, reason } => {
+                if s.phase != DocPhase.HumanReview {
+                    return flatline.state.ignore(s.clone(), "doc not waiting for human review")
+                }
+                let next = s.clone()
+                next.phase = DocPhase.Rejected
+                next.reviewer = non_blank_reason(reviewer, "operator")
+                next.sla_timer_id = ""
+                next.failure_reason = non_blank_reason(reason, "human_rejected")
+                flatline.state.accept_quiet(move next)
+            }
+            .HumanReviewSlaExpired => {
+                if s.phase != DocPhase.HumanReview {
+                    return flatline.state.ignore(s.clone(), "sla expired after human review resolved")
+                }
+                let next = s.clone()
+                next.phase = DocPhase.Escalated
+                next.sla_timer_id = ""
+                next.failure_reason = "human_review_sla_expired"
+                flatline.state.accept_quiet(move next)
+            }
+            .IndexSucceeded { index_id } => {
+                if s.phase != DocPhase.Indexing {
+                    return flatline.state.ignore(s.clone(), "unexpected IndexSucceeded")
+                }
+                if is_blank_text(index_id) {
+                    return flatline.state.reject(s.clone(), "index_id must not be blank")
+                }
+                let next = s.clone()
+                next.phase = DocPhase.Indexed
+                next.index_id = index_id.clone()
+                flatline.state.accept_quiet(move next)
+            }
+            .IndexFailed { reason } => {
+                if s.phase != DocPhase.Indexing {
+                    return flatline.state.ignore(s.clone(), "unexpected IndexFailed")
+                }
+                let next = s.clone()
+                next.phase = DocPhase.Escalated
+                next.failure_reason = non_blank_reason(reason, "index failed")
+                flatline.state.accept_quiet(move next)
+            }
+        }
+    }
+
+    fn events(_m: DocPipelineMachine, s: DocPipelineState, mut out: Vec<DocPipelineEvent>) {
+        match s.phase {
+            .Pending => {
+                out.push(DocPipelineEvent.Submit {
+                    doc_id: "doc-1"
+                    fast_confidence_bps: 7_000
+                    fallback_confidence_bps: 7_000
+                })
+            }
+            .OcrFast => {
+                out.push(DocPipelineEvent.OcrCompleted {
+                    tier: 0
+                    confidence_bps: 9_200
+                    text: "clean"
+                })
+                out.push(DocPipelineEvent.OcrCompleted {
+                    tier: 0
+                    confidence_bps: 6_500
+                    text: "blurry"
+                })
+                out.push(DocPipelineEvent.OcrFailed { reason: "ocr_err" })
+            }
+            .OcrFallback => {
+                out.push(DocPipelineEvent.OcrCompleted {
+                    tier: 1
+                    confidence_bps: 9_100
+                    text: "clean"
+                })
+                out.push(DocPipelineEvent.OcrCompleted {
+                    tier: 1
+                    confidence_bps: 6_500
+                    text: "review"
+                })
+                out.push(DocPipelineEvent.OcrCompleted {
+                    tier: 1
+                    confidence_bps: 3_000
+                    text: "unreadable"
+                })
+                out.push(DocPipelineEvent.OcrFailed { reason: "ocr_err" })
+            }
+            .HumanReview => {
+                out.push(DocPipelineEvent.HumanApproved {
+                    reviewer: "op"
+                    approved_text: "clean"
+                })
+                out.push(DocPipelineEvent.HumanRejected {
+                    reviewer: "op"
+                    reason: "invalid"
+                })
+                out.push(DocPipelineEvent.HumanReviewSlaExpired)
+            }
+            .Indexing => {
+                out.push(DocPipelineEvent.IndexSucceeded { index_id: "idx-1" })
+                out.push(DocPipelineEvent.IndexFailed { reason: "index_err" })
+            }
+            .Indexed | .Rejected | .Escalated => {}
+        }
+    }
+
+    fn event_name(_m: DocPipelineMachine, e: DocPipelineEvent) -> str {
+        match e {
+            .Submit { .. } => "Submit"
+            .OcrCompleted { .. } => "OcrCompleted"
+            .OcrFailed { .. } => "OcrFailed"
+            .HumanApproved { .. } => "HumanApproved"
+            .HumanRejected { .. } => "HumanRejected"
+            .HumanReviewSlaExpired => "HumanReviewSlaExpired"
+            .IndexSucceeded { .. } => "IndexSucceeded"
+            .IndexFailed { .. } => "IndexFailed"
+        }
+    }
+
+    fn check_invariants(
+        _m: DocPipelineMachine,
+        s: DocPipelineState,
+        mut out: Vec<flatline.state.InvariantViolation>,
+    ) {
+        if s.phase == DocPhase.HumanReview && s.sla_timer_id.is_empty() {
+            out.push(flatline.state.InvariantViolation {
+                name: "human_review_requires_sla_timer"
+                detail: "HumanReview phase must hold an active sla_timer_id"
+            })
+        }
+        if s.phase != DocPhase.HumanReview && !s.sla_timer_id.is_empty() {
+            out.push(flatline.state.InvariantViolation {
+                name: "stray_doc_sla_timer"
+                detail: "sla_timer_id may only be populated during HumanReview"
+            })
+        }
+        if s.phase == DocPhase.Indexed && is_blank_text(s.index_id) {
+            out.push(flatline.state.InvariantViolation {
+                name: "indexed_doc_requires_id"
+                detail: "Indexed document must record non-empty index_id"
+            })
+        }
+        if s.phase == DocPhase.OcrFallback && s.ocr_tier != 1 {
+            out.push(flatline.state.InvariantViolation {
+                name: "fallback_ocr_tier_mismatch"
+                detail: "OcrFallback must have ocr_tier == 1"
+            })
+        }
+    }
+}
+
+priv fn encode_doc_cmd(cmd: DocPipelineCmd) -> flatline.workflow.CommandSpec {
+    match cmd {
+        .OcrFast { doc_id, confidence_bps } => flatline.workflow.CommandSpec {
+            queue: QUEUE_DOCS
+            priority: 10
+            activity_name: "ocr_fast"
+            payload_json: std.json.encode(OcrPayload {
+                doc_id: doc_id.clone()
+                tier: 0
+                confidence_bps
+            })
+        }
+        .OcrFallback { doc_id, confidence_bps } => flatline.workflow.CommandSpec {
+            queue: QUEUE_DOCS
+            priority: 15
+            activity_name: "ocr_fallback"
+            payload_json: std.json.encode(OcrPayload {
+                doc_id: doc_id.clone()
+                tier: 1
+                confidence_bps
+            })
+        }
+        .IndexDoc { doc_id, text } => flatline.workflow.CommandSpec {
+            queue: QUEUE_DOCS
+            priority: 5
+            activity_name: "index_doc"
+            payload_json: std.json.encode(IndexDocPayload {
+                doc_id: doc_id.clone()
+                text: text.clone()
+            })
+        }
+    }
+}
+
+/// Explore `DocPipelineMachine` exhaustively and render its Mermaid `stateDiagram-v2`.
+pub fn render_doc_pipeline_statechart() -> str {
+    let sp = flatline.state.verify_spec<DocPipelineMachine, DocPipelineState, DocPipelineEvent, DocPipelineCmd>(
+        DocPipelineMachine {}
+    )
+    let found = sp.try_explore(.{ name: WF_DOC_PIPELINE, deadlock: false })
+    verify.Spec.render_statechart(sp.model, WF_DOC_PIPELINE, found)
+}

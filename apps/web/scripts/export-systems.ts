@@ -366,10 +366,10 @@ export function exportPack(binary: string, destination: string): void {
         files.add(restart.file);
       }
       if (item.pagination) {
-        files.add("packages/patterns/page_cases_tests.blood");
+        files.add("packages/patterns/tests/cases/page_cases_tests.blood");
       }
       if (item.waiter) {
-        files.add("packages/patterns/waiter_cases_tests.blood");
+        files.add("packages/patterns/tests/cases/waiter_cases_tests.blood");
       }
       if (item.id in records) {
         if (!Bun.deepEquals(records[item.id], ref, true)) {

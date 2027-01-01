@@ -2,7 +2,7 @@ import type { DocPage } from "./model.ts";
 import { shell, test } from "./model.ts";
 import * as source from "./excerpts.ts";
 
-export const crashTest = test("Exercise the worker crash and reconciliation", "packages/sim-core/sim_core_tests.blood", "inject_crash_pod consumes");
+export const crashTest = test("Exercise the worker crash and reconciliation", "packages/sim-core/tests/sim_core_tests.blood", "inject_crash_pod consumes");
 
 export const payment: DocPage = {
   slug: "payment-recovery",
@@ -229,7 +229,7 @@ export const routing: DocPage = {
         ["Known unsent", "Wait for timer", "Submit approved input"],
         ["Reply lost", "UnknownOutcome", "Verify original key"],
       ] },
-      code: test("Test the routing boundaries", "packages/patterns/pipeline_tests.blood", "evaluate_confidence_route handles"),
+      code: test("Test the routing boundaries", "packages/patterns/tests/unit/pipeline_route_tests.blood", "evaluate_confidence_route handles"),
     },
     {
       id: "pipeline", heading: "Follow a batch through a restart",
@@ -237,7 +237,7 @@ export const routing: DocPage = {
         "The native legal pipeline suite combines slow OCR, a heartbeat, human approval and a batch with a dead-lettered child. The file-backed test reopens SQLite and checks the tracker and child audit trails. Ask the coding agent to identify which records survive and which reviewer inputs the application still has to capture.",
       ],
       examples: [
-        test("Run the native pipeline scenarios", "packages/patterns/e2e_legal_pipeline_tests.blood"),
+        test("Run the native pipeline scenarios", "packages/patterns/tests/e2e/legal_pipeline_tests.blood"),
         test("Check convergence after a child replay", "packages/workflow/tests/concurrency_barrier_tests.blood", "parent-child batch barrier"),
       ],
     },

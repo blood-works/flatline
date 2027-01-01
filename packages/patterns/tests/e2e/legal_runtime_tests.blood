@@ -1,0 +1,429 @@
+namespace flatline.patterns.e2e_legal_tests
+
+@derive(Copy, Eq, Show)
+priv struct LegalSimControl {
+    corrupt_ocr_fault_active: bool = true
+    slow_ocr_enabled: bool = true
+    slow_ocr_chunks_completed: u64 = 0
+}
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+priv fn encode_legal_doc_cmd(cmd: LegalDocCommand) -> flatline.workflow.CommandSpec {
+    match cmd {
+        .RunClassify { doc_id, kind } => flatline.workflow.CommandSpec {
+            queue: "classify"
+            priority: 10
+            activity_name: "classify_doc"
+            payload_json: std.json.encode(ClassifyPayload {
+                doc_id: doc_id.clone()
+                kind
+            })
+        }
+        .RunOcr { doc_id, kind, tier } => flatline.workflow.CommandSpec {
+            queue: "ocr"
+            priority: 5
+            activity_name: "run_ocr"
+            payload_json: std.json.encode(OcrPayload {
+                doc_id: doc_id.clone()
+                kind
+                tier
+            })
+        }
+        .RunTranslate { doc_id, language, text } => flatline.workflow.CommandSpec {
+            queue: "translate"
+            priority: 5
+            activity_name: "run_translate"
+            payload_json: std.json.encode(TranslatePayload {
+                doc_id: doc_id.clone()
+                language: language.clone()
+                text: text.clone()
+            })
+        }
+        .RunEnrich { doc_id, text, human_approved } => flatline.workflow.CommandSpec {
+            queue: "enrich"
+            priority: 1
+            activity_name: "run_enrich"
+            payload_json: std.json.encode(EnrichPayload {
+                doc_id: doc_id.clone()
+                text: text.clone()
+                human_approved
+            })
+        }
+    }
+}
+
+priv fn encode_batch_cmd(_cmd: ()) -> flatline.workflow.CommandSpec {
+    flatline.workflow.CommandSpec {
+        queue: "enrich"
+        priority: 0
+        activity_name: "noop"
+        payload_json: "{}"
+    }
+}
+
+priv fn decode_json_wf<T: std.Json>(raw: str) -> T fails { flatline.workflow.WorkflowError } {
+    std.json.decode<T>(raw) catch {
+        err => fail flatline.workflow.WorkflowError.Envelope(
+            flatline.workflow.EnvelopeError.DecodeFailed { detail: err.format() }
+        )
+    }
+}
+
+priv layer LegalActivityExecutor(
+    move sim_ctrl: std.sync.Shared<std.sync.Mutex<LegalSimControl>>,
+): flatline.runner.ActivityExecutor needs { std.tasks.Tasks } {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: flatline.runner.ActivityContext) -> flatline.runner.ActivityOutcome {
+        match ctx.activity_name {
+            "classify_doc" => {
+                let res = try std.json.decode<ClassifyPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid classify payload"
+                    }
+                }
+                let out = match payload.kind {
+                    .NativeEnglishPdf => ClassifyOutput {
+                        is_scanned: false
+                        language: "en"
+                        extracted_text: "Native English Agreement (${payload.doc_id})"
+                    }
+                    .ScannedSpanishPdf => ClassifyOutput {
+                        is_scanned: true
+                        language: "es"
+                        extracted_text: ""
+                    }
+                    .BlurryScan => ClassifyOutput {
+                        is_scanned: true
+                        language: "en"
+                        extracted_text: ""
+                    }
+                    .CorruptScan => ClassifyOutput {
+                        is_scanned: true
+                        language: "en"
+                        extracted_text: ""
+                    }
+                }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: std.json.encode(out)
+                }
+            }
+            "run_ocr" => {
+                let res = try std.json.decode<OcrPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid ocr payload"
+                    }
+                }
+                match payload.kind {
+                    .NativeEnglishPdf => flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "native english pdf must skip ocr"
+                    }
+                    .ScannedSpanishPdf => {
+                        if payload.tier == 0 {
+                            let slow = std.sync.Shared.with_mutex(sim_ctrl) { mut ctrl =>
+                                ctrl.slow_ocr_enabled
+                            }
+                            if slow {
+                                for page in 1u64..=5u64 {
+                                    ctx.report_progress("{\"page\":$page,\"total_pages\":5}")
+                                    let cancelled = ctx.cancel_token().wait_timeout(1_000_000_000)
+                                    if cancelled || ctx.is_cancelled() {
+                                        return flatline.runner.ActivityOutcome.UnknownOutcome {
+                                            reason: "slow ocr cancelled at page $page"
+                                        }
+                                    }
+                                    std.sync.Shared.with_mutex(sim_ctrl) { mut ctrl =>
+                                        ctrl.slow_ocr_chunks_completed =
+                                            std.u64.saturating_add(ctrl.slow_ocr_chunks_completed, 1)
+                                    }
+                                }
+                            }
+                            flatline.runner.ActivityOutcome.Succeeded {
+                                output_json: std.json.encode(OcrOutput {
+                                    tier: 0
+                                    confidence_bps: 7_000
+                                    text: "borrador-es-${payload.doc_id}"
+                                })
+                            }
+                        } else {
+                            flatline.runner.ActivityOutcome.Succeeded {
+                                output_json: std.json.encode(OcrOutput {
+                                    tier: payload.tier
+                                    confidence_bps: 9_400
+                                    text: "contrato-es-${payload.doc_id}"
+                                })
+                            }
+                        }
+                    }
+                    .BlurryScan => {
+                        let bps: u16 = if payload.tier == 0 { 6_200 } else { 6_400 }
+                        flatline.runner.ActivityOutcome.Succeeded {
+                            output_json: std.json.encode(OcrOutput {
+                                tier: payload.tier
+                                confidence_bps: bps
+                                text: "blurry-ocr-t${payload.tier}-${payload.doc_id}"
+                            })
+                        }
+                    }
+                    .CorruptScan => {
+                        let fault = std.sync.Shared.with_mutex(sim_ctrl) { mut ctrl =>
+                            ctrl.corrupt_ocr_fault_active
+                        }
+                        if fault {
+                            flatline.runner.ActivityOutcome.RetryableFailure {
+                                detail: "corrupt scan decoder 503"
+                            }
+                        } else {
+                            flatline.runner.ActivityOutcome.Succeeded {
+                                output_json: std.json.encode(OcrOutput {
+                                    tier: payload.tier
+                                    confidence_bps: 9_300
+                                    text: "repaired-ocr-${payload.doc_id}"
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            "run_translate" => {
+                let res = try std.json.decode<TranslatePayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid translate payload"
+                    }
+                }
+                if payload.language == "en" {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "english document must skip translation"
+                    }
+                }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: std.json.encode(TranslateOutput {
+                        text_en: "en[${payload.language}]:${payload.text}"
+                    })
+                }
+            }
+            "run_enrich" => {
+                let res = try std.json.decode<EnrichPayload>(ctx.payload_json)
+                let .Ok(payload) = res else {
+                    return flatline.runner.ActivityOutcome.TerminalFailure {
+                        detail: "invalid enrich payload"
+                    }
+                }
+                let mode = if payload.human_approved { "human" } else { "auto" }
+                flatline.runner.ActivityOutcome.Succeeded {
+                    output_json: std.json.encode(EnrichOutput {
+                        enriched_text: "enriched($mode):${payload.text}"
+                    })
+                }
+            }
+            _ => flatline.runner.ActivityOutcome.TerminalFailure {
+                detail: "unknown activity ${ctx.activity_name}"
+            }
+        }
+    }
+}
+
+priv layer LegalWorkflowDriver(
+    move on_human_escalated: std.tasks.CancelSource,
+    move on_batch_rev1: std.tasks.CancelSource,
+    move on_batch_converged: std.tasks.CancelSource,
+): flatline.runner.WorkflowDriver needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} {
+    defer std.tasks.CancelSource.close(move on_human_escalated)
+    defer std.tasks.CancelSource.close(move on_batch_rev1)
+    defer std.tasks.CancelSource.close(move on_batch_converged)
+
+    fn deliver_signal(
+        workflow_id: str,
+        workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> flatline.runner.SignalDisposition fails { flatline.workflow.WorkflowError } {
+        if workflow_type == "legal.batch" {
+            if signal.signal_name != "BatchBarrierUpdated" {
+                return .Unsupported
+            }
+            let barrier = decode_json_wf<flatline.workflow.BatchBarrier>(signal.payload_json)?
+            let report = flatline.patterns.BatchReport {
+                total: barrier.total
+                succeeded: barrier.succeeded
+                failed: barrier.failed
+                dead_lettered: barrier.dead_lettered
+                revision: barrier.revision
+            }
+            let (_, cur_batch) = flatline.workflow.load_state<LegalBatchState>(
+                workflow_id,
+                1,
+                identity_upcast,
+            )?
+            let preview = LegalBatchMachine {}.step(cur_batch, LegalBatchEvent.BarrierReport(report))
+            let next_tag = match preview {
+                .Accepted(d) => batch_tracker_tag(d.next.tracker)
+                .Ignored { state, .. } | .Rejected { state, .. } => batch_tracker_tag(state.tracker)
+            }
+            let applied = flatline.workflow.apply_event<LegalBatchMachine, LegalBatchState, LegalBatchEvent, ()>(
+                LegalBatchMachine {},
+                workflow_id,
+                1,
+                LegalBatchEvent.BarrierReport(report),
+                flatline.workflow.ApplyEventOptions {
+                    status_tag: next_tag
+                    ack_signal: .Some(signal.clone())
+                },
+                identity_upcast,
+                encode_batch_cmd,
+            )?
+            if applied.transition is .Accepted(d) {
+                if d.next.tracker.is_fully_converged() {
+                    on_batch_converged.cancel()
+                } else if d.next.tracker is .CompletedWithReport { revision, .. } && revision == 1 {
+                    on_batch_rev1.cancel()
+                }
+            }
+            return .Committed
+        }
+
+        if workflow_type != "legal.doc" {
+            return .Unsupported
+        }
+
+        let event = if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
+            let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            match intent.activity_name {
+                "classify_doc" => {
+                    let out = decode_json_wf<ClassifyOutput>(intent.output_json)?
+                    LegalDocEvent.ClassifySucceeded {
+                        is_scanned: out.is_scanned
+                        language: out.language
+                        extracted_text: out.extracted_text
+                    }
+                }
+                "run_ocr" => {
+                    let out = decode_json_wf<OcrOutput>(intent.output_json)?
+                    LegalDocEvent.OcrSucceeded {
+                        tier: out.tier
+                        confidence_bps: out.confidence_bps
+                        text: out.text
+                    }
+                }
+                "run_translate" => {
+                    let out = decode_json_wf<TranslateOutput>(intent.output_json)?
+                    LegalDocEvent.TranslateSucceeded { text_en: out.text_en }
+                }
+                "run_enrich" => {
+                    let out = decode_json_wf<EnrichOutput>(intent.output_json)?
+                    LegalDocEvent.EnrichSucceeded { enriched_text: out.enriched_text }
+                }
+                _ => {
+                    return .Unsupported
+                }
+            }
+        } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER {
+            let intent = decode_json_wf<flatline.workflow.ActivityIntent>(signal.payload_json)?
+            LegalDocEvent.ActivityDeadLettered {
+                idempotency_key: intent.idempotency_key
+            }
+        } else if signal.signal_name == "HumanApproved" {
+            let payload = decode_json_wf<HumanApprovalPayload>(signal.payload_json)?
+            LegalDocEvent.HumanApproved {
+                reviewer: payload.reviewer
+                approved_text: payload.approved_text
+            }
+        } else if signal.signal_name == "HumanReviewSlaExpired" {
+            LegalDocEvent.HumanReviewSlaExpired
+        } else {
+            return .Unsupported
+        }
+
+        let (_, cur_state) = flatline.workflow.load_state<LegalDocState>(
+            workflow_id,
+            1,
+            identity_upcast,
+        )?
+        let preview = LegalDocMachine {}.step(cur_state, event)
+        let timers: Vec<flatline.workflow.TimerRecord> = []
+        let cancel_timer_ids: Vec<str> = []
+        let status_tag = doc_phase_tag(cur_state.phase)
+
+        if preview is .Accepted(d) {
+            status_tag = doc_phase_tag(d.next.phase)
+            if d.next.phase == LegalDocPhase.WaitingHumanReview && !d.next.sla_timer_id.is_empty() {
+                let now_ns = wall_now_ns()
+                timers.push(flatline.workflow.TimerRecord {
+                    timer_id: d.next.sla_timer_id.clone()
+                    workflow_id: workflow_id.clone()
+                    event_name: "HumanReviewSlaExpired"
+                    payload_json: "{}"
+                    kind: flatline.workflow.TimerKind.OneShot
+                    fire_at_ns: std.u64.saturating_add(now_ns, 60_000_000_000)
+                    created_at_ns: now_ns
+                    updated_at_ns: now_ns
+                })
+            }
+            if cur_state.phase == LegalDocPhase.WaitingHumanReview
+                && d.next.phase != LegalDocPhase.WaitingHumanReview
+                && !cur_state.sla_timer_id.is_empty()
+            {
+                cancel_timer_ids.push(cur_state.sla_timer_id.clone())
+            }
+        }
+
+        let applied = flatline.workflow.apply_event<LegalDocMachine, LegalDocState, LegalDocEvent, LegalDocCommand>(
+            LegalDocMachine {},
+            workflow_id,
+            1,
+            event,
+            flatline.workflow.ApplyEventOptions {
+                status_tag
+                ack_signal: .Some(signal.clone())
+                timers
+                cancel_timer_ids
+            },
+            identity_upcast,
+            encode_legal_doc_cmd,
+        )?
+
+        if applied.transition is .Accepted(d) {
+            match d.next.phase {
+                .WaitingHumanReview => on_human_escalated.cancel()
+                .Succeeded => {
+                    let _ = flatline.workflow.complete_child_workflow(
+                        d.next.barrier_id,
+                        workflow_id,
+                        flatline.workflow.ChildOutcome.Succeeded,
+                    )?
+                }
+                .DeadLettered => {
+                    let _ = flatline.workflow.complete_child_workflow(
+                        d.next.barrier_id,
+                        workflow_id,
+                        flatline.workflow.ChildOutcome.DeadLettered,
+                    )?
+                }
+                .Failed => {
+                    let _ = flatline.workflow.complete_child_workflow(
+                        d.next.barrier_id,
+                        workflow_id,
+                        flatline.workflow.ChildOutcome.Failed,
+                    )?
+                }
+                .Queued
+                | .Classifying
+                | .OcrRunning
+                | .Translating
+                | .Enriching => {}
+            }
+        }
+        .Committed
+    }
+}

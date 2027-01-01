@@ -127,7 +127,7 @@ export const cookbook: DocPage = {
     {
       id: "settlement", heading: "Settle a transfer after a delayed webhook",
       paragraphs: ["The financial saga reconciles an uncertain transfer, handles the settlement signal and cancels the outstanding deadline. Check the original key before resolving a transfer. Keep compensation auditable even when it fails."],
-      code: test("Check the settlement and timer", "packages/patterns/e2e_financial_saga_tests.blood", "settles via webhook"),
+      code: test("Check the settlement and timer", "packages/patterns/tests/e2e/financial_reconcile_tests.blood", "settles via webhook"),
     },
     {
       id: "parallel", heading: "Collect two agents’ results",
@@ -138,7 +138,7 @@ export const cookbook: DocPage = {
     {
       id: "documents", heading: "Keep an AI review across a restart",
       paragraphs: ["Route uncertain OCR through [human review](/docs/ai-review). The SQLite fixture reopens a converged batch and checks the child audit records. Compare that with the [long-running saga](/docs/cookbook#settlement), where settlement can arrive before a deadline."],
-      code: test("Reopen the review batch", "packages/patterns/e2e_legal_pipeline_tests.blood", "persists converged"),
+      code: test("Reopen the review batch", "packages/patterns/tests/e2e/legal_sqlite_tests.blood", "persists converged"),
     },
   ],
 };

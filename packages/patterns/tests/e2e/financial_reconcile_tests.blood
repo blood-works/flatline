@@ -1,0 +1,238 @@
+namespace flatline.patterns.e2e_financial_tests
+
+@tag("vm_only")
+test "e2e financial saga reconciles UnknownOutcome without silent retry, settles via webhook cancelling 24h SLA timer, and runs CronSchedule reconciliation" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let policy = flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(10_000),
+        schedule.ms(30_000),
+        2,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let sim = std.sync.Shared.new_mutex(new_finance_sim_state())
+    defer std.sync.Shared.release_mutex(move sim)
+
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    let sigs = new_finance_signals()
+    defer close_finance_signals(move sigs)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        FinanceActivityExecutor(sim.share()),
+        FinanceWorkflowDriver(sim.share(), share_finance_signals(sigs)),
+    } {
+        // Pause "accounting" initially so tx-3 schedules PushAccountingJournal before crashed worker claims it.
+        let t0 = wall_now_ns()
+        flatline.workflow.Store.set_queue_paused("accounting", true, t0)?
+
+        let r3 = submit_transfer("tx-3", "idem:tx-3", "acct-300", 75_000)?
+        assert r3 is .Created(_)
+
+        // Initialize periodic hourly ledger reconciliation workflow with CronSchedule ("0 * * * *", SkipToNext).
+        let cron_created = flatline.workflow.init_workflow_deduped<LedgerCronMachine, LedgerCronState, LedgerCronEvent, ()>(
+            LedgerCronMachine {},
+            "ledger-cron",
+            1,
+            flatline.workflow.InitWorkflowOptions {
+                workflow_type: "finance.cron"
+                status_tag: "Running"
+            },
+        )?
+        assert cron_created is .Created(_)
+
+        let first_cron_ns: u64 = match flatline.workflow.compute_next_cron_ns("0 * * * *", t0)? {
+            .Some(ns) => ns
+            .None => {
+                assert false
+                0u64
+            }
+        }
+        flatline.workflow.schedule_timer(flatline.workflow.TimerRecord {
+            timer_id: "cron:ledger-reconcile"
+            workflow_id: "ledger-cron"
+            event_name: "LedgerCronTick"
+            payload_json: "{}"
+            kind: flatline.workflow.TimerKind.Cron {
+                expr: "0 * * * *"
+                missed: flatline.workflow.CronMissedPolicy.SkipToNext
+            }
+            fire_at_ns: first_cron_ns
+            created_at_ns: t0
+            updated_at_ns: t0
+        })?
+
+        // Coarse intervals keep 2+ virtual hours of hourly CronSchedule simulation to ~500 VM wakeups.
+        let runner_config = flatline.runner.Config {
+            worker_id: "finance-vm-reconcile-runner"
+            queues: [
+                flatline.runner.QueueConfig {
+                    queue: "wallet"
+                    max_concurrency: 1
+                    lease_ttl_ns: 120_000_000_000
+                    heartbeat_interval_ns: 40_000_000_000
+                    retry_policy: policy.clone()
+                    poll_interval_ns: 60_000_000_000
+                }
+                flatline.runner.QueueConfig {
+                    queue: "accounting"
+                    max_concurrency: 1
+                    lease_ttl_ns: 120_000_000_000
+                    heartbeat_interval_ns: 40_000_000_000
+                    retry_policy: policy
+                    poll_interval_ns: 60_000_000_000
+                }
+            ]
+            reaper_interval_ns: 60_000_000_000
+            timer_interval_ns: 600_000_000_000
+            signal_interval_ns: 60_000_000_000
+            signal_lease_ttl_ns: 120_000_000_000
+        }
+
+        let run_res: std.Result<flatline.runner.Stats, flatline.runner.RunnerError> =
+            .Ok(flatline.runner.Stats {})
+        let orch_res: std.Result<ReconcileCronOrchReport, flatline.workflow.WorkflowError> =
+            .Ok(ReconcileCronOrchReport {})
+
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                let r_sigs = share_finance_signals(sigs)
+                defer close_finance_signals(move r_sigs)
+
+                // LIFO defers: cancel r_stop first, then wake all milestone waiters before closing.
+                defer cancel_all_finance_signals(r_sigs)
+                defer r_stop.cancel()
+
+                flatline.runner.run_until_cancelled(runner_config, r_stop)?
+            }
+
+            let orchestrator_task = fork {
+                let o_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move o_stop)
+                defer o_stop.cancel()
+
+                let o_sigs = share_finance_signals(sigs)
+                defer close_finance_signals(move o_sigs)
+                let o_sim = sim.share()
+                defer std.sync.Shared.release_mutex(move o_sim)
+
+                run_reconcile_cron_orchestrator(o_stop, o_sigs, o_sim)?
+            }
+
+            orch_res = std.tasks.Task.join(move orchestrator_task)
+            run_res = std.tasks.Task.join(move runner_task)
+        }
+
+        // Check runner result before orchestrator so fatal RunnerError is never masked.
+        let stats = run_res?
+        let orch = orch_res?
+
+        assert orch.aborted_reason.is_empty()
+        assert !orch.journal_key.is_empty()
+        assert orch.crashed_claim_status == .Some(flatline.workflow.ActivityStatus.InFlight)
+        assert orch.crashed_claim_attempt == 1
+        assert orch.unknown_reached
+        assert orch.intent_while_unknown_status == .Some(flatline.workflow.ActivityStatus.UnknownOutcome)
+        assert orch.intent_while_unknown_attempt == 1
+        assert orch.journal_exec_count_while_unknown == 0
+        assert orch.claim_unknown_rejected
+        match orch.tx3_state_while_unknown {
+            .Some(st) => {
+                assert st.stage == TransferStage.AwaitingJournalReconciliation
+                assert st.unknown_journal_key == orch.journal_key
+                assert st.saga.phase == flatline.patterns.SagaPhase.Running
+                assert st.saga.completed_steps == [TransferStep.ReserveWallet, TransferStep.DebitWallet]
+                assert_transfer_invariants_clean(st)
+            }
+            .None => assert false
+        }
+        assert orch.reconciled_status == .Some(flatline.workflow.ActivityStatus.Succeeded)
+        assert orch.reconciled_attempt == 1
+        assert orch.awaiting_settlement_reached
+        match orch.tx3_awaiting_settlement {
+            .Some(st) => {
+                assert st.stage == TransferStage.AwaitingSettlement
+                assert st.journal_id == "j-99"
+                assert st.settlement_timer_id == "settlement-sla:tx-3"
+                assert st.saga.phase == flatline.patterns.SagaPhase.Running
+                assert st.saga.completed_steps == [
+                    TransferStep.ReserveWallet,
+                    TransferStep.DebitWallet,
+                    TransferStep.PushAccountingJournal,
+                ]
+                assert_transfer_invariants_clean(st)
+            }
+            .None => assert false
+        }
+        assert orch.dup_sla_timer_already_exists
+        assert orch.settlement_signal_sent
+        assert orch.tx3_completed_reached
+        assert orch.sla_cancel_returned_false
+        assert orch.cron_two_runs_reached
+
+        // Runner stats: reaper recovered the crashed intent, zero silent retries, only the 2 hourly cron ticks fired.
+        assert stats.signal_errors == 0
+        assert stats.reaped == 1
+        assert stats.retried == 0
+        assert stats.failed == 0
+        assert stats.dead_lettered == 0
+        assert stats.timers_fired == 2
+
+        // Confirm PushAccountingJournal was never auto-retried by "accounting" worker.
+        assert get_counter(sim, "tx-3", true) == 0
+        assert get_exec_log(sim, "tx-3") == ["ReserveWallet", "DebitWallet"]
+
+        let journal_intent = flatline.workflow.Store.load_intent(orch.journal_key)?
+        assert journal_intent.status == flatline.workflow.ActivityStatus.Succeeded
+        assert journal_intent.attempt == 1
+        assert journal_intent.output_json == r#"{"journal_id":"j-99"}"#
+
+        // Verify final tx-3 state: Completed, settlement_ref recorded, 24h SLA timer cancelled.
+        let tx3_env = flatline.workflow.Store.load_workflow("tx-3")?
+        assert tx3_env.status_tag == "Completed"
+        let (_, tx3) = flatline.workflow.load_state<TransferState>("tx-3", 1, identity_upcast)?
+        assert tx3.stage == TransferStage.Completed
+        assert tx3.journal_id == "j-99"
+        assert tx3.settlement_ref == "ach-7741"
+        assert tx3.settlement_timer_id.is_empty()
+        assert tx3.saga.phase == flatline.patterns.SagaPhase.Completed
+        assert tx3.saga.is_terminal()
+        assert tx3.saga.remaining_compensations() == 0
+        assert tx3.saga.completed_steps == [
+            TransferStep.ReserveWallet,
+            TransferStep.DebitWallet,
+            TransferStep.PushAccountingJournal,
+        ]
+        assert tx3.saga.compensated_steps.is_empty()
+        assert_transfer_invariants_clean(tx3)
+        assert !flatline.workflow.cancel_timer("settlement-sla:tx-3")?
+
+        let tx3_audit = flatline.workflow.Store.audit_log("tx-3")?
+        assert_audit_seq_contiguous(tx3_audit)
+        assert audit_has_kind(tx3_audit, flatline.workflow.AuditKind.LeaseRecovered)
+        assert audit_has_kind(tx3_audit, flatline.workflow.AuditKind.ActivityReconciled)
+        assert !audit_has_kind(tx3_audit, flatline.workflow.AuditKind.TimerFired)
+
+        // Verify hourly CronSchedule ledger reconciliation executed >= 2 distinct hourly ticks.
+        let (_, cron_state) = flatline.workflow.load_state<LedgerCronState>("ledger-cron", 1, identity_upcast)?
+        assert cron_state.cron_runs >= 2
+        assert cron_state.tick_signal_ids.len() == cron_state.cron_runs
+        assert cron_state.tick_timestamps_ns.len() == cron_state.cron_runs
+        assert cron_state.tick_signal_ids[0] != cron_state.tick_signal_ids[1]
+        assert cron_state.tick_timestamps_ns[1] > cron_state.tick_timestamps_ns[0]
+
+        let cron_audit = flatline.workflow.Store.audit_log("ledger-cron")?
+        assert_audit_seq_contiguous(cron_audit)
+        assert cron_audit[0].kind == flatline.workflow.AuditKind.Initialized
+        assert audit_has_kind(cron_audit, flatline.workflow.AuditKind.TimerFired)
+    }
+}

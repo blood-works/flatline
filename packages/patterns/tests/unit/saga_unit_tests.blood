@@ -1,0 +1,362 @@
+namespace flatline.patterns.tests
+
+test "SagaTracker executes exact LIFO reverse compensation, handles zero-step rollback, and round-trips through JSON" {
+    // 1. Zero-step rollback transitions directly to Compensated.
+    let zero = flatline.patterns.SagaTracker.new<TransferStep>()
+    assert zero.phase == flatline.patterns.SagaPhase.Running
+    assert !zero.is_terminal()
+    assert zero.remaining_compensations() == 0
+    assert zero.pending_compensation() == .None
+    assert_no_violations(zero)
+
+    let zero_res = zero.begin_compensation("validation_failed")?
+    assert zero_res == flatline.patterns.SagaCompensationStep.AllCompensated
+    assert zero.phase == flatline.patterns.SagaPhase.Compensated
+    assert zero.is_terminal()
+    assert zero.remaining_compensations() == 0
+    assert zero.pending_compensation() == .None
+    assert zero.failure_reason == "validation_failed"
+    assert_no_violations(zero)
+
+    // 2. Three-step forward progress followed by exact LIFO reverse compensation.
+    let tracker = flatline.patterns.SagaTracker.new<TransferStep>()
+    tracker.record_completed(TransferStep.Reserve)?
+    assert tracker.remaining_compensations() == 1
+    tracker.record_completed(TransferStep.Debit)?
+    assert tracker.remaining_compensations() == 2
+    tracker.record_completed(TransferStep.Journal)?
+    assert tracker.remaining_compensations() == 3
+    assert !tracker.is_terminal()
+    assert tracker.pending_compensation() == .None
+
+    let first = tracker.begin_compensation("accounting_rejected")?
+    assert first == flatline.patterns.SagaCompensationStep.Compensate(TransferStep.Journal)
+    assert tracker.phase == flatline.patterns.SagaPhase.Compensating
+    assert !tracker.is_terminal()
+    assert tracker.remaining_compensations() == 3
+    assert tracker.pending_compensation() == .Some(TransferStep.Journal)
+    assert tracker.failure_reason == "accounting_rejected"
+    assert_no_violations(tracker)
+
+    // JSON round-trip mid-compensation.
+    let mid_json = std.json.encode<flatline.patterns.SagaTracker<TransferStep>>(tracker)
+    let mid_decoded = std.json.decode<flatline.patterns.SagaTracker<TransferStep>>(mid_json)?
+    assert mid_decoded == tracker
+
+    let second = tracker.complete_compensation(TransferStep.Journal)?
+    assert second == flatline.patterns.SagaCompensationStep.Compensate(TransferStep.Debit)
+    assert tracker.phase == flatline.patterns.SagaPhase.Compensating
+    assert tracker.remaining_compensations() == 2
+    assert tracker.pending_compensation() == .Some(TransferStep.Debit)
+    assert_no_violations(tracker)
+
+    let third = tracker.complete_compensation(TransferStep.Debit)?
+    assert third == flatline.patterns.SagaCompensationStep.Compensate(TransferStep.Reserve)
+    assert tracker.phase == flatline.patterns.SagaPhase.Compensating
+    assert tracker.remaining_compensations() == 1
+    assert tracker.pending_compensation() == .Some(TransferStep.Reserve)
+    assert_no_violations(tracker)
+
+    let done = tracker.complete_compensation(TransferStep.Reserve)?
+    assert done == flatline.patterns.SagaCompensationStep.AllCompensated
+    assert tracker.phase == flatline.patterns.SagaPhase.Compensated
+    assert tracker.is_terminal()
+    assert tracker.remaining_compensations() == 0
+    assert tracker.pending_compensation() == .None
+    assert tracker.completed_steps.is_empty()
+    let expected_order: Vec<TransferStep> = [
+        TransferStep.Journal,
+        TransferStep.Debit,
+        TransferStep.Reserve,
+    ]
+    assert tracker.compensated_steps == expected_order
+    assert_no_violations(tracker)
+
+    // JSON round-trip after completion of compensation.
+    let final_json = std.json.encode<flatline.patterns.SagaTracker<TransferStep>>(tracker)
+    let final_decoded = std.json.decode<flatline.patterns.SagaTracker<TransferStep>>(final_json)?
+    assert final_decoded == tracker
+    assert !std.text.show(tracker).is_empty()
+
+    // 3. Happy-path completion with non-Copy `str` StepId.
+    let str_saga = flatline.patterns.SagaTracker.new<str>()
+    str_saga.record_completed("reserve-wallet")?
+    str_saga.record_completed("debit-wallet")?
+    str_saga.mark_completed()?
+    assert str_saga.phase == flatline.patterns.SagaPhase.Completed
+    assert str_saga.is_terminal()
+    assert str_saga.remaining_compensations() == 0
+    assert str_saga.pending_compensation() == .None
+    assert_no_violations(str_saga)
+
+    let str_json = std.json.encode<flatline.patterns.SagaTracker<str>>(str_saga)
+    let str_decoded = std.json.decode<flatline.patterns.SagaTracker<str>>(str_json)?
+    assert str_decoded == str_saga
+
+    // Also verify LIFO compensation with non-Copy `str` StepId.
+    let str_comp = flatline.patterns.SagaTracker.new<str>()
+    str_comp.record_completed("step-a")?
+    str_comp.record_completed("step-b")?
+    let sc1 = str_comp.begin_compensation("downstream_error")?
+    assert sc1 == flatline.patterns.SagaCompensationStep.Compensate("step-b")
+    let sc2 = str_comp.complete_compensation("step-b")?
+    assert sc2 == flatline.patterns.SagaCompensationStep.Compensate("step-a")
+    let sc3 = str_comp.complete_compensation("step-a")?
+    assert sc3 == flatline.patterns.SagaCompensationStep.AllCompensated
+    assert str_comp.phase == flatline.patterns.SagaPhase.Compensated
+    assert_no_violations(str_comp)
+}
+
+test "SagaTracker rejects duplicate forward steps, wrong compensation acks, empty escalation reason, and post-terminal mutations" {
+    let tracker = flatline.patterns.SagaTracker.new<TransferStep>()
+    tracker.record_completed(TransferStep.Reserve)?
+    tracker.record_completed(TransferStep.Debit)?
+
+    // Duplicate forward step fails without mutating tracker.
+    let before_dup = tracker.clone()
+    let dup_res = try tracker.record_completed(TransferStep.Reserve)
+    assert dup_res == .Err(flatline.patterns.SagaError.DuplicateStep)
+    assert tracker == before_dup
+
+    // Empty or whitespace-only begin_compensation reason fails without mutation.
+    let empty_begin = try tracker.begin_compensation("")
+    assert empty_begin == .Err(flatline.patterns.SagaError.EmptyReason)
+    assert tracker == before_dup
+    let blank_begin = try tracker.begin_compensation("   ")
+    assert blank_begin == .Err(flatline.patterns.SagaError.EmptyReason)
+    assert tracker == before_dup
+
+    // Compensation calls while Running fail with InvalidPhase without mutation.
+    let early_ack = try tracker.complete_compensation(TransferStep.Debit)
+    assert early_ack == .Err(flatline.patterns.SagaError.InvalidPhase {
+        expected: "Compensating"
+        actual: flatline.patterns.SagaPhase.Running
+    })
+    let early_esc = try tracker.escalate_compensation(TransferStep.Debit, "nope")
+    assert early_esc == .Err(flatline.patterns.SagaError.InvalidPhase {
+        expected: "Compensating"
+        actual: flatline.patterns.SagaPhase.Running
+    })
+    assert tracker == before_dup
+
+    // Start compensation: Debit is active, Reserve remains in completed_steps.
+    let comp = tracker.begin_compensation("journal_rejected")?
+    assert comp == flatline.patterns.SagaCompensationStep.Compensate(TransferStep.Debit)
+    let before_comp_err = tracker.clone()
+
+    // Forward calls while Compensating fail with InvalidPhase without mutation.
+    let fwd_rec = try tracker.record_completed(TransferStep.Journal)
+    assert fwd_rec == .Err(flatline.patterns.SagaError.InvalidPhase {
+        expected: "Running"
+        actual: flatline.patterns.SagaPhase.Compensating
+    })
+    let fwd_mark = try tracker.mark_completed()
+    assert fwd_mark == .Err(flatline.patterns.SagaError.InvalidPhase {
+        expected: "Running"
+        actual: flatline.patterns.SagaPhase.Compensating
+    })
+    let fwd_begin = try tracker.begin_compensation("again")
+    assert fwd_begin == .Err(flatline.patterns.SagaError.InvalidPhase {
+        expected: "Running"
+        actual: flatline.patterns.SagaPhase.Compensating
+    })
+    assert tracker == before_comp_err
+
+    // Wrong compensation ack or escalation step fails with CompensationStepMismatch without mutation.
+    let wrong_ack = try tracker.complete_compensation(TransferStep.Reserve)
+    assert wrong_ack == .Err(flatline.patterns.SagaError.CompensationStepMismatch)
+    let unknown_ack = try tracker.complete_compensation(TransferStep.Journal)
+    assert unknown_ack == .Err(flatline.patterns.SagaError.CompensationStepMismatch)
+    let wrong_esc = try tracker.escalate_compensation(TransferStep.Reserve, "wrong_step")
+    assert wrong_esc == .Err(flatline.patterns.SagaError.CompensationStepMismatch)
+    assert tracker == before_comp_err
+
+    // Empty or whitespace-only escalation reason fails with EmptyReason without mutation.
+    let empty_esc = try tracker.escalate_compensation(TransferStep.Debit, "")
+    assert empty_esc == .Err(flatline.patterns.SagaError.EmptyReason)
+    let blank_esc = try tracker.escalate_compensation(TransferStep.Debit, " \t ")
+    assert blank_esc == .Err(flatline.patterns.SagaError.EmptyReason)
+    assert tracker == before_comp_err
+
+    // Valid escalation preserves active_compensation and remaining completed_steps intact.
+    tracker.escalate_compensation(TransferStep.Debit, "refund_unknown_outcome")?
+    assert tracker.phase == flatline.patterns.SagaPhase.CompensationEscalated
+    assert tracker.is_terminal()
+    assert tracker.active_compensation == .Some(TransferStep.Debit)
+    assert tracker.pending_compensation() == .Some(TransferStep.Debit)
+    let expected_remaining: Vec<TransferStep> = [TransferStep.Reserve]
+    assert tracker.completed_steps == expected_remaining
+    assert tracker.compensated_steps.is_empty()
+    assert tracker.remaining_compensations() == 2
+    assert tracker.failure_reason == "journal_rejected"
+    assert tracker.escalation_reason == "refund_unknown_outcome"
+    assert_no_violations(tracker)
+
+    // Post-terminal mutations fail with InvalidPhase across all three terminal phases.
+    let completed = flatline.patterns.SagaTracker.new<TransferStep>()
+    completed.record_completed(TransferStep.Reserve)?
+    completed.mark_completed()?
+
+    let compensated = flatline.patterns.SagaTracker.new<TransferStep>()
+    let _ = compensated.begin_compensation("zero_fail")?
+
+    let terminals: Vec<flatline.patterns.SagaTracker<TransferStep>> = [
+        completed,
+        compensated,
+        tracker,
+    ]
+    for term_orig in terminals {
+        let term = term_orig.clone()
+        let expected_phase = term.phase
+        assert (try term.record_completed(TransferStep.Journal)) == .Err(
+            flatline.patterns.SagaError.InvalidPhase { expected: "Running", actual: expected_phase }
+        )
+        assert (try term.mark_completed()) == .Err(
+            flatline.patterns.SagaError.InvalidPhase { expected: "Running", actual: expected_phase }
+        )
+        assert (try term.begin_compensation("post_terminal")) == .Err(
+            flatline.patterns.SagaError.InvalidPhase { expected: "Running", actual: expected_phase }
+        )
+        assert (try term.complete_compensation(TransferStep.Debit)) == .Err(
+            flatline.patterns.SagaError.InvalidPhase { expected: "Compensating", actual: expected_phase }
+        )
+        assert (try term.escalate_compensation(TransferStep.Debit, "post_terminal")) == .Err(
+            flatline.patterns.SagaError.InvalidPhase { expected: "Compensating", actual: expected_phase }
+        )
+        assert term == term_orig
+    }
+
+    assert !std.text.show(flatline.patterns.SagaError.DuplicateStep).is_empty()
+    assert !std.text.show(flatline.patterns.SagaError.CompensationStepMismatch).is_empty()
+    assert !std.text.show(flatline.patterns.SagaError.EmptyReason).is_empty()
+}
+
+test "embedded SagaMachine passes exhaustive pkg/verify safety, temporal liveness, and Statechart rendering" {
+    // 1. Exhaustive safety exploration over embedded 3-step TransferMachine.
+    let sp = flatline.state.verify_spec<TransferMachine, TransferState, TransferEvent, TransferCmd>(
+        TransferMachine {}
+    )
+    let found = sp.try_explore(.{ name: "transfer_saga_safety", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    assert found.space.states_len() >= 10
+    assert found.space.generated_edges() > 0
+
+    // Campaign check on the good TransferMachine confirms zero StepNone or invariant failures.
+    verify.Spec.try_campaign(
+        flatline.state.verify_spec<TransferMachine, TransferState, TransferEvent, TransferCmd>(
+            TransferMachine {}
+        ),
+        .{
+            name: "transfer_saga_campaign"
+            seed: 1
+            trials: 64
+            max_steps: 32
+        },
+    ).assert_ok()
+
+    // 2. Temporal liveness: unfair retries break liveness; weak progress fairness proves termination.
+    let temporal_sp = verify.spec<TransferTemporalModel, TransferState, TransferEvent>(
+        TransferTemporalModel {
+            inner: flatline.state.MachineModel { machine: TransferMachine {} }
+        }
+    )
+    let temporal_found = temporal_sp.try_explore(.{ name: "transfer_saga_temporal", deadlock: false })
+    temporal_found.verdict.assert_proved()
+    assert temporal_found.space.is_exhausted()
+    assert temporal_found.space.states_len() == found.space.states_len()
+    assert temporal_found.space.generated_edges() == found.space.generated_edges()
+
+    let props: Vec<verify.Property<TransferPred>> = [
+        verify.Property.LeadsTo {
+            trigger: TransferPred.IsRunning
+            response: TransferPred.IsTerminal
+        },
+        verify.Property.LeadsTo {
+            trigger: TransferPred.IsCompensating
+            response: TransferPred.IsTerminal
+        },
+    ]
+    let unfair: Vec<verify.Fairness<TransferLaw>> = []
+    let unfair_proof = temporal_sp.try_liveness_of(
+        temporal_found.space,
+        props,
+        unfair,
+        .{ name: "transfer_saga_unfair" },
+    )
+    verify.breaks("unfair_retry_cycle", unfair_proof, .{
+        kind: .Some(verify.FailureKind.Liveness)
+    }).assert_caught()
+
+    let fair: Vec<verify.Fairness<TransferLaw>> = [
+        verify.Fairness.Weak { law: TransferLaw.ForwardProgress },
+        verify.Fairness.Weak { law: TransferLaw.CompensationProgress },
+    ]
+    temporal_sp.liveness_of(temporal_found.space, props, fair, .{ name: "transfer_saga_liveness" })
+
+    // 3. Verified Mermaid Statechart rendering on SagaPhase projection Machine.
+    let phase_sp = flatline.state.verify_spec<SagaPhaseMachine, flatline.patterns.SagaPhase, SagaPhaseEvent, SagaPhaseCmd>(
+        SagaPhaseMachine {}
+    )
+    let phase_found = phase_sp.try_explore(.{ name: "saga_phase_statechart", deadlock: false })
+    phase_found.verdict.assert_proved()
+    assert phase_found.space.is_exhausted()
+    assert phase_found.space.states_len() == 5
+    assert phase_found.space.generated_edges() > 0
+
+    verify.Spec.try_campaign(
+        flatline.state.verify_spec<SagaPhaseMachine, flatline.patterns.SagaPhase, SagaPhaseEvent, SagaPhaseCmd>(
+            SagaPhaseMachine {}
+        ),
+        .{
+            name: "saga_phase_campaign"
+            seed: 1
+            trials: 64
+            max_steps: 32
+        },
+    ).assert_ok()
+
+    let diagram = verify.Spec.render_statechart(phase_sp.model, "saga_phase_statechart", phase_found)
+    assert diagram.starts_with("stateDiagram-v2\n")
+    assert diagram.contains("[*] --> Running")
+    assert diagram.contains("Compensating")
+    assert diagram.contains("Completed --> [*]")
+    assert diagram.contains("Compensated --> [*]")
+    assert diagram.contains("CompensationEscalated --> [*]")
+    assert !diagram.contains("NOT A PROOF")
+}
+
+test "SagaTracker mutation gates catch skipped compensation and illegal actions" {
+    let skip_sp = flatline.state.verify_spec<SkippedCompTransferMachine, TransferState, TransferEvent, TransferCmd>(
+        SkippedCompTransferMachine {}
+    )
+    let skip_found = skip_sp.try_explore(.{ name: "mutant_skip_comp", deadlock: false })
+    let v_skip = verify.breaks("skip_remaining_compensation", skip_found.verdict, .{
+        op: .Some("saga_step_conservation")
+        kind: .Some(verify.FailureKind.Custom("saga_step_conservation"))
+    })
+
+    let prem_sp = flatline.state.verify_spec<PrematureCompensatedMachine, TransferState, TransferEvent, TransferCmd>(
+        PrematureCompensatedMachine {}
+    )
+    let prem_found = prem_sp.try_explore(.{ name: "mutant_premature_compensated", deadlock: false })
+    let v_prem = verify.breaks("premature_compensated_with_pending_steps", prem_found.verdict, .{
+        op: .Some("compensated_has_uncompensated_steps")
+        kind: .Some(verify.FailureKind.Custom("compensated_has_uncompensated_steps"))
+    })
+
+    let bad_sp = flatline.state.verify_spec<BadActionsTransferMachine, TransferState, TransferEvent, TransferCmd>(
+        BadActionsTransferMachine {}
+    )
+    let bad_proof = verify.Spec.try_campaign(move bad_sp, .{
+        name: "mutant_bad_actions"
+        seed: 1
+        trials: 32
+        max_steps: 16
+    })
+    let v_bad = verify.breaks("offers_illegal_event", bad_proof, .{
+        kind: .Some(verify.FailureKind.StepNone)
+    })
+
+    verify.assert_all_break([v_skip, v_prem, v_bad])
+}

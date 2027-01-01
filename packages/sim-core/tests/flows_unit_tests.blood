@@ -1,0 +1,314 @@
+namespace flatline.sim.core
+
+priv fn test_queue_configs() -> Vec<flatline.runner.QueueConfig> fails { schedule.Error } {
+    flatline.sim.core.default_queue_configs(10_000_000, 0)?
+}
+
+priv fn step_all_queues_and_pumps(
+    queues: [flatline.runner.QueueConfig],
+    worker_id: str,
+    rounds: u64,
+) needs {
+    flatline.workflow.Store,
+    flatline.runner.ActivityExecutor,
+    flatline.runner.WorkflowDriver,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { flatline.runner.RunnerError } {
+    let iter: u64 = 0
+    for _ in 0u64..rounds {
+        iter += 1
+        let _ = flatline.runner.run_reaper_once(64)?
+        let _ = flatline.runner.run_timer_sweep_once(64)?
+        let _ = flatline.runner.run_signal_pump_once("${worker_id}:signals", 10_000_000_000, 64)?
+        for q in queues {
+            let _ = flatline.runner.poll_queue_once(q, worker_id, .None, .None, iter)?
+        }
+        let _ = flatline.runner.run_signal_pump_once("${worker_id}:signals", 10_000_000_000, 64)?
+    }
+}
+
+priv fn assert_world_conserved(snap: flatline.sim.core.WorldSnapshot) needs { std.test.Asserts } {
+    assert snap.bank_total == flatline.sim.core.INITIAL_BANK_TOTAL
+    assert snap.total_stock == flatline.sim.core.INITIAL_TOTAL_STOCK
+    assert snap.accounts.len() == flatline.sim.core.BANK_ACCOUNT_COUNT
+    assert snap.skus.len() == flatline.sim.core.SKU_COUNT
+    for sku in snap.skus {
+        assert sku.available + sku.reserved + sku.shipped == flatline.sim.core.INITIAL_SKU_STOCK
+    }
+}
+
+test "rng is deterministic across identical seeds and bounds ranges safely" {
+    let r1 = flatline.sim.core.Rng.new(42)
+    let r2 = flatline.sim.core.Rng.new(42)
+    let r3 = flatline.sim.core.Rng.new(43)
+    for _ in 0u64..16 {
+        let a = r1.next_u64()
+        let b = r2.next_u64()
+        assert a == b
+    }
+    let r0 = flatline.sim.core.Rng.new(0)
+    let r_one = flatline.sim.core.Rng.new(1)
+    let d1 = r0.next_u64()
+    let d2 = r_one.next_u64()
+    let d3 = r3.next_u64()
+    assert d1 != d2
+    assert d2 != d3
+
+    assert r1.range(0) == 0
+    for _ in 0u64..32 {
+        assert r1.range(7) < 7
+    }
+    assert !r1.chance_pct(0)
+    assert r1.chance_pct(100)
+}
+
+test "payment saga machine passes exhaustive pkg/verify proof and renders statechart" {
+    let sp = flatline.state.verify_spec<
+        flatline.sim.core.PaymentSagaMachine,
+        flatline.sim.core.PaymentSagaState,
+        flatline.sim.core.PaymentSagaEvent,
+        flatline.sim.core.PaymentSagaCmd,
+    >(flatline.sim.core.PaymentSagaMachine {})
+    let found = sp.try_explore(.{ name: "sim_payment_saga", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    assert found.space.states_len() >= 10
+    assert found.space.generated_edges() > 0
+
+    let chart = flatline.sim.core.render_payment_saga_statechart()
+    assert chart.contains("stateDiagram-v2")
+    assert chart.contains("Settled")
+    assert chart.contains("Compensated")
+}
+
+test "order fulfillment machine passes exhaustive pkg/verify proof and renders statechart" {
+    let sp = flatline.state.verify_spec<
+        flatline.sim.core.OrderFulfillmentMachine,
+        flatline.sim.core.OrderFulfillmentState,
+        flatline.sim.core.OrderFulfillmentEvent,
+        flatline.sim.core.OrderFulfillmentCmd,
+    >(flatline.sim.core.OrderFulfillmentMachine {})
+    let found = sp.try_explore(.{ name: "sim_order_fulfillment", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    assert found.space.states_len() >= 10
+    assert found.space.generated_edges() > 0
+
+    let chart = flatline.sim.core.render_order_fulfillment_statechart()
+    assert chart.contains("stateDiagram-v2")
+    assert chart.contains("Completed")
+    assert chart.contains("Compensated")
+}
+
+test "doc pipeline machine passes exhaustive pkg/verify proof and renders statechart" {
+    let sp = flatline.state.verify_spec<
+        flatline.sim.core.DocPipelineMachine,
+        flatline.sim.core.DocPipelineState,
+        flatline.sim.core.DocPipelineEvent,
+        flatline.sim.core.DocPipelineCmd,
+    >(flatline.sim.core.DocPipelineMachine {})
+    let found = sp.try_explore(.{ name: "sim_doc_pipeline", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    assert found.space.states_len() >= 8
+    assert found.space.generated_edges() > 0
+
+    let chart = flatline.sim.core.render_doc_pipeline_statechart()
+    assert chart.contains("stateDiagram-v2")
+    assert chart.contains("Indexed")
+    assert chart.contains("HumanReview")
+}
+
+test "batch parent and child machines pass exhaustive pkg/verify proofs and render statechart" {
+    let parent_sp = flatline.state.verify_spec<
+        flatline.sim.core.BatchParentMachine,
+        flatline.sim.core.BatchParentState,
+        flatline.sim.core.BatchParentEvent,
+        flatline.sim.core.BatchParentCmd,
+    >(flatline.sim.core.BatchParentMachine {})
+    let parent_found = parent_sp.try_explore(.{ name: "sim_batch_parent", deadlock: false })
+    parent_found.verdict.assert_proved()
+    assert parent_found.space.is_exhausted()
+    assert parent_found.space.states_len() >= 7
+    assert parent_found.space.generated_edges() > 0
+
+    let child_sp = flatline.state.verify_spec<
+        flatline.sim.core.BatchChildMachine,
+        flatline.sim.core.BatchChildState,
+        flatline.sim.core.BatchChildEvent,
+        flatline.sim.core.BatchChildCmd,
+    >(flatline.sim.core.BatchChildMachine {})
+    let child_found = child_sp.try_explore(.{ name: "sim_batch_child", deadlock: false })
+    child_found.verdict.assert_proved()
+    assert child_found.space.is_exhausted()
+    assert child_found.space.states_len() >= 5
+    assert child_found.space.generated_edges() > 0
+
+    let chart = flatline.sim.core.render_batch_parent_statechart()
+    assert chart.contains("stateDiagram-v2")
+    assert chart.contains("Converged")
+    assert chart.contains("Escalated")
+}
+
+test "external world enforces bank and sku conservation and detects duplicate execution" {
+    let world = flatline.sim.core.ExternalWorld.new(7)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+
+    assert_world_conserved(world.snapshot())
+    assert world.check_truth("k-debit-1") == flatline.sim.core.ExternalTruth.NotExecuted
+
+    // Valid payment flow: debit -> credit -> clearing -> finalize_clearing
+    let debit_res = world.execute_debit("k-debit-1", "tx-1", 0, 2_500)
+    assert debit_res.is_ok()
+    assert world.check_truth("k-debit-1") == flatline.sim.core.ExternalTruth.Succeeded
+    let s1 = world.snapshot()
+    assert_world_conserved(s1)
+    assert s1.accounts[0] == 97_500
+    assert s1.pending_clearing == 2_500
+
+    let credit_res = world.execute_credit("k-credit-1", "tx-1", 1, 2_500)
+    assert credit_res.is_ok()
+    assert_world_conserved(world.snapshot())
+
+    let clear_res = world.execute_clearing("k-clear-1", "tx-1", 1, 2_500)
+    assert clear_res.is_ok()
+    assert world.finalize_clearing("tx-1")
+    let s2 = world.snapshot()
+    assert_world_conserved(s2)
+    assert s2.accounts[0] == 97_500
+    assert s2.accounts[1] == 102_500
+    assert s2.pending_clearing == 0
+
+    // Valid rollback: debit -> credit -> reverse_credit -> refund_debit
+    assert world.execute_debit("k-debit-2", "tx-2", 2, 1_000).is_ok()
+    assert world.execute_credit("k-credit-2", "tx-2", 3, 1_000).is_ok()
+    assert world.execute_reverse_credit("k-rev-2", "tx-2", 3, 1_000).is_ok()
+    assert world.execute_refund_debit("k-ref-2", "tx-2", 2, 1_000).is_ok()
+    let s3 = world.snapshot()
+    assert_world_conserved(s3)
+    assert s3.accounts[2] == 100_000
+    assert s3.accounts[3] == 100_000
+    assert s3.pending_clearing == 0
+
+    // Valid inventory lifecycle: reserve -> authorize -> ship, and reserve -> release
+    let res_out = world.execute_reserve_stock("k-res-1", "ord-1", 0, 5)
+    assert res_out.is_ok()
+    let s4 = world.snapshot()
+    assert_world_conserved(s4)
+    assert s4.skus[0].available == 35
+    assert s4.skus[0].reserved == 5
+    assert s4.skus[0].shipped == 0
+
+    assert world.execute_authorize_card("k-auth-1", "ord-1", 5_000).is_ok()
+    assert world.execute_ship_order("k-ship-1", "ord-1", "res-ord-1").is_ok()
+    let s5 = world.snapshot()
+    assert_world_conserved(s5)
+    assert s5.skus[0].available == 35
+    assert s5.skus[0].reserved == 0
+    assert s5.skus[0].shipped == 5
+
+    assert world.execute_reserve_stock("k-res-2", "ord-2", 1, 8).is_ok()
+    assert world.execute_release_stock("k-rel-2", "ord-2", "res-ord-2").is_ok()
+    let s6 = world.snapshot()
+    assert_world_conserved(s6)
+    assert s6.skus[1].available == 40
+    assert s6.skus[1].reserved == 0
+
+    // Duplicate execution with identical idempotency key MUST increment double_executions
+    assert s6.double_executions == 0
+    let _ = world.execute_debit("k-debit-1", "tx-1", 0, 2_500)
+    let s7 = world.snapshot()
+    assert s7.double_executions == 1
+    assert s7.duplicate_keys.contains("k-debit-1")
+}
+
+test "simulation config, report, snapshot, error, terminal status, and runner config helpers" {
+    let profiles = [
+        flatline.sim.core.TrafficProfile.Steady
+        flatline.sim.core.TrafficProfile.BurstSpike
+        flatline.sim.core.TrafficProfile.ChaosStorm
+        flatline.sim.core.TrafficProfile.Combined
+    ]
+    for p in profiles {
+        let fc = flatline.sim.core.FaultConfig.for_profile(p)
+        let cfg = flatline.sim.core.Config.for_profile(7, p, flatline.sim.core.BackendKind.SimFs)
+        assert cfg.seed == 7
+        assert cfg.profile == p
+        assert cfg.backend == flatline.sim.core.BackendKind.SimFs
+        assert cfg.fault_config.crash_pct == fc.crash_pct
+        assert cfg.fault_config.disk_crash_interval > 0
+        let round_cfg = std.json.decode<flatline.sim.core.Config>(std.json.encode(cfg))?
+        assert round_cfg == cfg
+
+        let mem_cfg = flatline.sim.core.Config.for_profile(11, p, flatline.sim.core.BackendKind.Memory)
+        assert mem_cfg.backend == flatline.sim.core.BackendKind.Memory
+        assert mem_cfg.fault_config.disk_crash_interval == 0
+
+        let pg_cfg = flatline.sim.core.Config.for_profile(12, p, flatline.sim.core.BackendKind.Postgres)
+        assert pg_cfg.backend == flatline.sim.core.BackendKind.Postgres
+        assert pg_cfg.fault_config.disk_crash_interval == 0
+
+        let sq_cfg = flatline.sim.core.Config.for_profile(13, p, flatline.sim.core.BackendKind.Sqlite)
+        assert sq_cfg.backend == flatline.sim.core.BackendKind.Sqlite
+        assert sq_cfg.fault_config.disk_crash_interval == 0
+    }
+
+    let violation = flatline.sim.core.InvariantViolation {
+        invariant_name: "no_double_execution"
+        workflow_id: "pay:tx-1"
+        tick: 5
+        detail: "duplicate key"
+    }
+    let report = flatline.sim.core.Report {
+        seed: 7
+        profile: flatline.sim.core.TrafficProfile.Combined
+        backend: flatline.sim.core.BackendKind.Memory
+        payments: flatline.sim.core.FlowCounters { submitted: 1, completed: 1 }
+        violations: [violation.clone()]
+    }
+    let decoded_report = std.json.decode<flatline.sim.core.Report>(std.json.encode(report))?
+    assert decoded_report == report
+
+    let live = flatline.sim.core.LiveSnapshot {
+        seed: 7
+        tick: 5
+        total_ticks: 120
+        last_event: "tick"
+        violations: [violation.clone()]
+    }
+    let decoded_live = std.json.decode<flatline.sim.core.LiveSnapshot>(std.json.encode(live))?
+    assert decoded_live == live
+
+    let err_default = flatline.sim.core.Error.InvariantFailed {
+        seed: 7
+        profile: flatline.sim.core.TrafficProfile.ChaosStorm
+        backend: flatline.sim.core.BackendKind.SimFs
+        violations: [violation.clone()]
+    }
+    assert std.text.show(err_default).contains("InvariantFailed")
+    let err_with_report = flatline.sim.core.Error.InvariantFailed {
+        seed: 7
+        profile: flatline.sim.core.TrafficProfile.ChaosStorm
+        backend: flatline.sim.core.BackendKind.SimFs
+        violations: [violation]
+        report: .Some(report)
+    }
+    assert std.text.show(err_with_report).contains("InvariantFailed")
+
+    assert flatline.sim.core.is_terminal_status(flatline.sim.core.WF_PAYMENT_SAGA, "Settled")
+    assert flatline.sim.core.is_terminal_status(flatline.sim.core.WF_PAYMENT_SAGA, "Compensated")
+    assert !flatline.sim.core.is_terminal_status(flatline.sim.core.WF_PAYMENT_SAGA, "Clearing")
+    assert flatline.sim.core.is_terminal_status(flatline.sim.core.WF_ORDER_FULFILLMENT, "Completed")
+    assert flatline.sim.core.is_terminal_status(flatline.sim.core.WF_DOC_PIPELINE, "Indexed")
+    assert flatline.sim.core.is_terminal_status(flatline.sim.core.WF_DOC_PIPELINE, "Rejected")
+    assert flatline.sim.core.is_terminal_status(flatline.sim.core.WF_BATCH_PARENT, "Converged")
+    assert flatline.sim.core.is_terminal_status(flatline.sim.core.WF_BATCH_PARENT, "Escalated")
+    assert !flatline.sim.core.is_terminal_status(flatline.sim.core.WF_BATCH_PARENT, "CompletedPartial")
+    assert flatline.sim.core.is_terminal_status(flatline.sim.core.WF_BATCH_CHILD, "Succeeded")
+    assert !flatline.sim.core.is_terminal_status(flatline.sim.core.WF_BATCH_CHILD, "DeadLettered")
+
+    let rcfg = default_runner_config("sim-worker", 10_000_000, 100)?
+    flatline.runner.validate_runner_config(rcfg)?
+    assert rcfg.queues.len() == 5
+}

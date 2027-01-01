@@ -1,0 +1,342 @@
+namespace flatline.patterns.e2e_legal_tests
+
+@tag("vm_only")
+test "e2e legal document pipeline runs dedupe, dynamic routing, slow OCR heartbeat, fallback tier, human SLA approval, and partial DLQ batch convergence" (seed: u64, mut _t: std.Tape) {
+    let _ = seed
+    let fast_policy = flatline.workflow.RetryPolicy.exponential_capped(
+        schedule.ms(50),
+        schedule.ms(100),
+        2,
+        .Range { min_bps: 10000, max_bps: 10000 },
+    )?
+
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let sim_ctrl = std.sync.Shared.new_mutex(LegalSimControl {
+        corrupt_ocr_fault_active: true
+        slow_ocr_enabled: true
+        slow_ocr_chunks_completed: 0
+    })
+    defer std.sync.Shared.release_mutex(move sim_ctrl)
+
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    let on_human_escalated = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move on_human_escalated)
+
+    let on_batch_rev1 = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move on_batch_rev1)
+
+    let on_batch_converged = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move on_batch_converged)
+
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        flatline.workflow.Store.Memory(store.handle()),
+        LegalActivityExecutor(sim_ctrl.share()),
+        LegalWorkflowDriver(
+            on_human_escalated.share(),
+            on_batch_rev1.share(),
+            on_batch_converged.share(),
+        ),
+    } {
+        let batch_id = "batch-legal-vm"
+        let barrier_id = "barrier-legal-vm"
+        init_legal_batch(batch_id, barrier_id, 5)?
+
+        // Submit 5 document requests where Doc 1b shares Doc 1's content hash dedupe_key.
+        let r1 = submit_legal_doc(batch_id, barrier_id, "doc-1", "sha256:native-en-001", DocKind.NativeEnglishPdf)?
+        assert r1 is .Created(_)
+
+        let r1b = submit_legal_doc(batch_id, barrier_id, "doc-1b", "sha256:native-en-001", DocKind.NativeEnglishPdf)?
+        match r1b {
+            .Deduplicated { existing_workflow_id, .. } => assert existing_workflow_id == "doc-1"
+            .Created(_) => assert false
+        }
+        assert flatline.workflow.Store.find_by_dedupe_key("sha256:native-en-001")? == .Some("doc-1")
+        assert (try flatline.workflow.Store.load_workflow("doc-1b")) is .Err(flatline.workflow.StoreError.NotFound { .. })
+        assert flatline.workflow.Store.list_intents("doc-1b")?.is_empty()
+
+        let r2 = submit_legal_doc(batch_id, barrier_id, "doc-2", "sha256:scanned-es-002", DocKind.ScannedSpanishPdf)?
+        assert r2 is .Created(_)
+        let r3 = submit_legal_doc(batch_id, barrier_id, "doc-3", "sha256:blurry-en-003", DocKind.BlurryScan)?
+        assert r3 is .Created(_)
+        let r4 = submit_legal_doc(batch_id, barrier_id, "doc-4", "sha256:corrupt-en-004", DocKind.CorruptScan)?
+        assert r4 is .Created(_)
+
+        let (_, pre_seal_batch) = flatline.workflow.load_state<LegalBatchState>(batch_id, 1, identity_upcast)?
+        assert pre_seal_batch.deduplicated_count == 1
+        assert pre_seal_batch.tracker == flatline.patterns.BatchTracker.Ingesting {
+            expected_total: 5
+            submitted: 4
+        }
+
+        // Transition parent BatchTracker via begin_waiting(4) after deduplicating 5 -> 4 unique docs.
+        let _ = flatline.workflow.apply_event<LegalBatchMachine, LegalBatchState, LegalBatchEvent, ()>(
+            LegalBatchMachine {},
+            batch_id,
+            1,
+            LegalBatchEvent.SealAfterDedupe { unique_total: 4 },
+            flatline.workflow.ApplyEventOptions { status_tag: "WaitingBarrier" },
+            identity_upcast,
+            encode_batch_cmd,
+        )?
+
+        let t0 = wall_now_ns()
+        flatline.workflow.create_batch_barrier(flatline.workflow.BatchBarrier {
+            barrier_id: barrier_id.clone()
+            parent_workflow_id: batch_id.clone()
+            completion_event: "BatchBarrierUpdated"
+            total: 4
+            created_at_ns: t0
+            updated_at_ns: t0
+        })?
+
+        let runner_config = flatline.runner.Config {
+            worker_id: "legal-vm-runner"
+            queues: [
+                flatline.runner.QueueConfig {
+                    queue: "classify"
+                    max_concurrency: 4
+                    lease_ttl_ns: 2_000_000_000
+                    heartbeat_interval_ns: 500_000_000
+                    retry_policy: fast_policy.clone()
+                    poll_interval_ns: 20_000_000
+                }
+                flatline.runner.QueueConfig {
+                    queue: "ocr"
+                    max_concurrency: 3
+                    lease_ttl_ns: 2_000_000_000
+                    heartbeat_interval_ns: 500_000_000
+                    retry_policy: fast_policy.clone()
+                    failure_action: flatline.workflow.FailureAction.SendToDeadLetter
+                    poll_interval_ns: 20_000_000
+                }
+                flatline.runner.QueueConfig {
+                    queue: "translate"
+                    max_concurrency: 2
+                    lease_ttl_ns: 2_000_000_000
+                    heartbeat_interval_ns: 500_000_000
+                    retry_policy: fast_policy.clone()
+                    poll_interval_ns: 20_000_000
+                }
+                flatline.runner.QueueConfig {
+                    queue: "enrich"
+                    max_concurrency: 4
+                    lease_ttl_ns: 2_000_000_000
+                    heartbeat_interval_ns: 500_000_000
+                    retry_policy: fast_policy
+                    poll_interval_ns: 20_000_000
+                }
+            ]
+            reaper_interval_ns: 500_000_000
+            timer_interval_ns: 500_000_000
+            signal_interval_ns: 10_000_000
+            signal_lease_ttl_ns: 5_000_000_000
+        }
+
+        let run_res: std.Result<flatline.runner.Stats, flatline.runner.RunnerError> =
+            .Ok(flatline.runner.Stats {})
+        let orch_res: std.Result<VmOrchReport, flatline.workflow.WorkflowError> =
+            .Ok(VmOrchReport {})
+
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                let r_human = on_human_escalated.share()
+                defer std.tasks.CancelSource.close(move r_human)
+                let r_rev1 = on_batch_rev1.share()
+                defer std.tasks.CancelSource.close(move r_rev1)
+                let r_conv = on_batch_converged.share()
+                defer std.tasks.CancelSource.close(move r_conv)
+
+                // LIFO defers: cancel r_stop first, then wake all milestone waiters before closing.
+                defer r_conv.cancel()
+                defer r_rev1.cancel()
+                defer r_human.cancel()
+                defer r_stop.cancel()
+
+                flatline.runner.run_until_cancelled(runner_config, r_stop)?
+            }
+
+            let orchestrator_task = fork {
+                let o_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move o_stop)
+                defer o_stop.cancel()
+
+                let o_human = on_human_escalated.share()
+                defer std.tasks.CancelSource.close(move o_human)
+                let o_rev1 = on_batch_rev1.share()
+                defer std.tasks.CancelSource.close(move o_rev1)
+                let o_conv = on_batch_converged.share()
+                defer std.tasks.CancelSource.close(move o_conv)
+                let o_ctrl = sim_ctrl.share()
+                defer std.sync.Shared.release_mutex(move o_ctrl)
+
+                run_vm_orchestrator(
+                    batch_id,
+                    o_stop,
+                    o_human,
+                    o_rev1,
+                    o_conv,
+                    o_ctrl,
+                )?
+            }
+
+            orch_res = std.tasks.Task.join(move orchestrator_task)
+            run_res = std.tasks.Task.join(move runner_task)
+        }
+
+        // Check runner result before orchestrator so fatal RunnerError is never masked.
+        let stats = run_res?
+        let orch = orch_res?
+
+        assert orch.aborted_reason.is_empty()
+        assert orch.human_escalated
+        match orch.doc3_waiting {
+            .Some(doc3_waiting) => {
+                assert doc3_waiting.phase == LegalDocPhase.WaitingHumanReview
+                assert doc3_waiting.sla_timer_id == "sla:doc-3"
+                assert routes_have_human_escalation(doc3_waiting.route_history)
+            }
+            .None => assert false
+        }
+        assert orch.dup_timer_already_exists
+        assert orch.human_signal_sent
+        assert orch.rev1_reached
+        match orch.rev1_batch {
+            .Some(rev1_batch) => {
+                assert rev1_batch.tracker == flatline.patterns.BatchTracker.CompletedWithReport {
+                    total: 4
+                    succeeded: 3
+                    failed: 0
+                    dead_lettered: 1
+                    revision: 1
+                }
+                assert !rev1_batch.tracker.is_fully_converged()
+                assert_batch_invariants_clean(rev1_batch)
+            }
+            .None => assert false
+        }
+        assert orch.sla_cancel_returned_false
+        assert orch.dlq_count == 1
+        assert orch.dlq_workflow_id == "doc-4"
+        assert orch.dlq_status == .Some(flatline.workflow.ActivityStatus.DeadLetter)
+        assert orch.dlq_attempt_before == 3
+        assert orch.replayed_status == .Some(flatline.workflow.ActivityStatus.Pending)
+        assert orch.replayed_retry_attempt == 0
+        assert orch.replayed_attempt == orch.dlq_attempt_before
+        assert orch.converged_reached
+
+        assert stats.signal_errors == 0
+        assert stats.unknown_outcomes == 0
+        assert stats.reaped == 0
+        assert stats.lease_losses == 0
+        assert stats.timers_fired == 0
+        assert stats.heartbeats >= 4
+        assert stats.dead_lettered == 1
+        assert stats.retried == 2
+
+        // Verify Doc 1: native English PDF skipped OCR & translation via RouteDecision.SkipTo(.Enrich).
+        let (_, doc1) = flatline.workflow.load_state<LegalDocState>("doc-1", 1, identity_upcast)?
+        assert doc1.phase == LegalDocPhase.Succeeded
+        assert !doc1.human_approved
+        assert routes_contain(doc1.route_history, flatline.patterns.RouteDecision.SkipTo(LegalStage.Enrich))
+        let doc1_intents = flatline.workflow.Store.list_intents("doc-1")?
+        assert doc1_intents.len() == 2
+        assert count_intents_on_queue(doc1_intents, "classify") == 1
+        assert count_intents_on_queue(doc1_intents, "ocr") == 0
+        assert count_intents_on_queue(doc1_intents, "translate") == 0
+        assert count_intents_on_queue(doc1_intents, "enrich") == 1
+
+        // Verify Doc 2: slow OCR heartbeated with preserved progress_json, fell back to Tier 1, translated, enriched.
+        let chunks = std.sync.Shared.with_mutex(sim_ctrl) { mut ctrl => ctrl.slow_ocr_chunks_completed }
+        assert chunks == 5
+        let (_, doc2) = flatline.workflow.load_state<LegalDocState>("doc-2", 1, identity_upcast)?
+        assert doc2.phase == LegalDocPhase.Succeeded
+        assert doc2.ocr_tier == 1
+        assert doc2.ocr_confidence_bps == 9_400
+        assert doc2.translated_text == "en[es]:contrato-es-doc-2"
+        assert doc2.enriched_text == "enriched(auto):en[es]:contrato-es-doc-2"
+        assert routes_contain(
+            doc2.route_history,
+            flatline.patterns.RouteDecision.FallbackTier { stage: LegalStage.Ocr, tier: 1 },
+        )
+        assert routes_contain(
+            doc2.route_history,
+            flatline.patterns.RouteDecision.Advance(LegalStage.Translate),
+        )
+        let doc2_intents = flatline.workflow.Store.list_intents("doc-2")?
+        assert doc2_intents.len() == 5
+        assert count_intents_on_queue(doc2_intents, "ocr") == 2
+        assert count_intents_on_queue(doc2_intents, "translate") == 1
+        let saw_doc2_progress = false
+        for intent in doc2_intents {
+            assert intent.status == flatline.workflow.ActivityStatus.Succeeded
+            if intent.queue == "ocr" {
+                let ocr_in = decode_json_wf<OcrPayload>(intent.payload_json)?
+                if ocr_in.tier == 0 {
+                    assert intent.progress_json == "{\"page\":5,\"total_pages\":5}"
+                    saw_doc2_progress = true
+                }
+            }
+        }
+        assert saw_doc2_progress
+        let doc2_audit = flatline.workflow.Store.audit_log("doc-2")?
+        assert_audit_seq_contiguous(doc2_audit)
+        assert audit_has_kind(doc2_audit, flatline.workflow.AuditKind.ActivityHeartbeated)
+
+        // Verify Doc 3: escalated to human, approved externally, SLA timer atomically cancelled.
+        let (_, doc3) = flatline.workflow.load_state<LegalDocState>("doc-3", 1, identity_upcast)?
+        assert doc3.phase == LegalDocPhase.Succeeded
+        assert doc3.human_approved
+        assert doc3.reviewer == "counsel-1"
+        assert doc3.sla_timer_id.is_empty()
+        assert doc3.enriched_text == "enriched(human):counsel-verified-doc-3"
+        assert routes_have_human_escalation(doc3.route_history)
+        assert !flatline.workflow.cancel_timer("sla:doc-3")?
+
+        // Verify Doc 4: replayed from DLQ with strictly monotonic attempt fencing, completed & enriched.
+        let (_, doc4) = flatline.workflow.load_state<LegalDocState>("doc-4", 1, identity_upcast)?
+        assert doc4.phase == LegalDocPhase.Succeeded
+        assert !doc4.dead_letter_intent_key.is_empty()
+        assert doc4.enriched_text == "enriched(auto):repaired-ocr-doc-4"
+        let doc4_ocr = flatline.workflow.Store.load_intent(doc4.dead_letter_intent_key)?
+        assert doc4_ocr.status == flatline.workflow.ActivityStatus.Succeeded
+        assert doc4_ocr.attempt == orch.dlq_attempt_before + 1
+        let doc4_audit = flatline.workflow.Store.audit_log("doc-4")?
+        assert_audit_seq_contiguous(doc4_audit)
+        assert audit_has_kind(doc4_audit, flatline.workflow.AuditKind.ActivityDeadLettered)
+        assert audit_has_kind(doc4_audit, flatline.workflow.AuditKind.DeadLetterReplayed)
+
+        // Verify converged parent BatchTracker, BatchBarrier, and empty DLQ.
+        let final_batch_env = flatline.workflow.Store.load_workflow(batch_id)?
+        assert final_batch_env.status_tag == "Converged"
+        let (_, final_batch) = flatline.workflow.load_state<LegalBatchState>(batch_id, 1, identity_upcast)?
+        assert final_batch.batch_id == batch_id
+        assert final_batch.barrier_id == barrier_id
+        assert final_batch.deduplicated_count == 1
+        assert final_batch.tracker == flatline.patterns.BatchTracker.CompletedWithReport {
+            total: 4
+            succeeded: 4
+            failed: 0
+            dead_lettered: 0
+            revision: 2
+        }
+        assert final_batch.tracker.is_fully_converged()
+        assert_batch_invariants_clean(final_batch)
+
+        let final_barrier = flatline.workflow.Store.load_barrier(barrier_id)?
+        assert final_barrier.completed
+        assert final_barrier.revision == 2
+        assert final_barrier.total == 4
+        assert final_barrier.succeeded == 4
+        assert final_barrier.failed == 0
+        assert final_barrier.dead_lettered == 0
+        assert flatline.workflow.Store.list_dead_letters(.None, 16)?.is_empty()
+    }
+}

@@ -55,7 +55,7 @@ export const pageMachines: Workflow[] = pagination.map(([publisher, service, ind
         (fields ? " Required input fields include " + fields + "." : "") + (pageSize ? " The page size field is " + pageSize + "." : ""),
       boundary:"The publication supplies wire fields. Receipt fencing, cycle detection, generation isolation and limits are local policy. Verify that the response projection includes the list, cursor and partial indicators. Normalise a confirmed end to an empty continuation name and zero handle. Reject unknown terminal semantics."},
     reference: example("PageRule","Shared traversal reducer over this exact field binding. Synthetic tests cover request scope, continuation mapping, receipt order, stale replies, expiry and cycle detection. The adapter owns transport, durable staging and source consistency.",
-      "packages/patterns/page.blood","packages/patterns/page_tests.blood","PageRule"),
+      "packages/patterns/page.blood","packages/patterns/tests/unit/page_tests.blood","PageRule"),
     ...chart("Initial",["Complete","Held","Rebuild"],transitions,paths),
   };
 });

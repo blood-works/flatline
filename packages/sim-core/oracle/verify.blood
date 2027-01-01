@@ -1,0 +1,440 @@
+namespace flatline.sim.core
+
+/// Verify all 6 continuous simulation invariants against `ExternalWorld` and `flatline.workflow.Store`:
+/// 1. `no_double_execution`: zero duplicate external executions across all idempotency keys.
+/// 2. `money_conserved`: exact bank conservation (`sum(accounts) + pending_clearing == INITIAL_BANK_TOTAL`),
+///    settled/refunded clearing truth alignment, and zero orphaned clearing escrow when drained.
+/// 3. `inventory_conserved`: exact per-SKU and global stock conservation (`40` per SKU, `240` total),
+///    shipped/released reservation truth alignment, and zero leaked reservations when drained.
+/// 4. `store_invariants`: valid typed state + status tag, contiguous 1..N audit sequence, monotonic
+///    workflow revisions, fenced intent leases, zero orphaned intents on terminal workflows, and
+///    1-to-1 `BatchBarrier` consistency against child workflows.
+/// 5. `unknown_outcome_soundness`: every `UnknownOutcome` intent is never silently auto-retried
+///    and reconciliations match `ExternalWorld` ground truth.
+/// 6. `liveness_drained` (when `require_drained == true`): 100% terminal workflows, zero pending/in-flight/
+///    unknown/DLQ intents, zero paused queues, zero unacked signals, and zero due unfired timers.
+pub fn verify_invariants(
+    world: ExternalWorld,
+    tracked_ids: Vec<str>,
+    tick: u64,
+    require_drained: bool,
+) -> Vec<InvariantViolation> needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let violations: Vec<InvariantViolation> = []
+    let snap = world.snapshot()
+
+    // Invariant 1, 2, 3: world-level conservation and duplicate checks
+    check_no_double_execution(snap, tick, mut violations)
+    check_world_money_totals(snap, tick, mut violations)
+    check_world_inventory_totals(snap, tick, mut violations)
+
+    // Collect deduplicated union of tracked_ids and all workflows present in Store.
+    let all_ids: Vec<str> = []
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for id in tracked_ids {
+        if !seen.contains(id) {
+            seen.insert(id.clone(), true)
+            all_ids.push(id.clone())
+        }
+    }
+    let store_workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+        limit: ORACLE_LIST_LIMIT
+    }) catch {
+        err => fail Error.Store(err)
+    }
+    for env in store_workflows {
+        if !seen.contains(env.workflow_id) {
+            seen.insert(env.workflow_id.clone(), true)
+            all_ids.push(env.workflow_id.clone())
+        }
+    }
+
+    let expected_escalated_escrow: u64 = 0
+    let expected_shipped = Vec.filled(SKU_COUNT, 0u64)
+    let expected_escalated_reserved = Vec.filled(SKU_COUNT, 0u64)
+
+    for wf_id in all_ids {
+        let env = match try flatline.workflow.Store.load_workflow(wf_id) {
+            .Ok(e) => e
+            .Err(flatline.workflow.StoreError.NotFound { .. }) => {
+                push_violation(
+                    mut violations,
+                    "store_invariants",
+                    wf_id,
+                    tick,
+                    "tracked workflow_id not found in Store",
+                )
+                continue
+            }
+            .Err(err) => fail Error.Store(err)
+        }
+
+        let terminal = is_terminal_status(env.workflow_type, env.status_tag)
+        if require_drained && !terminal {
+            push_violation(
+                mut violations,
+                "liveness_drained",
+                wf_id,
+                tick,
+                "workflow of type '${env.workflow_type}' is not terminal (status_tag='${env.status_tag}')",
+            )
+        }
+
+        // Decode typed state, run pure machine invariants, check status_tag & world alignment.
+        match env.workflow_type {
+            "sim.payment.saga" => {
+                let decoded = try flatline.workflow.decode_snapshot_with_upcast<PaymentSagaState>(
+                    env,
+                    FLOW_SCHEMA_VERSION,
+                    identity_upcast,
+                )
+                match decoded {
+                    .Ok(st) => {
+                        let expected_tag = payment_phase_tag(st.phase)
+                        if env.status_tag != expected_tag {
+                            push_violation(
+                                mut violations,
+                                "store_invariants",
+                                wf_id,
+                                tick,
+                                "PaymentSaga status_tag '${env.status_tag}' != decoded phase '$expected_tag'",
+                            )
+                        }
+                        let m_viols: Vec<flatline.state.InvariantViolation> = []
+                        PaymentSagaMachine {}.check_invariants(st, mut m_viols)
+                        push_machine_violations(mut violations, "store_invariants", wf_id, tick, m_viols)
+
+                        if st.phase == PaymentPhase.Settled {
+                            if !world.is_transfer_settled(st.transfer_id)
+                                || world.is_transfer_refunded(st.transfer_id)
+                            {
+                                push_violation(
+                                    mut violations,
+                                    "money_conserved",
+                                    wf_id,
+                                    tick,
+                                    "Settled payment '${st.transfer_id}' disagrees with ExternalWorld clearing truth",
+                                )
+                            }
+                        } else if st.phase == PaymentPhase.Compensated {
+                            if !st.debit_ref.is_empty()
+                                && (!world.is_transfer_refunded(st.transfer_id)
+                                    || world.is_transfer_settled(st.transfer_id))
+                            {
+                                push_violation(
+                                    mut violations,
+                                    "money_conserved",
+                                    wf_id,
+                                    tick,
+                                    "Compensated payment '${st.transfer_id}' was not refunded in ExternalWorld",
+                                )
+                            }
+                        } else if st.phase == PaymentPhase.Escalated {
+                            expected_escalated_escrow = std.u64.saturating_add(
+                                expected_escalated_escrow,
+                                st.amount,
+                            )
+                        }
+                    }
+                    .Err(err) => {
+                        push_violation(
+                            mut violations,
+                            "store_invariants",
+                            wf_id,
+                            tick,
+                            "failed to decode PaymentSagaState: ${std.text.show(err)}",
+                        )
+                    }
+                }
+            }
+            "sim.order.fulfillment" => {
+                let decoded = try flatline.workflow.decode_snapshot_with_upcast<OrderFulfillmentState>(
+                    env,
+                    FLOW_SCHEMA_VERSION,
+                    identity_upcast,
+                )
+                match decoded {
+                    .Ok(st) => {
+                        let expected_tag = order_phase_tag(st.phase)
+                        if env.status_tag != expected_tag {
+                            push_violation(
+                                mut violations,
+                                "store_invariants",
+                                wf_id,
+                                tick,
+                                "OrderFulfillment status_tag '${env.status_tag}' != decoded phase '$expected_tag'",
+                            )
+                        }
+                        let m_viols: Vec<flatline.state.InvariantViolation> = []
+                        OrderFulfillmentMachine {}.check_invariants(st, mut m_viols)
+                        push_machine_violations(mut violations, "store_invariants", wf_id, tick, m_viols)
+
+                        if st.phase == OrderPhase.Completed {
+                            if !world.is_order_shipped(st.order_id) {
+                                push_violation(
+                                    mut violations,
+                                    "inventory_conserved",
+                                    wf_id,
+                                    tick,
+                                    "Completed order '${st.order_id}' is not marked shipped in ExternalWorld",
+                                )
+                            }
+                            if st.sku_id < SKU_COUNT {
+                                expected_shipped[st.sku_id] = std.u64.saturating_add(
+                                    expected_shipped[st.sku_id],
+                                    st.quantity,
+                                )
+                            }
+                        } else if st.phase == OrderPhase.Compensated {
+                            if !st.reservation_id.is_empty()
+                                && (!world.is_order_released(st.order_id)
+                                    || world.is_order_shipped(st.order_id))
+                            {
+                                push_violation(
+                                    mut violations,
+                                    "inventory_conserved",
+                                    wf_id,
+                                    tick,
+                                    "Compensated order '${st.order_id}' leaked its stock reservation in ExternalWorld",
+                                )
+                            }
+                        } else if st.phase == OrderPhase.Escalated {
+                            if st.sku_id < SKU_COUNT {
+                                expected_escalated_reserved[st.sku_id] = std.u64.saturating_add(
+                                    expected_escalated_reserved[st.sku_id],
+                                    st.quantity,
+                                )
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        push_violation(
+                            mut violations,
+                            "store_invariants",
+                            wf_id,
+                            tick,
+                            "failed to decode OrderFulfillmentState: ${std.text.show(err)}",
+                        )
+                    }
+                }
+            }
+            "sim.doc.pipeline" => {
+                let decoded = try flatline.workflow.decode_snapshot_with_upcast<DocPipelineState>(
+                    env,
+                    FLOW_SCHEMA_VERSION,
+                    identity_upcast,
+                )
+                match decoded {
+                    .Ok(st) => {
+                        let expected_tag = doc_phase_tag(st.phase)
+                        if env.status_tag != expected_tag {
+                            push_violation(
+                                mut violations,
+                                "store_invariants",
+                                wf_id,
+                                tick,
+                                "DocPipeline status_tag '${env.status_tag}' != decoded phase '$expected_tag'",
+                            )
+                        }
+                        let m_viols: Vec<flatline.state.InvariantViolation> = []
+                        DocPipelineMachine {}.check_invariants(st, mut m_viols)
+                        push_machine_violations(mut violations, "store_invariants", wf_id, tick, m_viols)
+
+                        if st.phase == DocPhase.Indexed && !world.is_doc_indexed(st.doc_id) {
+                            push_violation(
+                                mut violations,
+                                "store_invariants",
+                                wf_id,
+                                tick,
+                                "Indexed doc '${st.doc_id}' is missing from ExternalWorld index",
+                            )
+                        }
+                    }
+                    .Err(err) => {
+                        push_violation(
+                            mut violations,
+                            "store_invariants",
+                            wf_id,
+                            tick,
+                            "failed to decode DocPipelineState: ${std.text.show(err)}",
+                        )
+                    }
+                }
+            }
+            "sim.batch.etl" => {
+                let decoded = try flatline.workflow.decode_snapshot_with_upcast<BatchParentState>(
+                    env,
+                    FLOW_SCHEMA_VERSION,
+                    identity_upcast,
+                )
+                match decoded {
+                    .Ok(st) => {
+                        let expected_tag = batch_parent_phase_tag(st.phase)
+                        if env.status_tag != expected_tag {
+                            push_violation(
+                                mut violations,
+                                "store_invariants",
+                                wf_id,
+                                tick,
+                                "BatchParent status_tag '${env.status_tag}' != decoded phase '$expected_tag'",
+                            )
+                        }
+                        let m_viols: Vec<flatline.state.InvariantViolation> = []
+                        BatchParentMachine {}.check_invariants(st, mut m_viols)
+                        push_machine_violations(mut violations, "store_invariants", wf_id, tick, m_viols)
+                        check_batch_parent_barrier(wf_id, st, tick, require_drained, mut violations)?
+                    }
+                    .Err(err) => {
+                        push_violation(
+                            mut violations,
+                            "store_invariants",
+                            wf_id,
+                            tick,
+                            "failed to decode BatchParentState: ${std.text.show(err)}",
+                        )
+                    }
+                }
+            }
+            "sim.batch.child" => {
+                let decoded = try flatline.workflow.decode_snapshot_with_upcast<BatchChildState>(
+                    env,
+                    FLOW_SCHEMA_VERSION,
+                    identity_upcast,
+                )
+                match decoded {
+                    .Ok(st) => {
+                        let expected_tag = batch_child_phase_tag(st.phase)
+                        if env.status_tag != expected_tag {
+                            push_violation(
+                                mut violations,
+                                "store_invariants",
+                                wf_id,
+                                tick,
+                                "BatchChild status_tag '${env.status_tag}' != decoded phase '$expected_tag'",
+                            )
+                        }
+                        let m_viols: Vec<flatline.state.InvariantViolation> = []
+                        BatchChildMachine {}.check_invariants(st, mut m_viols)
+                        push_machine_violations(mut violations, "store_invariants", wf_id, tick, m_viols)
+                    }
+                    .Err(err) => {
+                        push_violation(
+                            mut violations,
+                            "store_invariants",
+                            wf_id,
+                            tick,
+                            "failed to decode BatchChildState: ${std.text.show(err)}",
+                        )
+                    }
+                }
+            }
+            _ => {
+                push_violation(
+                    mut violations,
+                    "store_invariants",
+                    wf_id,
+                    tick,
+                    "unexpected workflow_type '${env.workflow_type}'",
+                )
+            }
+        }
+
+        let audits = flatline.workflow.Store.audit_log(wf_id) catch {
+            err => fail Error.Store(err)
+        }
+        let intents = flatline.workflow.Store.list_intents(wf_id) catch {
+            err => fail Error.Store(err)
+        }
+
+        check_audit_and_unknown_soundness(world, env, audits, intents, tick, mut violations)
+        check_intents_for_workflow(world, env, intents, terminal, tick, require_drained, mut violations)
+    }
+
+    if require_drained {
+        // Exact drained clearing escrow and per-SKU reserved/shipped accounting.
+        if snap.pending_clearing != expected_escalated_escrow {
+            push_violation(
+                mut violations,
+                "money_conserved",
+                "",
+                tick,
+                "drained pending_clearing (${snap.pending_clearing}) != escalated payment escrow ($expected_escalated_escrow)",
+            )
+        }
+        for sku_idx in 0u64..snap.skus.len() {
+            if sku_idx < SKU_COUNT {
+                let sku = snap.skus[sku_idx]
+                if sku.reserved != expected_escalated_reserved[sku_idx] {
+                    push_violation(
+                        mut violations,
+                        "inventory_conserved",
+                        "",
+                        tick,
+                        "drained SKU $sku_idx leaked reservation: reserved=${sku.reserved}, expected escalated reserved=${expected_escalated_reserved[sku_idx]}",
+                    )
+                }
+                if sku.shipped != expected_shipped[sku_idx] {
+                    push_violation(
+                        mut violations,
+                        "inventory_conserved",
+                        "",
+                        tick,
+                        "drained SKU $sku_idx shipped mismatch: shipped=${sku.shipped}, expected completed orders=${expected_shipped[sku_idx]}",
+                    )
+                }
+            }
+        }
+
+        // Invariant 6: zero remaining DLQ intents, paused queues, pending signals, or due timers.
+        let dlqs = flatline.workflow.Store.list_dead_letters(.None, 128) catch {
+            err => fail Error.Store(err)
+        }
+        if !dlqs.is_empty() {
+            push_violation(
+                mut violations,
+                "liveness_drained",
+                dlqs[0].workflow_id,
+                tick,
+                "drained check failed: ${dlqs.len()} DeadLetter intent(s) remain",
+            )
+        }
+
+        let queues = [
+            QUEUE_PAYMENTS
+            QUEUE_ORDERS
+            QUEUE_DOCS
+            QUEUE_BATCH_PARENT
+            QUEUE_BATCH_CHILD
+        ]
+        for q in queues {
+            let paused = flatline.workflow.Store.is_queue_paused(q) catch {
+                err => fail Error.Store(err)
+            }
+            if paused {
+                push_violation(
+                    mut violations,
+                    "liveness_drained",
+                    "",
+                    tick,
+                    "drained check failed: queue '$q' is still paused",
+                )
+            }
+        }
+
+        let now_ns = wall_now_ns()
+        // Looking for remaining work must never fire a timer or steal a lease.
+        let pending = flatline.workflow.Store.pending_delivery(now_ns) catch {
+            err => fail Error.Store(err)
+        }
+        if pending is .Some(workflow_id) {
+            push_violation(
+                mut violations,
+                "liveness_drained",
+                workflow_id,
+                tick,
+                "due timer or unacknowledged signal remains",
+            )
+        }
+    }
+
+    violations
+}

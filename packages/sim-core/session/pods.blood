@@ -1,0 +1,444 @@
+namespace flatline.sim.core
+
+priv fn step_pod_slot(
+    mut slot: ActivePodSlot,
+    mut s_state: Session,
+    policy: flatline.workflow.RetryPolicy,
+    tick: u64,
+    next_seq_in: u64,
+    emit_visual: bool,
+    dlq_parked_in: u64,
+    mut events: Vec<VisualEvent>,
+) -> (u64, u64) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+    let next_seq = next_seq_in
+    let dlq_parked = dlq_parked_in
+    if slot.crashed_cooldown > 0 {
+        slot.crashed_cooldown -= 1
+    }
+
+    let taken = std.mem.replace(mut slot.ticket, .None)
+    match move taken {
+        .Some(ticket) => {
+            if slot.ticks_remaining > 1 {
+                let hb_res = try flatline.workflow.heartbeat_activity(
+                    mut ticket,
+                    slot.lease_duration_ns,
+                    .None,
+                )
+                match hb_res {
+                    .Ok(_) => {
+                        slot.ticks_remaining -= 1
+                        let wf_id = ticket.workflow_id()
+                        let attempt = ticket.attempt()
+                        let pct = std.num.min(
+                            (slot.ticks_remaining * 100) / std.num.max(slot.total_ticks, 1),
+                            100,
+                        )
+                        let old_ticket = std.mem.replace(mut slot.ticket, .Some(move ticket))
+                        match move old_ticket {
+                            .Some(prev) => {
+                                let _ = flatline.workflow.mark_unknown_outcome(
+                                    move prev,
+                                    "replaced active pod ticket",
+                                ) catch {
+                                    err => fail Error.Workflow(err)
+                                }
+                            }
+                            .None => {}
+                        }
+                        next_seq = std.u64.saturating_add(next_seq, 1)
+                        if emit_visual {
+                            events.push(VisualEvent.PodHeartbeat {
+                                seq: next_seq
+                                tick
+                                pod_idx: slot.pod_idx
+                                workflow_id: wf_id
+                                attempt
+                                lease_remaining_pct: pct
+                            })
+                        }
+                    }
+                    .Err(hb_err) => {
+                        let wf_id = ticket.workflow_id()
+                        let key = ticket.idempotency_key()
+                        let activity = ticket.activity_name()
+                        match try flatline.workflow.mark_unknown_outcome(
+                            move ticket,
+                            "lease heartbeat lost: ${std.text.show(hb_err)}",
+                        ) {
+                            .Ok(_) => {}
+                            .Err(err) => {
+                                record_chaos_event(
+                                    mut s_state,
+                                    "[WARN] heartbeat-loss mark_unknown_outcome failed: ${std.text.show(err)}",
+                                )
+                            }
+                        }
+                        slot.ticks_remaining = 0
+                        slot.crashed_cooldown = 1
+                        next_seq = std.u64.saturating_add(next_seq, 1)
+                        if emit_visual {
+                            events.push(VisualEvent.UnknownShieldRaised {
+                                seq: next_seq
+                                tick
+                                workflow_id: wf_id
+                                idempotency_key: key
+                                activity
+                            })
+                        }
+                    }
+                }
+                return (next_seq, dlq_parked)
+            }
+
+            // Settle ticket whose multi-tick execution window reached 0.
+            let wf_id = ticket.workflow_id()
+            let key = ticket.idempotency_key()
+            let activity = ticket.activity_name()
+            let queue = ticket.queue()
+            let payload = ticket.payload_json()
+            let target_label = tactical_target_label(activity, payload)
+            let on_exhausted = failure_action_for_queue(queue)
+            let entropy = s_state.rng.next_u64()
+            slot.ticks_remaining = 0
+
+            let maybe_fault = next_injected_fault(s_state.faults, key, activity)
+            match maybe_fault {
+                .Some(.CrashBeforeEffect) => {
+                    let _ = flatline.workflow.mark_unknown_outcome(
+                        move ticket,
+                        "simulated crash before external effect",
+                    ) catch {
+                        err => fail Error.Workflow(err)
+                    }
+                    slot.crashed_cooldown = 2
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.PodCrashed {
+                            seq: next_seq
+                            tick
+                            pod_idx: slot.pod_idx
+                            queue
+                            workflow_id: wf_id.clone()
+                            activity: activity.clone()
+                            after_effect: false
+                        })
+                    }
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.UnknownShieldRaised {
+                            seq: next_seq
+                            tick
+                            workflow_id: wf_id
+                            idempotency_key: key
+                            activity
+                        })
+                    }
+                }
+                .Some(.CrashAfterEffect) => {
+                    let eff = execute_world_intent(s_state.world, key, activity, payload)
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.ExternalEffectApplied {
+                            seq: next_seq
+                            tick
+                            workflow_id: wf_id.clone()
+                            activity: activity.clone()
+                            target_label
+                            succeeded: eff.is_ok()
+                        })
+                    }
+                    let _ = flatline.workflow.mark_unknown_outcome(
+                        move ticket,
+                        "simulated crash after external effect",
+                    ) catch {
+                        err => fail Error.Workflow(err)
+                    }
+                    slot.crashed_cooldown = 2
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.PodCrashed {
+                            seq: next_seq
+                            tick
+                            pod_idx: slot.pod_idx
+                            queue
+                            workflow_id: wf_id.clone()
+                            activity: activity.clone()
+                            after_effect: true
+                        })
+                    }
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.UnknownShieldRaised {
+                            seq: next_seq
+                            tick
+                            workflow_id: wf_id
+                            idempotency_key: key
+                            activity
+                        })
+                    }
+                }
+                .Some(.DeadLetter) => {
+                    let _ = flatline.workflow.dead_letter_activity(
+                        move ticket,
+                        "simulated poison message",
+                    ) catch {
+                        err => fail Error.Workflow(err)
+                    }
+                    dlq_parked = std.u64.saturating_add(dlq_parked, 1)
+                    s_state.world.record_return_ack()
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.DlqParked {
+                            seq: next_seq
+                            tick
+                            workflow_id: wf_id.clone()
+                            idempotency_key: key
+                            activity: activity.clone()
+                        })
+                    }
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.ReturnAckDelivered {
+                            seq: next_seq
+                            tick
+                            workflow_id: wf_id
+                            activity
+                            succeeded: false
+                        })
+                    }
+                }
+                .Some(.TransientFailure) => {
+                    let updated = flatline.workflow.fail_activity_with_budget(
+                        move ticket,
+                        policy,
+                        s_state.retry_budget,
+                        1,
+                        true,
+                        on_exhausted,
+                        "simulated transient fault",
+                        entropy,
+                        .None,
+                    ) catch {
+                        err => fail Error.Workflow(err)
+                    }
+                    s_state.world.record_return_ack()
+                    if updated.status == flatline.workflow.ActivityStatus.DeadLetter {
+                        dlq_parked = std.u64.saturating_add(dlq_parked, 1)
+                        next_seq = std.u64.saturating_add(next_seq, 1)
+                        if emit_visual {
+                            events.push(VisualEvent.DlqParked {
+                                seq: next_seq
+                                tick
+                                workflow_id: wf_id.clone()
+                                idempotency_key: key
+                                activity: activity.clone()
+                            })
+                        }
+                    }
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.ReturnAckDelivered {
+                            seq: next_seq
+                            tick
+                            workflow_id: wf_id
+                            activity
+                            succeeded: false
+                        })
+                    }
+                }
+                .Some(.PermanentFailure) => {
+                    let updated = flatline.workflow.fail_activity(
+                        move ticket,
+                        policy,
+                        false,
+                        on_exhausted,
+                        "simulated permanent fault",
+                        entropy,
+                        .None,
+                    ) catch {
+                        err => fail Error.Workflow(err)
+                    }
+                    s_state.world.record_return_ack()
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.ExternalEffectApplied {
+                            seq: next_seq
+                            tick
+                            workflow_id: wf_id.clone()
+                            activity: activity.clone()
+                            target_label
+                            succeeded: false
+                        })
+                    }
+                    if updated.status == flatline.workflow.ActivityStatus.DeadLetter {
+                        dlq_parked = std.u64.saturating_add(dlq_parked, 1)
+                        next_seq = std.u64.saturating_add(next_seq, 1)
+                        if emit_visual {
+                            events.push(VisualEvent.DlqParked {
+                                seq: next_seq
+                                tick
+                                workflow_id: wf_id.clone()
+                                idempotency_key: key
+                                activity: activity.clone()
+                            })
+                        }
+                    }
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.ReturnAckDelivered {
+                            seq: next_seq
+                            tick
+                            workflow_id: wf_id
+                            activity
+                            succeeded: false
+                        })
+                    }
+                }
+                .None => {
+                    let eff_res = execute_world_intent(s_state.world, key, activity, payload)
+                    match eff_res {
+                        .Ok(output_json) => {
+                            let _ = flatline.workflow.complete_activity(move ticket, output_json) catch {
+                                err => fail Error.Workflow(err)
+                            }
+                            s_state.world.record_return_ack()
+                            next_seq = std.u64.saturating_add(next_seq, 1)
+                            if emit_visual {
+                                events.push(VisualEvent.ExternalEffectApplied {
+                                    seq: next_seq
+                                    tick
+                                    workflow_id: wf_id.clone()
+                                    activity: activity.clone()
+                                    target_label
+                                    succeeded: true
+                                })
+                            }
+                            next_seq = std.u64.saturating_add(next_seq, 1)
+                            if emit_visual {
+                                events.push(VisualEvent.ReturnAckDelivered {
+                                    seq: next_seq
+                                    tick
+                                    workflow_id: wf_id
+                                    activity
+                                    succeeded: true
+                                })
+                            }
+                        }
+                        .Err(detail) => {
+                            let retryable = is_transient_world_error(detail)
+                            let updated = flatline.workflow.fail_activity(
+                                move ticket,
+                                policy,
+                                retryable,
+                                on_exhausted,
+                                detail,
+                                entropy,
+                                .None,
+                            ) catch {
+                                err => fail Error.Workflow(err)
+                            }
+                            s_state.world.record_return_ack()
+                            next_seq = std.u64.saturating_add(next_seq, 1)
+                            if emit_visual {
+                                events.push(VisualEvent.ExternalEffectApplied {
+                                    seq: next_seq
+                                    tick
+                                    workflow_id: wf_id.clone()
+                                    activity: activity.clone()
+                                    target_label
+                                    succeeded: false
+                                })
+                            }
+                            if updated.status == flatline.workflow.ActivityStatus.DeadLetter {
+                                dlq_parked = std.u64.saturating_add(dlq_parked, 1)
+                                next_seq = std.u64.saturating_add(next_seq, 1)
+                                if emit_visual {
+                                    events.push(VisualEvent.DlqParked {
+                                        seq: next_seq
+                                        tick
+                                        workflow_id: wf_id.clone()
+                                        idempotency_key: key
+                                        activity: activity.clone()
+                                    })
+                                }
+                            }
+                            next_seq = std.u64.saturating_add(next_seq, 1)
+                            if emit_visual {
+                                events.push(VisualEvent.ReturnAckDelivered {
+                                    seq: next_seq
+                                    tick
+                                    workflow_id: wf_id
+                                    activity
+                                    succeeded: false
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            (next_seq, dlq_parked)
+        }
+        .None => {
+            if slot.crashed_cooldown > 0 {
+                return (next_seq, dlq_parked)
+            }
+            let primary = flatline.workflow.claim_next_activity(
+                slot.queue,
+                slot.node_name,
+                slot.lease_duration_ns,
+            ) catch {
+                err => fail Error.Workflow(err)
+            }
+            let claimed: Option<flatline.workflow.DispatchTicket> = match move primary {
+                .Some(t) => .Some(move t)
+                .None => if slot.pod_idx == 3 {
+                    flatline.workflow.claim_next_activity(
+                        QUEUE_BATCH_CHILD,
+                        slot.node_name,
+                        slot.lease_duration_ns,
+                    ) catch {
+                        err => fail Error.Workflow(err)
+                    }
+                } else {
+                    .None
+                }
+            }
+            match move claimed {
+                .Some(t) => {
+                    let q_name = t.queue()
+                    let wf_id = t.workflow_id()
+                    let activity = t.activity_name()
+                    let attempt = t.attempt()
+                    slot.ticks_remaining = slot.total_ticks
+                    let old_ticket = std.mem.replace(mut slot.ticket, .Some(move t))
+                    match move old_ticket {
+                        .Some(prev) => {
+                            let _ = flatline.workflow.mark_unknown_outcome(
+                                move prev,
+                                "replaced active pod ticket",
+                            ) catch {
+                                err => fail Error.Workflow(err)
+                            }
+                        }
+                        .None => {}
+                    }
+                    next_seq = std.u64.saturating_add(next_seq, 1)
+                    if emit_visual {
+                        events.push(VisualEvent.PodClaimed {
+                            seq: next_seq
+                            tick
+                            pod_idx: slot.pod_idx
+                            queue: q_name
+                            workflow_id: wf_id
+                            activity
+                            attempt
+                        })
+                    }
+                }
+                .None => {}
+            }
+            (next_seq, dlq_parked)
+        }
+    }
+}

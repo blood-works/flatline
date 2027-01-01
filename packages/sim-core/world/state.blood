@@ -1,0 +1,422 @@
+namespace flatline.sim.core
+
+/// Ground-truth external side-effect execution status recorded by `ExternalWorld`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExternalTruth {
+    NotExecuted
+    Succeeded
+    Failed
+}
+
+/// Detailed external execution ledger entry keyed by activity `idempotency_key`.
+@derive(Eq, Show, std.Json)
+pub struct ExternalExecution {
+    pub idempotency_key: str
+    pub activity_name: str
+    pub truth: ExternalTruth
+    pub output_json: str = ""
+    pub error_detail: str = ""
+    pub execution_count: u64 = 0
+}
+
+/// Per-SKU inventory conservation breakdown (`available + reserved + shipped == INITIAL_SKU_STOCK`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct SkuStock {
+    pub available: u64
+    pub reserved: u64
+    pub shipped: u64
+}
+
+/// Point-in-time conservation and execution summary of `ExternalWorld`.
+@derive(Eq, Show, std.Json)
+pub struct WorldSnapshot {
+    pub seed: u64
+    pub accounts: Vec<u64>
+    pub pending_clearing: u64
+    pub bank_total: u64
+    pub skus: Vec<SkuStock>
+    pub stock_available: u64
+    pub stock_reserved: u64
+    pub stock_shipped: u64
+    pub total_stock: u64
+    pub indexed_docs_count: u64
+    pub batch_items_processed: u64
+    pub total_executions: u64
+    pub double_executions: u64
+    pub duplicate_keys: Vec<str>
+}
+
+@derive(Eq, Show)
+priv struct PendingTransferHold {
+    transfer_id: str
+    from_account: u64
+    to_account: u64
+    amount: u64
+    credit_staged: bool = false
+    clearing_submitted: bool = false
+    settled: bool = false
+    refunded: bool = false
+}
+
+@derive(Eq, Show)
+priv struct StockReservation {
+    order_id: str
+    reservation_id: str
+    sku_id: u64
+    quantity: u64
+    shipped: bool = false
+    released: bool = false
+}
+
+@derive(Eq, Show)
+priv struct CardAuthRecord {
+    order_id: str
+    auth_id: str
+    amount_cents: u64
+    voided: bool = false
+}
+
+priv struct WorldState {
+    seed: u64
+    accounts: Vec<u64>
+    pending_clearing: u64
+    transfers: std.BTreeMap<str, PendingTransferHold>
+    skus: Vec<SkuStock>
+    reservations: std.BTreeMap<str, StockReservation>
+    card_auths: std.BTreeMap<str, CardAuthRecord>
+    indexed_docs: std.BTreeMap<str, str>
+    batch_prepared: std.BTreeMap<str, u64>
+    batch_items: std.BTreeMap<str, str>
+    executed_keys: std.BTreeMap<str, ExternalExecution>
+    fenced_attempts: std.BTreeMap<str, u64>
+    double_executions: u64
+    duplicate_keys: Vec<str>
+    consumer_deliveries: u64 = 0
+    return_acks: u64 = 0
+}
+
+/// Thread-safe external truth table tracking bank balances, finite SKU inventory,
+/// indexed documents, batch outputs, and per-idempotency-key execution counts.
+/// Transitively linear via its shared mutex handle and structurally `Shareable`; close via `ExternalWorld.close`.
+pub struct ExternalWorld {
+    priv state: std.sync.Shared<std.sync.Mutex<WorldState>>
+}
+
+priv fn build_initial_world_state(seed: u64) -> WorldState {
+    let accounts: Vec<u64> = Vec.with_capacity(BANK_ACCOUNT_COUNT)
+    for _ in 0u64..BANK_ACCOUNT_COUNT {
+        accounts.push(INITIAL_ACCOUNT_BALANCE)
+    }
+    let skus: Vec<SkuStock> = Vec.with_capacity(SKU_COUNT)
+    for _ in 0u64..SKU_COUNT {
+        skus.push(SkuStock {
+            available: INITIAL_SKU_STOCK
+            reserved: 0
+            shipped: 0
+        })
+    }
+    WorldState {
+        seed
+        accounts
+        pending_clearing: 0
+        transfers: std.BTreeMap.new()
+        skus
+        reservations: std.BTreeMap.new()
+        card_auths: std.BTreeMap.new()
+        indexed_docs: std.BTreeMap.new()
+        batch_prepared: std.BTreeMap.new()
+        batch_items: std.BTreeMap.new()
+        executed_keys: std.BTreeMap.new()
+        fenced_attempts: std.BTreeMap.new()
+        double_executions: 0
+        duplicate_keys: []
+    }
+}
+
+priv const FENCED_STALE_ATTEMPT_ERR: str = "__flatline_sim_fenced_stale_attempt__"
+
+priv fn check_or_flag_duplicate_attempt(
+    mut st: WorldState,
+    key: str,
+    attempt: u64,
+) -> Option<std.Result<str, str>> {
+    if attempt > 0 {
+        if st.fenced_attempts.get_view(key) is .Some(fenced) {
+            if attempt <= fenced {
+                return .Some(.Err(FENCED_STALE_ATTEMPT_ERR))
+            }
+        }
+    }
+    check_or_flag_duplicate(mut st, key)
+}
+
+/// Atomically inspect ground-truth execution for `key` and, if not yet executed,
+/// fence all attempts `<= attempt` so a late/preempted worker cannot execute after
+/// `ConfirmedNotExecuted` reconciliation with `late_effect_excluded: true`.
+priv fn world_exclude_attempt(
+    w: ExternalWorld,
+    key: str,
+    attempt: u64,
+) -> Option<ExternalExecution> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.executed_keys.get_view(key) {
+            .Some(rec) => .Some(rec.to_owned())
+            .None => {
+                if attempt > 0 {
+                    let next_fence = match st.fenced_attempts.get_view(key) {
+                        .Some(prev) => std.num.max(prev, attempt)
+                        .None => attempt
+                    }
+                    st.fenced_attempts.insert(key.clone(), next_fence)
+                }
+                .None
+            }
+        }
+    }
+}
+
+priv fn check_or_flag_duplicate(
+    mut st: WorldState,
+    key: str,
+) -> Option<std.Result<str, str>> {
+    match st.executed_keys.get_view(key) {
+        .Some(existing_view) => {
+            let existing = existing_view.to_owned()
+            existing.execution_count = std.u64.saturating_add(existing.execution_count, 1)
+            st.double_executions = std.u64.saturating_add(st.double_executions, 1)
+            st.duplicate_keys.push(key.clone())
+            let ret: std.Result<str, str> = match existing.truth {
+                .Succeeded => .Ok(existing.output_json.clone())
+                .Failed => .Err(existing.error_detail.clone())
+                .NotExecuted => .Err("duplicate execution of unrecorded key")
+            }
+            st.executed_keys.insert(key.clone(), existing)
+            .Some(ret)
+        }
+        .None => .None
+    }
+}
+
+priv fn record_ok_execution(
+    mut st: WorldState,
+    key: str,
+    activity_name: str,
+    output_json: str,
+) -> std.Result<str, str> {
+    st.executed_keys.insert(
+        key.clone(),
+        ExternalExecution {
+            idempotency_key: key.clone()
+            activity_name: activity_name.clone()
+            truth: ExternalTruth.Succeeded
+            output_json: output_json.clone()
+            error_detail: ""
+            execution_count: 1
+        },
+    )
+    .Ok(output_json.clone())
+}
+
+priv fn record_err_execution(
+    mut st: WorldState,
+    key: str,
+    activity_name: str,
+    error_detail: str,
+) -> std.Result<str, str> {
+    st.executed_keys.insert(
+        key.clone(),
+        ExternalExecution {
+            idempotency_key: key.clone()
+            activity_name: activity_name.clone()
+            truth: ExternalTruth.Failed
+            output_json: ""
+            error_detail: error_detail.clone()
+            execution_count: 1
+        },
+    )
+    .Err(error_detail.clone())
+}
+
+/// Construct a new `ExternalWorld` initialized with conserved bank balances and SKU inventory.
+pub fn ExternalWorld.new(seed: u64) -> ExternalWorld {
+    ExternalWorld {
+        state: std.sync.Shared.new_mutex(build_initial_world_state(seed))
+    }
+}
+
+/// Clone a shared linear handle referencing the same underlying `ExternalWorld` state.
+pub fn ExternalWorld.share(w: ExternalWorld) -> ExternalWorld {
+    ExternalWorld {
+        state: w.state.share()
+    }
+}
+
+/// Consume and release this `ExternalWorld` handle.
+pub fn ExternalWorld.close(move w: ExternalWorld) {
+    let ExternalWorld { state } = move w
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Capture an atomic snapshot of balances, SKU stock, processed counts, and duplicate executions.
+pub fn ExternalWorld.snapshot(w: ExternalWorld) -> WorldSnapshot {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        let bank_sum: u64 = 0
+        for bal in st.accounts {
+            bank_sum = std.u64.saturating_add(bank_sum, bal)
+        }
+        let bank_total = std.u64.saturating_add(bank_sum, st.pending_clearing)
+
+        let stock_available: u64 = 0
+        let stock_reserved: u64 = 0
+        let stock_shipped: u64 = 0
+        for sku in st.skus {
+            stock_available = std.u64.saturating_add(stock_available, sku.available)
+            stock_reserved = std.u64.saturating_add(stock_reserved, sku.reserved)
+            stock_shipped = std.u64.saturating_add(stock_shipped, sku.shipped)
+        }
+        let total_stock = std.u64.saturating_add(
+            std.u64.saturating_add(stock_available, stock_reserved),
+            stock_shipped,
+        )
+
+        WorldSnapshot {
+            seed: st.seed
+            accounts: st.accounts.clone()
+            pending_clearing: st.pending_clearing
+            bank_total
+            skus: st.skus.clone()
+            stock_available
+            stock_reserved
+            stock_shipped
+            total_stock
+            indexed_docs_count: st.indexed_docs.len()
+            batch_items_processed: st.batch_items.len()
+            total_executions: st.executed_keys.len()
+            double_executions: st.double_executions
+            duplicate_keys: st.duplicate_keys.clone()
+        }
+    }
+}
+
+/// Query ground-truth execution outcome for `key` (`NotExecuted`, `Succeeded`, or `Failed`).
+pub fn ExternalWorld.check_truth(w: ExternalWorld, key: str) -> ExternalTruth {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.executed_keys.get_view(key) {
+            .Some(rec) => rec.truth
+            .None => ExternalTruth.NotExecuted
+        }
+    }
+}
+
+/// Look up the full recorded `ExternalExecution` for `key`, if executed.
+pub fn ExternalWorld.check_execution(w: ExternalWorld, key: str) -> Option<ExternalExecution> {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.executed_keys.get_view(key) {
+            .Some(rec) => .Some(rec.to_owned())
+            .None => .None
+        }
+    }
+}
+
+/// Return whether `transfer_id` has been finalized in external clearing.
+pub fn ExternalWorld.is_transfer_settled(w: ExternalWorld, transfer_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.transfers.get_view(transfer_id) {
+            .Some(hold) => hold.settled
+            .None => false
+        }
+    }
+}
+
+/// Return whether `transfer_id` has been refunded back to its source account.
+pub fn ExternalWorld.is_transfer_refunded(w: ExternalWorld, transfer_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.transfers.get_view(transfer_id) {
+            .Some(hold) => hold.refunded
+            .None => false
+        }
+    }
+}
+
+/// Return whether `order_id` has been shipped in external inventory state.
+pub fn ExternalWorld.is_order_shipped(w: ExternalWorld, order_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.reservations.get_view(order_id) {
+            .Some(res) => res.shipped
+            .None => false
+        }
+    }
+}
+
+/// Return whether `order_id` had its stock reservation released back to available stock.
+pub fn ExternalWorld.is_order_released(w: ExternalWorld, order_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        match st.reservations.get_view(order_id) {
+            .Some(res) => res.released
+            .None => false
+        }
+    }
+}
+
+/// Return whether `doc_id` is present in the indexed document store.
+pub fn ExternalWorld.is_doc_indexed(w: ExternalWorld, doc_id: str) -> bool {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        st.indexed_docs.contains(doc_id)
+    }
+}
+
+/// Record a consumer webhook or external delivery observed by an interactive session.
+pub fn ExternalWorld.record_consumer_delivery(w: ExternalWorld) {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        st.consumer_deliveries = std.u64.saturating_add(st.consumer_deliveries, 1)
+    }
+}
+
+/// Record a return ACK from a Relay Pod completing or reporting an activity intent.
+pub fn ExternalWorld.record_return_ack(w: ExternalWorld) {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        st.return_acks = std.u64.saturating_add(st.return_acks, 1)
+    }
+}
+
+/// Read `(consumer_deliveries, return_acks)` cumulative counters.
+pub fn ExternalWorld.delivery_counts(w: ExternalWorld) -> (u64, u64) {
+    std.sync.Shared.with_mutex(w.state) { mut st =>
+        (st.consumer_deliveries, st.return_acks)
+    }
+}
+
+/// Map an activity name and JSON payload to a concise tactical target label for 3D packets.
+pub fn tactical_target_label(activity_name: str, payload_json: str) -> str {
+    match activity_name {
+        "debit_source" | "refund_debit" => {
+            if payload_json.contains("\"from_account\"") {
+                match try std.json.decode<DebitSourcePayload>(payload_json) {
+                    .Ok(p) => "HQ-BASE-${p.from_account}"
+                    .Err(_) => "HQ-BASE"
+                }
+            } else {
+                "HQ-BASE"
+            }
+        }
+        "credit_destination" | "reverse_credit" => {
+            match try std.json.decode<CreditDestinationPayload>(payload_json) {
+                .Ok(p) => "HQ-BASE-${p.to_account}"
+                .Err(_) => "HQ-BASE"
+            }
+        }
+        "settle_external_clearing" => "CLEARING-NET"
+        "reserve_stock" => {
+            match try std.json.decode<ReserveStockPayload>(payload_json) {
+                .Ok(p) => "DEPOT-${p.sku_id}"
+                .Err(_) => "DEPOT"
+            }
+        }
+        "authorize_card" | "void_auth" => "CARD-NET"
+        "ship_order" | "release_stock" => "DEPOT-DISPATCH"
+        "ocr_fast" | "ocr_fallback" => "OCR-GRID"
+        "index_doc" => "INDEX-VAULT"
+        "prepare_batch" | "process_batch_item" => "ETL-CLUSTER"
+        _ => "EXT-TARGET"
+    }
+}

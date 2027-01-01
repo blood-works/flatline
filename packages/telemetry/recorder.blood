@@ -1,0 +1,372 @@
+namespace flatline.telemetry
+
+@derive(Copy)
+priv struct InFlightEntry {
+    start_ns: u64
+    seq: u64
+}
+
+priv struct InFlightOrderItem {
+    key: str
+    seq: u64
+}
+
+priv struct InFlightTracker {
+    max_entries: u64
+    next_seq: u64
+    entries: std.BTreeMap<str, InFlightEntry>
+    order: std.VecDeque<InFlightOrderItem>
+}
+
+/// Shareable, linearly tracked telemetry recorder holding Prometheus metrics, an OpenTelemetry tracer/processor, and bounded in-flight intent timing state.
+pub struct Recorder {
+    priv registry: metrics.Registry
+    priv transitions_total: metrics.CounterVec
+    priv intents_claimed_total: metrics.CounterVec
+    priv unknown_outcomes_total: metrics.CounterVec
+    priv dead_letters_total: metrics.CounterVec
+    priv activity_duration_seconds: metrics.HistogramVec
+    priv tracer: std.sync.Shared<std.sync.Mutex<otel.Tracer>>
+    priv processor: otel.SharedBatchProcessor
+    priv in_flight: std.sync.Shared<std.sync.Mutex<InFlightTracker>>
+}
+
+priv fn build_recorder(config: Config, move tracer: otel.Tracer) -> Recorder fails { Error } {
+    let registry = metrics.Registry.new()
+    errdefer metrics.Registry.close(move registry)
+
+    let transitions_total = registry.counter_vec(
+        METRIC_TRANSITIONS_TOTAL,
+        "Total Flatline workflow transitions by outcome.",
+        ["outcome"],
+    ) catch {
+        err => fail Error.Metrics(std.text.show(err))
+    }
+    errdefer metrics.CounterVec.close(move transitions_total)
+
+    let intents_claimed_total = registry.counter_vec(
+        METRIC_INTENTS_CLAIMED_TOTAL,
+        "Total Flatline activity intents claimed by queue.",
+        ["queue"],
+    ) catch {
+        err => fail Error.Metrics(std.text.show(err))
+    }
+    errdefer metrics.CounterVec.close(move intents_claimed_total)
+
+    let unknown_outcomes_total = registry.counter_vec(
+        METRIC_UNKNOWN_OUTCOMES_TOTAL,
+        "Total Flatline activity intents entering UnknownOutcome by source.",
+        ["source"],
+    ) catch {
+        err => fail Error.Metrics(std.text.show(err))
+    }
+    errdefer metrics.CounterVec.close(move unknown_outcomes_total)
+
+    let dead_letters_total = registry.counter_vec(
+        METRIC_DEAD_LETTERS_TOTAL,
+        "Total Flatline activity intents moved to DeadLetter by queue.",
+        ["queue"],
+    ) catch {
+        err => fail Error.Metrics(std.text.show(err))
+    }
+    errdefer metrics.CounterVec.close(move dead_letters_total)
+
+    let buckets = metrics.default_buckets()
+    let activity_duration_seconds = registry.histogram_vec(
+        METRIC_ACTIVITY_DURATION_SECONDS,
+        "Flatline activity execution duration in seconds by queue and status.",
+        ["queue", "status"],
+        buckets.view_of(),
+    ) catch {
+        err => fail Error.Metrics(std.text.show(err))
+    }
+    errdefer metrics.HistogramVec.close(move activity_duration_seconds)
+
+    let resource = otel.Resource.with_service_name(config.service_name)
+    let processor = otel.SharedBatchProcessor.new(move resource, config.batch_config)
+    let shared_tracer = std.sync.Shared.new_mutex(move tracer)
+    let tracker = InFlightTracker {
+        max_entries: config.max_in_flight_tracked
+        next_seq: 1
+        entries: std.BTreeMap.new()
+        order: std.VecDeque.new()
+    }
+    let in_flight = std.sync.Shared.new_mutex(move tracker)
+
+    Recorder {
+        registry: move registry
+        transitions_total: move transitions_total
+        intents_claimed_total: move intents_claimed_total
+        unknown_outcomes_total: move unknown_outcomes_total
+        dead_letters_total: move dead_letters_total
+        activity_duration_seconds: move activity_duration_seconds
+        tracer: move shared_tracer
+        processor: move processor
+        in_flight: move in_flight
+    }
+}
+
+/// Create a new `Recorder` seeded from `std.sys.Random`.
+pub fn Recorder.new(config: Config) -> Recorder needs { std.sys.Random } fails { Error } {
+    validate_config(config)?
+    let tracer_cfg = make_tracer_config(config)
+    let tracer = otel.Tracer.new(move tracer_cfg) catch {
+        err => fail Error.Random(std.text.show(err))
+    }
+    build_recorder(config, move tracer)?
+}
+
+/// Create a deterministic `Recorder` seeded from `seed` for tests and replayable runs.
+pub fn Recorder.new_seeded(config: Config, seed: u64) -> Recorder fails { Error } {
+    validate_config(config)?
+    let tracer_cfg = make_tracer_config(config)
+    let tracer = otel.Tracer.seeded(move tracer_cfg, seed)
+    build_recorder(config, move tracer)?
+}
+
+/// Export all registered Flatline Prometheus metrics in text exposition format `0.0.4`.
+pub fn Recorder.export_prometheus(r: Recorder) -> str {
+    r.registry.export_prometheus()
+}
+
+/// Record one activity execution duration sample in seconds under `(queue, status)`.
+/// Non-finite samples are ignored and negative durations are clamped to `0.0`.
+pub fn Recorder.observe_activity_duration(
+    r: Recorder,
+    queue: str,
+    status: flatline.workflow.ActivityStatus,
+    duration_secs: f64,
+) {
+    if !std.f64.is_finite(duration_secs) {
+        return
+    }
+    let clamped = if duration_secs < 0.0 { 0.0 } else { duration_secs }
+    let status_str = activity_status_label(status)
+    let res = try r.activity_duration_seconds.observe([queue.clone(), status_str], clamped)
+    if res.is_err() {
+        return
+    }
+}
+
+/// Drain and return all finished OpenTelemetry spans currently buffered in the batch processor.
+pub fn Recorder.drain_spans(r: Recorder) -> Vec<otel.SpanData> {
+    r.processor.drain_all()
+}
+
+/// Return a shared handle to the underlying `otel.SharedBatchProcessor` for external OTLP flushing.
+pub fn Recorder.span_processor(r: Recorder) -> otel.SharedBatchProcessor {
+    r.processor.share()
+}
+
+/// Return the number of currently tracked in-flight intent start timestamps.
+pub fn Recorder.tracked_in_flight_len(r: Recorder) -> u64 {
+    std.sync.Shared.with_mutex(r.in_flight) { mut tracker =>
+        tracker.entries.len()
+    }
+}
+
+/// Release all metric, OpenTelemetry, and shared synchronization handles owned by `Recorder`.
+pub fn Recorder.close(move r: Recorder) {
+    let Recorder {
+        registry,
+        transitions_total,
+        intents_claimed_total,
+        unknown_outcomes_total,
+        dead_letters_total,
+        activity_duration_seconds,
+        tracer,
+        processor,
+        in_flight,
+    } = move r
+    metrics.CounterVec.close(move transitions_total)
+    metrics.CounterVec.close(move intents_claimed_total)
+    metrics.CounterVec.close(move unknown_outcomes_total)
+    metrics.CounterVec.close(move dead_letters_total)
+    metrics.HistogramVec.close(move activity_duration_seconds)
+    metrics.Registry.close(move registry)
+    otel.SharedBatchProcessor.release(move processor)
+    std.sync.Shared.release_mutex(move tracer)
+    std.sync.Shared.release_mutex(move in_flight)
+}
+
+priv fn in_flight_key(idempotency_key: str, attempt: u64) -> str {
+    "${idempotency_key.len()}:$idempotency_key/$attempt"
+}
+
+priv fn is_order_item_live(tracker: InFlightTracker, item: InFlightOrderItem) -> bool {
+    match tracker.entries.get_view(item.key) {
+        .Some(entry) => entry.seq == item.seq
+        .None => false
+    }
+}
+
+priv fn compact_in_flight_order(mut tracker: InFlightTracker) {
+    if tracker.entries.is_empty() {
+        tracker.order.clear()
+        return
+    }
+    while true {
+        let should_pop = match tracker.order.front() {
+            .Some(front_item) => !is_order_item_live(tracker, front_item)
+            .None => false
+        }
+        if !should_pop {
+            break
+        }
+        let _ = tracker.order.pop_front()
+    }
+    let threshold = std.u64.saturating_mul(tracker.max_entries, 2)
+    if tracker.order.len() > threshold {
+        let compacted: std.VecDeque<InFlightOrderItem> = std.VecDeque.with_capacity(
+            tracker.entries.len(),
+        )
+        while true {
+            let .Some(item) = tracker.order.pop_front() else {
+                break
+            }
+            if is_order_item_live(tracker, item) {
+                compacted.push_back(move item)
+            }
+        }
+        tracker.order = move compacted
+    }
+}
+
+priv fn record_in_flight(r: Recorder, idempotency_key: str, attempt: u64, start_ns: u64) {
+    let key = in_flight_key(idempotency_key, attempt)
+    std.sync.Shared.with_mutex(r.in_flight) { mut tracker =>
+        let seq = tracker.next_seq
+        tracker.next_seq = std.u64.saturating_add(tracker.next_seq, 1)
+        if !tracker.entries.contains(key) {
+            while tracker.entries.len() >= tracker.max_entries {
+                let .Some(oldest) = tracker.order.pop_front() else {
+                    break
+                }
+                if is_order_item_live(tracker, oldest) {
+                    let _ = tracker.entries.remove(oldest.key)
+                }
+            }
+        }
+        tracker.entries.insert(key.clone(), InFlightEntry { start_ns, seq })
+        tracker.order.push_back(InFlightOrderItem { key: move key, seq })
+        compact_in_flight_order(mut tracker)
+    }
+}
+
+priv fn take_in_flight(r: Recorder, idempotency_key: str, attempt: u64) -> Option<u64> {
+    let key = in_flight_key(idempotency_key, attempt)
+    std.sync.Shared.with_mutex(r.in_flight) { mut tracker =>
+        let removed = tracker.entries.remove(key)
+        compact_in_flight_order(mut tracker)
+        match removed {
+            .Some(entry) => .Some(entry.start_ns)
+            .None => .None
+        }
+    }
+}
+
+priv fn remove_in_flight_intents(r: Recorder, intents: [flatline.workflow.ActivityIntent]) {
+    if intents.is_empty() {
+        return
+    }
+    std.sync.Shared.with_mutex(r.in_flight) { mut tracker =>
+        for item in intents {
+            let key = in_flight_key(item.idempotency_key, item.attempt)
+            let _ = tracker.entries.remove(key)
+        }
+        compact_in_flight_order(mut tracker)
+    }
+}
+
+priv fn inc_counter(vec: metrics.CounterVec, metric_name: str, labels: [str]) needs { std.Log } {
+    vec.inc(labels) catch {
+        err => {
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "flatline telemetry counter increment failed",
+                [
+                    std.log.Field.Str("metric", metric_name),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+        }
+    }
+}
+
+priv fn add_counter(
+    vec: metrics.CounterVec,
+    metric_name: str,
+    labels: [str],
+    delta: u64,
+) needs { std.Log } {
+    if delta == 0 {
+        return
+    }
+    vec.add(labels, delta) catch {
+        err => {
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "flatline telemetry counter add failed",
+                [
+                    std.log.Field.Str("metric", metric_name),
+                    std.log.Field.Uint("delta", delta),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+        }
+    }
+}
+
+priv fn observe_activity_duration_logged(
+    r: Recorder,
+    queue: str,
+    status: flatline.workflow.ActivityStatus,
+    duration_secs: f64,
+) needs { std.Log } {
+    if !std.f64.is_finite(duration_secs) {
+        return
+    }
+    let clamped = if duration_secs < 0.0 { 0.0 } else { duration_secs }
+    let status_str = activity_status_label(status)
+    r.activity_duration_seconds.observe([queue.clone(), status_str.clone()], clamped) catch {
+        err => {
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "flatline telemetry histogram observe failed",
+                [
+                    std.log.Field.Str("metric", METRIC_ACTIVITY_DURATION_SECONDS),
+                    std.log.Field.Str("queue", queue),
+                    std.log.Field.Str("status", status_str),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+        }
+    }
+}
+
+priv fn start_store_span(r: Recorder, name: str) -> otel.Span needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex(r.tracer) { mut tracer =>
+        tracer.start_now(name, otel.SpanKind.Internal, .None)
+    }
+}
+
+priv fn finish_span_ok(r: Recorder, move span: otel.Span) needs { std.sys.Clock } {
+    span.set_status(otel.SpanStatus.Ok)
+    if otel.Span.finish_now(move span) is .Some(data) {
+        let _ = r.processor.on_end(move data)
+    }
+}
+
+priv fn finish_span_err(
+    r: Recorder,
+    move span: otel.Span,
+    err: flatline.workflow.StoreError,
+) needs { std.sys.Clock } {
+    let err_type = store_error_kind(err)
+    let err_msg = std.text.show(err)
+    span.record_error(err_type, err_msg, wall_now_ns())
+    span.set_status(otel.SpanStatus.Error(err_msg))
+    if otel.Span.finish_now(move span) is .Some(data) {
+        let _ = r.processor.on_end(move data)
+    }
+}

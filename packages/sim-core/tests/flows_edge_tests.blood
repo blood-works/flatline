@@ -1,0 +1,380 @@
+namespace flatline.sim.core
+
+test "external world negative-test seams and fault injector controls behave deterministically" {
+    let world = flatline.sim.core.ExternalWorld.new(99)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+
+    world_inject_duplicate_for_test(world, "dup-key-99")
+    world_corrupt_bank_balance_for_test(world, 0, 500)
+    world_corrupt_sku_stock_for_test(world, 1, 3)
+    let snap = world.snapshot()
+    assert snap.double_executions == 1
+    assert snap.duplicate_keys.contains("dup-key-99")
+    assert snap.bank_total == flatline.sim.core.INITIAL_BANK_TOTAL - 500
+    assert snap.total_stock == flatline.sim.core.INITIAL_TOTAL_STOCK - 3
+
+    let faults = flatline.sim.core.FaultInjector.new(99, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+    faults_set_config(faults, flatline.sim.core.FaultConfig { crash_pct: 100 })
+    faults_push_key_fault(faults, "exact-key-1", flatline.sim.core.ForcedFault.TransientFailure)
+    faults.trigger_crash_wave(2)
+    faults.clear_faults()
+    let st = faults.stats()
+    assert st.crashes_injected == 0
+    assert st.transient_failures_injected == 0
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DecodedOcrProgress {
+    doc_id: str
+    tier: u8
+    pages_done: u64
+    total_pages: u64
+}
+
+priv struct RaceInjectorState {
+    armed: bool
+    target_workflow_id: str
+    race_req: Option<flatline.workflow.CommitTransitionRequest>
+    fired: bool = false
+}
+
+priv layer RacingStore(
+    move state: std.sync.Shared<std.sync.Mutex<RaceInjectorState>>,
+): flatline.workflow.Store needs { flatline.workflow.Store } {
+    fn load_workflow(
+        workflow_id: str,
+    ) -> flatline.workflow.SnapshotEnvelope fails { flatline.workflow.StoreError } {
+        let env = flatline.workflow.Store.load_workflow(workflow_id)?
+        let maybe_req: Option<flatline.workflow.CommitTransitionRequest> =
+            std.sync.Shared.with_mutex(state) { mut st =>
+                if st.armed && st.target_workflow_id == workflow_id {
+                    st.armed = false
+                    st.fired = true
+                    st.race_req.clone()
+                } else {
+                    .None
+                }
+            }
+        if maybe_req is .Some(req) {
+            flatline.workflow.Store.commit_transition(req)?
+        }
+        env
+    }
+    ..
+}
+
+test "batch etl prepare_batch permanent failure transitions parent cleanly to Escalated" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(505)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let faults = flatline.sim.core.FaultInjector.new(505, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+
+    let queues = test_queue_configs()?
+
+    provide {
+        std.sys.Clock.Test,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.core.Executor(world.share(), faults.share()),
+        flatline.sim.core.Driver(world.share()),
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+        faults.push_activity_fault("prepare_batch", flatline.sim.core.ForcedFault.PermanentFailure)
+
+        let batch = flatline.sim.core.submit_batch_etl(flatline.sim.core.BatchEtlSubmit {
+            batch_id: "batch-esc"
+            expected_children: 3
+        })?
+
+        step_all_queues_and_pumps(queues, "w1", 8)?
+
+        let env = flatline.workflow.Store.load_workflow(batch.workflow_id)?
+        assert env.status_tag == "Escalated"
+        assert flatline.sim.core.is_terminal_status(flatline.sim.core.WF_BATCH_PARENT, env.status_tag)
+
+        let (_, parent_st) = load_batch_parent_state(batch.workflow_id)?
+        assert parent_st.phase == flatline.sim.core.BatchParentPhase.Escalated
+        assert !parent_st.failure_reason.is_empty()
+
+        let barrier_res = try flatline.workflow.Store.load_barrier("barrier:batch-esc")
+        assert barrier_res.is_err()
+
+        let children = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+            parent_workflow_id: .Some(batch.workflow_id)
+            limit: 32
+        })?
+        assert children.is_empty()
+    }
+}
+
+test "driver single-load OCC rejects concurrent revision advance without stale status_tag or skipped clearing" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(606)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let faults = flatline.sim.core.FaultInjector.new(606, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+
+    let queues = test_queue_configs()?
+    let race_state = std.sync.Shared.new_mutex(RaceInjectorState {
+        armed: false
+        target_workflow_id: ""
+        race_req: .None
+    })
+    defer std.sync.Shared.release_mutex(move race_state)
+
+    provide {
+        std.sys.Clock.Test,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.core.Executor(world.share(), faults.share()),
+        flatline.sim.core.Driver(world.share()),
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+
+        let sub = flatline.sim.core.submit_payment_saga(flatline.sim.core.PaymentSagaSubmit {
+            transfer_id: "tx-occ"
+            from_account: 0
+            to_account: 1
+            amount: 1_500
+        })?
+
+        // Run debit_source + credit_destination + execute settle_external_clearing (leaving
+        // workflow at Clearing with clearing_submitted == false before ClearingSubmitted signal).
+        for _ in 0u64..2 {
+            let _ = flatline.runner.poll_queue_once(queues[0], "w1", .None, .None, 1)?
+            let _ = flatline.runner.run_signal_pump_once("w1:sig", 10_000_000_000, 64)?
+        }
+        let _ = flatline.runner.poll_queue_once(queues[0], "w1", .None, .None, 2)?
+
+        let pre_env = flatline.workflow.Store.load_workflow(sub.workflow_id)?
+        let (pre_rev, pre_st) = flatline.sim.core.load_payment_saga_state(sub.workflow_id)?
+        assert pre_st.phase == flatline.sim.core.PaymentPhase.Clearing
+        assert !pre_st.clearing_submitted
+
+        // Build the concurrent revision-advancing ClearingSubmitted transition + SLA timer.
+        let now_ns = 1_000_000_000_000u64
+        let next_st = pre_st.clone()
+        next_st.clearing_ref = "clr-tx-occ"
+        next_st.clearing_submitted = true
+        next_st.sla_timer_id = "clearing_sla:tx-occ"
+        let raced_env = pre_env.clone()
+        raced_env.revision = pre_rev + 1
+        raced_env.status_tag = "Clearing"
+        raced_env.state_json = std.json.encode(next_st)
+        raced_env.updated_at_ns = now_ns
+
+        let race_commit = flatline.workflow.CommitTransitionRequest {
+            expected_revision: pre_rev
+            next: raced_env
+            timers: [flatline.workflow.TimerRecord {
+                timer_id: "clearing_sla:tx-occ"
+                workflow_id: sub.workflow_id.clone()
+                event_name: flatline.sim.core.SIGNAL_CLEARING_SLA_EXPIRED
+                payload_json: "{}"
+                kind: flatline.workflow.TimerKind.OneShot
+                fire_at_ns: now_ns + flatline.sim.core.PAYMENT_CLEARING_SLA_NS
+                created_at_ns: now_ns
+                updated_at_ns: now_ns
+            }]
+            audit: flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: sub.workflow_id.clone()
+                revision: pre_rev + 1
+                at_ns: now_ns
+                kind: flatline.workflow.AuditKind.TransitionAccepted
+                event_name: "ClearingSubmitted"
+            }
+        }
+
+        // Enqueue ClearingSettled webhook and claim it directly.
+        let _ = flatline.sim.core.send_clearing_webhook(sub.workflow_id, "wh-occ-1", true, "")?
+        let claimed = flatline.workflow.claim_signals(.Some(sub.workflow_id.clone()), "w1:occ", 5_000_000_000, 16)?
+        let wh_sig_opt: Option<flatline.workflow.SignalRecord> = .None
+        for sig in claimed {
+            if sig.signal_id == "wh-occ-1" {
+                wh_sig_opt = .Some(sig.clone())
+            }
+        }
+        let .Some(wh_sig) = wh_sig_opt else {
+            assert false
+            return
+        }
+
+        // Arm RacingStore so Driver loads pre_rev while Store concurrently advances to pre_rev + 1.
+        std.sync.Shared.with_mutex(race_state) { mut st =>
+            st.armed = true
+            st.target_workflow_id = sub.workflow_id.clone()
+            st.race_req = .Some(race_commit)
+        }
+
+        let first_attempt = provide {
+            RacingStore(race_state.share()),
+            flatline.sim.core.Driver(world.share()),
+        } {
+            try flatline.runner.WorkflowDriver.deliver_signal(
+                sub.workflow_id,
+                flatline.sim.core.WF_PAYMENT_SAGA,
+                wh_sig,
+            )
+        }
+
+        // Single-load OCC MUST fail with StoreError.Conflict, leaving signal unacked and funds in escrow!
+        match first_attempt {
+            .Err(flatline.workflow.WorkflowError.Store(flatline.workflow.StoreError.Conflict {
+                expected_revision,
+                actual_revision,
+            })) => {
+                assert expected_revision == pre_rev
+                assert actual_revision == pre_rev + 1
+            }
+            _ => assert false
+        }
+
+        let mid_env = flatline.workflow.Store.load_workflow(sub.workflow_id)?
+        assert mid_env.revision == pre_rev + 1
+        assert mid_env.status_tag == "Clearing"
+        assert world.snapshot().pending_clearing == 1_500
+
+        // Signal lease expires -> redeliver cleanly under uncontested OCC -> Settled, SLA cancelled, funds finalized!
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let pump_res = flatline.runner.run_signal_pump_once("w1:retry", 5_000_000_000, 16)?
+        assert pump_res.delivered >= 1
+        assert pump_res.failed == 0
+
+        let final_env = flatline.workflow.Store.load_workflow(sub.workflow_id)?
+        assert final_env.status_tag == "Settled"
+        let (_, final_st) = flatline.sim.core.load_payment_saga_state(sub.workflow_id)?
+        assert final_st.phase == flatline.sim.core.PaymentPhase.Settled
+        assert final_st.sla_timer_id.is_empty()
+
+        // Verify the 24h SLA timer was cancelled atomically on settlement.
+        std.sys.Clock.Test.advance(std.time.seconds(90_000))
+        let fired = flatline.runner.run_timer_sweep_once(64)?
+        assert fired == 0
+
+        let snap = world.snapshot()
+        assert_world_conserved(snap)
+        assert snap.pending_clearing == 0
+        assert snap.accounts[0] == 98_500
+        assert snap.accounts[1] == 101_500
+        assert snap.double_executions == 0
+    }
+}
+
+test "doc pipeline ocr progress checkpoints encode special characters as valid json" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(707)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let faults = flatline.sim.core.FaultInjector.new(707, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+
+    let queues = test_queue_configs()?
+    let special_doc_id = "doc-\"quote\"\\slash\nline"
+
+    provide {
+        std.sys.Clock.Test,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.core.Executor(world.share(), faults.share()),
+        flatline.sim.core.Driver(world.share()),
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+
+        let sub = flatline.sim.core.submit_doc_pipeline(flatline.sim.core.DocPipelineSubmit {
+            doc_id: special_doc_id.clone()
+            fast_confidence_bps: 9_500
+            fallback_confidence_bps: 9_500
+        })?
+
+        step_all_queues_and_pumps(queues, "w1", 8)?
+        let (_, doc_st) = load_doc_pipeline_state(sub.workflow_id)?
+        assert doc_st.phase == flatline.sim.core.DocPhase.Indexed
+
+        let intents = flatline.workflow.Store.list_intents(sub.workflow_id)?
+        let found_progress = false
+        for it in intents {
+            if it.activity_name == "ocr_fast" {
+                assert !it.progress_json.is_empty()
+                let decoded = std.json.decode<DecodedOcrProgress>(it.progress_json)?
+                assert decoded.doc_id == special_doc_id
+                assert decoded.tier == 0
+                assert decoded.pages_done == 2
+                assert decoded.total_pages == 2
+                found_progress = true
+            }
+        }
+        assert found_progress
+    }
+}
+
+test "submit_batch_etl revision-0 dedupe recovery preserves envelope barrier_id" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = flatline.sim.core.ExternalWorld.new(808)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let faults = flatline.sim.core.FaultInjector.new(808, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+
+    let queues = test_queue_configs()?
+
+    provide {
+        std.sys.Clock.Test,
+        std.tasks.PoolTasks,
+        flatline.workflow.Store.Memory(mem.handle()),
+        flatline.sim.core.Executor(world.share(), faults.share()),
+        flatline.sim.core.Driver(world.share()),
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000))
+
+        // Simulate crash immediately after revision-0 init before Submit transition.
+        let _ = flatline.workflow.init_workflow_deduped<
+            flatline.sim.core.BatchParentMachine,
+            flatline.sim.core.BatchParentState,
+            flatline.sim.core.BatchParentEvent,
+            flatline.sim.core.BatchParentCmd,
+        >(
+            flatline.sim.core.BatchParentMachine {},
+            "batch:orig-rec",
+            1,
+            flatline.workflow.InitWorkflowOptions {
+                workflow_type: flatline.sim.core.WF_BATCH_PARENT
+                barrier_id: "barrier:orig-rec"
+                dedupe_key: .Some("dedupe:batch-rec")
+                status_tag: "Pending"
+            },
+        )?
+
+        // A changed batch cannot take over this registration. Only the original
+        // batch can supply the missing submit event to this simulation fixture.
+        let changed = try flatline.sim.core.submit_batch_etl(flatline.sim.core.BatchEtlSubmit {
+            batch_id: "retry-other-id"
+            expected_children: 2
+            dedupe_key: .Some("dedupe:batch-rec")
+        })
+        assert changed is .Err(.Store(.AlreadyExists { .. }))
+        assert flatline.workflow.Store.load_workflow("batch:orig-rec")?.revision == 0
+        let recovered = flatline.sim.core.submit_batch_etl(flatline.sim.core.BatchEtlSubmit {
+            batch_id: "orig-rec"
+            expected_children: 2
+            dedupe_key: .Some("dedupe:batch-rec")
+        })?
+        assert recovered.deduplicated
+        assert recovered.workflow_id == "batch:orig-rec"
+        assert recovered.status_tag == "Ingesting"
+
+        let (_, st_mid) = load_batch_parent_state("batch:orig-rec")?
+        assert st_mid.barrier_id == "barrier:orig-rec"
+
+        step_all_queues_and_pumps(queues, "w1", 12)?
+        let (_, st_end) = load_batch_parent_state("batch:orig-rec")?
+        assert st_end.phase == flatline.sim.core.BatchParentPhase.Converged
+        let barrier = flatline.workflow.Store.load_barrier("barrier:orig-rec")?
+        assert barrier.completed
+        assert barrier.succeeded == 2
+    }
+}

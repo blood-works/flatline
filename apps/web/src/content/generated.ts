@@ -1844,7 +1844,7 @@ export const handbook = {
           "name": "flatline.sim.core.AuthorizeCardOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.AuthorizeCardOutput {\n    pub auth_id: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
@@ -1865,98 +1865,98 @@ export const handbook = {
           "name": "flatline.sim.core.BatchChildCmd",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.BatchChildCmd {\n    ProcessItem { batch_id: str, barrier_id: str, child_index: u64 }\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Side-effecting activity commands emitted by `BatchChildMachine`."
         },
         {
           "name": "flatline.sim.core.BatchChildEvent",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.BatchChildEvent {\n    Submit { batch_id: str, barrier_id: str, child_index: u64 }\n    ItemSucceeded { result_ref: str }\n    ItemFailed { reason: str }\n    ItemDeadLettered { idempotency_key: str, reason: str }\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Domain events applied to `BatchChildMachine`."
         },
         {
           "name": "flatline.sim.core.BatchChildMachine",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.BatchChildMachine",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Pure, deterministic batch ETL child workflow machine supporting DLQ replay convergence."
         },
         {
           "name": "flatline.sim.core.BatchChildPhase",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.BatchChildPhase {\n    Pending\n    Processing\n    DeadLettered\n    Succeeded\n    Failed\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Coarse lifecycle phase of Flow 4 child (`BatchChildMachine`)."
         },
         {
           "name": "flatline.sim.core.BatchChildState",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.BatchChildState {\n    pub phase: BatchChildPhase = .Pending\n    pub batch_id: str = \"\"\n    pub barrier_id: str = \"\"\n    pub child_index: u64 = 0\n    pub result_ref: str = \"\"\n    pub dead_letter_key: str = \"\"\n    pub error_detail: str = \"\"\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Durable state of a single batch ETL child workflow."
         },
         {
           "name": "flatline.sim.core.BatchEtlSubmit",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.BatchEtlSubmit {\n    pub batch_id: str\n    pub expected_children: u64 = 4\n    pub dedupe_key: Option<str> = .None\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Input parameters for submitting a new `BatchParentMachine` workflow."
         },
         {
           "name": "flatline.sim.core.BatchItemOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.BatchItemOutput {\n    pub result_ref: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
           "name": "flatline.sim.core.BatchParentCmd",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.BatchParentCmd {\n    PrepareBatch { batch_id: str, barrier_id: str, expected_children: u64 }\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Side-effecting activity commands emitted by `BatchParentMachine`."
         },
         {
           "name": "flatline.sim.core.BatchParentEvent",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.BatchParentEvent {\n    Submit { batch_id: str, barrier_id: str, expected_children: u64 }\n    BatchPrepared\n    PrepareFailed { reason: str }\n    BarrierReported(flatline.patterns.BatchReport)\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Domain events applied to `BatchParentMachine`."
         },
         {
           "name": "flatline.sim.core.BatchParentMachine",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.BatchParentMachine",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Pure, deterministic fan-out/fan-in batch ETL coordinator machine over `BatchTracker`."
         },
         {
           "name": "flatline.sim.core.BatchParentPhase",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.BatchParentPhase {\n    Pending\n    Ingesting\n    WaitingBarrier\n    CompletedPartial\n    Converged\n    Escalated\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Coarse lifecycle phase of Flow 4 parent (`BatchParentMachine`)."
         },
         {
           "name": "flatline.sim.core.BatchParentState",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.BatchParentState {\n    pub phase: BatchParentPhase = .Pending\n    pub batch_id: str = \"\"\n    pub barrier_id: str = \"\"\n    pub expected_children: u64 = 0\n    pub tracker: flatline.patterns.BatchTracker = flatline.patterns.BatchTracker.Ingesting {\n    pub failure_reason: str = \"\"\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Durable state of a converging fan-out/fan-in batch ETL coordinator."
         },
         {
           "name": "flatline.sim.core.ClearingOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.ClearingOutput {\n    pub clearing_ref: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
           "name": "flatline.sim.core.CompensationOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.CompensationOutput {\n    pub reversed_ref: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
@@ -1984,7 +1984,7 @@ export const handbook = {
           "name": "flatline.sim.core.CreditDestinationOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.CreditDestinationOutput {\n    pub credit_ref: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
@@ -1998,301 +1998,301 @@ export const handbook = {
           "name": "flatline.sim.core.DebitSourceOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.DebitSourceOutput {\n    pub debit_ref: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
           "name": "flatline.sim.core.DocPhase",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.DocPhase {\n    Pending\n    OcrFast\n    OcrFallback\n    HumanReview\n    Indexing\n    Indexed\n    Rejected\n    Escalated\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/doc.blood",
           "doc": "Coarse lifecycle phase of Flow 3 (`DocPipelineMachine`)."
         },
         {
           "name": "flatline.sim.core.DocPipelineCmd",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.DocPipelineCmd {\n    OcrFast { doc_id: str, confidence_bps: u16 }\n    OcrFallback { doc_id: str, confidence_bps: u16 }\n    IndexDoc { doc_id: str, text: str }\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/doc.blood",
           "doc": "Side-effecting activity commands emitted by `DocPipelineMachine`."
         },
         {
           "name": "flatline.sim.core.DocPipelineEvent",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.DocPipelineEvent {\n    Submit {\n        doc_id: str\n        fast_confidence_bps: u16\n        fallback_confidence_bps: u16\n        review_sla_ns: u64 = DOC_REVIEW_SLA_NS\n    }\n    OcrCompleted { tier: u8, confidence_bps: u16, text: str }\n    OcrFailed { reason: str }\n    HumanApproved { reviewer: str, approved_text: str }\n    HumanRejected { reviewer: str, reason: str }\n    HumanReviewSlaExpired\n    IndexSucceeded { index_id: str }\n    IndexFailed { reason: str }\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/doc.blood",
           "doc": "Domain events applied to `DocPipelineMachine`."
         },
         {
           "name": "flatline.sim.core.DocPipelineMachine",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.DocPipelineMachine",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/doc.blood",
           "doc": "Pure, deterministic confidence-routed document pipeline state machine."
         },
         {
           "name": "flatline.sim.core.DocPipelineState",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.DocPipelineState {\n    pub phase: DocPhase = .Pending\n    pub doc_id: str = \"\"\n    pub fast_confidence_bps: u16 = 9_000\n    pub fallback_confidence_bps: u16 = 9_000\n    pub review_sla_ns: u64 = DOC_REVIEW_SLA_NS\n    pub ocr_tier: u8 = 0\n    pub last_confidence_bps: u16 = 0\n    pub extracted_text: str = \"\"\n    pub reviewer: str = \"\"\n    pub index_id: str = \"\"\n    pub sla_timer_id: str = \"\"\n    pub failure_reason: str = \"\"\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/doc.blood",
           "doc": "Durable state of a confidence-routed document ingestion workflow."
         },
         {
           "name": "flatline.sim.core.DocPipelineSubmit",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.DocPipelineSubmit {\n    pub doc_id: str\n    pub fast_confidence_bps: u16 = 9_200\n    pub fallback_confidence_bps: u16 = 9_000\n    pub review_sla_ns: u64 = DOC_REVIEW_SLA_NS\n    pub dedupe_key: Option<str> = .None\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/doc.blood",
           "doc": "Input parameters for submitting a new `DocPipelineMachine` workflow."
         },
         {
           "name": "flatline.sim.core.DocStage",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.DocStage {\n    Ocr\n    Index\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/doc.blood",
           "doc": "Pipeline stages evaluated by `flatline.patterns.evaluate_confidence_route`."
         },
         {
           "name": "flatline.sim.core.Driver",
           "kind": "layer",
           "sig": "pub layer flatline.sim.core.Driver( move world: ExternalWorld, ): flatline.runner.WorkflowDriver needs { flatline.workflow.Store, std.sys.Clock }",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/driver.blood",
           "doc": "Simulation `WorkflowDriver` routing durable outbox, webhook, timer, and barrier signals across all 5 state machines (`PaymentSaga`, `OrderFulfillment`, `DocPipeline`, `BatchParent`, `BatchChild`)."
         },
         {
           "name": "flatline.sim.core.Error",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.Error {\n    InvalidConfig { detail: str }\n    Workflow(flatline.workflow.WorkflowError)\n    Runner(flatline.runner.RunnerError)\n    Store(flatline.workflow.StoreError)\n    Decode { detail: str }\n    InvariantFailed {\n        seed: u64\n        profile: TrafficProfile\n        backend: BackendKind\n        violations: Vec<InvariantViolation>\n        report: Option<Report> = .None\n    }\n    Io { detail: str }\n}",
-          "file": "packages/sim-core/types.blood",
+          "file": "packages/sim-core/events.blood",
           "doc": "Errors returned by simulation setup, execution, or invariant verification."
         },
         {
           "name": "flatline.sim.core.Executor",
           "kind": "layer",
           "sig": "pub layer flatline.sim.core.Executor( move world: ExternalWorld, move faults: FaultInjector, ): flatline.runner.ActivityExecutor",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/executor.blood",
           "doc": "Simulation `ActivityExecutor` driving all 4 workflow families against `ExternalWorld` with deterministic fault injection via `FaultInjector`."
         },
         {
           "name": "flatline.sim.core.ExternalExecution",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.ExternalExecution {\n    pub idempotency_key: str\n    pub activity_name: str\n    pub truth: ExternalTruth\n    pub output_json: str = \"\"\n    pub error_detail: str = \"\"\n    pub execution_count: u64 = 0\n}",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Detailed external execution ledger entry keyed by activity `idempotency_key`."
         },
         {
           "name": "flatline.sim.core.ExternalTruth",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.ExternalTruth {\n    NotExecuted\n    Succeeded\n    Failed\n}",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Ground-truth external side-effect execution status recorded by `ExternalWorld`."
         },
         {
           "name": "flatline.sim.core.ExternalWorld",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.ExternalWorld",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Thread-safe external truth table tracking bank balances, finite SKU inventory, indexed documents, batch outputs, and per-idempotency-key execution counts."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.check_execution",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.check_execution(w: ExternalWorld, key: str) -> Option<ExternalExecution>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Look up the full recorded `ExternalExecution` for `key`, if executed."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.check_truth",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.check_truth(w: ExternalWorld, key: str) -> ExternalTruth",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Query ground-truth execution outcome for `key` (`NotExecuted`, `Succeeded`, or `Failed`)."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.close",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.close(move w: ExternalWorld)",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Consume and release this `ExternalWorld` handle."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.delivery_counts",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.delivery_counts(w: ExternalWorld) -> (u64, u64)",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Read `(consumer_deliveries, return_acks)` cumulative counters."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_authorize_card",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_authorize_card( w: ExternalWorld, key: str, order_id: str, amount_cents: u64, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Authorize a card payment for `order_id`."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_batch_item",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_batch_item( w: ExternalWorld, key: str, batch_id: str, child_index: u64, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/docs_batch.blood",
           "doc": "Process a single ETL batch child item in `ExternalWorld`."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_batch_prepare",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_batch_prepare( w: ExternalWorld, key: str, batch_id: str, expected_children: u64, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/docs_batch.blood",
           "doc": "Record batch preparation for `batch_id`."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_clearing",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_clearing( w: ExternalWorld, key: str, transfer_id: str, to_acct: u64, amount: u64, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Submit a staged transfer to external clearing, preserving funds in `pending_clearing` until webhook settlement."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_credit",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_credit( w: ExternalWorld, key: str, transfer_id: str, to_acct: u64, amount: u64, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Stage a pending credit hold for `transfer_id` to `to_acct` while funds remain in escrow."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_debit",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_debit( w: ExternalWorld, key: str, transfer_id: str, from_acct: u64, amount: u64, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Debit `amount` from `from_acct` into clearing escrow, preserving total bank money."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_index_doc",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_index_doc( w: ExternalWorld, key: str, doc_id: str, text: str, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/docs_batch.blood",
           "doc": "Persist an indexed document in `ExternalWorld` and record ground-truth execution."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_ocr",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_ocr( w: ExternalWorld, key: str, doc_id: str, tier: u8, confidence_bps: u16, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/docs_batch.blood",
           "doc": "Execute OCR extraction for `doc_id` at `tier` and record ground-truth execution."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_refund_debit",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_refund_debit( w: ExternalWorld, key: str, transfer_id: str, from_acct: u64, amount: u64, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Refund a debited transfer from clearing escrow back to `from_acct`, preserving total bank money."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_release_stock",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_release_stock( w: ExternalWorld, key: str, order_id: str, reservation_id: str, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Release reserved SKU units back to `available` for `order_id`."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_reserve_stock",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_reserve_stock( w: ExternalWorld, key: str, order_id: str, sku_id: u64, qty: u64, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Reserve `qty` units of `sku_id` for `order_id`, moving stock from `available` to `reserved`."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_reverse_credit",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_reverse_credit( w: ExternalWorld, key: str, transfer_id: str, to_acct: u64, amount: u64, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Reverse a staged destination credit hold as the first LIFO compensation step."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_ship_order",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_ship_order( w: ExternalWorld, key: str, order_id: str, reservation_id: str, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Ship a reserved order, moving stock from `reserved` to `shipped`."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.execute_void_auth",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.execute_void_auth( w: ExternalWorld, key: str, order_id: str, auth_id: str, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Void a previously authorized card hold for `order_id`."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.finalize_clearing",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.finalize_clearing(w: ExternalWorld, transfer_id: str) -> bool",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/bank_inventory.blood",
           "doc": "Idempotently finalize clearing settlement for `transfer_id`, moving funds from clearing escrow to destination account."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.is_doc_indexed",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.is_doc_indexed(w: ExternalWorld, doc_id: str) -> bool",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Return whether `doc_id` is present in the indexed document store."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.is_order_released",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.is_order_released(w: ExternalWorld, order_id: str) -> bool",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Return whether `order_id` had its stock reservation released back to available stock."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.is_order_shipped",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.is_order_shipped(w: ExternalWorld, order_id: str) -> bool",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Return whether `order_id` has been shipped in external inventory state."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.is_transfer_refunded",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.is_transfer_refunded(w: ExternalWorld, transfer_id: str) -> bool",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Return whether `transfer_id` has been refunded back to its source account."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.is_transfer_settled",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.is_transfer_settled(w: ExternalWorld, transfer_id: str) -> bool",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Return whether `transfer_id` has been finalized in external clearing."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.new",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.new(seed: u64) -> ExternalWorld",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Construct a new `ExternalWorld` initialized with conserved bank balances and SKU inventory."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.record_consumer_delivery",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.record_consumer_delivery(w: ExternalWorld)",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Record a consumer webhook or external delivery observed by an interactive session."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.record_return_ack",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.record_return_ack(w: ExternalWorld)",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Record a return ACK from a Relay Pod completing or reporting an activity intent."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.share",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.share(w: ExternalWorld) -> ExternalWorld",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Clone a shared linear handle referencing the same underlying `ExternalWorld` state."
         },
         {
           "name": "flatline.sim.core.ExternalWorld.snapshot",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.ExternalWorld.snapshot(w: ExternalWorld) -> WorldSnapshot",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Capture an atomic snapshot of balances, SKU stock, processed counts, and duplicate executions."
         },
         {
@@ -2313,84 +2313,84 @@ export const handbook = {
           "name": "flatline.sim.core.FaultInjector",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.FaultInjector",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/faults.blood",
           "doc": "Thread-safe deterministic chaos injector driving `Executor` fault outcomes."
         },
         {
           "name": "flatline.sim.core.FaultInjector.clear_faults",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.FaultInjector.clear_faults(f: FaultInjector)",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/faults.blood",
           "doc": "Disable all probabilistic and scripted faults (used when draining workflows to completion)."
         },
         {
           "name": "flatline.sim.core.FaultInjector.close",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.FaultInjector.close(move f: FaultInjector)",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/faults.blood",
           "doc": "Consume and release this `FaultInjector` handle."
         },
         {
           "name": "flatline.sim.core.FaultInjector.new",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.FaultInjector.new(seed: u64, config: FaultConfig) -> FaultInjector",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/faults.blood",
           "doc": "Construct a new `FaultInjector` with deterministic seed and fault probabilities."
         },
         {
           "name": "flatline.sim.core.FaultInjector.push_activity_fault",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.FaultInjector.push_activity_fault( f: FaultInjector, activity_name: str, fault: ForcedFault, )",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/faults.blood",
           "doc": "Enqueue a scripted fault to trigger on the next execution of `activity_name`."
         },
         {
           "name": "flatline.sim.core.FaultInjector.share",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.FaultInjector.share(f: FaultInjector) -> FaultInjector",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/faults.blood",
           "doc": "Clone a shared linear handle referencing the same `FaultInjector`."
         },
         {
           "name": "flatline.sim.core.FaultInjector.stats",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.FaultInjector.stats(f: FaultInjector) -> FaultStats",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/faults.blood",
           "doc": "Read cumulative fault-injection counters."
         },
         {
           "name": "flatline.sim.core.FaultInjector.trigger_crash_wave",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.FaultInjector.trigger_crash_wave(f: FaultInjector, count: u64)",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/faults.blood",
           "doc": "Queue `count` immediate worker crashes (`CrashBeforeEffect` / `CrashAfterEffect`) across upcoming activities."
         },
         {
           "name": "flatline.sim.core.FaultStats",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.FaultStats {\n    pub crashes_injected: u64 = 0\n    pub transient_failures_injected: u64 = 0\n    pub permanent_failures_injected: u64 = 0\n    pub dead_letters_injected: u64 = 0\n}",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/faults.blood",
           "doc": "Cumulative counters of faults injected by `FaultInjector`."
         },
         {
           "name": "flatline.sim.core.FlowCounters",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.FlowCounters {\n    pub submitted: u64 = 0\n    pub active: u64 = 0\n    pub completed: u64 = 0\n    pub compensated: u64 = 0\n    pub escalated: u64 = 0\n    pub rejected: u64 = 0\n}",
-          "file": "packages/sim-core/types.blood",
+          "file": "packages/sim-core/events.blood",
           "doc": "Per-workflow-family lifecycle counters."
         },
         {
           "name": "flatline.sim.core.ForcedFault",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.ForcedFault {\n    TransientFailure\n    PermanentFailure\n    DeadLetter\n    CrashBeforeEffect\n    CrashAfterEffect\n}",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/faults.blood",
           "doc": "Scripted or probabilistic activity fault injected by `Executor`."
         },
         {
           "name": "flatline.sim.core.FramePacket",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.FramePacket {\n    pub schema_version: u64 = 1\n    pub source: str = \"wasm\"\n    pub cursor_seq: u64 = 0\n    pub cursor_reset: bool = false\n    pub scenario: ScenarioId = .Sandbox\n    pub snapshot: LiveSnapshot\n    pub pods: Vec<PodSlotView> = []\n    pub paused_queues: Vec<str> = []\n    pub missions: Vec<MissionBrief> = []\n    pub events: Vec<VisualEvent> = []\n    pub consumer_deliveries: u64 = 0\n    pub return_acks: u64 = 0\n    pub dlq_parked_total: u64 = 0\n}",
-          "file": "packages/sim-core/types.blood",
+          "file": "packages/sim-core/events.blood",
           "doc": "Shared wire frame emitted by both the browser WASM sandbox and the native live cluster hub."
         },
         {
@@ -2446,91 +2446,91 @@ export const handbook = {
           "name": "flatline.sim.core.IndexDocOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.IndexDocOutput {\n    pub index_id: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
           "name": "flatline.sim.core.InteractiveSession",
           "kind": "struct",
           "sig": "pub linear struct flatline.sim.core.InteractiveSession",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/state.blood",
           "doc": "Interactive split-phase deterministic session holding real multi-tick linear `flatline.workflow.DispatchTicket`s across ticks inside 4 fixed Relay Pod slots."
         },
         {
           "name": "flatline.sim.core.InteractiveSession.close",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.InteractiveSession.close( move s: InteractiveSession, ) needs { flatline.workflow.Store, std.sys.Clock }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/state.blood",
           "doc": "Consume `InteractiveSession`, safely retiring any remaining open linear `DispatchTicket`s via `flatline.workflow.mark_unknown_outcome` (ignoring store errors during shutdown cleanup)."
         },
         {
           "name": "flatline.sim.core.InteractiveSession.inject_crash_pod",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.InteractiveSession.inject_crash_pod( mut s: InteractiveSession, pod_idx: u64, ) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/actions.blood",
           "doc": "Crash the Relay Pod at `pod_idx` by consuming its real open linear `DispatchTicket` via `flatline.workflow.mark_unknown_outcome`, raising `UnknownShieldRaised`."
         },
         {
           "name": "flatline.sim.core.InteractiveSession.inject_duplicate_webhook",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.InteractiveSession.inject_duplicate_webhook( mut s: InteractiveSession, ) -> FramePacket needs { flatline.workflow.Store } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/actions.blood",
           "doc": "Inject a duplicate webhook delivery against an existing payment or document workflow, preferring a workflow whose webhook has already been delivered and honoring the actual `inserted: bool` dedupe result (degrading cleanly when no matching workflow exists yet)."
         },
         {
           "name": "flatline.sim.core.InteractiveSession.inject_vault_power_cut",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.InteractiveSession.inject_vault_power_cut( mut s: InteractiveSession, ) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/actions.blood",
           "doc": "Simulate a vault power cut by dropping volatile leases across all active Relay Pods via `flatline.workflow.mark_unknown_outcome` and emitting `VaultPowerCut`."
         },
         {
           "name": "flatline.sim.core.InteractiveSession.inspect_workflow",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.InteractiveSession.inspect_workflow( _s: InteractiveSession, workflow_id: str, ) -> WorkflowInspectDetail needs { flatline.workflow.Store } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/actions.blood",
           "doc": "Inspect a workflow's current JSON state, contiguous audit trail, and activity intent ledger."
         },
         {
           "name": "flatline.sim.core.InteractiveSession.new",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.InteractiveSession.new(config: Config) -> InteractiveSession",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/state.blood",
           "doc": "Construct a new `InteractiveSession` with 4 fixed Relay Pod slots and visual event emission."
         },
         {
           "name": "flatline.sim.core.InteractiveSession.spawn_mission",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.InteractiveSession.spawn_mission( mut s: InteractiveSession, family_idx: u64, ) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/actions.blood",
           "doc": "Spawn one new mission workflow for `family_idx % 4` (`Payment`, `Order`, `Doc`, `Batch`)."
         },
         {
           "name": "flatline.sim.core.InteractiveSession.step_tick",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.InteractiveSession.step_tick( mut s: InteractiveSession, ) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock, std.sim.ClockCtrl } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/actions.blood",
           "doc": "Advance the interactive simulation by one deterministic virtual tick, keeping real linear `DispatchTicket`s open across ticks inside `pod_0..pod_3` and returning the updated `FramePacket`."
         },
         {
           "name": "flatline.sim.core.InteractiveSession.toggle_queue_pause",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.InteractiveSession.toggle_queue_pause( mut s: InteractiveSession, queue: str, ) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/actions.blood",
           "doc": "Toggle pause/resume on a known simulation queue and emit `QueueToggled`."
         },
         {
           "name": "flatline.sim.core.InvariantViolation",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.InvariantViolation {\n    pub invariant_name: str\n    pub workflow_id: str\n    pub tick: u64\n    pub detail: str\n}",
-          "file": "packages/sim-core/types.blood",
+          "file": "packages/sim-core/events.blood",
           "doc": "A continuous-oracle invariant violation observed during simulation."
         },
         {
           "name": "flatline.sim.core.LiveSnapshot",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.LiveSnapshot {\n    pub seed: u64 = 0\n    pub profile: TrafficProfile = .Combined\n    pub backend: BackendKind = .Memory\n    pub tick: u64 = 0\n    pub total_ticks: u64 = 0\n    pub virtual_now_ns: u64 = 0\n    pub total_workflows: u64 = 0\n    pub target_workflows: u64 = 0\n    pub total_transitions: u64 = 0\n    pub rate_limited: u64 = 0\n    pub payments: FlowCounters = FlowCounters {}\n    pub orders: FlowCounters = FlowCounters {}\n    pub docs: FlowCounters = FlowCounters {}\n    pub batches: FlowCounters = FlowCounters {}\n    pub bank_total: u64 = INITIAL_BANK_TOTAL\n    pub bank_pending_clearing: u64 = 0\n    pub bank_accounts: Vec<u64> = []\n    pub stock_available: u64 = INITIAL_TOTAL_STOCK\n    pub stock_reserved: u64 = 0\n    pub stock_shipped: u64 = 0\n    pub sku_available: Vec<u64> = []\n    pub sku_reserved: Vec<u64> = []\n    pub sku_shipped: Vec<u64> = []\n    pub double_executions: u64 = 0\n    pub unknown_outcomes_pending: u64 = 0\n    pub unknown_outcomes_reconciled: u64 = 0\n    pub dlq_pending: u64 = 0\n    pub dlq_replayed: u64 = 0\n    pub disk_crashes_survived: u64 = 0\n    pub queue_pause_storm_active: bool = false\n    pub last_event: str = \"\"\n    pub tick_transitions_history: Vec<u64> = []\n    pub tick_workflows_history: Vec<u64> = []\n    pub recent_events: Vec<str> = []\n    pub violations: Vec<InvariantViolation> = []\n}",
-          "file": "packages/sim-core/types.blood",
+          "file": "packages/sim-core/events.blood",
           "doc": "Live telemetry snapshot emitted between ticks for dashboards and observers."
         },
         {
@@ -2551,63 +2551,63 @@ export const handbook = {
           "name": "flatline.sim.core.MissionBrief",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.MissionBrief {\n    pub workflow_id: str\n    pub workflow_type: str\n    pub status_tag: str\n    pub revision: u64\n    pub pending_intents: u64 = 0\n    pub unknown_intents: u64 = 0\n    pub dlq_intents: u64 = 0\n    pub updated_at_ns: u64 = 0\n}",
-          "file": "packages/sim-core/types.blood",
+          "file": "packages/sim-core/events.blood",
           "doc": "Compact mission summary included in `FramePacket` for the 3D HUD and inspector list."
         },
         {
           "name": "flatline.sim.core.OcrOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.OcrOutput {\n    pub tier: u8\n    pub confidence_bps: u16\n    pub text: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
           "name": "flatline.sim.core.OrderFulfillmentCmd",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.OrderFulfillmentCmd {\n    ReserveStock { order_id: str, sku_id: u64, quantity: u64 }\n    AuthorizeCard { order_id: str, amount_cents: u64 }\n    ShipOrder { order_id: str, reservation_id: str }\n    VoidAuth { order_id: str, auth_id: str }\n    ReleaseStock { order_id: str, reservation_id: str }\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/order.blood",
           "doc": "Side-effecting activity commands emitted by `OrderFulfillmentMachine`."
         },
         {
           "name": "flatline.sim.core.OrderFulfillmentEvent",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.OrderFulfillmentEvent {\n    Submit { order_id: str, sku_id: u64, quantity: u64, amount_cents: u64 }\n    StockReserved { reservation_id: str }\n    StockFailed { reason: str }\n    CardAuthorized { auth_id: str }\n    CardFailed { reason: str }\n    CardOutcomeUnknown { idempotency_key: str }\n    OrderShipped { tracking_id: str }\n    ShipFailed { reason: str }\n    CompensationSucceeded { step: OrderStep }\n    CompensationFailed { step: OrderStep, reason: str }\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/order.blood",
           "doc": "Domain events applied to `OrderFulfillmentMachine`."
         },
         {
           "name": "flatline.sim.core.OrderFulfillmentMachine",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.OrderFulfillmentMachine",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/order.blood",
           "doc": "Pure, deterministic order fulfillment saga state machine."
         },
         {
           "name": "flatline.sim.core.OrderFulfillmentState",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.OrderFulfillmentState {\n    pub phase: OrderPhase = .Pending\n    pub order_id: str = \"\"\n    pub sku_id: u64 = 0\n    pub quantity: u64 = 0\n    pub amount_cents: u64 = 0\n    pub saga: flatline.patterns.SagaTracker<OrderStep>\n    pub reservation_id: str = \"\"\n    pub auth_id: str = \"\"\n    pub tracking_id: str = \"\"\n    pub unknown_intent_key: str = \"\"\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/order.blood",
           "doc": "Durable state of a finite-SKU order fulfillment workflow."
         },
         {
           "name": "flatline.sim.core.OrderFulfillmentSubmit",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.OrderFulfillmentSubmit {\n    pub order_id: str\n    pub sku_id: u64\n    pub quantity: u64\n    pub amount_cents: u64\n    pub dedupe_key: Option<str> = .None\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/order.blood",
           "doc": "Input parameters for submitting a new `OrderFulfillmentMachine` workflow."
         },
         {
           "name": "flatline.sim.core.OrderPhase",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.OrderPhase {\n    Pending\n    Reserving\n    Authorizing\n    Shipping\n    Completed\n    Compensating\n    Compensated\n    Escalated\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/order.blood",
           "doc": "Coarse lifecycle phase of Flow 2 (`OrderFulfillmentMachine`)."
         },
         {
           "name": "flatline.sim.core.OrderStep",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.OrderStep {\n    ReserveStock\n    AuthorizeCard\n    ShipOrder\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/order.blood",
           "doc": "Forward saga steps tracked by `OrderFulfillmentMachine` for LIFO compensation."
         },
         {
@@ -2621,112 +2621,112 @@ export const handbook = {
           "name": "flatline.sim.core.PaymentPhase",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.PaymentPhase {\n    Pending\n    Debiting\n    Crediting\n    Clearing\n    Settled\n    Compensating\n    Compensated\n    Escalated\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/payment.blood",
           "doc": "Coarse lifecycle phase of Flow 1 (`PaymentSagaMachine`)."
         },
         {
           "name": "flatline.sim.core.PaymentSagaCmd",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.PaymentSagaCmd {\n    DebitSource { transfer_id: str, from_account: u64, amount: u64 }\n    CreditDestination { transfer_id: str, to_account: u64, amount: u64 }\n    SettleExternalClearing { transfer_id: str, to_account: u64, amount: u64 }\n    ReverseCredit { transfer_id: str, to_account: u64, amount: u64 }\n    RefundDebit { transfer_id: str, from_account: u64, amount: u64 }\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/payment.blood",
           "doc": "Side-effecting activity commands emitted by `PaymentSagaMachine`."
         },
         {
           "name": "flatline.sim.core.PaymentSagaEvent",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.PaymentSagaEvent {\n    Submit {\n        transfer_id: str\n        from_account: u64\n        to_account: u64\n        amount: u64\n        clearing_sla_ns: u64 = PAYMENT_CLEARING_SLA_NS\n    }\n    DebitSucceeded { debit_ref: str }\n    DebitFailed { reason: str }\n    DebitOutcomeUnknown { idempotency_key: str }\n    CreditSucceeded { credit_ref: str }\n    CreditFailed { reason: str }\n    CreditOutcomeUnknown { idempotency_key: str }\n    ClearingSubmitted { clearing_ref: str }\n    ClearingFailed { reason: str }\n    ClearingOutcomeUnknown { idempotency_key: str }\n    ClearingSettled\n    ClearingRejected { reason: str }\n    ClearingSlaExpired\n    CompensationSucceeded { step: PaymentStep }\n    CompensationFailed { step: PaymentStep, reason: str }\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/payment.blood",
           "doc": "Domain events applied to `PaymentSagaMachine`."
         },
         {
           "name": "flatline.sim.core.PaymentSagaMachine",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.PaymentSagaMachine",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/payment.blood",
           "doc": "Pure, deterministic double-entry payment transfer saga state machine."
         },
         {
           "name": "flatline.sim.core.PaymentSagaState",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.PaymentSagaState {\n    pub phase: PaymentPhase = .Pending\n    pub transfer_id: str = \"\"\n    pub from_account: u64 = 0\n    pub to_account: u64 = 1\n    pub amount: u64 = 0\n    pub clearing_sla_ns: u64 = PAYMENT_CLEARING_SLA_NS\n    pub saga: flatline.patterns.SagaTracker<PaymentStep>\n    pub debit_ref: str = \"\"\n    pub credit_ref: str = \"\"\n    pub clearing_ref: str = \"\"\n    pub clearing_submitted: bool = false\n    pub sla_timer_id: str = \"\"\n    pub unknown_intent_key: str = \"\"\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/payment.blood",
           "doc": "Durable state of a payment transfer saga workflow."
         },
         {
           "name": "flatline.sim.core.PaymentSagaSubmit",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.PaymentSagaSubmit {\n    pub transfer_id: str\n    pub from_account: u64\n    pub to_account: u64\n    pub amount: u64\n    pub clearing_sla_ns: u64 = PAYMENT_CLEARING_SLA_NS\n    pub dedupe_key: Option<str> = .None\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/payment.blood",
           "doc": "Input parameters for submitting a new `PaymentSagaMachine` workflow."
         },
         {
           "name": "flatline.sim.core.PaymentStep",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.PaymentStep {\n    DebitSource\n    CreditDestination\n    ExternalClearing\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/payment.blood",
           "doc": "Forward saga steps tracked by `PaymentSagaMachine` for exact LIFO compensation."
         },
         {
           "name": "flatline.sim.core.PodSlotView",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.PodSlotView {\n    pub pod_idx: u64\n    pub queue: str\n    pub node_name: str\n    pub active: bool = false\n    pub workflow_id: str = \"\"\n    pub activity: str = \"\"\n    pub attempt: u64 = 0\n    pub lease_remaining_pct: u64 = 0\n    pub crashed_cooldown: u64 = 0\n}",
-          "file": "packages/sim-core/types.blood",
+          "file": "packages/sim-core/events.blood",
           "doc": "Public snapshot of one fixed Relay Pod slot inside `InteractiveSession`."
         },
         {
           "name": "flatline.sim.core.PrepareBatchOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.PrepareBatchOutput {\n    pub prepared: bool\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
           "name": "flatline.sim.core.QUEUE_BATCH_CHILD",
           "kind": "const",
           "sig": "pub const flatline.sim.core.QUEUE_BATCH_CHILD: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Work queue for Batch ETL child item processing activities."
         },
         {
           "name": "flatline.sim.core.QUEUE_BATCH_PARENT",
           "kind": "const",
           "sig": "pub const flatline.sim.core.QUEUE_BATCH_PARENT: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Work queue for Batch ETL parent preparation activities."
         },
         {
           "name": "flatline.sim.core.QUEUE_DOCS",
           "kind": "const",
           "sig": "pub const flatline.sim.core.QUEUE_DOCS: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Work queue for Document Pipeline activities."
         },
         {
           "name": "flatline.sim.core.QUEUE_ORDERS",
           "kind": "const",
           "sig": "pub const flatline.sim.core.QUEUE_ORDERS: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Work queue for Order Fulfillment activities."
         },
         {
           "name": "flatline.sim.core.QUEUE_PAYMENTS",
           "kind": "const",
           "sig": "pub const flatline.sim.core.QUEUE_PAYMENTS: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Work queue for Payment Saga activities."
         },
         {
           "name": "flatline.sim.core.Report",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.Report {\n    pub seed: u64 = 0\n    pub profile: TrafficProfile = .Combined\n    pub backend: BackendKind = .Memory\n    pub ticks_executed: u64 = 0\n    pub virtual_now_ns: u64 = 0\n    pub total_workflows: u64 = 0\n    pub total_transitions: u64 = 0\n    pub payments: FlowCounters = FlowCounters {}\n    pub orders: FlowCounters = FlowCounters {}\n    pub docs: FlowCounters = FlowCounters {}\n    pub batches: FlowCounters = FlowCounters {}\n    pub batch_children: FlowCounters = FlowCounters {}\n    pub duplicate_submissions_deduped: u64 = 0\n    pub duplicate_webhooks_ignored: u64 = 0\n    pub worker_crashes_injected: u64 = 0\n    pub unknown_outcomes_reconciled: u64 = 0\n    pub dlq_replays: u64 = 0\n    pub rate_limited: u64 = 0\n    pub store_faults_injected: u64 = 0\n    pub disk_crashes_survived: u64 = 0\n    pub double_executions: u64 = 0\n    pub bank_total: u64 = INITIAL_BANK_TOTAL\n    pub bank_pending_clearing: u64 = 0\n    pub total_stock: u64 = INITIAL_TOTAL_STOCK\n    pub stock_available: u64 = INITIAL_TOTAL_STOCK\n    pub stock_reserved: u64 = 0\n    pub stock_shipped: u64 = 0\n    pub indexed_docs: u64 = 0\n    pub batch_items_processed: u64 = 0\n    pub drained: bool = false\n    pub prometheus_bytes: u64 = 0\n    pub violations: Vec<InvariantViolation> = []\n}",
-          "file": "packages/sim-core/types.blood",
+          "file": "packages/sim-core/events.blood",
           "doc": "Deterministic summary report produced at the end of a simulation run."
         },
         {
           "name": "flatline.sim.core.ReserveStockOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.ReserveStockOutput {\n    pub reservation_id: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
@@ -2768,35 +2768,35 @@ export const handbook = {
           "name": "flatline.sim.core.SIGNAL_BATCH_BARRIER_REPORT",
           "kind": "const",
           "sig": "pub const flatline.sim.core.SIGNAL_BATCH_BARRIER_REPORT: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Barrier completion/update event name delivered to `BatchParentMachine`."
         },
         {
           "name": "flatline.sim.core.SIGNAL_CLEARING_SLA_EXPIRED",
           "kind": "const",
           "sig": "pub const flatline.sim.core.SIGNAL_CLEARING_SLA_EXPIRED: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Timer event name fired when the 24h payment clearing SLA expires."
         },
         {
           "name": "flatline.sim.core.SIGNAL_CLEARING_WEBHOOK",
           "kind": "const",
           "sig": "pub const flatline.sim.core.SIGNAL_CLEARING_WEBHOOK: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Signal event name delivered on external payment clearing settlement/rejection webhooks."
         },
         {
           "name": "flatline.sim.core.SIGNAL_DOC_REVIEW_SLA_EXPIRED",
           "kind": "const",
           "sig": "pub const flatline.sim.core.SIGNAL_DOC_REVIEW_SLA_EXPIRED: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Timer event name fired when the document human-review SLA expires."
         },
         {
           "name": "flatline.sim.core.SIGNAL_DOC_REVIEW_WEBHOOK",
           "kind": "const",
           "sig": "pub const flatline.sim.core.SIGNAL_DOC_REVIEW_WEBHOOK: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Signal event name delivered when a human approves or rejects a document under review."
         },
         {
@@ -2838,154 +2838,154 @@ export const handbook = {
           "name": "flatline.sim.core.Session",
           "kind": "struct",
           "sig": "pub linear struct flatline.sim.core.Session",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/state.blood",
           "doc": "Steppable, deterministic VOPR simulation session owning the RNG, external truth table, fault injector, per-queue rate limiters, retry budget, and continuous invariant tracking."
         },
         {
           "name": "flatline.sim.core.Session.close",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.close(move s: Session)",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/state.blood",
           "doc": "Consume `Session` and release all owned linear resources (`ExternalWorld`, `FaultInjector`, `RetryBudget`)."
         },
         {
           "name": "flatline.sim.core.Session.drain_and_verify",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.drain_and_verify( mut s: Session, ) -> Report needs { flatline.workflow.Store, flatline.runner.ActivityExecutor, flatline.runner.WorkflowDriver, std.sys.Clock, std.sim.ClockCtrl, std.tasks.Tasks, } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/step.blood",
           "doc": "Disable faults, resume all paused queues, drain all workflows/intents/timers/signals to terminal convergence, run the full 6-invariant oracle with `require_drained: true`, and return `Report`."
         },
         {
           "name": "flatline.sim.core.Session.faults_handle",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.faults_handle(s: Session) -> FaultInjector",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/state.blood",
           "doc": "Share a handle to the session's `FaultInjector` for wiring the `Executor` layer."
         },
         {
           "name": "flatline.sim.core.Session.finalize_soak_report",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.finalize_soak_report( mut s: Session, extra_rate_limited: u64, ) -> Report needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Verify all 6 global invariants with `require_drained: true` and build the final soak `Report`."
         },
         {
           "name": "flatline.sim.core.Session.has_violations",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.has_violations(s: Session) -> bool",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/state.blood",
           "doc": "Return whether the session has recorded any invariant violation."
         },
         {
           "name": "flatline.sim.core.Session.inject_crash_wave",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.inject_crash_wave(mut s: Session)",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Queue an interactive crash wave injecting both `UnknownOutcome` and abandoned-lease crashes."
         },
         {
           "name": "flatline.sim.core.Session.inject_traffic_spike",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.inject_traffic_spike(mut s: Session)",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Queue an interactive burst spike of new workflows to be submitted on upcoming ticks."
         },
         {
           "name": "flatline.sim.core.Session.live_snapshot",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.live_snapshot(s: Session) -> LiveSnapshot",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/frame.blood",
           "doc": "Capture an in-memory live telemetry snapshot for interactive dashboards and observers."
         },
         {
           "name": "flatline.sim.core.Session.new",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.new(config: Config) -> Session fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/state.blood",
           "doc": "Construct a new deterministic VOPR `Session` from `config`."
         },
         {
           "name": "flatline.sim.core.Session.prepare_soak_drain",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.prepare_soak_drain( mut s: Session, ) -> bool needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Disable chaos faults, resume paused queues, and retry pending submissions before soak drain."
         },
         {
           "name": "flatline.sim.core.Session.record_disk_crash",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.record_disk_crash(mut s: Session)",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Record a survived simulated disk crash / power-cut restart (used by `SimFs` crash harnesses)."
         },
         {
           "name": "flatline.sim.core.Session.refresh_counters",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.refresh_counters( mut s: Session, ) -> (bool, u64) needs { flatline.workflow.Store } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Refresh cached workflow/intent counters and sparkline history from `Store`."
         },
         {
           "name": "flatline.sim.core.Session.run_reconcile_and_replay_wave",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.run_reconcile_and_replay_wave( mut s: Session, ) needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Immediately run an operator reconciliation (`UnknownOutcome` -> `ExternalWorld` truth) and DLQ replay wave."
         },
         {
           "name": "flatline.sim.core.Session.step_soak_drain_round",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.step_soak_drain_round( mut s: Session, ) -> (bool, u64, u64) needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Execute one webhook/reconcile/counter poll round while live runner pools drain."
         },
         {
           "name": "flatline.sim.core.Session.step_soak_tick",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.step_soak_tick( mut s: Session, hard_crash_lease_ns: u64, ) -> bool needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Advance one producer tick during a concurrent multi-worker soak; returns `true` while ticks remain."
         },
         {
           "name": "flatline.sim.core.Session.step_tick",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.step_tick( mut s: Session, allow_store_faults: bool, mem_store: Option<view flatline.workflow.MemoryStore>, ) -> bool needs { flatline.workflow.Store, flatline.runner.ActivityExecutor, flatline.runner.WorkflowDriver, std.sys.Clock, std.sim.ClockCtrl, std.tasks.Tasks, } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/step.blood",
           "doc": "Advance the simulation by one deterministic virtual tick, driving traffic, fault injection, queue polling, timers, webhooks, periodic reconciliation/DLQ replay, and continuous invariant checks."
         },
         {
           "name": "flatline.sim.core.Session.toggle_queue_pause_storm",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.toggle_queue_pause_storm( mut s: Session, ) needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Toggle an interactive queue pause storm across all simulation queues."
         },
         {
           "name": "flatline.sim.core.Session.trigger_hard_sigkill_crash",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.trigger_hard_sigkill_crash( mut s: Session, lease_ttl_ns: u64, force_claim: bool, ) needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/soak.blood",
           "doc": "Inject an abandoned-lease SIGKILL crash on one ready due activity intent."
         },
         {
           "name": "flatline.sim.core.Session.world_handle",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.Session.world_handle(s: Session) -> ExternalWorld",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/state.blood",
           "doc": "Share a handle to the session's `ExternalWorld` for wiring `Executor` and `Driver` layers."
         },
         {
           "name": "flatline.sim.core.ShipOrderOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.ShipOrderOutput {\n    pub tracking_id: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": ""
         },
         {
           "name": "flatline.sim.core.SkuStock",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.SkuStock {\n    pub available: u64\n    pub reserved: u64\n    pub shipped: u64\n}",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Per-SKU inventory conservation breakdown (`available + reserved + shipped == INITIAL_SKU_STOCK`)."
         },
         {
@@ -2999,7 +2999,7 @@ export const handbook = {
           "name": "flatline.sim.core.SubmitResult",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.SubmitResult {\n    pub workflow_id: str\n    pub deduplicated: bool\n    pub status_tag: str\n}",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Result returned by typed workflow submission helpers."
         },
         {
@@ -3013,245 +3013,245 @@ export const handbook = {
           "name": "flatline.sim.core.VisualEvent",
           "kind": "enum",
           "sig": "pub enum flatline.sim.core.VisualEvent {\n    MissionSpawned {\n        seq: u64\n        tick: u64\n        workflow_id: str\n        family: str\n        label: str\n    }\n    VaultCommitted {\n        seq: u64\n        tick: u64\n        workflow_id: str\n        revision: u64\n        status_tag: str\n    }\n    PodClaimed {\n        seq: u64\n        tick: u64\n        pod_idx: u64\n        queue: str\n        workflow_id: str\n        activity: str\n        attempt: u64\n    }\n    PodHeartbeat {\n        seq: u64\n        tick: u64\n        pod_idx: u64\n        workflow_id: str\n        attempt: u64\n        lease_remaining_pct: u64\n    }\n    PodCrashed {\n        seq: u64\n        tick: u64\n        pod_idx: u64\n        queue: str\n        workflow_id: str\n        activity: str\n        after_effect: bool\n    }\n    UnknownShieldRaised {\n        seq: u64\n        tick: u64\n        workflow_id: str\n        idempotency_key: str\n        activity: str\n    }\n    ReconcilerProbed {\n        seq: u64\n        tick: u64\n        workflow_id: str\n        idempotency_key: str\n        resolution: str\n    }\n    ExternalEffectApplied {\n        seq: u64\n        tick: u64\n        workflow_id: str\n        activity: str\n        target_label: str\n        succeeded: bool\n    }\n    WebhookDelivered {\n        seq: u64\n        tick: u64\n        workflow_id: str\n        signal_name: str\n        duplicate: bool\n    }\n    ReturnAckDelivered {\n        seq: u64\n        tick: u64\n        workflow_id: str\n        activity: str\n        succeeded: bool\n    }\n    DlqParked {\n        seq: u64\n        tick: u64\n        workflow_id: str\n        idempotency_key: str\n        activity: str\n    }\n    DlqReplayed {\n        seq: u64\n        tick: u64\n        workflow_id: str\n        idempotency_key: str\n    }\n    VaultPowerCut {\n        seq: u64\n        tick: u64\n        crash_number: u64\n        leases_dropped: u64\n    }\n    QueueToggled {\n        seq: u64\n        tick: u64\n        queue: str\n        paused: bool\n    }\n    MissionFinished {\n        seq: u64\n        tick: u64\n        workflow_id: str\n        family: str\n        status_tag: str\n    }\n}",
-          "file": "packages/sim-core/types.blood",
+          "file": "packages/sim-core/events.blood",
           "doc": "Typed visual lifecycle event emitted by `InteractiveSession` and the live hub cursor stream."
         },
         {
           "name": "flatline.sim.core.WF_BATCH_CHILD",
           "kind": "const",
           "sig": "pub const flatline.sim.core.WF_BATCH_CHILD: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Canonical workflow type for Flow 4 child: single batch ETL item worker."
         },
         {
           "name": "flatline.sim.core.WF_BATCH_PARENT",
           "kind": "const",
           "sig": "pub const flatline.sim.core.WF_BATCH_PARENT: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Canonical workflow type for Flow 4 parent: fan-out/fan-in batch ETL coordinator."
         },
         {
           "name": "flatline.sim.core.WF_DOC_PIPELINE",
           "kind": "const",
           "sig": "pub const flatline.sim.core.WF_DOC_PIPELINE: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Canonical workflow type for Flow 3: confidence-routed document ingestion pipeline."
         },
         {
           "name": "flatline.sim.core.WF_ORDER_FULFILLMENT",
           "kind": "const",
           "sig": "pub const flatline.sim.core.WF_ORDER_FULFILLMENT: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Canonical workflow type for Flow 2: finite-SKU inventory order fulfillment saga."
         },
         {
           "name": "flatline.sim.core.WF_PAYMENT_SAGA",
           "kind": "const",
           "sig": "pub const flatline.sim.core.WF_PAYMENT_SAGA: str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Canonical workflow type for Flow 1: double-entry bank transfer saga."
         },
         {
           "name": "flatline.sim.core.WorkflowInspectDetail",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.WorkflowInspectDetail {\n    pub workflow_id: str\n    pub workflow_type: str\n    pub status_tag: str\n    pub revision: u64\n    pub state_json: str\n    pub audits: Vec<flatline.workflow.AuditEntry> = []\n    pub intents: Vec<flatline.workflow.ActivityIntent> = []\n}",
-          "file": "packages/sim-core/types.blood",
+          "file": "packages/sim-core/events.blood",
           "doc": "Detailed workflow snapshot, audit trail, and activity intent ledger for inspection."
         },
         {
           "name": "flatline.sim.core.WorldSnapshot",
           "kind": "struct",
           "sig": "pub struct flatline.sim.core.WorldSnapshot {\n    pub seed: u64\n    pub accounts: Vec<u64>\n    pub pending_clearing: u64\n    pub bank_total: u64\n    pub skus: Vec<SkuStock>\n    pub stock_available: u64\n    pub stock_reserved: u64\n    pub stock_shipped: u64\n    pub total_stock: u64\n    pub indexed_docs_count: u64\n    pub batch_items_processed: u64\n    pub total_executions: u64\n    pub double_executions: u64\n    pub duplicate_keys: Vec<str>\n}",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Point-in-time conservation and execution summary of `ExternalWorld`."
         },
         {
           "name": "flatline.sim.core.all_sim_queues",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.all_sim_queues() -> Vec<str>",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/submit.blood",
           "doc": "Return all 5 queue names managed by the simulation engine."
         },
         {
           "name": "flatline.sim.core.batch_child_phase_tag",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.batch_child_phase_tag(phase: BatchChildPhase) -> str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Return the canonical status tag string for a `BatchChildPhase`."
         },
         {
           "name": "flatline.sim.core.batch_parent_phase_tag",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.batch_parent_phase_tag(phase: BatchParentPhase) -> str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Return the canonical status tag string for a `BatchParentPhase`."
         },
         {
           "name": "flatline.sim.core.check_flow_snapshot",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.check_flow_snapshot(env: flatline.workflow.SnapshotEnvelope) -> Option<str>",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/driver.blood",
           "doc": "Worker binding for the five supported simulation definitions."
         },
         {
           "name": "flatline.sim.core.default_queue_configs",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.default_queue_configs( poll_interval_ns: u64, rate_limit_per_sec: u64, ) -> Vec<flatline.runner.QueueConfig> fails { schedule.Error }",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/submit.blood",
           "doc": "Build the 5 multi-queue `QueueConfig` definitions used by all simulation modes."
         },
         {
           "name": "flatline.sim.core.doc_confidence_policy",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.doc_confidence_policy() -> flatline.patterns.ConfidencePolicy",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/doc.blood",
           "doc": "Return the confidence policy (`accept >= 8500 bps`, `escalate >= 5000 bps`, `max_tier = 1`)."
         },
         {
           "name": "flatline.sim.core.doc_phase_tag",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.doc_phase_tag(phase: DocPhase) -> str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/doc.blood",
           "doc": "Return the canonical status tag string for a `DocPhase`."
         },
         {
           "name": "flatline.sim.core.execute_world_intent",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.execute_world_intent( world: ExternalWorld, key: str, activity_name: str, payload_json: str, ) -> std.Result<str, str>",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/executor.blood",
           "doc": "Execute a single activity intent against `ExternalWorld`, returning encoded output or error detail."
         },
         {
           "name": "flatline.sim.core.is_terminal_status",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.is_terminal_status(workflow_type: str, status_tag: str) -> bool",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Return whether a workflow status tag represents a terminal state for `workflow_type`."
         },
         {
           "name": "flatline.sim.core.load_payment_saga_state",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.load_payment_saga_state( workflow_id: str, ) -> (u64, PaymentSagaState) needs { flatline.workflow.Store } fails { flatline.workflow.WorkflowError }",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Load the typed durable state of a `WF_PAYMENT_SAGA` workflow."
         },
         {
           "name": "flatline.sim.core.order_phase_tag",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.order_phase_tag(phase: OrderPhase) -> str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/order.blood",
           "doc": "Return the canonical status tag string for an `OrderPhase`."
         },
         {
           "name": "flatline.sim.core.payment_phase_tag",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.payment_phase_tag(phase: PaymentPhase) -> str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/payment.blood",
           "doc": "Return the canonical status tag string for a `PaymentPhase`."
         },
         {
           "name": "flatline.sim.core.render_batch_parent_statechart",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.render_batch_parent_statechart() -> str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/batch.blood",
           "doc": "Explore `BatchParentMachine` exhaustively and render its Mermaid `stateDiagram-v2`."
         },
         {
           "name": "flatline.sim.core.render_doc_pipeline_statechart",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.render_doc_pipeline_statechart() -> str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/doc.blood",
           "doc": "Explore `DocPipelineMachine` exhaustively and render its Mermaid `stateDiagram-v2`."
         },
         {
           "name": "flatline.sim.core.render_order_fulfillment_statechart",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.render_order_fulfillment_statechart() -> str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/order.blood",
           "doc": "Explore `OrderFulfillmentMachine` exhaustively and render its Mermaid `stateDiagram-v2`."
         },
         {
           "name": "flatline.sim.core.render_payment_saga_statechart",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.render_payment_saga_statechart() -> str",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/payment.blood",
           "doc": "Explore `PaymentSagaMachine` exhaustively and render its Mermaid `stateDiagram-v2`."
         },
         {
           "name": "flatline.sim.core.send_clearing_webhook",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.send_clearing_webhook( workflow_id: str, signal_id: str, settled: bool, reason: str, ) -> bool needs { flatline.workflow.Store } fails { flatline.workflow.WorkflowError }",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/submit.blood",
           "doc": "Idempotently enqueue an external clearing settlement/rejection webhook signal for Flow 1."
         },
         {
           "name": "flatline.sim.core.send_doc_review_webhook",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.send_doc_review_webhook( workflow_id: str, signal_id: str, approved: bool, reviewer: str, text_or_reason: str, ) -> bool needs { flatline.workflow.Store } fails { flatline.workflow.WorkflowError }",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/submit.blood",
           "doc": "Idempotently enqueue an external human review approval/rejection webhook signal for Flow 3."
         },
         {
           "name": "flatline.sim.core.set_queue_paused_tolerant",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.set_queue_paused_tolerant( queue: str, paused: bool, now_ns: u64, ) needs { flatline.workflow.Store } fails { Error }",
-          "file": "packages/sim-core/session.blood",
+          "file": "packages/sim-core/session/chaos.blood",
           "doc": "Set paused state on `queue`, retrying transient injected store faults."
         },
         {
           "name": "flatline.sim.core.statechart_entries",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.statechart_entries() -> Vec<StatechartEntry>",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/submit.blood",
           "doc": "Return derived Mermaid statecharts for all 4 simulated workflow families."
         },
         {
           "name": "flatline.sim.core.submit_batch_etl",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.submit_batch_etl( req: BatchEtlSubmit, ) -> SubmitResult needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError }",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/submit.blood",
           "doc": "Idempotently initialize and submit a Flow 4 Batch ETL parent workflow."
         },
         {
           "name": "flatline.sim.core.submit_doc_pipeline",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.submit_doc_pipeline( req: DocPipelineSubmit, ) -> SubmitResult needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError }",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/submit.blood",
           "doc": "Idempotently initialize and submit a Flow 3 Document Pipeline workflow."
         },
         {
           "name": "flatline.sim.core.submit_order_fulfillment",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.submit_order_fulfillment( req: OrderFulfillmentSubmit, ) -> SubmitResult needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError }",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/submit.blood",
           "doc": "Idempotently initialize and submit a Flow 2 Order Fulfillment workflow."
         },
         {
           "name": "flatline.sim.core.submit_payment_saga",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.submit_payment_saga( req: PaymentSagaSubmit, ) -> SubmitResult needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError }",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/submit.blood",
           "doc": "Idempotently initialize and submit a Flow 1 Payment Transfer Saga workflow."
         },
         {
           "name": "flatline.sim.core.tactical_target_label",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.tactical_target_label(activity_name: str, payload_json: str) -> str",
-          "file": "packages/sim-core/world.blood",
+          "file": "packages/sim-core/world/state.blood",
           "doc": "Map an activity name and JSON payload to a concise tactical target label for 3D packets."
         },
         {
           "name": "flatline.sim.core.verify_invariants",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.verify_invariants( world: ExternalWorld, tracked_ids: Vec<str>, tick: u64, require_drained: bool, ) -> Vec<InvariantViolation> needs { flatline.workflow.Store, std.sys.Clock } fails { Error }",
-          "file": "packages/sim-core/oracle.blood",
+          "file": "packages/sim-core/oracle/verify.blood",
           "doc": "Verify all 6 continuous simulation invariants against `ExternalWorld` and `flatline.workflow.Store`: 1."
         },
         {
           "name": "flatline.sim.core.wall_now_ns",
           "kind": "fn",
           "sig": "pub fn flatline.sim.core.wall_now_ns() -> u64 needs { std.sys.Clock }",
-          "file": "packages/sim-core/flows.blood",
+          "file": "packages/sim-core/flows/shared.blood",
           "doc": "Return the current wall-clock timestamp in nanoseconds from `std.sys.Clock`."
         }
       ]
@@ -4273,84 +4273,84 @@ export const handbook = {
           "name": "flatline.telemetry.Config",
           "kind": "struct",
           "sig": "pub struct flatline.telemetry.Config {\n    pub service_name: str = \"flatline\"\n    pub scope_name: str = \"flatline.store\"\n    pub scope_version: str = \"0.1.1\"\n    pub sampler: otel.Sampler = otel.Sampler.always_on()\n    pub batch_config: otel.BatchConfig = otel.BatchConfig.default()\n    pub max_in_flight_tracked: u64 = 16_384\n}",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/config.blood",
           "doc": "Configuration for `flatline.telemetry.Recorder` metrics, OpenTelemetry tracing, and bounded timing tracking."
         },
         {
           "name": "flatline.telemetry.Error",
           "kind": "enum",
           "sig": "pub enum flatline.telemetry.Error {\n    Metrics(str)\n    Random(str)\n    InvalidConfig { detail: str }\n}",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/config.blood",
           "doc": "Errors returned while constructing or configuring a `Recorder`."
         },
         {
           "name": "flatline.telemetry.Recorder",
           "kind": "struct",
           "sig": "pub struct flatline.telemetry.Recorder",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/recorder.blood",
           "doc": "Shareable, linearly tracked telemetry recorder holding Prometheus metrics, an OpenTelemetry tracer/processor, and bounded in-flight intent timing state."
         },
         {
           "name": "flatline.telemetry.Recorder.close",
           "kind": "fn",
           "sig": "pub fn flatline.telemetry.Recorder.close(move r: Recorder)",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/recorder.blood",
           "doc": "Release all metric, OpenTelemetry, and shared synchronization handles owned by `Recorder`."
         },
         {
           "name": "flatline.telemetry.Recorder.drain_spans",
           "kind": "fn",
           "sig": "pub fn flatline.telemetry.Recorder.drain_spans(r: Recorder) -> Vec<otel.SpanData>",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/recorder.blood",
           "doc": "Drain and return all finished OpenTelemetry spans currently buffered in the batch processor."
         },
         {
           "name": "flatline.telemetry.Recorder.export_prometheus",
           "kind": "fn",
           "sig": "pub fn flatline.telemetry.Recorder.export_prometheus(r: Recorder) -> str",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/recorder.blood",
           "doc": "Export all registered Flatline Prometheus metrics in text exposition format `0.0.4`."
         },
         {
           "name": "flatline.telemetry.Recorder.new",
           "kind": "fn",
           "sig": "pub fn flatline.telemetry.Recorder.new(config: Config) -> Recorder needs { std.sys.Random } fails { Error }",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/recorder.blood",
           "doc": "Create a new `Recorder` seeded from `std.sys.Random`."
         },
         {
           "name": "flatline.telemetry.Recorder.new_seeded",
           "kind": "fn",
           "sig": "pub fn flatline.telemetry.Recorder.new_seeded(config: Config, seed: u64) -> Recorder fails { Error }",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/recorder.blood",
           "doc": "Create a deterministic `Recorder` seeded from `seed` for tests and replayable runs."
         },
         {
           "name": "flatline.telemetry.Recorder.observe_activity_duration",
           "kind": "fn",
           "sig": "pub fn flatline.telemetry.Recorder.observe_activity_duration( r: Recorder, queue: str, status: flatline.workflow.ActivityStatus, duration_secs: f64, )",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/recorder.blood",
           "doc": "Record one activity execution duration sample in seconds under `(queue, status)`."
         },
         {
           "name": "flatline.telemetry.Recorder.span_processor",
           "kind": "fn",
           "sig": "pub fn flatline.telemetry.Recorder.span_processor(r: Recorder) -> otel.SharedBatchProcessor",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/recorder.blood",
           "doc": "Return a shared handle to the underlying `otel.SharedBatchProcessor` for external OTLP flushing."
         },
         {
           "name": "flatline.telemetry.Recorder.tracked_in_flight_len",
           "kind": "fn",
           "sig": "pub fn flatline.telemetry.Recorder.tracked_in_flight_len(r: Recorder) -> u64",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/recorder.blood",
           "doc": "Return the number of currently tracked in-flight intent start timestamps."
         },
         {
           "name": "flatline.telemetry.Store.Instrumented",
           "kind": "layer",
           "sig": "pub layer flatline.telemetry.Store.Instrumented( recorder: Recorder, ): flatline.workflow.Store needs { flatline.workflow.Store, std.sys.Clock, std.Log }",
-          "file": "packages/telemetry/telemetry.blood",
+          "file": "packages/telemetry/layer/store.blood",
           "doc": "Wrapping `flatline.workflow.Store` layer emitting Prometheus metrics, OpenTelemetry spans, and structured `std.Log` events for mutating store operations while forwarding read-only operations unchanged."
         }
       ]

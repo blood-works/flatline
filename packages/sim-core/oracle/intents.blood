@@ -1,0 +1,382 @@
+namespace flatline.sim.core
+
+priv fn check_audit_and_unknown_soundness(
+    world: ExternalWorld,
+    env: flatline.workflow.SnapshotEnvelope,
+    audits: [flatline.workflow.AuditEntry],
+    intents: [flatline.workflow.ActivityIntent],
+    tick: u64,
+    mut out: Vec<InvariantViolation>,
+) {
+    let wf_id = env.workflow_id
+    if audits.is_empty() {
+        push_violation(
+            mut out,
+            "store_invariants",
+            wf_id,
+            tick,
+            "workflow has empty audit_log",
+        )
+        return
+    }
+    if audits[0].kind != flatline.workflow.AuditKind.Initialized || audits[0].revision != 0 {
+        push_violation(
+            mut out,
+            "store_invariants",
+            wf_id,
+            tick,
+            "audit_log[0] must be Initialized at revision 0, found ${audits[0].kind} at rev ${audits[0].revision}",
+        )
+    }
+
+    let last_transition_rev: u64 = 0
+    let unknown_by_key: std.BTreeMap<str, bool> = std.BTreeMap.new()
+
+    for idx in 0u64..audits.len() {
+        let entry = audits[idx]
+        let expected_seq = std.u64.saturating_add(idx, 1)
+        if entry.seq != expected_seq {
+            push_violation(
+                mut out,
+                "store_invariants",
+                wf_id,
+                tick,
+                "non-contiguous audit seq at index $idx: expected $expected_seq, got ${entry.seq}",
+            )
+        }
+        if entry.workflow_id != wf_id {
+            push_violation(
+                mut out,
+                "store_invariants",
+                wf_id,
+                tick,
+                "audit seq ${entry.seq} workflow_id mismatch: '${entry.workflow_id}'",
+            )
+        }
+        if entry.revision > env.revision {
+            push_violation(
+                mut out,
+                "store_invariants",
+                wf_id,
+                tick,
+                "audit seq ${entry.seq} revision ${entry.revision} exceeds workflow revision ${env.revision}",
+            )
+        }
+
+        match entry.kind {
+            .Initialized => {
+                if idx > 0 {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "duplicate Initialized audit entry at seq ${entry.seq}",
+                    )
+                }
+            }
+            .TransitionAccepted => {
+                let expected_rev = std.u64.saturating_add(last_transition_rev, 1)
+                if entry.revision != expected_rev {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "non-monotonic TransitionAccepted revision at seq ${entry.seq}: expected $expected_rev, got ${entry.revision}",
+                    )
+                }
+                last_transition_rev = entry.revision
+            }
+            .TransitionIgnored | .TransitionRejected => {
+                if entry.revision < last_transition_rev {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "regressing noop transition revision at seq ${entry.seq}: ${entry.revision} < $last_transition_rev",
+                    )
+                }
+            }
+            .ActivityUnknownOutcome | .LeaseRecovered => {
+                if !entry.idempotency_key.is_empty() {
+                    let was_unknown = match unknown_by_key.get_view(entry.idempotency_key) {
+                        .Some(flag) => flag
+                        .None => false
+                    }
+                    if was_unknown {
+                        push_violation(
+                            mut out,
+                            "unknown_outcome_soundness",
+                            wf_id,
+                            tick,
+                            "intent '${entry.idempotency_key}' re-entered UnknownOutcome at seq ${entry.seq} without prior reconciliation",
+                        )
+                    }
+                    unknown_by_key.insert(entry.idempotency_key.clone(), true)
+                }
+            }
+            .ActivityReconciled => {
+                if !entry.idempotency_key.is_empty() {
+                    let was_unknown = match unknown_by_key.get_view(entry.idempotency_key) {
+                        .Some(flag) => flag
+                        .None => false
+                    }
+                    if !was_unknown {
+                        push_violation(
+                            mut out,
+                            "unknown_outcome_soundness",
+                            wf_id,
+                            tick,
+                            "intent '${entry.idempotency_key}' reconciled at seq ${entry.seq} while not in UnknownOutcome",
+                        )
+                    }
+                    let truth = world.check_truth(entry.idempotency_key)
+                    // Historical journals used a plain label instead of a structured decision.
+                    let label = match try std.json.decode<flatline.workflow.OperatorDecision>(entry.detail) {
+                        .Ok(decision) => decision.outcome.clone()
+                        .Err(_) => entry.detail.clone()
+                    }
+                    if label == "confirmed_succeeded" && truth != ExternalTruth.Succeeded {
+                        push_violation(
+                            mut out,
+                            "unknown_outcome_soundness",
+                            wf_id,
+                            tick,
+                            "intent '${entry.idempotency_key}' reconciled confirmed_succeeded but ExternalWorld truth is $truth",
+                        )
+                    }
+                    if label.starts_with("confirmed_failed") && truth != ExternalTruth.Failed {
+                        push_violation(
+                            mut out,
+                            "unknown_outcome_soundness",
+                            wf_id,
+                            tick,
+                            "intent '${entry.idempotency_key}' reconciled confirmed_failed but ExternalWorld truth is $truth",
+                        )
+                    }
+                    unknown_by_key.insert(entry.idempotency_key.clone(), false)
+                }
+            }
+            .ActivityHeartbeated
+            | .ActivityCompleted
+            | .ActivityRetryScheduled
+            | .ActivityFailed
+            | .ActivityDeadLettered
+            | .DeadLetterReplayed => {
+                if !entry.idempotency_key.is_empty() {
+                    let is_unknown = match unknown_by_key.get_view(entry.idempotency_key) {
+                        .Some(flag) => flag
+                        .None => false
+                    }
+                    if is_unknown {
+                        push_violation(
+                            mut out,
+                            "unknown_outcome_soundness",
+                            wf_id,
+                            tick,
+                            "intent '${entry.idempotency_key}' observed ${entry.kind} at seq ${entry.seq} while in UnknownOutcome (silent retry forbidden)",
+                        )
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if last_transition_rev != env.revision {
+        push_violation(
+            mut out,
+            "store_invariants",
+            wf_id,
+            tick,
+            "audit TransitionAccepted revision ($last_transition_rev) disagrees with envelope revision (${env.revision})",
+        )
+    }
+
+    for intent in intents {
+        let audit_says_unknown = match unknown_by_key.get_view(intent.idempotency_key) {
+            .Some(flag) => flag
+            .None => false
+        }
+        let status_is_unknown = intent.status == flatline.workflow.ActivityStatus.UnknownOutcome
+        if audit_says_unknown != status_is_unknown {
+            push_violation(
+                mut out,
+                "unknown_outcome_soundness",
+                wf_id,
+                tick,
+                "intent '${intent.idempotency_key}' status (${intent.status}) disagrees with audit UnknownOutcome state ($audit_says_unknown)",
+            )
+        }
+    }
+}
+
+priv fn check_intents_for_workflow(
+    world: ExternalWorld,
+    env: flatline.workflow.SnapshotEnvelope,
+    intents: [flatline.workflow.ActivityIntent],
+    terminal: bool,
+    tick: u64,
+    require_drained: bool,
+    mut out: Vec<InvariantViolation>,
+) {
+    let wf_id = env.workflow_id
+    for intent in intents {
+        if intent.workflow_id != wf_id {
+            push_violation(
+                mut out,
+                "store_invariants",
+                wf_id,
+                tick,
+                "intent '${intent.idempotency_key}' has mismatched workflow_id '${intent.workflow_id}'",
+            )
+        }
+        if intent.workflow_revision > env.revision {
+            push_violation(
+                mut out,
+                "store_invariants",
+                wf_id,
+                tick,
+                "intent '${intent.idempotency_key}' revision ${intent.workflow_revision} exceeds workflow revision ${env.revision}",
+            )
+        }
+
+        let truth = world.check_truth(intent.idempotency_key)
+        if world.check_execution(intent.idempotency_key) is .Some(exec) {
+            if exec.execution_count > 1 {
+                push_violation(
+                    mut out,
+                    "no_double_execution",
+                    wf_id,
+                    tick,
+                    "intent '${intent.idempotency_key}' executed ${exec.execution_count} times in ExternalWorld",
+                )
+            }
+        }
+
+        match intent.status {
+            .Pending => {
+                if truth != ExternalTruth.NotExecuted {
+                    push_violation(
+                        mut out,
+                        "unknown_outcome_soundness",
+                        wf_id,
+                        tick,
+                        "Pending intent '${intent.idempotency_key}' already has ExternalWorld truth $truth (unsafe re-queue)",
+                    )
+                }
+            }
+            .Succeeded => {
+                if truth != ExternalTruth.Succeeded {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "Succeeded intent '${intent.idempotency_key}' disagrees with ExternalWorld truth $truth",
+                    )
+                }
+            }
+            .Failed => {
+                if truth == ExternalTruth.Succeeded {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "Failed intent '${intent.idempotency_key}' succeeded in ExternalWorld",
+                    )
+                }
+            }
+            .InFlight | .DeadLetter | .UnknownOutcome => {}
+        }
+
+        match intent.status {
+            .InFlight => {
+                if intent.attempt == 0 {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "InFlight intent '${intent.idempotency_key}' has attempt == 0",
+                    )
+                }
+                if intent.lease_owner.is_empty() || intent.lease_expires_at_ns == 0 {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "InFlight intent '${intent.idempotency_key}' missing lease_owner or lease_expires_at_ns",
+                    )
+                }
+            }
+            .Pending => {
+                if !intent.lease_owner.is_empty() || intent.lease_expires_at_ns != 0 {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "Pending intent '${intent.idempotency_key}' retains non-empty lease fields",
+                    )
+                }
+            }
+            .Succeeded | .Failed | .DeadLetter | .UnknownOutcome => {
+                if intent.attempt == 0 {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "intent '${intent.idempotency_key}' in status ${intent.status} has attempt == 0",
+                    )
+                }
+                if !intent.lease_owner.is_empty() || intent.lease_expires_at_ns != 0 {
+                    push_violation(
+                        mut out,
+                        "store_invariants",
+                        wf_id,
+                        tick,
+                        "intent '${intent.idempotency_key}' in status ${intent.status} retains non-empty lease fields",
+                    )
+                }
+            }
+        }
+
+        if terminal {
+            let orphaned = match intent.status {
+                .Pending | .InFlight | .UnknownOutcome => true
+                .DeadLetter => env.workflow_type == WF_BATCH_CHILD
+                .Succeeded | .Failed => false
+            }
+            if orphaned {
+                push_violation(
+                    mut out,
+                    "store_invariants",
+                    wf_id,
+                    tick,
+                    "terminal workflow (${env.status_tag}) has orphaned intent '${intent.idempotency_key}' in status ${intent.status}",
+                )
+            }
+        }
+
+        if require_drained {
+            match intent.status {
+                .Pending | .InFlight | .UnknownOutcome | .DeadLetter => {
+                    push_violation(
+                        mut out,
+                        "liveness_drained",
+                        wf_id,
+                        tick,
+                        "drained check failed: intent '${intent.idempotency_key}' still in status ${intent.status}",
+                    )
+                }
+                .Succeeded | .Failed => {}
+            }
+        }
+    }
+}

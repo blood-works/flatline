@@ -47,7 +47,6 @@ const DEFAULT_GENERATED_GLOBS = [
   "apps/web/src/catalogue/generated/**",
   "apps/web/src/content/generated.ts",
   "apps/demo/tests/{db,lifecycles}/**",
-  "packages/patterns/*_cases_tests.blood",
   "packages/patterns/tests/cases/**",
   "apps/cli/catalogue_pack.blood",
 ];
