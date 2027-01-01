@@ -32,8 +32,8 @@ Run from the repository root:
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/sim-core packages/sim-wasm
 BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/sim-core
-bash apps/web/scripts/build-wasm.sh
-bun apps/web/scripts/test-wasm-abi.mjs
+bash apps/web/scripts/build/build-wasm.sh
+bun apps/web/scripts/tests/portal/test-wasm-abi.mjs
 ```
 
 WASM builds require `wasm32`-capable Clang and `wasm-ld`. For browser/proxy contract checks see [apps/web/AGENTS.md](../../apps/web/AGENTS.md); for native VOPR and `SimFs` runs see [apps/sim/AGENTS.md](../../apps/sim/AGENTS.md).

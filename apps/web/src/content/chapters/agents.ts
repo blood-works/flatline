@@ -140,7 +140,7 @@ BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --skip-tag pg
 '`),
       paragraphs: [
         "In the [payment model](/lab/resilience.backoff?scenario=Unknown%20outcome), a change from `Investigating` to `Waiting` could let a timer authorise another attempt. A reviewing agent can deliberately introduce this defect in a private draft. If the checks stay green, the rule needs a better test.",
-        "The agent can compare the [decision model](/api/lab/resilience.backoff) with a local draft using `bun apps/web/scripts/lab.mjs resilience.backoff policy.blood Uncertain Wake`. Exit 0 means all pairs and named paths match, 1 indicates differences and 2 indicates verification could not finish. Separate native tests check commands and durable effects.",
+        "The agent can compare the [decision model](/api/lab/resilience.backoff) with a local draft using `bun apps/web/scripts/tools/lab.mjs resilience.backoff policy.blood Uncertain Wake`. Exit 0 means all pairs and named paths match, 1 indicates differences and 2 indicates verification could not finish. Separate native tests check commands and durable effects.",
         "The [agent index](/llms.txt) and [JSON guide index](/docs.json) identify relevant guarantees and examples. [Markdown](/markdown/docs/agents) carries the exact instructions. The [full handbook](/llms-full.txt) supports offline use.",
       ],
     },

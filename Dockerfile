@@ -30,9 +30,9 @@ COPY apps/demo/ apps/demo/
 COPY apps/dev-cli/ apps/dev-cli/
 COPY apps/sim/ apps/sim/
 
-COPY apps/web/scripts/build-wasm.sh apps/web/scripts/
+COPY apps/web/scripts/build/build-wasm.sh apps/web/scripts/build/
 RUN blood pkg fetch \
-    && bash apps/web/scripts/build-wasm.sh /out/flatline_sim.wasm
+    && bash apps/web/scripts/build/build-wasm.sh /out/flatline_sim.wasm
 
 # Keep release archives out of Git. Pin them with signed manifests.
 FROM ubuntu:24.04 AS cli-feed
@@ -40,10 +40,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl openssl \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /feed
-COPY apps/web/scripts/fetch-cli.sh scripts/
+COPY apps/web/scripts/build/fetch-cli.sh scripts/build/
 COPY apps/web/public/cli-release.pub public/
 COPY apps/web/public/cli/ public/cli/
-RUN sh scripts/fetch-cli.sh
+RUN sh scripts/build/fetch-cli.sh
 
 FROM oven/bun:1.5.0-slim AS web-builder
 
@@ -84,11 +84,12 @@ FROM portal-tools AS lab-warmup
 WORKDIR /app
 COPY apps/web/package.json ./
 COPY apps/web/src/ ./src/
-COPY apps/web/scripts/lab.mjs apps/web/scripts/lab.test.mjs ./scripts/
+COPY apps/web/scripts/tools/lab.mjs ./scripts/tools/
+COPY apps/web/scripts/tests/catalogue/lab.test.mjs ./scripts/tests/catalogue/
 COPY packages/state/machine.blood /packages/state/machine.blood
 USER bun
-RUN bun scripts/lab.mjs resilience.backoff >/dev/null \
-    && bun test --timeout 120000 scripts/lab.test.mjs \
+RUN bun scripts/tools/lab.mjs resilience.backoff >/dev/null \
+    && bun test --timeout 120000 scripts/tests/catalogue/lab.test.mjs \
     && rm -f "$FLATLINE_LAB_CACHE/plan.key"
 
 FROM portal-tools AS runtime
