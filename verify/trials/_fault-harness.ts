@@ -20,7 +20,7 @@ import {
   type Trial,
   unpack,
 } from "../operations/_trial.ts";
-import { canonical, toBigInt } from "./trial-history.ts";
+import { canonical, parseJsonStrict, toBigInt } from "./trial-history.ts";
 
 export const TICK = 60_000_000_000;
 export const CHARGE = "5:batch/1/0/6:charge";
@@ -206,7 +206,7 @@ export class Expected {
       actualSignals[x.signal_id] = [x.signal_name, x.status];
       require(x.lease_owner === (x.status === "InFlight" ? "worker" : ""), x);
       if (String(x.signal_id).startsWith("intent:")) {
-        const payload = JSON.parse(x.payload_json);
+        const payload = parseJsonStrict(x.payload_json) as Record<string, any>;
         require(Object.prototype.hasOwnProperty.call(this.intents, payload.idempotency_key), x);
         require(payload.payload_json === '{"amount":12}', x);
         const parts = String(x.signal_id).split("/");

@@ -14,7 +14,7 @@ import {
   withPostgres,
 } from "../operations/_trial.ts";
 import { CHARGE, Expected, Gateway, TICK } from "./_fault-harness.ts";
-import { canonical, mismatch, toBigInt } from "./trial-history.ts";
+import { canonical, mismatch, parseJsonStrict, toBigInt } from "./trial-history.ts";
 
 export const STEPS = [
   "timers",
@@ -91,7 +91,7 @@ export function project(
       "invalid historical binding",
     );
     const note = audit.splice(2, 1)[0]!;
-    const detail = JSON.parse(note.detail);
+    const detail = parseJsonStrict(note.detail) as Record<string, any>;
     require(
       note.kind === "DefinitionMigrated" &&
         toBigInt(note.revision) === toBigInt(wf.revision) &&
@@ -177,7 +177,7 @@ export function project(
       );
     }
     if (String(msg.signal_id).startsWith("intent:")) {
-      const data = JSON.parse(msg.payload_json);
+      const data = parseJsonStrict(msg.payload_json) as Record<string, any>;
       const key: string = data.idempotency_key;
       const settleBig = toBigInt(clocks[`${key}/settle`]);
       require(
@@ -194,7 +194,7 @@ export function project(
       msg.created_at_ns = 1;
       msg.payload_json = canonical(data);
     } else if (msg.signal_name === "joined") {
-      const data = JSON.parse(msg.payload_json);
+      const data = parseJsonStrict(msg.payload_json) as Record<string, any>;
       if (upgraded) {
         const reqChildren = data.required_children;
         delete data.required_children;
@@ -223,7 +223,7 @@ export function project(
   if (upgraded) {
     const reqJson = barrier.required_children_json;
     delete barrier.required_children_json;
-    require(canonical(JSON.parse(reqJson)) === "[]", "changed child membership");
+    require(canonical(parseJsonStrict(reqJson)) === "[]", "changed child membership");
   }
 
   const receipts: Record<string, string> = {};
@@ -255,7 +255,7 @@ export async function advance(
     const matching = unpack(t.state().intents!).filter((x) => x.idempotency_key === CHARGE);
     require(matching.length === 1, matching);
     const item = matching[0]!;
-    const amount: number = JSON.parse(item.payload_json).amount;
+    const amount: number = (parseJsonStrict(item.payload_json) as Record<string, any>).amount;
     require(
       item.status === "InFlight" && toBigInt(item.attempt) === 1n && amount === 12,
       "unexpected request",
