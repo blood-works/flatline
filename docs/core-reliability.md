@@ -21,6 +21,8 @@ This is the working plan for the state machine, workflow engine, runner and dura
 
 ## Execution checklist
 
+The [P2 and P3 work log](core-tickets/progress.md#p2-and-p3-work-log) tracks FL-32 through FL-40 in separate worktrees. A checked item here requires the full acceptance evidence and a decision in the [sign-off history](core-tickets/progress.md#sign-off-history).
+
 Use the [implementation tickets](core-tickets/README.md) for source files, minimal reproductions and expected outcomes. The [P0 coverage index](p0-coverage.md) maps all 74 P0 cases and 12 upgrade scenarios to tests and gaps. Four P0 cases come from earlier closed reports outside the 70-case matrix. The [independent P0.5 comparison](core-tickets/reproduction.md) includes the earlier failure and later refusal. Keep milestone decisions and integrated evidence on this page.
 
 **Goal · Complete and verify the entire core roadmap, P0 through P3, in order.** Use this page as the work list. Keep a milestone open until the evidence below supports it. Parallel work on independent fixtures is welcome. One integration owner checks the combined source. Record the version pair, source, tests, failures and exclusions at each milestone.
@@ -63,6 +65,8 @@ The [regression cases from other workflow engines](#regression-cases-from-other-
 
 ### P2 · Reliability qualification
 
+**1 January 2027 · FL-32–34 blocked on independent evidence.** All three threads completed local checks in separate worktrees. The [ticket log](core-tickets/progress.md#p2-and-p3-work-log) records the comparison, kit and reviewer results. The remaining boxes require independent application histories, an authorised tagged kit and independent reconciliation.
+
 - [x] Calibrate and run capacity, soak, crash and replay trials. Document workload, hardware, limits, results and exclusions before adopting thresholds.
 - [x] Extend model coverage to interacting intents and concurrent histories. Check the README against the precise properties verified.
 - [x] Independently count work and provider effects across stores and upgrades. Detect a deliberately stalled queue and retain a reproducible failure record.
@@ -71,6 +75,8 @@ The [regression cases from other workflow engines](#regression-cases-from-other-
 - [ ] Have an independent reviewer reconcile every effect. Repair discrepancies, add regressions and repeat from clean installations.
 
 ### P3 · Distributed runtime qualification
+
+**1 January 2027 · FL-35–40 blocked at the trial gate.** All six threads completed their [offline preparation](core-tickets/progress.md#p2-and-p3-work-log). Independent baseline review, P2 clearance and explicit infrastructure approval remain outstanding. No hosted qualification was performed.
 
 - [ ] Design the isolated Railway trial with private PostgreSQL HA, fresh process identities, resource limits, recovery targets and a SQLite baseline.
 - [ ] With infrastructure approval, scale 1 → 3 → 6 → 1 replicas and measure global limits and per-queue progress.

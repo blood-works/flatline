@@ -13,7 +13,8 @@ review = runpy.run_path(str(KIT/'review.py'))
 require = review['require']
 CHILD = review['CHILD']
 WRITERS = ('historical','candidate')
-CASES = tuple((kind,store,scenario) for kind in ('fulfil','publish') for store in ('sqlite','pg')
+KIT_VALUES = {'fulfil':1200, 'publish':7}  # cents, document revision
+CASES = tuple((kind,store,scenario) for kind in KIT_VALUES for store in ('sqlite','pg')
               for scenario in ('clean','lost-reply'))
 
 
@@ -64,24 +65,91 @@ def reconcile(folder, scenario, plan):
     require(set(ledger)=={'requests','effects'} and isinstance(journal,list),'malformed export')
     if scenario=='lost-reply':
         review['match'](plan,read(folder/'parked.json'),ledger,journal)
+        # The kit freezes a single ledger for the case after all refusal controls.
+        remaining = {item['operation'] for item in plan}
+        for row in journal:
+            if row['phase']=='insufficient':
+                remaining.remove(row['operation'])
+            if row['phase']=='review':
+                require(not remaining,'receipt released before all refusal controls')
     else:
+        require(not (folder/'parked.json').exists(),'unexpected parked ledger for clean run')
         clean_control(plan,ledger,journal)
-    decisions = {}
-    for event in journal:
-        if event['phase'] in ('stale','insufficient','review'):
-            decisions.setdefault(event['command'],[]).append({k:event[k] for k in
-                ('command','decision','actor','reference','reviewed_attempt')})
-    return ledger,decisions
+    return ledger,journal
 
 
-def link(stream, ledger, decisions):
+def check_operator(row, event, previous, index):
+    """Compare submitted evidence, operator action and newly committed audit separately."""
+    where = f'at decision {index}'
+    action = None
+    expected_audit = []
+    phase = row['phase'] if row else None
+    if phase in ('stale','insufficient','review'):
+        action = {k:row[k] for k in ('command','actor','reference','reviewed_attempt','decision')}
+        for field in ('actor','reference'):
+            name = action[field]
+            require(0<len(name)<=256 and all(33<=ord(c)<=126 for c in name),
+                    f'invalid operator {field} {where}')
+        submitted = dict(outcome='ConfirmedNotExecuted' if phase=='insufficient' else 'ConfirmedSucceeded',
+                         late_effect_excluded=False,receipt=row['receipt'])
+        require(canonical(row.get('submitted'))==canonical(submitted),f'operator evidence differs {where}')
+        if phase=='review':
+            evidence = dict(actor=row['actor'],reference=row['reference'],late_effect_excluded=False)
+            detail = dict(expected_attempt=row['attempt'],outcome='confirmed_succeeded',
+                          evidence=evidence,reason='')
+            expected_audit.append(dict(kind='ActivityReconciled',idempotency_key=row['command'],detail=detail))
+    elif row:
+        require(row.get('submitted') is None,f'unexpected operator evidence {where}')
+    require(canonical(event['operator'])==canonical(action),f'operator differs from journal {where}')
+    actual, parked, completed = [], [], []
+    for entry in event['audit']:
+        review['names'](entry,'kind')
+        kind = entry['kind']
+        if kind in ('LeaseRecovered','ActivityUnknownOutcome'):
+            parked.append(entry['idempotency_key'])
+        elif kind=='ActivityCompleted':
+            completed.append(entry['idempotency_key'])
+        elif kind=='ActivityReconciled':
+            actual.append({k:entry[k] for k in ('kind','idempotency_key','detail')})
+        elif kind in ('ActivityRetryScheduled','ActivityFailed','ActivityDeadLettered',
+                      'DeadLetterReplayed','SignalParked'):
+            raise ValueError(f'unexpected {kind} {where}')
+    require(parked==([row['command']] if phase=='park' else []),f'parked audit differs {where}')
+    require(canonical(actual)==canonical(expected_audit),f'reconciliation audit differs {where}')
+    new = event['receipts'].keys() - previous.keys()
+    if phase=='review':
+        new.discard(row['command'])
+    require(len(completed)==len(new) and set(completed)==new,f'completion audit differs {where}')
+
+
+def checkpoint(event, checkpoints, multiple, index):
+    observation = event['input']
+    phase = observation.get('phase') if isinstance(observation,dict) else observation
+    if phase not in review['PHASES']:
+        return None
+    row = next(checkpoints,None)
+    require(row and row['phase']==phase and row['revision']==event['revision']
+            and row['status']==event['state'],f'journal checkpoint differs at decision {index}')
+    if multiple or isinstance(observation,dict):
+        require(isinstance(observation,dict) and observation.get('command')==row['command'],
+                f'checkpoint command differs at decision {index}')
+    return row
+
+
+def link(stream, ledger, journal):
     """The provider arrays contain newly recorded rows at each decision."""
     counts = {'requests':0,'effects':0}
     sent, confirmed = set(),set()
     emitted, known = {},{}
     primary = {r['operation']:r for r in ledger['requests'] if r['kind'] in CHILD}
     receipts = {r['command']:r['receipt'] for r in ledger['requests']}
+    followups = {r['command']:primary[r['operation']] for r in ledger['requests'] if r['kind'] not in CHILD}
+    checkpoints = iter(journal)
+    dispositions = {r['command']:dict(operation=r['operation'],command=r['command'],
+                    attempt=r['attempt'],receipt=r['receipt'],reviews=[]) for r in primary.values()}
     for i,event in enumerate(rows(stream)):
+        row = checkpoint(event,checkpoints,len(primary)>1,i)
+        check_operator(row,event,known,i)
         for table in counts:
             start = counts[table]
             counts[table] += len(event[table])
@@ -90,47 +158,59 @@ def link(stream, ledger, decisions):
         for command,payload in zip(event['commands'],event['payloads'],strict=True):
             require(command in receipts and command not in emitted,
                     f'unknown or repeated command at decision {i}')
+            parent = followups.get(command)
+            if parent and parent['lost']:
+                require(parent['command'] in confirmed,f'premature downstream command at decision {i}')
             emitted[command] = payload
+        attempts = {r['command']:r['attempt'] for r in event['requests']}
+        require(canonical(event['attempts'])==canonical(attempts),f'attempts differ at decision {i}')
         for req in event['requests']:
             command = req['command']
             require(canonical(emitted.get(command))==canonical(req['value']),
                     f'command or payload differs at decision {i}')
-            require(canonical(event['attempts'].get(command))==canonical(req['attempt']),
-                    f'attempt differs at decision {i}')
             if req['kind'] not in CHILD:
                 parent = primary[req['operation']]
                 require(parent['command'] in sent and (not parent['lost'] or parent['command'] in confirmed),
                         f'premature downstream request at decision {i}')
             sent.add(req['command'])
-        # One synthetic provider call commits a request and effect atomically.
-        require(counts['effects']==counts['requests'],f'unpaired effect at decision {i}')
-        decision = event['operator']
-        if decision is not None:
-            key = decision['command']
-            require(key in sent and decisions.get(key) and
-                    canonical(decision)==canonical(decisions[key].pop(0)),
-                    f'operator differs from journal at decision {i}')
-            if decision['decision']=='ConfirmedSucceeded':
-                confirmed.add(key)
+        # Each accepted call commits its own effect, in the same transaction.
+        paired = [{k:r[k] for k in ('kind','operation','value','receipt')} for r in event['requests']]
+        require(canonical(event['effects'])==canonical(paired),f'unpaired effect at decision {i}')
+        if row:
+            key, phase = row['command'], row['phase']
+            require(key in sent,f'checkpoint before dispatch at decision {i}')
+            account = dispositions[key]
+            if phase=='park':
+                account['parked_at'] = i
+            if event['operator']:
+                account['reviews'].append(dict(index=i,phase=phase,submitted=row['submitted'],**event['operator']))
+                if phase=='review':
+                    confirmed.add(key)
+            if phase=='finish':
+                account.update(finished_at=i,downstream=row['downstream'])
         require(known.keys() <= event['receipts'].keys(),f'lost receipt at decision {i}')
         known = event['receipts']
         for key,value in known.items():
             require(key in sent and canonical(value)==canonical(receipts[key]),
                     f'unknown or changed receipt at decision {i}')
+        if row and row['downstream']:
+            require(row['downstream']['command'] in known,f'missing downstream receipt at decision {i}')
         for req in primary.values():
             if req['lost']:
                 key = req['command']
                 require((key in known)==(key in confirmed),f'unreviewed or absent receipt at decision {i}')
     require(all(counts[k]==len(ledger[k]) for k in counts),'missing provider rows in history')
-    require(not any(decisions.values()),'missing operator decision in history')
+    require(next(checkpoints,None) is None,'missing journal checkpoint in history')
     require(canonical(known)==canonical(receipts),'missing final receipt')
+    return list(dispositions.values())
 
 
 def check_case(folder, case):
     kind, store, scenario = case
     plan = read(folder/'plan.json')
     require(isinstance(plan,list) and plan and all(item['kind']==kind and
-            review['integer'](item['value']) for item in plan),'wrong application plan')
+            review['integer'](item['value']) and item['value']==KIT_VALUES[kind] for item in plan),
+            f'wrong application plan, expected {kind} value {KIT_VALUES[kind]}')
     with ExitStack() as stack:
         streams = [stack.enter_context((folder/(role+'.jsonl')).open(encoding='utf8'))
                    for role in ('expected',*WRITERS)]
@@ -142,27 +222,38 @@ def check_case(folder, case):
                 'wrong store or scenario')
         require(any(heads['historical'][key]!=heads['candidate'][key] for key in
                     ('revision','flatline','blood','lock_sha256')), 'identical writer manifests')
+        dispositions = {}
         for role,stream in zip(WRITERS,streams[1:],strict=True):
             try:
-                ledger, decisions = reconcile(folder/role,scenario,plan)
+                ledger, journal = reconcile(folder/role,scenario,plan)
                 stream.seek(0)
                 require(manifest(stream,role)==heads[role],'writer metadata changed')
-                link(stream,ledger,decisions)
+                dispositions[role] = link(stream,ledger,journal)
             except (ValueError,KeyError,TypeError,AttributeError) as error:
                 raise ValueError(f'{role} {error}') from error
     # Each writer matched the same expected request stream. Keep one account per effect.
     return dict(**result,operations=len(plan),effects_per_writer=2*len(plan),
-                accepted=ledger['requests'])
+                accepted=ledger['requests'],dispositions=dispositions)
 
 
 def check(root):
     reports, sources = {},{}
+    operation_cases = {}
+    seed = None
     for case in CASES:
         label = '/'.join(case)
         try:
             result = check_case(root/label,case)
             if not result['match']:
                 return dict(case=label,**result,human_review_required=True)
+            current = result['manifests']['expected']['seed']
+            require(seed is None or seed==current,'inconsistent seed across cases')
+            seed = current
+            # The two writers share a plan. Separate cases must exercise distinct operations.
+            for account in result['dispositions']['historical']:
+                op = account['operation']
+                prior = operation_cases.setdefault(op,label)
+                require(prior==label,f'reused operation {op!r} from {prior}')
             for role in WRITERS:
                 head = result['manifests'][role]
                 identity = tuple(head[key] for key in ('application','revision','flatline','blood','lock_sha256'))

@@ -51,7 +51,7 @@ def prepare(folder):
     if not reduced or not reduced.items() <= original.items():
         raise ValueError('trial dependency differs from the source lock')
     for rel in [*(KIT/f for f in FILES),Path('scripts/trial_history.py'),
-                Path('scripts/test-trial-history.py'),Path('docs/handbook.md'),
+                Path('scripts/test-trial-history.py'),Path('scripts/trial_capture.py'),Path('docs/handbook.md'),
                 Path('docs/p0-operators.md'),Path('docs/p0-versions.md')]:
         (kit/rel.parent).mkdir(parents=True,exist_ok=True)
         shutil.copyfile(ROOT/rel,kit/rel)

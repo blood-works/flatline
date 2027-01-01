@@ -53,6 +53,19 @@ class TrialComparison(unittest.TestCase):
         self.assertFalse(result['match'])
         self.assertEqual(result['source'],'historical')
 
+        # FL-32. A changed input can also change the clock on the same row.
+        # Preserve both decisions, even when the other writer diverges later.
+        changed = dict(OLD,input='replay',tick_ns=777)
+        final = dict(OLD,state='complete')
+        for role in ('historical','candidate'):
+            early = [OLD,changed,OLD,final]
+            late = [OLD,OLD,bad,final]
+            writers = (early,late) if role=='historical' else (late,early)
+            result = check([OLD,OLD,OLD,final],*writers)
+            self.assertEqual(result['source'],role)
+            self.assertEqual(result['first']['index'],1)
+            self.assertEqual(result['decisions'],{'expected':OLD,role:changed})
+
     def test_optional_fields_and_order(self):
         x = dict(OLD,annotation=None)
         self.assertEqual(difference([OLD],[x])['missing_from'],'expected')
@@ -78,6 +91,15 @@ class TrialComparison(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'duplicate field'):
             compare(streams)
 
+        # A command value must not silently become equal through float rounding.
+        for amount, rounded in [('1.0000000000000001',1.0),('1e-999',0.0)]:
+            traces = [stream(role,[dict(OLD,payloads=[rounded])])
+                      for role in ('expected','historical','candidate')]
+            traces[-1] = io.StringIO(stream('candidate',[dict(OLD,payloads=['amount'])])
+                                     .getvalue().replace('"amount"',amount))
+            with self.assertRaisesRegex(ValueError,'precision'):
+                compare(traces)
+
     def test_cli_detects_extra_effect_without_state_change(self):
         with tempfile.TemporaryDirectory() as folder:
             roles = ('expected','historical','candidate')
@@ -100,15 +122,37 @@ class TrialComparison(unittest.TestCase):
             self.assertIn('incomplete capture',run(2))
 
     def test_long_reconverging_history(self):
-        # The final record agrees, but an earlier timer differs.
-        size = 4096
-        expected = [OLD]*size
-        self.assertTrue(check(expected,expected,expected)['match'])
-        changed = expected.copy()
-        changed[-2] = dict(OLD,timers={'retry':100})
-        result = check(expected,expected,changed)
-        self.assertEqual(result['first']['index'],size-2)
-        self.assertEqual(result['first']['field'],'timers')
+        # FL-32. Keep a three-decision counterexample after a long prefix.
+        # The first row establishes a receipt, the second diverges and the last agrees.
+        primary = '5:batch/1/0/7:publish'
+        follow = '5:batch/3/0/6:notify'
+        local = '5:batch/3/1/5:index'
+        receipt = {primary:1}
+        common = dict(OLD,commands=[],payloads=[],attempts={},receipts=receipt)
+        prefix = [dict(common,input='wait',tick_ns=i,receipts={}) for i in range(4093)]
+        before = dict(common,input='confirmed',tick_ns=4093)
+        final = dict(common,input='restart',state='complete',tick_ns=4095)
+        for step, field, correct, altered in (
+            ('notify','commands',[follow,local],[local,follow]),
+            ('exhaust','attempts',{local:['DeadLetter',2,1]},{local:['Pending',2,1]}),
+            ('catchup','timers',{'cron':180_000_000_000},{'cron':240_000_000_000}),
+        ):
+            row = dict(common,input=step,tick_ns=4094)
+            if field=='commands':
+                row['payloads'] = [1,1]
+            row[field] = correct
+            changed = dict(row,**{field:altered})
+            for start in ([],prefix):
+                base = [*start,before,row,final]
+                bad = [*start,before,changed,final]
+                if step=='notify':
+                    self.assertTrue(check(base,base,base)['match'])
+                result = check(base,base,bad)
+                self.assertFalse(result['match'], (step,len(base)))
+                self.assertEqual(result['source'],'candidate')
+                self.assertEqual(result['first'],dict(index=len(start)+1,input=step,
+                                 tick_ns=4094,prior_receipts=receipt,field=field,
+                                 expected=correct,actual=altered))
 
 
 if __name__=='__main__':

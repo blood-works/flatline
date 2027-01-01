@@ -7,11 +7,11 @@ priv struct Record {}
 impl flatline.state.Machine<u64, u64, u64> for Record {
     fn initial(_m: Record) -> u64 { 0 }
     fn step(_m: Record, state: u64, id: u64) -> flatline.state.Transition<u64, u64> {
-        if state == 0 && id == 31 { return flatline.state.accept(id, [id]) }
+        if state == 0 && id == 7 { return flatline.state.accept(id, [id]) }
         flatline.state.ignore(state, "already recorded")
     }
     fn events(_m: Record, state: u64, mut out: Vec<u64>) {
-        if state == 0 { out.push(31) }
+        if state == 0 { out.push(7) }
     }
     fn event_name(_m: Record, _id: u64) -> str { "record" }
 }
@@ -21,26 +21,65 @@ priv fn submit() -> flatline.workflow.CreateWorkflowResult
     flatline.workflow.start_workflow<Record, u64, u64, u64, u64>(
         Record {}, "record-31", 1,
         flatline.workflow.InitWorkflowOptions { workflow_type: "record", dedupe_key: .Some("request-31") },
-        31, { id => id }, flatline.workflow.ApplyEventOptions {}, [],
-        { id => flatline.workflow.CommandSpec { activity_name: "write", queue: "records", payload_json: "$id" } },
+        7, { id => id }, flatline.workflow.ApplyEventOptions {}, [],
+        { id => flatline.workflow.CommandSpec { activity_name: "publish", queue: "records", payload_json: "$id" } },
     )?
 }
 
-priv fn verify_phase(phase: u64) needs {
+priv fn setting(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn verify_phase() needs {
+    std.sys.Env, std.sys.Process,
     flatline.workflow.Store, std.sys.Clock, std.test.Asserts
 } fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError, std.json.Bad } {
-    if phase == 0 { let _ = submit()? }
+    let phase = setting("FLATLINE_TRIAL_PHASE")
+    if phase == "dispatch" { let _ = submit()? }
     let items = flatline.workflow.Store.list_intents("record-31")?
-    assert items.len() == 1 && items[0].payload_json == "31"
+    assert items.len() == 1 && items[0].payload_json == "7" && items[0].workflow_revision == 1
     let key = items[0].idempotency_key.clone()
-    if phase == 0 {
+    if phase == "dispatch" {
         assert items[0].attempt == 0 && items[0].status == .Pending
         let ticket = flatline.workflow.begin_activity(key, "worker", 60000000000)?
+        let cmd = std.sys.argv_command([
+            setting("FLATLINE_TRIAL_PYTHON"), setting("FLATLINE_TRIAL_PROVIDER"),
+            setting("FLATLINE_TRIAL_LEDGER"), "issue", ticket.activity_name(),
+            ticket.workflow_id(), ticket.idempotency_key(), std.text.show(ticket.attempt()),
+            ticket.payload_json(), "--lose-reply",
+        ])
+        cmd.env = .Some([])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        cmd.timeout_ns = 15000000000
+        let reply = try std.sys.Process.run_status(cmd)
         let lost = flatline.workflow.mark_unknown_outcome(move ticket, "missing reply")?
+        let .Ok(out) = reply else {
+            assert false
+            return
+        }
+        assert out.status is .Code { code: 75 }
+        assert out.stdout.is_empty() && !out.timed_out
         assert lost.status == .UnknownOutcome && lost.attempt == 1
         return
     }
+    let before = flatline.workflow.Store.audit_log("record-31")?
+    if phase == "duplicate" {
+        let duplicate = flatline.workflow.apply_event<Record, u64, u64, u64>(
+            Record {}, "record-31", 1, 7, flatline.workflow.ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            { id => flatline.workflow.CommandSpec { activity_name: "publish", queue: "records", payload_json: "$id" } },
+        )?
+        assert duplicate.transition is .Ignored { state: 7, .. }
+        assert duplicate.revision == 1 && duplicate.scheduled_keys.is_empty()
+    }
     let history = flatline.workflow.Store.audit_log("record-31")?
+    if phase == "duplicate" {
+        assert history.len() == before.len() + 1
+        assert history[before.len()].kind == .TransitionIgnored
+    }
+    let (revision, state) = flatline.workflow.load_state<u64>("record-31", 1, { _v, raw => raw.clone() })?
+    assert revision == 1 && state == 7
     assert submit()? is .Deduplicated { .. }
     let next = flatline.workflow.claim_next_activity("records", "other", 60000000000)?
     match move next {
@@ -52,21 +91,33 @@ priv fn verify_phase(phase: u64) needs {
     }
     assert flatline.workflow.Store.list_intents("record-31")? == items
     assert items[0].attempt == 1
-    if phase <= 2 {
+    let evidence = flatline.workflow.OperatorEvidence { actor: "fixture", reference: "record-31-check" }
+    if phase == "restart" || phase == "duplicate" {
         assert items[0].status == .UnknownOutcome && items[0].output_json.is_empty()
-        let evidence = flatline.workflow.OperatorEvidence { actor: "reviewer", reference: "record-31-check" }
-        let receipt = flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded { output_json: "42" }
-        assert (try flatline.workflow.reconcile_intent(key, 0, receipt, evidence)) is .Err(.Store(.StaleAttempt { .. }))
+        assert setting("FLATLINE_TRIAL_RECEIPT").is_empty()
+        if phase == "restart" { return }
+        let stale = flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded { output_json: "0" }
+        assert (try flatline.workflow.reconcile_intent(key, 0, stale, evidence)) is .Err(.Store(.StaleAttempt { .. }))
         assert (try flatline.workflow.reconcile_intent(key, 1, .ConfirmedNotExecuted, evidence)) is .Err(.Store(.InvalidState { .. }))
         assert flatline.workflow.Store.list_intents("record-31")? == items
         assert flatline.workflow.Store.audit_log("record-31")? == history
-        if phase == 2 {
-            let confirmed = flatline.workflow.reconcile_intent(key, 1, receipt, evidence)?
-            assert confirmed.status == .Succeeded && confirmed.output_json == "42"
-        }
         return
     }
-    assert items[0].status == .Succeeded && items[0].output_json == "42"
+    // Only the harness has seen the provider ledger. Bind its proof to this journal.
+    let output = setting("FLATLINE_TRIAL_RECEIPT")
+    if setting("FLATLINE_TRIAL_COMMAND") != key || output.is_empty() {
+        assert false
+        return
+    }
+    if phase == "confirm" {
+        assert items[0].status == .UnknownOutcome && items[0].output_json.is_empty()
+        let receipt = flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded { output_json: output.clone() }
+        let confirmed = flatline.workflow.reconcile_intent(key, 1, receipt, evidence)?
+        assert confirmed.status == .Succeeded && confirmed.output_json == output
+        return
+    }
+    assert phase == "reopen" || phase == "inspect"
+    assert items[0].status == .Succeeded && items[0].output_json == output
     assert flatline.workflow.Store.audit_log("record-31")? == history
     let reviews: u64 = 0
     for note in history {
@@ -78,7 +129,7 @@ priv fn verify_phase(phase: u64) needs {
         }
     }
     assert reviews == 1
-    if phase == 4 {
+    if phase == "inspect" {
         let signals = flatline.workflow.claim_signals(.Some("record-31"), "observer", 60000000000, 3)?
         assert signals.len() == 2
         let parked: u64 = 0
@@ -94,22 +145,19 @@ priv fn verify_phase(phase: u64) needs {
 }
 
 test "consumer file SQLite retains the reviewed attempt" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let temp = std.r#test.TempDir.with_prefix("kit-test")?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let path = temp.join("trial.db")?
-        for phase in 0u64..5 {
-            let store = flatline.store.sqlite.Store.open(path)?
-            defer flatline.store.sqlite.Store.close(move store)
-            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } { verify_phase(phase)? }
-        }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let path = setting("FLATLINE_TRIAL_DATABASE")
+        assert !path.is_empty()
+        let store = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move store)
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } { verify_phase()? }
     }
 }
 
 @tag("pg")
 test "consumer PostgreSQL retains the reviewed attempt" {
     provide {
-        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
         std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
         crypto.Unaudited, tls.Disabled, std.tasks.PoolTasks
     } {
@@ -117,10 +165,8 @@ test "consumer PostgreSQL retains the reviewed attempt" {
             assert false
             return
         }
-        for phase in 0u64..5 {
-            let store = flatline.store.pg.Store.open_url(url)?
-            defer flatline.store.pg.Store.close(move store)
-            provide { flatline.store.pg.Store.Postgres(store) } { verify_phase(phase)? }
-        }
+        let store = flatline.store.pg.Store.open_url(url)?
+        defer flatline.store.pg.Store.close(move store)
+        provide { flatline.store.pg.Store.Postgres(store) } { verify_phase()? }
     }
 }

@@ -4,7 +4,7 @@ This local draft needs two independent application authors and a separate review
 
 ## Offline setup
 
-The development archive can be built locally from the Flatline checkout with Blood 0.0.28, its pinned dependencies already cached, Clang 16+ and Python 3.10+. The build uses the developer installer and selects the locked dependencies of the six supplied libraries. It never creates a release tag. Save the printed SHA-256 separately for the reviewer.
+Maintainers build the development archive from the Flatline checkout with Blood 0.0.28, its pinned dependencies already cached, Clang 16+ and Python 3.10+. The build uses the developer installer and selects the locked dependencies of the six supplied libraries. It never creates a release tag. Save the printed SHA-256 separately for the reviewer. If Blood ignores a read-only cache, set `BLOOD_PKG_CACHE` to its populated `blood/v1/pkgs` directory before building or testing.
 
 ```sh
 work=$(mktemp -d)
@@ -12,12 +12,18 @@ archive="$work/trial.zip"
 python3 scripts/build-trial-kit.py "$archive"
 ```
 
-Give each author the same approved archive when the tagged trial is authorised. Verify its SHA-256 against the independently retained value before opening it. For a local rehearsal, set `archive` to the absolute path of your trusted local build. Start in a fresh directory outside a Blood workspace. The numbered exercises below use paths relative to the extracted kit.
+Give each author the same approved archive when the tagged trial is authorised. Before setup, start the [trial record](trial-record.md) outside the kit. Record any missing instruction or intervention as it happens. Set `archive` to the absolute path of the supplied ZIP and `expected_sha256` to the independently retained digest. For a local rehearsal use the values from your own trusted build. Start in a fresh directory outside a Blood workspace. Keep Python bytecode out of the extracted kit.
 
 ```sh
-work=$(mktemp -d)
-python3 -m zipfile -e "$archive" "$work/kit"
-cd "$work/kit"
+export PYTHONDONTWRITEBYTECODE=1 BLOOD_NO_VERDICT_CACHE=1
+work=$(mktemp -d) || exit 1
+python3 - "$archive" "$expected_sha256" <<'PY' || exit 1
+import hashlib, pathlib, sys
+if hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != sys.argv[2]:
+    sys.exit("Trial archive digest mismatch")
+PY
+python3 -m zipfile -e "$archive" "$work/kit" || exit 1
+cd "$work/kit" || exit 1
 blood --version
 blood --frozen check
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/workflow/handbook_tests.blood
@@ -34,10 +40,10 @@ cd "$work"
 blood new trial --lib
 ```
 
-For a local test package using both databases, add the following fields inside the generated `Package` in `trial/package.blood` before preview. The test connects to a disposable PostgreSQL 16 database on loopback. The FFI-free harness provides `crypto.Unaudited` and `tls.Disabled` for that test only. Keep real credentials and traffic out of this exercise.
+For a local test package using both databases, add the following fields inside the generated `Package` in `trial/package.blood` before preview. The test connects to a disposable PostgreSQL 16 database on loopback. The FFI-free harness provides `crypto.Unaudited` and `tls.Disabled` for that test only. The test uses `.Process` to invoke the local synthetic provider. Omit it if a separate harness runs the provider. Keep real credentials and traffic out of this exercise.
 
 ```blood
-test_caps: [.Env, .Fs, .Clock, .Scheduler, .Net, .Random, .Stdio]
+test_caps: [.Env, .Fs, .Clock, .Scheduler, .Net, .Random, .Stdio, .Process]
 test_deps: [
     Dep { name: "crypto", source: .Blood }
     Dep { name: "tls", source: .Blood, caps: [.Fs] }
@@ -73,11 +79,13 @@ Use one fresh ledger per application, store and schedule. Keep clean controls in
 Replace the sample command key below with the actual durable command and supply its attempt number. The operation ID persists across workers, attempts and recovery. Use a distinct operation per case. Each accepted operation commits both a request and an effect atomically. A duplicate with the same value records another request but returns the original receipt. A conflicting value records the refusal and exits 2. All invocations requesting a lost reply exit 75 after committing and print nothing. An absent reply never establishes non-execution.
 
 ```sh
-python3 "$provider" "$root/ledger" issue fulfil order-31 order-command 1 1200 --lose-reply
-python3 "$provider" "$root/ledger" issue publish publication-31 publication-command 1 7 --lose-reply
+python3 "$provider" "$root/order-smoke" init
+python3 "$provider" "$root/order-smoke" issue fulfil order-31 order-command 1 1200 --lose-reply
+python3 "$provider" "$root/publication-smoke" init
+python3 "$provider" "$root/publication-smoke" issue publish publication-31 publication-command 1 7 --lose-reply
 ```
 
-Each example deliberately exits unsuccessfully. Run them separately. For a clean control use a different operation ID and omit the final flag. The application should invoke the provider at dispatch. Running these examples manually is a provider smoke test only.
+Each issue command deliberately exits with status 75. Run them separately. For a clean control use a different operation ID and omit the final flag. The application should invoke the provider at dispatch. Running these examples manually is a provider smoke test only.
 
 ## Recover and review
 
@@ -133,3 +141,11 @@ The first line specifies `role` (expected, historical or candidate), `applicatio
 Each following line represents one decision. Include the input, logical clock in nanoseconds, state, revision, ordered commands and payloads, attempts, timers, signals, child outcomes, receipts known so far, outcome, audit, provider requests and effects, operator decision, worker schedule and entropy. Use the exact field names and JSON types in [the example](../../../scripts/test-trial-history.py). Include command and operation identities in the commands, deadlines in timers and lease authority in signals. Retain raw clocks alongside logical clocks. Compare deterministic schedules. Resolve permissible concurrent reorderings with an explicit model before using this strict ordered check.
 
 Exit 0 means the three traces agree. Exit 1 identifies the first difference including the source, zero-based index, input, time, prior receipts and both values. Exit 2 means the files could not be checked. A mismatch against the historical writer can expose an old defect. Preserve the original result, explain the correction and obtain reviewer approval before changing any expectation.
+
+## Retain the author’s evidence
+
+Before the trial, agree on the [case directories, attachments and setup record](trial-record.md#author-handoff). Keep the original ZIP. Start the timer before installation and stop it at the first working application transition. Record the installer smoke test separately. Use the same frozen inputs for each writer and a fresh journal and provider per writer.
+
+For the two synthetic effects use command keys in `commands`, matching integer values in `payloads`, attempts keyed by command at dispatch, and the newly added provider rows in `requests` and `effects`. Keep `receipts` cumulative. The application learns a lost receipt only at explicit review. Dispatch the downstream action in a later decision. In `operator` record the journal command, actor, reference, reviewed_attempt and decision for each review, otherwise null. The generic history test illustrates the file format. Use this projection for the application trials.
+
+Run the inventory for each candidate case. The separate reviewer then uses the original observations, provider ledger and both writers' histories. Agreement of constructed examples never qualifies an independent integration.

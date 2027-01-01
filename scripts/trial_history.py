@@ -1,6 +1,7 @@
 """Stream independent expectations and two recorded histories. Never dispatch work."""
 import argparse
 from contextlib import ExitStack
+from decimal import Decimal, InvalidOperation
 from itertools import zip_longest
 import json
 from pathlib import Path
@@ -52,8 +53,19 @@ def distinct(pairs):
     return result
 
 
+def checked_float(token):
+    """Require the JSON number to survive conversion to the report format."""
+    value = float(token)
+    try:
+        if Decimal(token) == Decimal(str(value)):
+            return value
+    except InvalidOperation:
+        pass
+    raise ValueError(f'number loses precision in history report: {token}')
+
+
 def record(line):
-    obj = json.loads(line, object_pairs_hook=distinct)
+    obj = json.loads(line, object_pairs_hook=distinct, parse_float=checked_float)
     if not isinstance(obj, dict):
         raise ValueError('expected JSON object')
     canonical(obj)  # also excludes infinities and NaN
@@ -111,7 +123,12 @@ def compare(streams):
                 continue
             found = mismatch(index, wanted, actual, previous)
             if found:
-                return dict(match=False, source=role, manifests=headers, first=found)
+                # One field identifies the difference. Retain both rows for replay
+                # when the input, clock and consequent commands change together.
+                decisions = {'expected': None if wanted is END else wanted,
+                             role: None if actual is END else actual}
+                return dict(match=False, source=role, manifests=headers, first=found,
+                            decisions=decisions)
         previous = wanted['receipts']
         count += 1
     if not count or any(count != h['steps'] for h in headers.values()):

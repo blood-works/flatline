@@ -14,6 +14,31 @@
 | [Release](release.md) | 0/3 | [41](release.md#fl-41), [42](release.md#fl-42), [43](release.md#fl-43) | 0 |
 <!-- end summary -->
 
+## P2 and P3 work log
+
+1 January 2027 · 08:58 GMT · Flatline 0.1.1 and Blood 0.0.28 · Nine separate worktrees from `95d973b`.
+
+All nine tickets are open. Each thread keeps its own evidence in `docs/core-tickets/work/FL-NN.md` in its worktree. This table records reported findings and local checks. The summary above changes only after integrated review.
+
+- [x] Confirmed all nine persistent goals from their thread updates. Each thread ran three turns.
+- [x] Checked all nine worktree records and final blocker reports. The work remains separate from the main checkout and has not undergone combined verification.
+
+**All nine goals are blocked.** Each completed its available offline work. The tickets remain open for the independent evidence or approvals below.
+
+| Ticket | Latest finding | Next check |
+| --- | --- | --- |
+| [FL-32](p2.md#fl-32) · History | **Blocked after offline checks.** 8 comparisons detected all 128 injected differences. All 24 retained captures matched their originals and replayed offline. | Obtain independently authored fulfilment and publication histories. All existing captures came from maintainers. |
+| [FL-33](p2.md#fl-33) · Integrations | **Blocked after offline checks.** Verified all 100 archived files. Two clean installations passed 28/28 uncached native executions. The inventory rejected 14 unusable evidence cases. | Requires an authorised tagged kit and two independent engineers’ applications, setup logs and recovery records. |
+| [FL-34](p2.md#fl-34) · Reconciliation | **Blocked after offline checks.** 19 Python and 2 native Blood tests passed, including 42 new negative cases. | Requires the authorised tagged kit, both authors’ records and an independent reviewer. |
+| [FL-35](p3.md#fl-35) · Baseline | **Blocked after offline checks.** 29 invalid cases were rejected. A 960 ms drain and two reopens preserved 48 completions, 16 parked attempts and 64 timers. | Requires independent baseline review, P2 completion and infrastructure approval. |
+| [FL-36](p3.md#fl-36) · Scaling | **Blocked after offline checks.** The revised scale-in verifier passed 16/16. Five hashes matched and the stalled trace failed at tick 35. | Resume after P2, independent baseline review and explicit infrastructure approval. |
+| [FL-37](p3.md#fl-37) · Failover | **Blocked after offline checks.** Ten fresh scenarios passed and 76 corruptions were rejected. Raw evidence replayed after extraction. | Requires P2, an approved trial and real isolation, promotion and rollback observations. |
+| [FL-38](p3.md#fl-38) · Mixed releases | **Blocked after offline checks.** Fixed the missing-backup check. 7 Blood tests, 5 SQLite scenarios and 4 mutation controls passed. | Requires P2, trial approval and observation of actual mixed releases. |
+| [FL-39](p3.md#fl-39) · Activation | **Blocked after offline checks.** Fixed 3 version and timeline checks. 8 offline tests and all 4 file hashes passed. A 0.1.0 writer can still change a shared v2 journal. | Require P2 completion and approval before promotion testing. Preserve offline isolation. |
+| [FL-40](p3.md#fl-40) · Cluster review | **Blocked after offline checks.** 20/20 tests passed. All 16 deliberate faults were detected and source hashes matched. | Requires approved P3 trials, raw reports and independent reproduction for each claim. |
+
+P2 still requires genuinely independent application captures, a tagged kit where required and independent review. P3 work is limited to offline preparation until the earlier gates pass and infrastructure is authorised. A successful synthetic exercise cannot close a hosted trial.
+
 ## Restart follow-up on 1 January 2027
 
 Flatline 0.1.1 with Blood 0.0.28 · [Build and failures](../p1-coverage.md#restart-failures-under-concurrent-load). The counts above refer to the signed builds.

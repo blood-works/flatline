@@ -3,10 +3,13 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
 
+from application_history import ROLES, challenge, trace
 from fork_history import tick_ns
 from history_verdict import verify
+from trial_history import canonical, record
 
 HERE = Path(__file__).resolve().parent
 REPORTS = HERE.parent/'docs/core-tickets'
@@ -229,6 +232,51 @@ class Evidence(unittest.TestCase):
             self.assertEqual(batch['differences'][:-1],previous['differences'])
             self.assertEqual(batch['differences'][-1],dict(index=8,input='paid',tick_ns=1,
                              field='state',prior_receipts={},expected='1',actual='2'))
+
+    def test_fl32_application_histories(self):
+        """Replay the retained local controls and changes without either writer."""
+        def saved(name):
+            return [record(line) for line in (REPORTS/'work'/name).read_text().splitlines()]
+
+        old, new, *reports = saved('FL-32.jsonl')
+        self.assertIs(old['legacy'], True)
+        self.assertIs(new['legacy'], False)
+        self.assertNotEqual(old['sha256'], new['sha256'])
+        captures = saved('FL-32-captures.jsonl')
+        cases = [(kind,scenario) for kind in ('fulfil','publish') for scenario in ('clean','lost-reply')]
+        self.assertCountEqual([(r['application'],r['scenario']) for r in captures],cases)
+        self.assertEqual(len(reports),8)
+        for capture in captures:
+            kind, scenario = capture['application'], capture['scenario']
+            rows = capture['decisions']
+            self.assertEqual(len(rows),13 if scenario=='clean' else 16)
+            self.assertEqual(set(capture['files']),{'sqlite','pg'})
+            for store, files in capture['files'].items():
+                report, = [r for r in reports if (r['application'],r['scenario'],r['store'])==
+                           (kind,scenario,store)]
+                self.assertEqual(report['steps'],len(rows))
+                self.assertEqual(set(files),set(ROLES))
+                heads = {role:files[role]['manifest'] for role in ROLES}
+                with self.subTest(case=(kind,scenario,store)), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    for role in ROLES:
+                        head = heads[role]
+                        self.assertEqual((head['application'],head['scenario'],head['store'],head['seed']),
+                                         ('maintainer-'+kind,scenario,store,31))
+                        if role!='expected':
+                            build = old if role=='historical' else new
+                            self.assertEqual(head['revision'],build['sha256'])
+                            clock = report['clocks'][role]
+                            self.assertEqual(clock['deadline_ns'],clock['retry_ns']+1)
+                            self.assertGreaterEqual(clock['exhaust_ns'],clock['deadline_ns'])
+                        # Only byte-identical bodies share storage. Check the original
+                        # file digest including the role-specific manifest before replay.
+                        data = trace(head,rows).encode()
+                        self.assertEqual(hashlib.sha256(data).hexdigest(),files[role]['sha256'])
+                        self.assertEqual(hashlib.sha256(data.split(b'\n',1)[1]).hexdigest(),report['digest'])
+                        (root/(role+'.jsonl')).write_bytes(data)
+                    found = challenge(root,kind,heads,{role:rows for role in ROLES})
+                    self.assertEqual(canonical(found),canonical(report['differences']))
 
     def test_replay_and_negative_controls(self):
         rows = read('simfs-calibration.jsonl')

@@ -1,0 +1,64 @@
+        // FL-32 scratch branches. The historical engine records a same-state
+        // handover at revision 2 where the candidate binds the definition.
+        "handover" => {
+            let next = flatline.workflow.Store.load_workflow("batch")?
+            next.revision = 2
+            let note = fault_audit(2, .TransitionAccepted)
+            note.event_name = "handover"
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 1, next, audit: note
+            })?
+        }
+        "fulfil" | "publish" => {
+            let next = flatline.workflow.Store.load_workflow("batch")?
+            next.revision = 1
+            next.state_json = "1"
+            let primary = fault_intent(step, 0)?
+            primary.payload_json = if step == "fulfil" { "1200" } else { "7" }
+            let cron = timer.clone()
+            cron.timer_id = "cron"
+            cron.kind = .Cron { expr: "* * * * *", missed: .CatchUp }
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0, next, intents: [primary], timers: [cron],
+                audit: fault_audit(1, .TransitionAccepted)
+            })?
+        }
+        "ship" | "notify" => {
+            let primary = flatline.workflow.Store.load_intent(std.sys.Env.var("FAULT_KEY") ?? "")?
+            if primary.status != .Succeeded || primary.output_json.is_empty() {
+                return "NO-RECEIPT"
+            }
+            let next = flatline.workflow.Store.load_workflow("batch")?
+            next.revision = 3
+            next.state_json = "2"
+            let actions = Vec.new<flatline.workflow.ActivityIntent>()
+            // Indexing is a local, independently retryable action.
+            for name in [step.clone(), "index"] {
+                let action = fault_intent(name, actions.len())?
+                action.workflow_revision = 3
+                action.idempotency_key = flatline.workflow.new_idempotency_key("batch", 3, actions.len(), name)?
+                action.payload_json = primary.output_json.clone()
+                actions.push(action)
+            }
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 2, next, intents: actions, audit: fault_audit(3, .TransitionAccepted)
+            })?
+        }
+        "lost" => {
+            let intent = flatline.workflow.Store.load_intent(std.sys.Env.var("FAULT_KEY") ?? "")?
+            let note = fault_audit(1, .ActivityUnknownOutcome)
+            note.idempotency_key = intent.idempotency_key.clone()
+            intent.status = .UnknownOutcome
+            intent.error_detail = "receipt missing"
+            flatline.workflow.Store.update_intent(1, "worker", intent, note)?
+        }
+        "confirm" => {
+            let key = std.sys.Env.var("FAULT_KEY") ?? ""
+            let output_json = std.sys.Env.var("FAULT_OUTPUT") ?? ""
+            let intent = flatline.workflow.Store.load_intent(key)?
+            if intent.attempt != 1 || intent.status != .UnknownOutcome || output_json.is_empty() {
+                return "UNREVIEWED"
+            }
+            let outcome = flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded { output_json }
+            let _ = flatline.workflow.Store.reconcile_intent_record(/*REVIEW*/)?
+        }

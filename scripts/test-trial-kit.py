@@ -23,8 +23,8 @@ def require(ok, detail):
 
 
 def run(work, *args, **extra):
-    env = {k:v for k,v in os.environ.items() if k not in
-           ('FLATLINE_PG_URL','FLATLINE_TRIAL_DATABASE','DATABASE_URL','FLATLINE_SQLITE_PATH','BLOOD_TEST_VM')}
+    env = {k:v for k,v in os.environ.items() if not k.startswith(('FLATLINE_TRIAL_', 'PG')) and k not in
+           ('FLATLINE_PG_URL','DATABASE_URL','FLATLINE_SQLITE_PATH','BLOOD_TEST_VM')}
     env.update(BLOOD_NO_VERDICT_CACHE='1',PYTHONDONTWRITEBYTECODE='1',**extra)
     proc = subprocess.run(args,cwd=work,env=env,timeout=600,capture_output=True,text=True)
     if proc.returncode:
@@ -56,6 +56,43 @@ def test(folder, target, names, *args, **env):
     return {k:r[k] for k in ('evaluated','compiler_hash','passed','cached')}
 
 
+def recovery(work, store, database):
+    """Run each checkpoint in a new process. Withhold the ledger until both refusals."""
+    provider = work/'kit'/builder['KIT']/'provider.py'
+    ledger = work/(store+'-ledger')
+    run(work,sys.executable,provider,ledger,'init')
+    env = dict(FLATLINE_TRIAL_DATABASE=database)
+    if store=='pg':
+        selection, label = '--tag','PostgreSQL'
+    else:
+        selection, label = '--skip-tag','file SQLite'
+    name = f'trial.consumer {label} retains the reviewed attempt'
+    reports = {}
+    for phase in ('dispatch','restart','duplicate','confirm','reopen','inspect'):
+        args = dict(env,FLATLINE_TRIAL_PHASE=phase)
+        if phase=='dispatch':
+            args.update(FLATLINE_TRIAL_PYTHON=sys.executable,FLATLINE_TRIAL_PROVIDER=str(provider),
+                        FLATLINE_TRIAL_LEDGER=str(ledger))
+        reports[phase] = test(work/'trial','recovery_tests.blood',{name},selection,'pg',**args)
+        observed = json.loads(run(work,sys.executable,provider,ledger,'ledger'))
+        require(len(observed['requests'])==len(observed['effects'])==1,
+                f'{store} {phase}: expected one provider request and effect')
+        request = observed['requests'][0]
+        if phase=='dispatch':
+            effect = dict(kind='publish',operation='record-31',value=7,receipt=1)
+            expected = dict(effects=[effect],requests=[dict(effect,seq=1,command=request['command'],
+                            attempt=1,result='accepted',lost=1)])
+        require(json.dumps(observed,sort_keys=True)==json.dumps(expected,sort_keys=True),
+                f'{store} {phase}: changed provider evidence')
+        if phase=='duplicate':
+            env.update(FLATLINE_TRIAL_COMMAND=request['command'],FLATLINE_TRIAL_RECEIPT=str(request['receipt']))
+    first = reports['dispatch']
+    require(all(r==first for r in reports.values()),'checkpoint source or verdict changed')
+    return dict(evaluated=first['evaluated'],compiler_hash=first['compiler_hash'],
+                passed=sum(r['passed'] for r in reports.values()),cached=sum(r['cached'] for r in reports.values()),
+                phases=list(reports),ledger=observed)
+
+
 def consumer(work, path, info, port):
     kit = work/'kit'
     # Only unpack the just-built archive. No external archives are accepted.
@@ -64,6 +101,7 @@ def consumer(work, path, info, port):
     verify_kit(kit,info)
     run(kit,sys.executable,'-m','unittest','discover','-s','docs/core-tickets/trial-kit')
     run(kit,sys.executable,'scripts/test-trial-history.py')
+    run(kit,sys.executable,'scripts/trial_capture.py','--help')
     run(kit,'blood','--frozen','check')
     result = dict(handbook=test(kit,'packages/workflow/handbook_tests.blood',{
         'flatline.workflow.one tool call for two approvals',
@@ -86,20 +124,20 @@ def consumer(work, path, info, port):
     require(installed['checked'] and installed['smoke_tests']==1 and set(installed['packages'])==PROFILES
             and installed['files_changed']==preview['planned_files'],'incomplete installation')
     result['lock_sha256'] = sha(app/'package.lock')
+    require(result['lock_sha256']==info['kit_lock_sha256'],'fresh project lock differs from kit')
     shutil.copyfile(SCRIPTS/'trial_consumer.blood.in',app/'recovery_tests.blood')
     run(app,'blood','--frozen','check')
     require(json.loads(run(app,'blood','--frozen','--json','lint'))['count']==0,'consumer lint')
-    result['sqlite'] = test(app,'recovery_tests.blood',{'trial.consumer file SQLite retains the reviewed attempt'},
-                            '--skip-tag','pg')
+    result['sqlite'] = recovery(work,'sqlite',str(work/'trial.db'))
     with postgres(port) as url:
-        result['pg'] = test(app,'recovery_tests.blood',{'trial.consumer PostgreSQL retains the reviewed attempt'},
-                            '--tag','pg',FLATLINE_TRIAL_DATABASE=url)
+        result['pg'] = recovery(work,'pg',url)
     require(result['sqlite']==result['pg'],'different consumer sources or counts')
     verify_kit(kit,info)
     return result
 
 
 def exercise(port):
+    run(SCRIPTS,sys.executable,'test-trial-capture.py')
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         first,second = root/'one.zip',root/'two.zip'

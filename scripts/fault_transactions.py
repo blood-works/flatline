@@ -347,7 +347,7 @@ class Trial:
 OLD = '4c5a2927b2de9b14029e5c6b6f0c42b783ab9fe4'
 
 
-def build(folder, legacy=False, *, wait_cut=False, boundary_clock=False):
+def build(folder, legacy=False, *, wait_cut=False, boundary_clock=False, transform=None):
     dest = folder / ('old' if legacy else 'wait-cut' if wait_cut else 'boundary-clock' if boundary_clock else 'candidate')
     dest.mkdir()
     if legacy:
@@ -373,6 +373,8 @@ def build(folder, legacy=False, *, wait_cut=False, boundary_clock=False):
     shutil.copyfile(dest / 'unused-demo/package.blood', demo / 'package.blood')
     fixture = ROOT / 'scripts/fault_writer.blood.in'
     src = fixture.read_text()
+    if transform is not None:
+        src = transform(src, legacy)
     if legacy:
         src = src.replace(', std.sys.Env.var("FAULT_UPGRADE").is_some()', '')
         src = src.replace('ack_signal: .Some(approval)', 'ack_signal_id: .Some(approval.signal_id)')
