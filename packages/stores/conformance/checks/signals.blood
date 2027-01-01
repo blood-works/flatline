@@ -1,0 +1,240 @@
+namespace flatline.store.conformance
+
+priv fn verify_leased_signals_conformance(
+    reset_store: () -> (),
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    reset_store_and_clock(reset_store)
+    let t0 = wall_now_ns()
+
+    let wf_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: "wf-sig"
+        workflow_type: "sig.test"
+        schema_version: 1
+        revision: 0
+        state_json: r#"{"n":0}"#
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    assert (try flatline.workflow.Store.create_workflow(
+        wf_env,
+        .None,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: "wf-sig"
+            revision: 0
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.Initialized
+        },
+    )).is_ok()
+
+    // enqueue_signal must reject non-Pending status or pre-populated lease/processed fields
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-bad-inflight"
+        workflow_id: "wf-sig"
+        signal_name: "Bad"
+        status: flatline.workflow.SignalStatus.InFlight
+        created_at_ns: t0
+    })) is .Err(.InvalidState { .. })
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-bad-processed"
+        workflow_id: "wf-sig"
+        signal_name: "Bad"
+        status: flatline.workflow.SignalStatus.Processed
+        created_at_ns: t0
+    })) is .Err(.InvalidState { .. })
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-bad-owner"
+        workflow_id: "wf-sig"
+        signal_name: "Bad"
+        lease_owner: "w1"
+        created_at_ns: t0
+    })) is .Err(.InvalidState { .. })
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-bad-exp"
+        workflow_id: "wf-sig"
+        signal_name: "Bad"
+        lease_expires_at_ns: 100
+        created_at_ns: t0
+    })) is .Err(.InvalidState { .. })
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-bad-proc-ts"
+        workflow_id: "wf-sig"
+        signal_name: "Bad"
+        processed_at_ns: 100
+        created_at_ns: t0
+    })) is .Err(.InvalidState { .. })
+
+    let sig1 = flatline.workflow.SignalRecord {
+        signal_id: "sig-reclaim"
+        workflow_id: "wf-sig"
+        signal_name: "Webhook"
+        payload_json: r#"{"id":1}"#
+        created_at_ns: t0
+    }
+    assert (try flatline.workflow.Store.enqueue_signal(sig1)) == .Ok(true)
+    assert (try flatline.workflow.Store.enqueue_signal(sig1)) == .Ok(false)
+
+    let claimed1 = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-sig"),
+        "w1",
+        t0,
+        5_000_000_000,
+        10,
+    )
+    match claimed1 {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].signal_id == "sig-reclaim"
+            assert rows[0].status == flatline.workflow.SignalStatus.InFlight
+            assert rows[0].lease_owner == "w1"
+        }
+        .Err(_err) => assert false
+    }
+
+    // Active lease blocks other workers before expiry
+    std.sys.Clock.Test.advance(std.time.seconds(4))
+    let before_exp = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-sig"),
+        "w2",
+        wall_now_ns(),
+        5_000_000_000,
+        10,
+    )
+    assert before_exp == .Ok([])
+
+    // Lease expiry allows reclaim by another worker
+    std.sys.Clock.Test.advance(std.time.seconds(2))
+    let t_reclaim = wall_now_ns()
+    let reclaimed = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-sig"),
+        "w2",
+        t_reclaim,
+        5_000_000_000,
+        10,
+    )
+    match reclaimed {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].signal_id == "sig-reclaim"
+            assert rows[0].lease_owner == "w2"
+        }
+        .Err(_err) => assert false
+    }
+
+    let .Ok(deliveries) = reclaimed else { assert false
+        return
+    }
+    // Explicit ack prevents future reclaim (and is idempotent)
+    assert (try flatline.workflow.Store.ack_signal(deliveries[0], t_reclaim)).is_ok()
+    assert (try flatline.workflow.Store.ack_signal(deliveries[0], t_reclaim)).is_ok()
+    std.sys.Clock.Test.advance(std.time.seconds(10))
+    let after_ack = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-sig"),
+        "w3",
+        wall_now_ns(),
+        5_000_000_000,
+        10,
+    )
+    assert after_ack == .Ok([])
+
+    // Atomic ack_signal inside commit_transition
+    let t_sig2 = wall_now_ns()
+    let sig2 = flatline.workflow.SignalRecord {
+        signal_id: "sig-atomic-ack"
+        workflow_id: "wf-sig"
+        signal_name: "Advance"
+        payload_json: r#"{"id":2}"#
+        created_at_ns: t_sig2
+    }
+    assert (try flatline.workflow.Store.enqueue_signal(sig2)) == .Ok(true)
+    let claimed2 = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-sig"),
+        "w3",
+        t_sig2,
+        5_000_000_000,
+        10,
+    )
+    match claimed2 {
+        .Ok(rows) => assert rows.len() == 1
+        .Err(_err) => assert false
+    }
+
+    let .Ok(atomic_claims) = claimed2 else { assert false
+        return
+    }
+    let atomic_ack = try flatline.workflow.Store.commit_transition(
+        flatline.workflow.CommitTransitionRequest {
+            expected_revision: 0
+            next: flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-sig"
+                workflow_type: "sig.test"
+                schema_version: 1
+                revision: 1
+                state_json: r#"{"n":1}"#
+                created_at_ns: t0
+                updated_at_ns: t_sig2
+            }
+            ack_signal: .Some(atomic_claims[0].clone())
+            audit: flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-sig"
+                revision: 1
+                at_ns: t_sig2
+                kind: flatline.workflow.AuditKind.TransitionAccepted
+                event_name: "Advance"
+            }
+        }
+    )
+    assert atomic_ack.is_ok()
+
+    std.sys.Clock.Test.advance(std.time.seconds(10))
+    let after_atomic = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-sig"),
+        "w4",
+        wall_now_ns(),
+        5_000_000_000,
+        10,
+    )
+    assert after_atomic == .Ok([])
+
+    // Re-acking an already-Processed ack_signal in commit_transition must fail AlreadyProcessed without bumping revision
+    let t_replay_sig = wall_now_ns()
+    let double_spend = try flatline.workflow.Store.commit_transition(
+        flatline.workflow.CommitTransitionRequest {
+            expected_revision: 1
+            next: flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-sig"
+                workflow_type: "sig.test"
+                schema_version: 1
+                revision: 2
+                state_json: r#"{"n":2}"#
+                created_at_ns: t0
+                updated_at_ns: t_replay_sig
+            }
+            ack_signal: .Some(atomic_claims[0].clone())
+            audit: flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-sig"
+                revision: 2
+                at_ns: t_replay_sig
+                kind: flatline.workflow.AuditKind.TransitionAccepted
+                event_name: "AdvanceAgain"
+            }
+        }
+    )
+    assert double_spend == .Err(flatline.workflow.StoreError.AlreadyProcessed {
+        key: "sig-atomic-ack"
+    })
+    match (try flatline.workflow.Store.load_workflow("wf-sig")) {
+        .Ok(env) => {
+            assert env.revision == 1
+            assert env.state_json == r#"{"n":1}"#
+        }
+        .Err(_err) => assert false
+    }
+}

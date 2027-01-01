@@ -462,7 +462,7 @@ export function buildFaultWriter(
   }
   copyFileSync(findFixture("fault_saga.blood.in"), join(demo, "recovery.blood"));
   const machine = readFileSync(
-    join(ROOT, "packages/stores/conformance/fault_order.blood"),
+    join(ROOT, "packages/stores/conformance/suites/faults/fault_order.blood"),
     "utf8",
   );
   writeFileSync(

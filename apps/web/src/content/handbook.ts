@@ -161,7 +161,7 @@ export const storage: DocPage = {
       id: "sqlite", heading: "What survives a restart?",
       paragraphs: ["The agent checks how the store behaves when two updates conflict. The test clears the database between traces, so it belongs in an isolated temporary directory."],
       examples: [
-        { label: "Provide a test clock and SQLite layer", source: "packages/stores/sqlite/sqlite_tests.blood", language: "blood", code: `let store = flatline.store.sqlite.Store.open(db_path)?
+        { label: "Provide a test clock and SQLite layer", source: "packages/stores/sqlite/tests/core/conformance_tests.blood", language: "blood", code: `let store = flatline.store.sqlite.Store.open(db_path)?
 defer flatline.store.sqlite.Store.close(move store)
 provide {
     std.sys.Clock.Test
@@ -171,17 +171,17 @@ provide {
         assert (try store.clear()).is_ok()
     })
 }` },
-        test("Replay the file-backed contract", "packages/stores/sqlite/sqlite_tests.blood", "file-backed store passes"),
-        test("Check rollback on conflict", "packages/stores/sqlite/sqlite_tests.blood", "roll back atomically"),
+        test("Replay the file-backed contract", "packages/stores/sqlite/tests/core/conformance_tests.blood", "file-backed store passes"),
+        test("Check rollback on conflict", "packages/stores/sqlite/tests/core/commit_tests.blood", "roll back atomically"),
       ],
     },
     {
       id: "postgres", heading: "Share work across processes",
       paragraphs: [
-        "PostgreSQL uses row locks and SKIP LOCKED for concurrent claims. Wire crypto and TLS providers at the binary root. The library takes its dependencies through services. Inspect [the adapter](/docs/api/flatline-store-pg) and its [PostgreSQL 16 integration tests](" + repo + "/blob/main/packages/stores/pg/pg_tests.blood).",
+        "PostgreSQL uses row locks and SKIP LOCKED for concurrent claims. Wire crypto and TLS providers at the binary root. The library takes its dependencies through services. Inspect [the adapter](/docs/api/flatline-store-pg) and its [PostgreSQL 16 integration tests](" + repo + "/blob/main/packages/stores/pg/tests/core/init_conformance_tests.blood).",
         "The command below exercises input validation offline. Live conformance requires a disposable PostgreSQL instance. The separate CI job creates one, configures FLATLINE_PG_URL and runs the pg tag. Plaintext test providers belong only in that isolated environment.",
       ],
-      code: test("Check invalid URLs without connecting", "packages/stores/pg/pg_tests.blood", "pg open_url rejects"),
+      code: test("Check invalid URLs without connecting", "packages/stores/pg/tests/core/validators_tests.blood", "pg open_url rejects"),
     },
     {
       id: "custom", heading: "Verify a custom adapter",

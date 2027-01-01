@@ -1,0 +1,168 @@
+namespace flatline.store.sqlite
+
+priv fn insert_barrier_tx(
+    mut tx: bsqlite.Database,
+    barrier: flatline.workflow.BatchBarrier,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    for id in barrier.required_children {
+        let member = sql_query_params(mut tx, "SELECT 1 FROM workflows p JOIN workflows c ON c.parent_workflow_id = p.workflow_id WHERE p.workflow_id = ? AND p.parent_workflow_id = '' AND c.workflow_id = ? AND c.barrier_id = ?", [bsqlite.OwnedVal.text(barrier.parent_workflow_id), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(barrier.barrier_id)])?
+        flatline.workflow.validate_membership(flatline.workflow.ChildMembership { required: true, matches: !member.is_empty() })?
+    }
+    sql_exec_params(
+        mut tx,
+        "INSERT INTO barriers (barrier_id, parent_workflow_id, completion_event, total, succeeded, failed, dead_lettered, revision, completed, created_at_ns, updated_at_ns, required_children_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(barrier.barrier_id),
+            bsqlite.OwnedVal.text(barrier.parent_workflow_id),
+            bsqlite.OwnedVal.text(barrier.completion_event),
+            encode_u64(barrier.total),
+            encode_u64(barrier.succeeded),
+            encode_u64(barrier.failed),
+            encode_u64(barrier.dead_lettered),
+            encode_u64(barrier.revision),
+            bsqlite.OwnedVal.Int(if barrier.completed { 1 } else { 0 }),
+            encode_u64(barrier.created_at_ns),
+            encode_u64(barrier.updated_at_ns),
+            bsqlite.OwnedVal.text(std.json.encode(barrier.required_children)),
+        ],
+    )?
+}
+
+priv fn create_barrier_tx(
+    mut tx: bsqlite.Database,
+    barrier: flatline.workflow.BatchBarrier,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    flatline.workflow.validate_barrier(barrier)?
+    flatline.workflow.require_open(receiver_tx(mut tx, barrier.parent_workflow_id)?)?
+    let dup = sql_query_params(
+        mut tx,
+        "SELECT 1 FROM barriers WHERE barrier_id = ?",
+        [bsqlite.OwnedVal.text(barrier.barrier_id)],
+    )?
+    if !dup.is_empty() {
+        fail flatline.workflow.StoreError.AlreadyExists { key: barrier.barrier_id.clone() }
+    }
+    insert_barrier_tx(mut tx, barrier)?
+}
+
+priv fn load_barrier_db(
+    mut db: bsqlite.Database,
+    barrier_id: str,
+) -> flatline.workflow.BatchBarrier needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut db,
+        "SELECT $BARRIER_COLS FROM barriers WHERE barrier_id = ?",
+        [bsqlite.OwnedVal.text(barrier_id)],
+    )?
+    if rs.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: barrier_id.clone() }
+    }
+    decode_barrier_row(rs, 0)?
+}
+
+priv fn record_child_outcome_tx(
+    mut tx: bsqlite.Database,
+    barrier_id: str,
+    child_workflow_id: str,
+    outcome: flatline.workflow.ChildOutcome,
+    now_ns: u64,
+) -> flatline.workflow.BatchBarrier needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    if child_workflow_id.is_empty() {
+        fail flatline.workflow.StoreError.InvalidState {
+            detail: "child_workflow_id must not be empty"
+        }
+    }
+    let next = load_barrier_db(mut tx, barrier_id)?
+    let child_rs = sql_query_params(
+        mut tx,
+        "SELECT outcome FROM barrier_children WHERE barrier_id = ? AND child_workflow_id = ?",
+        [bsqlite.OwnedVal.text(barrier_id), bsqlite.OwnedVal.text(child_workflow_id)],
+    )?
+    let member = sql_query_params(
+        mut tx,
+        "SELECT parent_workflow_id, barrier_id, closure FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(child_workflow_id)],
+    )?
+    let (registered, matches, closure) = if !member.is_empty() {
+        let same_barrier = cell_str(member, 0, 0, "parent_workflow_id")? == next.parent_workflow_id
+            && cell_str(member, 0, 1, "barrier_id")? == barrier_id
+        let cl = if same_barrier {
+            flatline.workflow.parse_closure(cell_str(member, 0, 2, "closure")?)?
+        } else {
+            flatline.workflow.Closure.Open
+        }
+        (true, same_barrier, cl)
+    } else if !next.required_children.is_empty() {
+        (true, false, flatline.workflow.Closure.Open)
+    } else {
+        let peer = sql_query_params(
+            mut tx,
+            "SELECT 1 FROM workflows WHERE barrier_id = ? AND parent_workflow_id = ? LIMIT 1",
+            [bsqlite.OwnedVal.text(barrier_id), bsqlite.OwnedVal.text(next.parent_workflow_id)],
+        )?
+        (!peer.is_empty(), false, flatline.workflow.Closure.Open)
+    }
+    flatline.workflow.validate_membership(flatline.workflow.ChildMembership {
+        required: registered || !next.required_children.is_empty()
+        matches
+    })?
+    flatline.workflow.validate_reporter(next, child_workflow_id, outcome, closure)?
+    let previous: Option<flatline.workflow.ChildOutcome> = if child_rs.is_empty() {
+        .None
+    } else {
+        .Some(child_outcome_from_str(cell_str(child_rs, 0, 0, "outcome")?)?)
+    }
+    let .Some((planned, became_completed, maybe_signal)) = flatline.workflow.plan_child_report(
+        next, previous, outcome, now_ns,
+    )? else { return next }
+    next = move planned
+
+    sql_exec_params(
+        mut tx,
+        "INSERT OR REPLACE INTO barrier_children (barrier_id, child_workflow_id, outcome, updated_at_ns) VALUES (?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(next.barrier_id),
+            bsqlite.OwnedVal.text(child_workflow_id),
+            bsqlite.OwnedVal.text(child_outcome_to_str(outcome)),
+            encode_u64(now_ns),
+        ],
+    )?
+    sql_exec_params(
+        mut tx,
+        "UPDATE barriers SET succeeded = ?, failed = ?, dead_lettered = ?, revision = ?, completed = ?, updated_at_ns = ? WHERE barrier_id = ?",
+        [
+            encode_u64(next.succeeded),
+            encode_u64(next.failed),
+            encode_u64(next.dead_lettered),
+            encode_u64(next.revision),
+            bsqlite.OwnedVal.Int(if next.completed { 1 } else { 0 }),
+            encode_u64(next.updated_at_ns),
+            bsqlite.OwnedVal.text(next.barrier_id),
+        ],
+    )?
+
+    if maybe_signal is .Some(sig) {
+        insert_signal_tx(mut tx, sig)?
+        let audit_kind = if became_completed {
+            flatline.workflow.AuditKind.BarrierCompleted
+        } else {
+            flatline.workflow.AuditKind.BarrierUpdated
+        }
+        let wf_rev = workflow_revision_or_zero_tx(mut tx, next.parent_workflow_id)?
+        push_audit_tx(
+            mut tx,
+            next.parent_workflow_id,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: next.parent_workflow_id.clone()
+                revision: wf_rev
+                at_ns: now_ns
+                kind: audit_kind
+                event_name: next.completion_event.clone()
+                detail: "${next.barrier_id}@rev:${next.revision}"
+            },
+        )?
+    }
+
+    next
+}

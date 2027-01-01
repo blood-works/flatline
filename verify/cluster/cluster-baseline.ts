@@ -184,8 +184,8 @@ export function snapshot(folder: string): Record<string, Array<Record<string, an
 }
 
 function sqliteQueries(): string[] {
-  const src = readFileSync(join(ROOT, "packages/stores/sqlite/store.blood"), "utf8");
-  const colsMatch = /const INTENT_COLS: str =\s*"([^"]+)"/.exec(src);
+  const [defs, src] = ["codec.blood", "tx/intent.blood"].map((f) => readFileSync(join(ROOT, "packages/stores/sqlite", f), "utf8"));
+  const colsMatch = /const INTENT_COLS: str =\s*"([^"]+)"/.exec(defs);
   requireCondition(colsMatch, "missing INTENT_COLS");
   const cols = colsMatch[1];
   const markers: Array<[string, string]> = [

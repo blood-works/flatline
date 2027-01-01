@@ -605,7 +605,7 @@ if (import.meta.main) {
     );
 
     // Negative control 3: leave the assertion intact but disconnect the nested helper on just one store.
-    const pgStartPath = "packages/stores/pg/start_tests.blood";
+    const pgStartPath = "packages/stores/pg/tests/core/start_tests.blood";
     const changedPg = readSource(pgStartPath).replace(
       "flatline.store.conformance.verify_purchase_rollback()?",
       "// flatline.store.conformance.verify_purchase_rollback()?",

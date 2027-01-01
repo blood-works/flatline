@@ -1,0 +1,367 @@
+namespace flatline.store.conformance
+
+priv fn verify_commit_conformance(
+    reset_store: () -> (),
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    reset_store_and_clock(reset_store)
+    let t0 = wall_now_ns()
+
+    let env1 = flatline.workflow.SnapshotEnvelope {
+        workflow_id: "wf-dedupe-1", workflow_type: "doc.ingest", parent_workflow_id: "wf-parent",
+        status_tag: "Queued", schema_version: 1, revision: 0,
+        state_json: r#"{"step":"queued"}"#, created_at_ns: t0, updated_at_ns: t0,
+    }
+    let expected_env1 = flatline.workflow.SnapshotEnvelope {
+        workflow_id: "wf-dedupe-1", workflow_type: "doc.ingest", parent_workflow_id: "wf-parent",
+        dedupe_key: "sha256:doc-1", status_tag: "Queued", schema_version: 1, revision: 0,
+        state_json: r#"{"step":"queued"}"#, created_at_ns: t0, updated_at_ns: t0,
+    }
+    let audit1 = flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: "wf-dedupe-1", revision: 0, at_ns: t0,
+        kind: flatline.workflow.AuditKind.Initialized,
+    }
+    assert (try flatline.workflow.Store.create_workflow(env1, .Some("sha256:doc-1"), audit1)).is_ok()
+
+    let next_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: "wf-dedupe-1", workflow_type: "doc.ingest", parent_workflow_id: "wf-parent",
+        dedupe_key: "sha256:doc-1", status_tag: "Running", schema_version: 1, revision: 1,
+        state_json: r#"{"step":"running"}"#, created_at_ns: t0, updated_at_ns: t0,
+    }
+    let commit_audit = flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: "wf-dedupe-1", revision: 1, at_ns: t0,
+        kind: flatline.workflow.AuditKind.TransitionAccepted, event_name: "Start",
+    }
+
+    // Conflict rollback test with all five side-effect channels populated
+    let keep_timer = flatline.workflow.TimerRecord {
+        timer_id: "tmr-keep-on-conflict", workflow_id: "wf-dedupe-1", event_name: "KeepAlive",
+        kind: flatline.workflow.TimerKind.OneShot,
+        fire_at_ns: std.u64.saturating_add(t0, 60_000_000_000),
+        created_at_ns: t0, updated_at_ns: t0,
+    }
+    assert (try flatline.workflow.Store.schedule_timer(keep_timer)).is_ok()
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-keep-on-conflict", workflow_id: "wf-dedupe-1",
+        signal_name: "KeepSig", created_at_ns: t0,
+    })) == .Ok(true)
+    let .Ok(conflict_claims) = (try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-dedupe-1"),
+        "w-conflict",
+        t0,
+        2_000_000_000,
+        10,
+    )) else {
+        assert false
+        return
+    }
+    assert conflict_claims.len() == 1
+
+    let conflict_intent = flatline.workflow.ActivityIntent {
+        idempotency_key: "11:wf-dedupe-1/1/99/8:rollback", workflow_id: "wf-dedupe-1",
+        workflow_revision: 1, cmd_index: 99, queue: "rollback-q", activity_name: "rollback",
+        payload_json: r#"{}"#, status: flatline.workflow.ActivityStatus.Pending,
+        next_attempt_at_ns: t0, created_at_ns: t0, updated_at_ns: t0,
+    }
+    let conflict_timer = flatline.workflow.TimerRecord {
+        timer_id: "tmr-rolled-back", workflow_id: "wf-dedupe-1", event_name: "NeverFire",
+        kind: flatline.workflow.TimerKind.OneShot, fire_at_ns: t0,
+        created_at_ns: t0, updated_at_ns: t0,
+    }
+    let conflict_barrier = flatline.workflow.BatchBarrier {
+        barrier_id: "bar-rolled-back", parent_workflow_id: "wf-dedupe-1",
+        completion_event: "NeverDone", total: 2, created_at_ns: t0, updated_at_ns: t0,
+    }
+    let stale_commit = try flatline.workflow.Store.commit_transition(
+        flatline.workflow.CommitTransitionRequest {
+            expected_revision: 5
+            next: next_env.clone()
+            intents: [conflict_intent.clone()]
+            timers: [conflict_timer]
+            cancel_timer_ids: ["tmr-keep-on-conflict"]
+            barrier: .Some(conflict_barrier)
+            ack_signal: .Some(conflict_claims[0].clone())
+            audit: commit_audit.clone()
+        }
+    )
+    assert stale_commit == .Err(flatline.workflow.StoreError.Conflict {
+        expected_revision: 5
+        actual_revision: 0
+    })
+
+    // Verify all five channels + workflow + audit remained untouched on Conflict
+    assert (try flatline.workflow.Store.load_workflow("wf-dedupe-1")) == .Ok(expected_env1)
+    assert (try flatline.workflow.Store.load_intent(conflict_intent.idempotency_key))
+        == .Err(flatline.workflow.StoreError.NotFound { key: conflict_intent.idempotency_key.clone() })
+    assert (try flatline.workflow.Store.list_intents("wf-dedupe-1")) == .Ok([])
+    assert (try flatline.workflow.Store.claim_due_timers(t0, 10)) == .Ok([])
+    assert (try flatline.workflow.Store.cancel_timer("tmr-rolled-back", t0)) == .Ok(false)
+    assert (try flatline.workflow.Store.load_barrier("bar-rolled-back"))
+        == .Err(flatline.workflow.StoreError.NotFound { key: "bar-rolled-back" })
+    match (try flatline.workflow.Store.audit_log("wf-dedupe-1")) {
+        .Ok(entries) => assert entries.len() == 1
+        .Err(_err) => assert false
+    }
+    // Keep-timer is still Scheduled (cancelling it returns true)
+    assert (try flatline.workflow.Store.cancel_timer("tmr-keep-on-conflict", t0)) == .Ok(true)
+    // Keep-signal was NOT marked Processed (reclaimable once its lease expires)
+    std.sys.Clock.Test.advance(std.time.seconds(3))
+    let t_sig_reclaim = wall_now_ns()
+    match (try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-dedupe-1"),
+        "w-reclaim",
+        t_sig_reclaim,
+        2_000_000_000,
+        10,
+    )) {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].signal_id == "sig-keep-on-conflict"
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t_sig_reclaim)).is_ok()
+        }
+        .Err(_err) => assert false
+    }
+
+    let intent_high = flatline.workflow.ActivityIntent {
+        idempotency_key: "11:wf-dedupe-1/1/0/3:ocr", workflow_id: "wf-dedupe-1",
+        workflow_revision: 1, cmd_index: 0, queue: "ocr", priority: 10, activity_name: "ocr",
+        payload_json: r#"{"p":"high"}"#, status: flatline.workflow.ActivityStatus.Pending,
+        next_attempt_at_ns: t0, created_at_ns: t0, updated_at_ns: t0,
+    }
+    let intent_low = flatline.workflow.ActivityIntent {
+        idempotency_key: "11:wf-dedupe-1/1/1/3:ocr", workflow_id: "wf-dedupe-1",
+        workflow_revision: 1, cmd_index: 1, queue: "ocr", priority: -1, activity_name: "ocr",
+        payload_json: r#"{"p":"low"}"#, status: flatline.workflow.ActivityStatus.Pending,
+        next_attempt_at_ns: t0, created_at_ns: t0, updated_at_ns: t0,
+    }
+    let intent_future = flatline.workflow.ActivityIntent {
+        idempotency_key: "11:wf-dedupe-1/1/2/3:ocr", workflow_id: "wf-dedupe-1",
+        workflow_revision: 1, cmd_index: 2, queue: "ocr", priority: 99, activity_name: "ocr",
+        payload_json: r#"{"p":"future"}"#, status: flatline.workflow.ActivityStatus.Pending,
+        next_attempt_at_ns: std.u64.saturating_add(t0, 60_000_000_000),
+        created_at_ns: t0, updated_at_ns: t0,
+    }
+    let ok_commit = try flatline.workflow.Store.commit_transition(
+        flatline.workflow.CommitTransitionRequest {
+            expected_revision: 0
+            next: next_env
+            intents: [intent_low, intent_future, intent_high]
+            audit: commit_audit
+        }
+    )
+    assert ok_commit.is_ok()
+
+    // Duplicate intent key during commit_transition must roll back cleanly without bumping revision
+    let colliding_commit = try flatline.workflow.Store.commit_transition(
+        flatline.workflow.CommitTransitionRequest {
+            expected_revision: 1
+            next: flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-dedupe-1", workflow_type: "doc.ingest", parent_workflow_id: "wf-parent",
+                status_tag: "RolledBack", schema_version: 1, revision: 2,
+                state_json: r#"{"step":"rolled_back"}"#, created_at_ns: t0, updated_at_ns: t0,
+            }
+            intents: [flatline.workflow.ActivityIntent {
+                idempotency_key: "11:wf-dedupe-1/1/0/3:ocr", workflow_id: "wf-dedupe-1",
+                workflow_revision: 2, cmd_index: 0, queue: "ocr", activity_name: "ocr",
+                payload_json: r#"{}"#, status: flatline.workflow.ActivityStatus.Pending,
+                created_at_ns: t0, updated_at_ns: t0,
+            }]
+            audit: flatline.workflow.AuditEntry {
+                seq: 0, workflow_id: "wf-dedupe-1", revision: 2, at_ns: t0,
+                kind: flatline.workflow.AuditKind.TransitionAccepted,
+            }
+        }
+    )
+    assert colliding_commit == .Err(flatline.workflow.StoreError.AlreadyExists {
+        key: "11:wf-dedupe-1/1/0/3:ocr"
+    })
+    let rev_after_rollback = try flatline.workflow.Store.load_workflow("wf-dedupe-1")
+    match rev_after_rollback {
+        .Ok(env) => {
+            assert env.revision == 1
+            assert env.dedupe_key == "sha256:doc-1"
+        }
+        .Err(_err) => assert false
+    }
+
+    let intents_sorted = try flatline.workflow.Store.list_intents("wf-dedupe-1")
+    match intents_sorted {
+        .Ok(items) => {
+            assert items.len() == 3
+            assert items[0].cmd_index == 0
+            assert items[1].cmd_index == 1
+            assert items[2].cmd_index == 2
+        }
+        .Err(_err) => assert false
+    }
+
+    let zero_ttl = try flatline.workflow.Store.claim_next_due("ocr", "w1", t0, 0)
+    assert zero_ttl is .Err(.InvalidState { .. })
+
+    let not_ready = try flatline.workflow.Store.claim_intent(
+        "11:wf-dedupe-1/1/2/3:ocr",
+        "w1",
+        t0,
+        PROTO_LEASE_TTL_NS,
+    )
+    assert not_ready is .Err(.NotReady { .. })
+
+    let c1 = try flatline.workflow.Store.claim_next_due("ocr", "w1", t0, PROTO_LEASE_TTL_NS)
+    match c1 {
+        .Ok(.Some(item)) => assert item.idempotency_key == "11:wf-dedupe-1/1/0/3:ocr"
+        .Ok(.None) | .Err(_) => assert false
+    }
+    let c2 = try flatline.workflow.Store.claim_next_due("ocr", "w1", t0, PROTO_LEASE_TTL_NS)
+    match c2 {
+        .Ok(.Some(item)) => assert item.idempotency_key == "11:wf-dedupe-1/1/1/3:ocr"
+        .Ok(.None) | .Err(_) => assert false
+    }
+    let c3 = try flatline.workflow.Store.claim_next_due("ocr", "w1", t0, PROTO_LEASE_TTL_NS)
+    assert c3 == .Ok(.None)
+
+    // Equal-priority FIFO tie-breaking: next_attempt_at_ns ASC, then created_at_ns ASC, then idempotency_key ASC
+    let fifo_early_due = flatline.workflow.ActivityIntent {
+        idempotency_key: "11:wf-dedupe-1/2/3/5:z_due", workflow_id: "wf-dedupe-1",
+        workflow_revision: 2, cmd_index: 3, queue: "fifo-q", priority: 5, activity_name: "z_due",
+        payload_json: r#"{}"#, status: flatline.workflow.ActivityStatus.Pending,
+        next_attempt_at_ns: t0, created_at_ns: std.u64.saturating_add(t0, 10), updated_at_ns: t0,
+    }
+    let fifo_older_created = flatline.workflow.ActivityIntent {
+        idempotency_key: "11:wf-dedupe-1/2/2/5:z_old", workflow_id: "wf-dedupe-1",
+        workflow_revision: 2, cmd_index: 2, queue: "fifo-q", priority: 5, activity_name: "z_old",
+        payload_json: r#"{}"#, status: flatline.workflow.ActivityStatus.Pending,
+        next_attempt_at_ns: std.u64.saturating_add(t0, 5), created_at_ns: t0, updated_at_ns: t0,
+    }
+    let fifo_newer_created = flatline.workflow.ActivityIntent {
+        idempotency_key: "11:wf-dedupe-1/2/1/5:a_new", workflow_id: "wf-dedupe-1",
+        workflow_revision: 2, cmd_index: 1, queue: "fifo-q", priority: 5, activity_name: "a_new",
+        payload_json: r#"{}"#, status: flatline.workflow.ActivityStatus.Pending,
+        next_attempt_at_ns: std.u64.saturating_add(t0, 5),
+        created_at_ns: std.u64.saturating_add(t0, 1), updated_at_ns: t0,
+    }
+    let fifo_tie_b = flatline.workflow.ActivityIntent {
+        idempotency_key: "11:wf-dedupe-1/2/5/5:b_tie", workflow_id: "wf-dedupe-1",
+        workflow_revision: 2, cmd_index: 5, queue: "fifo-q", priority: 5, activity_name: "b_tie",
+        payload_json: r#"{}"#, status: flatline.workflow.ActivityStatus.Pending,
+        next_attempt_at_ns: std.u64.saturating_add(t0, 5),
+        created_at_ns: std.u64.saturating_add(t0, 2), updated_at_ns: t0,
+    }
+    let fifo_tie_a = flatline.workflow.ActivityIntent {
+        idempotency_key: "11:wf-dedupe-1/2/4/5:a_tie", workflow_id: "wf-dedupe-1",
+        workflow_revision: 2, cmd_index: 4, queue: "fifo-q", priority: 5, activity_name: "a_tie",
+        payload_json: r#"{}"#, status: flatline.workflow.ActivityStatus.Pending,
+        next_attempt_at_ns: std.u64.saturating_add(t0, 5),
+        created_at_ns: std.u64.saturating_add(t0, 2), updated_at_ns: t0,
+    }
+    assert (try flatline.workflow.Store.commit_transition(
+        flatline.workflow.CommitTransitionRequest {
+            expected_revision: 1
+            next: flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-dedupe-1", workflow_type: "doc.ingest", parent_workflow_id: "wf-parent",
+                dedupe_key: "sha256:doc-1", status_tag: "Running", schema_version: 1, revision: 2,
+                state_json: r#"{"step":"fifo"}"#, created_at_ns: t0, updated_at_ns: t0,
+            }
+            intents: [
+                fifo_tie_b,
+                fifo_newer_created,
+                fifo_early_due,
+                fifo_tie_a,
+                fifo_older_created,
+            ]
+            audit: flatline.workflow.AuditEntry {
+                seq: 0, workflow_id: "wf-dedupe-1", revision: 2, at_ns: t0,
+                kind: flatline.workflow.AuditKind.TransitionAccepted, event_name: "ScheduleFifo",
+            }
+        }
+    )).is_ok()
+    let t_fifo = std.u64.saturating_add(t0, 10)
+    std.sys.Clock.Test.advance(std.time.nanos(10))
+    let expected_fifo_order = [
+        "11:wf-dedupe-1/2/3/5:z_due",
+        "11:wf-dedupe-1/2/2/5:z_old",
+        "11:wf-dedupe-1/2/1/5:a_new",
+        "11:wf-dedupe-1/2/4/5:a_tie",
+        "11:wf-dedupe-1/2/5/5:b_tie",
+    ]
+    for exp_key in expected_fifo_order {
+        match (try flatline.workflow.Store.claim_next_due("fifo-q", "w-fifo", t_fifo, PROTO_LEASE_TTL_NS)) {
+            .Ok(.Some(item)) => assert item.idempotency_key == exp_key
+            .Ok(.None) | .Err(_) => assert false
+        }
+    }
+    assert (try flatline.workflow.Store.claim_next_due("fifo-q", "w-fifo", t_fifo, PROTO_LEASE_TTL_NS))
+        == .Ok(.None)
+
+    let dlq_intent = flatline.workflow.ActivityIntent {
+        idempotency_key: "11:wf-dedupe-1/1/0/3:ocr", workflow_id: "wf-dedupe-1",
+        workflow_revision: 1, cmd_index: 0, queue: "ocr", priority: 10, activity_name: "ocr",
+        payload_json: r#"{"p":"high"}"#, status: flatline.workflow.ActivityStatus.DeadLetter,
+        attempt: 1, retry_attempt: 2, error_detail: "poison",
+        created_at_ns: t0, updated_at_ns: t0,
+    }
+    let dlq_res = try flatline.workflow.Store.update_intent(
+        1,
+        "w1",
+        dlq_intent,
+        flatline.workflow.AuditEntry {
+            seq: 0, workflow_id: "wf-dedupe-1", revision: 1, at_ns: t0,
+            kind: flatline.workflow.AuditKind.ActivityDeadLettered,
+            idempotency_key: "11:wf-dedupe-1/1/0/3:ocr",
+        },
+    )
+    assert dlq_res.is_ok()
+
+    let dlqs = try flatline.workflow.Store.list_dead_letters(.Some("ocr"), 10)
+    match dlqs {
+        .Ok(items) => {
+            assert items.len() == 1
+            assert items[0].idempotency_key == "11:wf-dedupe-1/1/0/3:ocr"
+        }
+        .Err(_err) => assert false
+    }
+    let other_dlqs = try flatline.workflow.Store.list_dead_letters(.Some("other"), 10)
+    assert other_dlqs == .Ok([])
+
+    let append_missing = try flatline.workflow.Store.append_audit(
+        "wf-missing",
+        flatline.workflow.AuditEntry {
+            seq: 0, workflow_id: "wf-missing", revision: 0, at_ns: t0,
+            kind: flatline.workflow.AuditKind.TransitionIgnored,
+        },
+    )
+    assert append_missing == .Err(flatline.workflow.StoreError.NotFound { key: "wf-missing" })
+
+    let append_ok = try flatline.workflow.Store.append_audit(
+        "wf-dedupe-1",
+        flatline.workflow.AuditEntry {
+            seq: 0, workflow_id: "wf-dedupe-1", revision: 1, at_ns: t0,
+            kind: flatline.workflow.AuditKind.TransitionIgnored,
+            event_name: "DupStart", detail: "ignored duplicate",
+        },
+    )
+    assert append_ok.is_ok()
+
+    let audit_res = try flatline.workflow.Store.audit_log("wf-dedupe-1")
+    match audit_res {
+        .Ok(entries) => {
+            assert entries.len() == 6
+            assert entries[0].seq == 1
+            assert entries[1].seq == 2
+            assert entries[2].seq == 3
+            assert entries[3].seq == 4
+            assert entries[4].seq == 5
+            assert entries[5].seq == 6
+            assert entries[0].kind == flatline.workflow.AuditKind.Initialized
+            assert entries[1].kind == flatline.workflow.AuditKind.TimerCancelled
+            assert entries[2].kind == flatline.workflow.AuditKind.TransitionAccepted
+            assert entries[3].kind == flatline.workflow.AuditKind.TransitionAccepted
+            assert entries[4].kind == flatline.workflow.AuditKind.ActivityDeadLettered
+            assert entries[5].kind == flatline.workflow.AuditKind.TransitionIgnored
+        }
+        .Err(_err) => assert false
+    }
+}

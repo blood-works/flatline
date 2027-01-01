@@ -1,0 +1,120 @@
+namespace flatline.store.sqlite
+
+priv fn push_audit_tx(
+    mut tx: bsqlite.Database,
+    workflow_id: str,
+    entry: flatline.workflow.AuditEntry,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut tx,
+        "SELECT MAX(seq) FROM audit_log WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(workflow_id)],
+    )?
+    let prev_seq: u64 = if rs.is_empty() {
+        0
+    } else {
+        match rs.cell(0, 0) {
+            .None => 0
+            .Some(cell) => {
+                if cell.is_null() {
+                    0
+                } else {
+                    let .Some(raw) = cell.as_i64() else {
+                        fail flatline.workflow.StoreError.Backend {
+                            detail: "expected INTEGER for audit_log.seq"
+                        }
+                    }
+                    sql_i64_to_u64(raw)
+                }
+            }
+        }
+    }
+    let next_seq = std.u64.saturating_add(prev_seq, 1)
+    sql_exec_params(
+        mut tx,
+        "INSERT INTO audit_log (workflow_id, seq, revision, at_ns, kind, event_name, detail, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(workflow_id),
+            encode_u64(next_seq),
+            encode_u64(entry.revision),
+            encode_u64(entry.at_ns),
+            bsqlite.OwnedVal.text(audit_kind_to_str(entry.kind)),
+            bsqlite.OwnedVal.text(entry.event_name),
+            bsqlite.OwnedVal.text(entry.detail),
+            bsqlite.OwnedVal.text(entry.idempotency_key),
+        ],
+    )?
+}
+
+priv fn receiver_tx(
+    mut tx: bsqlite.Database, id: str,
+) -> flatline.workflow.Closure needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let row = sql_query_params(mut tx, "SELECT closure FROM workflows WHERE workflow_id = ?", [bsqlite.OwnedVal.text(id)])?
+    if row.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: id.clone() }
+    }
+    flatline.workflow.parse_closure(cell_str(row, 0, 0, "closure")?)?
+}
+
+priv fn workflow_revision_or_zero_tx(
+    mut tx: bsqlite.Database,
+    workflow_id: str,
+) -> u64 needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut tx,
+        "SELECT revision FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(workflow_id)],
+    )?
+    if rs.is_empty() {
+        0
+    } else {
+        cell_u64(rs, 0, 0, "revision")?
+    }
+}
+
+priv fn append_audit_tx(
+    mut tx: bsqlite.Database,
+    workflow_id: str,
+    audit: flatline.workflow.AuditEntry,
+    once_for_definition: Option<u32>,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let exists = sql_query_params(
+        mut tx,
+        "SELECT revision, definition_version FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(workflow_id)],
+    )?
+    if exists.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+    }
+    if once_for_definition is .Some(version) {
+        flatline.workflow.validate_audit_target(
+            workflow_id, audit, version, cell_u32(exists, 0, 1, "definition_version")?, cell_u64(exists, 0, 0, "revision")?,
+        )?
+        let prior = sql_query_params(
+            mut tx,
+            "SELECT 1 FROM audit_log WHERE workflow_id = ? AND revision = ? AND kind = ? AND event_name = ? AND detail = ? AND idempotency_key = ? LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(workflow_id), encode_u64(audit.revision), bsqlite.OwnedVal.text(audit_kind_to_str(audit.kind)),
+                bsqlite.OwnedVal.text(audit.event_name), bsqlite.OwnedVal.text(audit.detail), bsqlite.OwnedVal.text(audit.idempotency_key),
+            ],
+        )?
+        if !prior.is_empty() { return }
+    }
+    push_audit_tx(mut tx, workflow_id, audit)?
+}
+
+priv fn audit_log_db(
+    mut db: bsqlite.Database,
+    workflow_id: str,
+) -> Vec<flatline.workflow.AuditEntry> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut db,
+        "SELECT workflow_id, seq, revision, at_ns, kind, event_name, detail, idempotency_key FROM audit_log WHERE workflow_id = ? ORDER BY seq ASC",
+        [bsqlite.OwnedVal.text(workflow_id)],
+    )?
+    let out: Vec<flatline.workflow.AuditEntry> = Vec.with_capacity(rs.len())
+    for row in 0..rs.len() {
+        out.push(decode_audit_row(rs, row)?)
+    }
+    out
+}

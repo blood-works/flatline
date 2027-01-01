@@ -6,7 +6,7 @@ On the isolated 31 December 2026 snapshot, the parent could accept a successful 
 
 ## What changed
 
-The [shared reporting rule](../../packages/workflow/child.blood) now refuses reports from open named children, and the regression is permanently integrated in [join_order.blood](../../packages/stores/conformance/join_order.blood), [sqlite/join_order_tests.blood](../../packages/stores/sqlite/join_order_tests.blood) and [pg/join_order_tests.blood](../../packages/stores/pg/join_order_tests.blood) (the original standalone diagnostic patches were retired once merged). All six schedules passed natively on Memory, file SQLite and live PostgreSQL 16.16 on the isolated snapshot `a1b64defa79203` without cache hits, skips or refusals. Orders 1, 3, 4 and 5 left the parent open at revision zero with no release, no change to the barrier and no extra parent audit entry. Both controls still delivered one result. The pending and uncertain activities retained their statuses and attempt counts. Direct PostgreSQL queries confirmed those outcomes.
+The [shared reporting rule](../../packages/workflow/child.blood) now refuses reports from open named children, and the regression is permanently integrated in [join_order.blood](../../packages/stores/conformance/suites/protocol/join_order.blood), [sqlite/join_order_tests.blood](../../packages/stores/sqlite/tests/faults/join_order_tests.blood) and [pg/join_order_tests.blood](../../packages/stores/pg/tests/faults/join_order_tests.blood) (the original standalone diagnostic patches were retired once merged). All six schedules passed natively on Memory, file SQLite and live PostgreSQL 16.16 on the isolated snapshot `a1b64defa79203` without cache hits, skips or refusals. Orders 1, 3, 4 and 5 left the parent open at revision zero with no release, no change to the barrier and no extra parent audit entry. Both controls still delivered one result. The pending and uncertain activities retained their statuses and attempt counts. Direct PostgreSQL queries confirmed those outcomes.
 
 These are local development checks on a changing checkout. Blood's evaluated hashes also depend on the test files and selection. No full historical checkout is bundled.
 
@@ -25,7 +25,7 @@ The fixture registers one required child, verifies that closing the parent befor
 
 Orders 0 and 2 are controls. In 1 and 3, both a correction to failure and repetition of success were refused after cancellation. The original successful report remained immutable. Orders 4 and 5 use synthetic intents. They demonstrate premature parent release under a caller-supplied success report. They make no claim that an external provider was called, a charge duplicated or a parked intent retried.
 
-The pre-fix diagnostic probe asserted the unwanted behaviour above so that a fixed engine breaks those expectations at the early report. Those assertions are now permanently inverted and integrated in [join_order.blood](../../packages/stores/conformance/join_order.blood) and its SQLite and PostgreSQL test suites.
+The pre-fix diagnostic probe asserted the unwanted behaviour above so that a fixed engine breaks those expectations at the early report. Those assertions are now permanently inverted and integrated in [join_order.blood](../../packages/stores/conformance/suites/protocol/join_order.blood) and its SQLite and PostgreSQL test suites.
 
 ## Regression to retain
 
@@ -43,7 +43,7 @@ Run the integrated regressions directly from the Flatline repository root. Suppl
 ```sh
 set -eu
 export BLOOD_NO_VERDICT_CACHE=1
-blood --frozen --json test --skip-tag pg packages/stores/conformance/join_order.blood packages/stores/sqlite/join_order_tests.blood
+blood --frozen --json test --skip-tag pg packages/stores/conformance/suites/protocol/join_order.blood packages/stores/sqlite/tests/faults/join_order_tests.blood
 : "${FLATLINE_PG_URL:?set a disposable PostgreSQL 16 URL}"
-blood --frozen --json test --tag pg packages/stores/pg/join_order_tests.blood
+blood --frozen --json test --tag pg packages/stores/pg/tests/faults/join_order_tests.blood
 ```

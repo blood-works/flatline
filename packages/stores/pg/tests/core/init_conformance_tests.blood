@@ -1,0 +1,374 @@
+namespace flatline.store.pg
+
+@tag("pg")
+test "pg init_schema is idempotent and enforces u64.MAX ordering and COLLATE C" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_schema")?
+        let store = Store.open_url(url)?
+        defer Store.close(move store)
+
+        // Idempotent schema re-initialization on an already-initialized database.
+        pg_store_init_schema(store)?
+        store.clear()?
+
+        // Verify schema_meta records SCHEMA_VERSION == "2".
+        let meta = pg_store_query_raw(
+            store,
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+            [],
+        )?
+        assert meta.rows.len() == 1
+        assert cell_str(meta, 0, 0, "schema_version")? == "${SCHEMA_VERSION}"
+
+        // Verify all 8 domain tables plus schema_meta exist in pg_tables.
+        let expected_tables: Vec<str> = [
+            "schema_meta",
+            "workflows",
+            "intents",
+            "timers",
+            "signals",
+            "barriers",
+            "barrier_children",
+            "queues",
+            "audit_log",
+        ]
+        for table in expected_tables {
+            let rs = pg_store_query_raw(
+                store,
+                "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename = $1",
+                [param_text(table)],
+            )?
+            assert rs.rows.len() == 1
+        }
+
+        // Verify all 7 composite indexes exist in pg_indexes.
+        let expected_indexes: Vec<str> = [
+            "idx_workflows_filter",
+            "idx_intents_queue_due",
+            "idx_intents_inflight_lease",
+            "idx_intents_workflow",
+            "idx_intents_dead_letter",
+            "idx_timers_due",
+            "idx_signals_claim",
+        ]
+        for idx in expected_indexes {
+            let rs = pg_store_query_raw(
+                store,
+                "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1",
+                [param_text(idx)],
+            )?
+            assert rs.rows.len() == 1
+        }
+
+        // Verify nullable workflows.dedupe_key UNIQUE allows multiple NULLs and rejects duplicates (23505).
+        let insert_wf_sql = "INSERT INTO workflows (workflow_id, dedupe_key, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+        let _ = pg_store_exec_raw(
+            store,
+            insert_wf_sql,
+            [
+                param_text("wf-null-1"),
+                param_nullable_text(""),
+                param_i64(1),
+                param_u64(0),
+                param_text("{}"),
+                param_u64(0),
+                param_u64(0),
+            ],
+        )?
+        let _ = pg_store_exec_raw(
+            store,
+            insert_wf_sql,
+            [
+                param_text("wf-null-2"),
+                param_nullable_text(""),
+                param_i64(1),
+                param_u64(0),
+                param_text("{}"),
+                param_u64(0),
+                param_u64(0),
+            ],
+        )?
+        let _ = pg_store_exec_raw(
+            store,
+            insert_wf_sql,
+            [
+                param_text("wf-dk-1"),
+                param_nullable_text("dk-same"),
+                param_i64(1),
+                param_u64(0),
+                param_text("{}"),
+                param_u64(0),
+                param_u64(0),
+            ],
+        )?
+        let dup_dk = try pg_store_exec_raw(
+            store,
+            insert_wf_sql,
+            [
+                param_text("wf-dk-2"),
+                param_nullable_text("dk-same"),
+                param_i64(1),
+                param_u64(0),
+                param_text("{}"),
+                param_u64(0),
+                param_u64(0),
+            ],
+        )
+        match dup_dk {
+            .Err(flatline.workflow.StoreError.Backend { detail }) => {
+                assert detail.contains("23505")
+            }
+            _ => assert false
+        }
+
+        // Verify XOR-biased u64.MAX sorts after 0 and is excluded by <= 1000 in SQL.
+        let insert_intent_sql = "INSERT INTO intents (idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)"
+        let _ = pg_store_exec_raw(
+            store,
+            insert_intent_sql,
+            [
+                param_text("k-max"),
+                param_text("wf-null-1"),
+                param_u64(1),
+                param_u64(0),
+                param_text("default"),
+                param_i32(0),
+                param_text("act"),
+                param_text("{}"),
+                param_text("Pending"),
+                param_u64(0),
+                param_u64(0),
+                param_text(""),
+                param_u64(0),
+                param_u64(std.u64.MAX),
+                param_text(""),
+                param_text(""),
+                param_text(""),
+                param_u64(0),
+                param_u64(0),
+            ],
+        )?
+        let _ = pg_store_exec_raw(
+            store,
+            insert_intent_sql,
+            [
+                param_text("k-zero"),
+                param_text("wf-null-1"),
+                param_u64(1),
+                param_u64(1),
+                param_text("default"),
+                param_i32(0),
+                param_text("act"),
+                param_text("{}"),
+                param_text("Pending"),
+                param_u64(0),
+                param_u64(0),
+                param_text(""),
+                param_u64(0),
+                param_u64(0),
+                param_text(""),
+                param_text(""),
+                param_text(""),
+                param_u64(0),
+                param_u64(0),
+            ],
+        )?
+
+        let due = pg_store_query_raw(
+            store,
+            "SELECT idempotency_key, next_attempt_at_ns FROM intents WHERE next_attempt_at_ns <= $1 ORDER BY next_attempt_at_ns ASC",
+            [param_u64(1000)],
+        )?
+        assert due.rows.len() == 1
+        assert cell_str(due, 0, 0, "idempotency_key")? == "k-zero"
+        assert cell_u64(due, 0, 1, "next_attempt_at_ns")? == 0
+
+        let ordered = pg_store_query_raw(
+            store,
+            "SELECT idempotency_key, next_attempt_at_ns FROM intents ORDER BY next_attempt_at_ns ASC",
+            [],
+        )?
+        assert ordered.rows.len() == 2
+        assert cell_str(ordered, 0, 0, "idempotency_key")? == "k-zero"
+        assert cell_u64(ordered, 0, 1, "next_attempt_at_ns")? == 0
+        assert cell_str(ordered, 1, 0, "idempotency_key")? == "k-max"
+        assert cell_u64(ordered, 1, 1, "next_attempt_at_ns")? == std.u64.MAX
+
+        // Verify list_workflows orders "wf-A", "wf-a", "wf_a" in bytewise COLLATE "C" order.
+        store.clear()?
+        provide { Store.Postgres(store) } {
+            let ids: Vec<str> = ["wf_a", "wf-a", "wf-A"]
+            for id in ids {
+                let created = flatline.workflow.Store.create_workflow(
+                    flatline.workflow.SnapshotEnvelope {
+                        workflow_id: id.clone()
+                        workflow_type: "collate.test"
+                        status_tag: "Init"
+                        schema_version: 1
+                        revision: 0
+                        state_json: "{}"
+                        created_at_ns: 100
+                        updated_at_ns: 100
+                    },
+                    .None,
+                    flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: id.clone()
+                        revision: 0
+                        at_ns: 100
+                        kind: flatline.workflow.AuditKind.Initialized
+                    },
+                )?
+                assert created is .Created(_)
+            }
+
+            let listed = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
+                limit: 10
+            })?
+            assert listed.len() == 3
+            assert listed[0].workflow_id == "wf-A"
+            assert listed[1].workflow_id == "wf-a"
+            assert listed[2].workflow_id == "wf_a"
+        }
+    }
+}
+
+@tag("pg")
+test "pg store passes full flatline.store.conformance suite" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.sys.Clock.Test
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_conformance")?
+        let store = Store.open_url(url)?
+        store.injected_clock = true
+        defer Store.close(move store)
+        store.clear()?
+        provide { Store.Postgres(store) } {
+            flatline.store.conformance.verify_store_conformance({ =>
+                assert (try store.clear()).is_ok()
+            })
+        }
+    }
+}
+
+priv fn open_close_init_worker(
+    ready: std.sync.Shared<std.sync.Mutex<u64>>,
+    go: std.tasks.CancelSource,
+    url: str,
+) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+    std.tasks.Tasks,
+} fails { flatline.workflow.StoreError } {
+    wait_start_barrier(ready, go, 4)
+    let store = Store.open_url(url)?
+    Store.close(move store)
+}
+
+@tag("pg")
+test "pg store concurrent init_schema across fresh connections succeeds without catalog races" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        // Fresh empty schema with zero pre-created tables so all 4 connections race on init_schema DDL.
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_init_race")?
+        let init_results: Vec<Result<(), flatline.workflow.StoreError>> = []
+        {
+            let ready = std.sync.Shared.new_mutex(0u64)
+            defer std.sync.Shared.release_mutex(move ready)
+            let go = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move go)
+            let u0 = url.clone()
+            let u1 = url.clone()
+            let u2 = url.clone()
+            let u3 = url.clone()
+            scope {
+                let t0_task = fork {
+                    let r = ready.share()
+                    defer std.sync.Shared.release_mutex(move r)
+                    let g = go.share()
+                    defer std.tasks.CancelSource.close(move g)
+                    open_close_init_worker(r, g, u0)?
+                }
+                let t1_task = fork {
+                    let r = ready.share()
+                    defer std.sync.Shared.release_mutex(move r)
+                    let g = go.share()
+                    defer std.tasks.CancelSource.close(move g)
+                    open_close_init_worker(r, g, u1)?
+                }
+                let t2_task = fork {
+                    let r = ready.share()
+                    defer std.sync.Shared.release_mutex(move r)
+                    let g = go.share()
+                    defer std.tasks.CancelSource.close(move g)
+                    open_close_init_worker(r, g, u2)?
+                }
+                let t3_task = fork {
+                    let r = ready.share()
+                    defer std.sync.Shared.release_mutex(move r)
+                    let g = go.share()
+                    defer std.tasks.CancelSource.close(move g)
+                    open_close_init_worker(r, g, u3)?
+                }
+                init_results.push(std.tasks.Task.join(move t0_task))
+                init_results.push(std.tasks.Task.join(move t1_task))
+                init_results.push(std.tasks.Task.join(move t2_task))
+                init_results.push(std.tasks.Task.join(move t3_task))
+            }
+        }
+        for res in move init_results {
+            assert res.is_ok()
+        }
+
+        // Verify schema_meta and all 8 domain tables were initialized cleanly.
+        let verify_store = Store.open_url(url)?
+        defer Store.close(move verify_store)
+        let meta = pg_store_query_raw(
+            verify_store,
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+            [],
+        )?
+        assert meta.rows.len() == 1
+        assert cell_str(meta, 0, 0, "schema_version")? == "${SCHEMA_VERSION}"
+        let tables = pg_store_query_raw(
+            verify_store,
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()",
+            [],
+        )?
+        assert tables.rows.len() == 9
+    }
+}

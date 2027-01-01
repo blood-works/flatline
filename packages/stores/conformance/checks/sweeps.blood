@@ -1,0 +1,459 @@
+namespace flatline.store.conformance
+
+priv fn verify_global_sweeps_and_isolation_conformance(
+    reset_store: () -> (),
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    reset_store_and_clock(reset_store)
+    let t0 = wall_now_ns()
+
+    for wf_id in ["wf-iso-a", "wf-iso-b"] {
+        assert (try flatline.workflow.Store.create_workflow(
+            flatline.workflow.SnapshotEnvelope {
+                workflow_id: wf_id.clone()
+                workflow_type: "iso.test"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{"rev":0}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            },
+            .None,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: wf_id.clone()
+                revision: 0
+                at_ns: t0
+                kind: flatline.workflow.AuditKind.Initialized
+            },
+        )).is_ok()
+    }
+
+    // Cross-workflow scoping enforcement in commit_transition (intents, timers, barrier, ack_signal, cancel_timer_ids)
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-only-b"
+        workflow_id: "wf-iso-b"
+        signal_name: "WakeB"
+        created_at_ns: t0
+    })) == .Ok(true)
+    assert (try flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+        timer_id: "tmr-only-b"
+        workflow_id: "wf-iso-b"
+        event_name: "TimeoutB"
+        kind: flatline.workflow.TimerKind.OneShot
+        fire_at_ns: std.u64.saturating_add(t0, 60_000_000_000)
+        created_at_ns: t0
+        updated_at_ns: t0
+    })).is_ok()
+
+    let next_a = flatline.workflow.SnapshotEnvelope {
+        workflow_id: "wf-iso-a"
+        workflow_type: "iso.test"
+        schema_version: 1
+        revision: 1
+        state_json: r#"{"rev":1}"#
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let audit_a = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: "wf-iso-a"
+        revision: 1
+        at_ns: t0
+        kind: flatline.workflow.AuditKind.TransitionAccepted
+    }
+
+    // 1. Cross-workflow intent rejected + rolled back
+    assert (try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: next_a.clone()
+        intents: [flatline.workflow.ActivityIntent {
+            idempotency_key: "8:wf-iso-b/1/0/3:bad"
+            workflow_id: "wf-iso-b"
+            workflow_revision: 1
+            cmd_index: 0
+            queue: "q-alpha"
+            activity_name: "bad"
+            payload_json: r#"{}"#
+            status: flatline.workflow.ActivityStatus.Pending
+            next_attempt_at_ns: t0
+            created_at_ns: t0
+            updated_at_ns: t0
+        }]
+        audit: audit_a.clone()
+    })) is .Err(.InvalidState { .. })
+    assert (try flatline.workflow.Store.list_intents("wf-iso-b")) == .Ok([])
+
+    // 2. Cross-workflow timer rejected + rolled back
+    assert (try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: next_a.clone()
+        timers: [flatline.workflow.TimerRecord {
+            timer_id: "tmr-xwf-bad"
+            workflow_id: "wf-iso-b"
+            event_name: "Bad"
+            kind: flatline.workflow.TimerKind.OneShot
+            fire_at_ns: t0
+            created_at_ns: t0
+            updated_at_ns: t0
+        }]
+        audit: audit_a.clone()
+    })) is .Err(.InvalidState { .. })
+    assert (try flatline.workflow.Store.cancel_timer("tmr-xwf-bad", t0)) == .Ok(false)
+
+    // 3. Cross-workflow barrier rejected + rolled back
+    assert (try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: next_a.clone()
+        barrier: .Some(flatline.workflow.BatchBarrier {
+            barrier_id: "bar-xwf-bad"
+            parent_workflow_id: "wf-iso-b"
+            completion_event: "Bad"
+            total: 1
+            created_at_ns: t0
+            updated_at_ns: t0
+        })
+        audit: audit_a.clone()
+    })) is .Err(.InvalidState { .. })
+    assert (try flatline.workflow.Store.load_barrier("bar-xwf-bad"))
+        == .Err(flatline.workflow.StoreError.NotFound { key: "bar-xwf-bad" })
+
+    // 4. Cross-workflow ack_signal rejected + rolled back
+    assert (try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: next_a.clone()
+        ack_signal: .Some(flatline.workflow.SignalRecord { signal_id: "sig-only-b", workflow_id: "wf-other", signal_name: "other" })
+        audit: audit_a.clone()
+    })) is .Err(.InvalidState { .. })
+
+    // 5. Cross-workflow cancel_timer_ids rejected + rolled back
+    assert (try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: next_a.clone()
+        cancel_timer_ids: ["tmr-only-b"]
+        audit: audit_a.clone()
+    })) is .Err(.InvalidState { .. })
+
+    match (try flatline.workflow.Store.load_workflow("wf-iso-a")) {
+        .Ok(env) => assert env.revision == 0
+        .Err(_err) => assert false
+    }
+    match (try flatline.workflow.Store.audit_log("wf-iso-a")) {
+        .Ok(entries) => assert entries.len() == 1
+        .Err(_err) => assert false
+    }
+    // Verify wf-iso-b's signal and timer were untouched, then clean them up
+    match (try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-iso-b"),
+        "w-clean",
+        t0,
+        5_000_000_000,
+        10,
+    )) {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].signal_id == "sig-only-b"
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t0)).is_ok()
+        }
+        .Err(_err) => assert false
+    }
+    assert (try flatline.workflow.Store.cancel_timer("tmr-only-b", t0)) == .Ok(true)
+
+    // Global claim_pending_signals(.None, ...) with limit across workflows
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-g-a1"
+        workflow_id: "wf-iso-a"
+        signal_name: "EvA1"
+        created_at_ns: t0
+    })) == .Ok(true)
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-g-b1"
+        workflow_id: "wf-iso-b"
+        signal_name: "EvB1"
+        created_at_ns: std.u64.saturating_add(t0, 1)
+    })) == .Ok(true)
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-g-a2"
+        workflow_id: "wf-iso-a"
+        signal_name: "EvA2"
+        created_at_ns: std.u64.saturating_add(t0, 2)
+    })) == .Ok(true)
+
+    let t_sig = std.u64.saturating_add(t0, 5)
+    match (try flatline.workflow.Store.claim_pending_signals(.None, "g-pump", t_sig, 5_000_000_000, 2)) {
+        .Ok(rows) => {
+            assert rows.len() == 2
+            assert rows[0].signal_id == "sig-g-a1"
+            assert rows[1].signal_id == "sig-g-b1"
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t_sig)).is_ok()
+            assert (try flatline.workflow.Store.ack_signal(rows[1], t_sig)).is_ok()
+        }
+        .Err(_err) => assert false
+    }
+    match (try flatline.workflow.Store.claim_pending_signals(.None, "g-pump", t_sig, 5_000_000_000, 10)) {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].signal_id == "sig-g-a2"
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t_sig)).is_ok()
+        }
+        .Err(_err) => assert false
+    }
+
+    // Global recover_expired(.None, ...) and list_dead_letters(.None, ...) with limit across workflows & queues
+    let a_exp_1 = flatline.workflow.ActivityIntent {
+        idempotency_key: "8:wf-iso-a/1/0/5:exp_1"
+        workflow_id: "wf-iso-a"
+        workflow_revision: 1
+        cmd_index: 0
+        queue: "q-alpha"
+        activity_name: "exp_1"
+        payload_json: r#"{}"#
+        status: flatline.workflow.ActivityStatus.Pending
+        next_attempt_at_ns: t0
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let a_exp_2 = flatline.workflow.ActivityIntent {
+        idempotency_key: "8:wf-iso-a/1/1/5:exp_2"
+        workflow_id: "wf-iso-a"
+        workflow_revision: 1
+        cmd_index: 1
+        queue: "q-beta"
+        activity_name: "exp_2"
+        payload_json: r#"{}"#
+        status: flatline.workflow.ActivityStatus.Pending
+        next_attempt_at_ns: t0
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let a_dlq_1 = flatline.workflow.ActivityIntent {
+        idempotency_key: "8:wf-iso-a/1/2/5:dlq_1"
+        workflow_id: "wf-iso-a"
+        workflow_revision: 1
+        cmd_index: 2
+        queue: "q-alpha"
+        activity_name: "dlq_1"
+        payload_json: r#"{}"#
+        status: flatline.workflow.ActivityStatus.Pending
+        next_attempt_at_ns: t0
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let a_dlq_2 = flatline.workflow.ActivityIntent {
+        idempotency_key: "8:wf-iso-a/1/3/5:dlq_2"
+        workflow_id: "wf-iso-a"
+        workflow_revision: 1
+        cmd_index: 3
+        queue: "q-beta"
+        activity_name: "dlq_2"
+        payload_json: r#"{}"#
+        status: flatline.workflow.ActivityStatus.Pending
+        next_attempt_at_ns: t0
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    assert (try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: next_a
+        intents: [a_exp_1.clone(), a_exp_2.clone(), a_dlq_1.clone(), a_dlq_2.clone()]
+        audit: audit_a
+    })).is_ok()
+
+    let b_exp_1 = flatline.workflow.ActivityIntent {
+        idempotency_key: "8:wf-iso-b/1/0/5:exp_b"
+        workflow_id: "wf-iso-b"
+        workflow_revision: 1
+        cmd_index: 0
+        queue: "q-alpha"
+        activity_name: "exp_b"
+        payload_json: r#"{}"#
+        status: flatline.workflow.ActivityStatus.Pending
+        next_attempt_at_ns: t0
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    let b_dlq_1 = flatline.workflow.ActivityIntent {
+        idempotency_key: "8:wf-iso-b/1/1/5:dlq_b"
+        workflow_id: "wf-iso-b"
+        workflow_revision: 1
+        cmd_index: 1
+        queue: "q-alpha"
+        activity_name: "dlq_b"
+        payload_json: r#"{}"#
+        status: flatline.workflow.ActivityStatus.Pending
+        next_attempt_at_ns: t0
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    assert (try flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: flatline.workflow.SnapshotEnvelope {
+            workflow_id: "wf-iso-b"
+            workflow_type: "iso.test"
+            schema_version: 1
+            revision: 1
+            state_json: r#"{"rev":1}"#
+            created_at_ns: t0
+            updated_at_ns: t0
+        }
+        intents: [b_exp_1.clone(), b_dlq_1.clone()]
+        audit: flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: "wf-iso-b"
+            revision: 1
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.TransitionAccepted
+        }
+    })).is_ok()
+
+    // Claim 3 intents across workflows with staggered expiry: a_exp_1 (3s), b_exp_1 (4s), a_exp_2 (5s)
+    assert (try flatline.workflow.Store.claim_intent(a_exp_1.idempotency_key, "w1", t0, 3_000_000_000)).is_ok()
+    assert (try flatline.workflow.Store.claim_intent(b_exp_1.idempotency_key, "w1", t0, 4_000_000_000)).is_ok()
+    assert (try flatline.workflow.Store.claim_intent(a_exp_2.idempotency_key, "w1", t0, 5_000_000_000)).is_ok()
+
+    let boundary = std.u64.saturating_add(t0, 3_000_000_000)
+    std.sys.Clock.Test.advance(std.time.seconds(3))
+    let before_expiry = try flatline.workflow.Store.load_intent(a_exp_1.idempotency_key)
+    let before_audit = try flatline.workflow.Store.audit_log("wf-iso-a")
+    assert before_expiry.is_ok() && before_audit.is_ok()
+    assert (try flatline.workflow.Store.heartbeat_intent(
+        a_exp_1.idempotency_key, 1, "w1", boundary, PROTO_LEASE_TTL_NS, .Some("late"),
+    )) is .Err(.InvalidState { .. })
+    match before_expiry {
+        .Ok(item) => {
+            let late = item.clone()
+            late.status = flatline.workflow.ActivityStatus.Pending
+            late.updated_at_ns = boundary
+            assert (try flatline.workflow.Store.update_intent(1, "w1", late, flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-iso-a"
+                revision: 1
+                at_ns: boundary
+                kind: flatline.workflow.AuditKind.ActivityRetryScheduled
+                idempotency_key: a_exp_1.idempotency_key.clone()
+            })) is .Err(.InvalidState { .. })
+        }
+        .Err(_) => assert false
+    }
+    assert (try flatline.workflow.Store.load_intent(a_exp_1.idempotency_key)) == before_expiry
+    assert (try flatline.workflow.Store.audit_log("wf-iso-a")) == before_audit
+
+    let t_exp = std.u64.saturating_add(t0, 10_000_000_000)
+    std.sys.Clock.Test.advance(std.time.seconds(7))
+    assert (try flatline.workflow.Store.recover_expired(.None, t_exp, 0)) == .Ok([])
+    match (try flatline.workflow.Store.recover_expired(.None, t_exp, 2)) {
+        .Ok(rows) => {
+            assert rows.len() == 2
+            assert rows[0].idempotency_key == a_exp_1.idempotency_key
+            assert rows[1].idempotency_key == b_exp_1.idempotency_key
+            assert rows[0].status == flatline.workflow.ActivityStatus.UnknownOutcome
+            assert rows[1].status == flatline.workflow.ActivityStatus.UnknownOutcome
+        }
+        .Err(_err) => assert false
+    }
+    match (try flatline.workflow.Store.recover_expired(.None, t_exp, 10)) {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].idempotency_key == a_exp_2.idempotency_key
+            assert rows[0].status == flatline.workflow.ActivityStatus.UnknownOutcome
+        }
+        .Err(_err) => assert false
+    }
+
+    // Global selection filters before limiting and breaks timestamp ties by key.
+    assert (try flatline.workflow.Store.list_unknown_outcomes(.None, 0)) == .Ok([])
+    assert (try flatline.workflow.Store.list_unknown_outcomes(.Some("missing"), 10)) == .Ok([])
+    match (try flatline.workflow.Store.list_unknown_outcomes(.None, 2)) {
+        .Ok(rows) => {
+            assert rows.len() == 2
+            assert rows[0].idempotency_key == a_exp_1.idempotency_key
+            assert rows[1].idempotency_key == a_exp_2.idempotency_key
+        }
+        .Err(_) => assert false
+    }
+    match (try flatline.workflow.Store.list_unknown_outcomes(.Some("q-beta"), 1)) {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].idempotency_key == a_exp_2.idempotency_key
+        }
+        .Err(_) => assert false
+    }
+
+    // Move 3 intents across two queues and two workflows to DeadLetter with ordered updated_at_ns
+    let c_d1 = try flatline.workflow.Store.claim_intent(a_dlq_1.idempotency_key, "w1", t_exp, PROTO_LEASE_TTL_NS)
+    let c_d2 = try flatline.workflow.Store.claim_intent(b_dlq_1.idempotency_key, "w1", t_exp, PROTO_LEASE_TTL_NS)
+    let c_d3 = try flatline.workflow.Store.claim_intent(a_dlq_2.idempotency_key, "w1", t_exp, PROTO_LEASE_TTL_NS)
+    match (c_d1, c_d2, c_d3) {
+        (.Ok(i1), .Ok(i2), .Ok(i3)) => {
+            i1.status = flatline.workflow.ActivityStatus.DeadLetter
+            i1.updated_at_ns = std.u64.saturating_add(t_exp, 1)
+            i2.status = flatline.workflow.ActivityStatus.DeadLetter
+            i2.updated_at_ns = std.u64.saturating_add(t_exp, 2)
+            i3.status = flatline.workflow.ActivityStatus.DeadLetter
+            i3.updated_at_ns = std.u64.saturating_add(t_exp, 3)
+            assert (try flatline.workflow.Store.update_intent(
+                1,
+                "w1",
+                i1,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-iso-a"
+                    revision: 1
+                    at_ns: std.u64.saturating_add(t_exp, 1)
+                    kind: flatline.workflow.AuditKind.ActivityDeadLettered
+                    idempotency_key: a_dlq_1.idempotency_key.clone()
+                },
+            )).is_ok()
+            assert (try flatline.workflow.Store.update_intent(
+                1,
+                "w1",
+                i2,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-iso-b"
+                    revision: 1
+                    at_ns: std.u64.saturating_add(t_exp, 2)
+                    kind: flatline.workflow.AuditKind.ActivityDeadLettered
+                    idempotency_key: b_dlq_1.idempotency_key.clone()
+                },
+            )).is_ok()
+            assert (try flatline.workflow.Store.update_intent(
+                1,
+                "w1",
+                i3,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-iso-a"
+                    revision: 1
+                    at_ns: std.u64.saturating_add(t_exp, 3)
+                    kind: flatline.workflow.AuditKind.ActivityDeadLettered
+                    idempotency_key: a_dlq_2.idempotency_key.clone()
+                },
+            )).is_ok()
+        }
+        _ => assert false
+    }
+
+    assert (try flatline.workflow.Store.list_dead_letters(.None, 0)) == .Ok([])
+    match (try flatline.workflow.Store.list_dead_letters(.None, 2)) {
+        .Ok(rows) => {
+            assert rows.len() == 2
+            assert rows[0].idempotency_key == a_dlq_1.idempotency_key
+            assert rows[1].idempotency_key == b_dlq_1.idempotency_key
+        }
+        .Err(_err) => assert false
+    }
+    match (try flatline.workflow.Store.list_dead_letters(.None, 10)) {
+        .Ok(rows) => {
+            assert rows.len() == 3
+            assert rows[0].idempotency_key == a_dlq_1.idempotency_key
+            assert rows[1].idempotency_key == b_dlq_1.idempotency_key
+            assert rows[2].idempotency_key == a_dlq_2.idempotency_key
+        }
+        .Err(_err) => assert false
+    }
+}

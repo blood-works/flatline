@@ -1,0 +1,341 @@
+namespace flatline.store.pg
+
+@tag("pg")
+test "pg store rolls back failed transactions cleanly and works under PgBouncer stmt_cache Off" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_rollback")?
+        let cfg = pg.Config.from_url(url)?
+        let pool_cfg = sql.pg.PoolConfig {
+            pg: cfg
+            max_size: 1
+            stmt_cache: sql.StmtCache.Off
+        }
+        let store = Store.open(pool_cfg)?
+        defer Store.close(move store)
+        store.clear()?
+
+        let t0: u64 = 2_000_000_000
+        let wf0 = flatline.workflow.SnapshotEnvelope {
+            workflow_id: "wf-rb"
+            workflow_type: "rb.test"
+            dedupe_key: "dk-rb"
+            status_tag: "Init"
+            schema_version: 1
+            revision: 0
+            state_json: r#"{"v":0}"#
+            created_at_ns: t0
+            updated_at_ns: t0
+        }
+
+        provide { Store.Postgres(store) } {
+            let c0 = flatline.workflow.Store.create_workflow(
+                wf0,
+                .Some("dk-rb"),
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-rb"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            assert c0 is .Created(_)
+
+            let c_other = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-other"
+                    workflow_type: "rb.test"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "{}"
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-other"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            assert c_other is .Created(_)
+
+            flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+                timer_id: "tmr-keep"
+                workflow_id: "wf-rb"
+                event_name: "Keep"
+                kind: flatline.workflow.TimerKind.OneShot
+                fire_at_ns: t0 + 10_000_000_000
+                created_at_ns: t0
+                updated_at_ns: t0
+            })?
+            assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                signal_id: "sig-keep"
+                workflow_id: "wf-rb"
+                signal_name: "Wake"
+                payload_json: "{}"
+                created_at_ns: t0
+            })?
+            assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                signal_id: "sig-done"
+                workflow_id: "wf-rb"
+                signal_name: "Done"
+                payload_json: "{}"
+                created_at_ns: t0
+            })?
+            let leases = flatline.workflow.Store.claim_pending_signals(.Some("wf-rb"), "w1", t0, 60_000_000_000, 2)?
+            assert leases.len() == 2
+            flatline.workflow.Store.ack_signal(leases[0], t0)?
+            assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                signal_id: "sig-other"
+                workflow_id: "wf-other"
+                signal_name: "Other"
+                payload_json: "{}"
+                created_at_ns: t0
+            })?
+
+            let wf1 = flatline.workflow.SnapshotEnvelope {
+                workflow_id: "wf-rb"
+                workflow_type: "rb.test"
+                status_tag: "Running"
+                schema_version: 1
+                revision: 1
+                state_json: r#"{"v":1}"#
+                created_at_ns: t0
+                updated_at_ns: t0 + 10
+            }
+            let intent1 = flatline.workflow.ActivityIntent {
+                idempotency_key: "5:wf-rb/1/0/3:job"
+                workflow_id: "wf-rb"
+                workflow_revision: 1
+                cmd_index: 0
+                queue: "default"
+                activity_name: "job"
+                payload_json: "{}"
+                status: flatline.workflow.ActivityStatus.Pending
+                next_attempt_at_ns: t0
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let timer1 = flatline.workflow.TimerRecord {
+                timer_id: "tmr-new"
+                workflow_id: "wf-rb"
+                event_name: "Timeout"
+                kind: flatline.workflow.TimerKind.OneShot
+                fire_at_ns: t0 + 5_000_000_000
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let barrier1 = flatline.workflow.BatchBarrier {
+                barrier_id: "bar-new"
+                parent_workflow_id: "wf-rb"
+                completion_event: "Done"
+                total: 2
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            let audit1 = flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-rb"
+                revision: 1
+                at_ns: t0 + 10
+                kind: flatline.workflow.AuditKind.TransitionAccepted
+                event_name: "Go"
+            }
+
+            // 1. Conflict
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 5
+                    next: wf1.clone()
+                    intents: [intent1.clone()]
+                    timers: [timer1.clone()]
+                    cancel_timer_ids: ["tmr-keep"]
+                    barrier: .Some(barrier1.clone())
+                    ack_signal: .Some(leases[1].clone())
+                    audit: audit1.clone()
+                },
+            )) == .Err(flatline.workflow.StoreError.Conflict {
+                expected_revision: 5
+                actual_revision: 0
+            })
+
+            // 2. AlreadyExists (duplicate workflow_id, duplicate intent in batch, and dirty mid-tx DB timer collision)
+            assert (try flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-rb"
+                    workflow_type: "rb.test"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "{}"
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .None,
+                audit1,
+            )) == .Err(flatline.workflow.StoreError.AlreadyExists { key: "wf-rb" })
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf1.clone()
+                    intents: [intent1.clone(), intent1.clone()]
+                    timers: [timer1.clone()]
+                    cancel_timer_ids: ["tmr-keep"]
+                    barrier: .Some(barrier1.clone())
+                    ack_signal: .Some(leases[1].clone())
+                    audit: audit1.clone()
+                },
+            )) == .Err(flatline.workflow.StoreError.AlreadyExists { key: "5:wf-rb/1/0/3:job" })
+
+            // Dirty mid-transaction ROLLBACK: UPDATE workflows, UPDATE timers (cancel tmr-keep),
+            // INSERT intents (intent1), and INSERT timers (tmr-new) all execute before colliding
+            // with existing tmr-keep in the DB, proving real multi-table PostgreSQL ROLLBACK.
+            let colliding_timer = flatline.workflow.TimerRecord {
+                timer_id: "tmr-keep"
+                workflow_id: "wf-rb"
+                event_name: "Collide"
+                kind: flatline.workflow.TimerKind.OneShot
+                fire_at_ns: t0 + 9_000_000_000
+                created_at_ns: t0
+                updated_at_ns: t0
+            }
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf1.clone()
+                    intents: [intent1.clone()]
+                    timers: [timer1.clone(), colliding_timer]
+                    cancel_timer_ids: ["tmr-keep"]
+                    barrier: .Some(barrier1.clone())
+                    ack_signal: .Some(leases[1].clone())
+                    audit: audit1.clone()
+                },
+            )) == .Err(flatline.workflow.StoreError.AlreadyExists { key: "tmr-keep" })
+
+            // 3. AlreadyProcessed (re-acking already processed sig-done)
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf1.clone()
+                    intents: [intent1.clone()]
+                    timers: [timer1.clone()]
+                    cancel_timer_ids: ["tmr-keep"]
+                    barrier: .Some(barrier1.clone())
+                    ack_signal: .Some(leases[0].clone())
+                    audit: audit1.clone()
+                },
+            )) == .Err(flatline.workflow.StoreError.AlreadyProcessed { key: "sig-done" })
+
+            // 4. InvalidState (diverging dedupe_key and cross-workflow ack_signal)
+            let wf_hijack = wf1.clone()
+            wf_hijack.dedupe_key = "dk-hijack"
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf_hijack
+                    intents: [intent1.clone()]
+                    timers: [timer1.clone()]
+                    cancel_timer_ids: ["tmr-keep"]
+                    barrier: .Some(barrier1.clone())
+                    ack_signal: .Some(leases[1].clone())
+                    audit: audit1.clone()
+                },
+            )) is .Err(.InvalidState { .. })
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf1.clone()
+                    intents: [intent1.clone()]
+                    timers: [timer1.clone()]
+                    cancel_timer_ids: ["tmr-keep"]
+                    barrier: .Some(barrier1.clone())
+                    ack_signal: .Some(flatline.workflow.SignalRecord { signal_id: "sig-other", workflow_id: "wf-other", signal_name: "other" })
+                    audit: audit1.clone()
+                },
+            )) is .Err(.InvalidState { .. })
+
+            // 5. NotFound (missing workflow and missing signal)
+            let wf_missing = wf1.clone()
+            wf_missing.workflow_id = "wf-missing"
+            assert (try flatline.workflow.Store.commit_transition(
+                flatline.workflow.CommitTransitionRequest {
+                    expected_revision: 0
+                    next: wf_missing
+                    audit: audit1.clone()
+                },
+            )) == .Err(flatline.workflow.StoreError.NotFound { key: "wf-missing" })
+            assert (try flatline.workflow.Store.ack_signal(flatline.workflow.SignalRecord { signal_id: "sig-missing", workflow_id: "wf-other", signal_name: "other" }, t0))
+                == .Err(flatline.workflow.StoreError.NotFound { key: "sig-missing" })
+            assert (try flatline.workflow.Store.load_workflow("wf-missing"))
+                == .Err(flatline.workflow.StoreError.NotFound { key: "wf-missing" })
+
+            // Verify zero partial mutations were committed by any failed transaction.
+            assert flatline.workflow.Store.load_workflow("wf-rb")? == wf0
+            assert flatline.workflow.Store.list_intents("wf-rb")? == []
+            assert flatline.workflow.Store.audit_log("wf-rb")?.len() == 1
+            assert (try flatline.workflow.Store.load_barrier("bar-new"))
+                == .Err(flatline.workflow.StoreError.NotFound { key: "bar-new" })
+
+            let tmr_keep_rs = pg_store_query_raw(
+                store,
+                "SELECT status FROM timers WHERE timer_id = $1",
+                [param_text("tmr-keep")],
+            )?
+            assert tmr_keep_rs.rows.len() == 1
+            assert cell_str(tmr_keep_rs, 0, 0, "status")? == "Scheduled"
+
+            let tmr_new_rs = pg_store_query_raw(
+                store,
+                "SELECT timer_id FROM timers WHERE timer_id = $1",
+                [param_text("tmr-new")],
+            )?
+            assert tmr_new_rs.rows.is_empty()
+
+            let sig_keep_rs = pg_store_query_raw(
+                store,
+                "SELECT status FROM signals WHERE signal_id = $1",
+                [param_text("sig-keep")],
+            )?
+            assert sig_keep_rs.rows.len() == 1
+            assert cell_str(sig_keep_rs, 0, 0, "status")? == "InFlight"
+
+            // Subsequent valid commit succeeds on the reused connection and preserves immutable dedupe_key.
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0
+                next: wf1
+                intents: [intent1]
+                timers: [timer1]
+                cancel_timer_ids: ["tmr-keep"]
+                barrier: .Some(barrier1)
+                ack_signal: .Some(leases[1].clone())
+                audit: audit1
+            })?
+            let committed = flatline.workflow.Store.load_workflow("wf-rb")?
+            assert committed.revision == 1
+            assert committed.dedupe_key == "dk-rb"
+            assert flatline.workflow.Store.list_intents("wf-rb")?.len() == 1
+            assert flatline.workflow.Store.audit_log("wf-rb")?.len() == 2
+        }
+
+        // Verify pool health, connection reuse, and zero prepared statements under stmt_cache: .Off.
+        let stats = store.stats()
+        assert stats.in_use == 0
+        assert stats.hits > 0
+        let (cached_count, server_prepared_count) = pg_store_prepared_stmt_stats(store)?
+        assert cached_count == 0
+        assert server_prepared_count == 0
+        assert store.stats().in_use == 0
+    }
+}

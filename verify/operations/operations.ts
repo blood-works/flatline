@@ -49,8 +49,8 @@ export interface PressureProbe {
 
 export function queries(store: "sqlite" | "pg"): Array<[string, string]> {
   const source = join(ROOT, "packages/stores", store);
-  const src = readFileSync(join(source, "store.blood"), "utf8");
-  const defs = store === "pg" ? readFileSync(join(source, "codec.blood"), "utf8") : src;
+  const src = readFileSync(join(source, "tx/intent.blood"), "utf8");
+  const defs = readFileSync(join(source, "codec.blood"), "utf8");
   const colsMatch = /const INTENT_COLS: str =\s*"([^"]+)"/.exec(defs);
   require(colsMatch, `Missing INTENT_COLS in ${store}`);
   const cols = colsMatch[1]!;

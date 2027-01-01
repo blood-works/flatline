@@ -1,0 +1,433 @@
+namespace flatline.store.conformance
+
+priv fn verify_immutable_dispatch(
+    reset_store: () -> (),
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    reset_store_and_clock(reset_store)
+    let now = wall_now_ns()
+    assert (try seed_protocol_fixture(now)).is_ok()
+    let claim = try flatline.workflow.Store.claim_intent(PROTO_INTENT_KEY, "worker-a", now, PROTO_LEASE_TTL_NS)
+    let .Ok(original) = claim else {
+        assert false
+        return
+    }
+    let before = try flatline.workflow.Store.audit_log(PROTO_WF_ID)
+    assert before.is_ok()
+    let audit = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: PROTO_WF_ID
+        revision: original.workflow_revision
+        at_ns: now
+        kind: flatline.workflow.AuditKind.ActivityCompleted
+        idempotency_key: PROTO_INTENT_KEY
+    }
+    let completed = original.clone()
+    completed.status = flatline.workflow.ActivityStatus.Succeeded
+    completed.output_json = r#"{"receipt":"paid"}"#
+    // A valid lease grants authority to settle only the original command.
+    for field in 0..8 {
+        let altered = completed.clone()
+        match field {
+            0 => altered.payload_json = r#"{"amount":999}"#
+            1 => altered.activity_name = "refund"
+            2 => altered.workflow_revision = 2
+            3 => altered.cmd_index = 1
+            4 => altered.queue = "another-queue"
+            5 => altered.priority = 9
+            6 => altered.created_at_ns = now + 1
+            _ => altered.workflow_id = "other-workflow"
+        }
+        assert (try flatline.workflow.Store.update_intent(1, "worker-a", altered, audit)) is .Err(.InvalidState { .. })
+        assert (try flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)) == claim
+        assert (try flatline.workflow.Store.audit_log(PROTO_WF_ID)) == before
+        assert (try flatline.workflow.Store.claim_pending_signals(.None, "observer", now, PROTO_LEASE_TTL_NS, 1)) == .Ok([])
+    }
+    assert (try flatline.workflow.Store.update_intent(1, "worker-a", completed, audit)).is_ok()
+    let seen = std.BTreeMap.new<str, bool>()
+    assert (try drain_new_outbox_signals(now, mut seen)) == .Ok(1)
+}
+
+priv fn verify_reconcile_preserves_retry_attempt_conformance(
+    reset_store: () -> (),
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    reset_store_and_clock(reset_store)
+    let t0 = wall_now_ns()
+    assert (try seed_protocol_fixture(t0)).is_ok()
+
+    // Claim attempt 1 and schedule a retry back to Pending with non-zero retry_attempt = 2.
+    let c1 = try flatline.workflow.Store.claim_intent(
+        PROTO_INTENT_KEY,
+        "worker-a",
+        t0,
+        PROTO_LEASE_TTL_NS,
+    )
+    let claimed1 = match c1 {
+        .Ok(intent) => {
+            assert intent.attempt == 1
+            assert intent.retry_attempt == 0
+            intent
+        }
+        .Err(_err) => {
+            assert false
+            return
+        }
+    }
+
+    let retry_pending = claimed1.clone()
+    retry_pending.status = flatline.workflow.ActivityStatus.Pending
+    retry_pending.retry_attempt = 2
+    retry_pending.next_attempt_at_ns = t0
+    retry_pending.error_detail = "transient timeout"
+    retry_pending.updated_at_ns = t0
+    let upd_retry = try flatline.workflow.Store.update_intent(
+        1,
+        "worker-a",
+        retry_pending,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: PROTO_WF_ID
+            revision: claimed1.workflow_revision
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.ActivityRetryScheduled
+            detail: "transient timeout"
+            idempotency_key: PROTO_INTENT_KEY
+        },
+    )
+    assert upd_retry.is_ok()
+
+    // Re-claim as attempt 2 and verify retry_attempt == 2 is preserved across claim.
+    let c2 = try flatline.workflow.Store.claim_intent(
+        PROTO_INTENT_KEY,
+        "worker-b",
+        t0,
+        PROTO_LEASE_TTL_NS,
+    )
+    match c2 {
+        .Ok(intent) => {
+            assert intent.status == flatline.workflow.ActivityStatus.InFlight
+            assert intent.attempt == 2
+            assert intent.retry_attempt == 2
+        }
+        .Err(_err) => {
+            assert false
+            return
+        }
+    }
+
+    // Expire lease and recover to UnknownOutcome; retry_attempt == 2 must stay intact.
+    std.sys.Clock.Test.advance(std.time.seconds(11))
+    let t_exp = wall_now_ns()
+    let rec = try flatline.workflow.Store.recover_expired(.Some(PROTO_WF_ID), t_exp, 10)
+    match rec {
+        .Ok(items) => {
+            assert items.len() == 1
+            assert items[0].status == flatline.workflow.ActivityStatus.UnknownOutcome
+            assert items[0].attempt == 2
+            assert items[0].retry_attempt == 2
+        }
+        .Err(_err) => {
+            assert false
+            return
+        }
+    }
+
+    // Evidence for a previous attempt must never resolve an uncertain write.
+    let before = try flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)
+    let audit_before = try flatline.workflow.Store.audit_log(PROTO_WF_ID)
+    assert before.is_ok() && audit_before.is_ok()
+    let stale_outcomes: Vec<flatline.workflow.ReconciliationOutcome> = [
+        .ConfirmedNotExecuted,
+        .ConfirmedSucceeded { output_json: "{}" },
+        .ConfirmedFailed { detail: "stale" },
+    ]
+    for outcome in stale_outcomes {
+        assert (try flatline.workflow.Store.reconcile_intent_record(
+            PROTO_INTENT_KEY, 1, outcome, t_exp,
+            flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true },
+        )) == .Err(flatline.workflow.StoreError.StaleAttempt { expected_attempt: 1, actual_attempt: 2 })
+    }
+    assert (try flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)) == before
+    assert (try flatline.workflow.Store.audit_log(PROTO_WF_ID)) == audit_before
+
+    // Reconcile ConfirmedNotExecuted: must preserve retry_attempt == 2 (neither zeroed nor incremented)
+    // and keep attempt == 2 monotonic.
+    let reconciled = try flatline.workflow.Store.reconcile_intent_record(
+        PROTO_INTENT_KEY,
+        2,
+        flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted,
+        t_exp,
+        flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review", late_effect_excluded: true },
+    )
+    match reconciled {
+        .Ok(intent) => {
+            assert intent.status == flatline.workflow.ActivityStatus.Pending
+            assert intent.attempt == 2
+            assert intent.retry_attempt == 2
+        }
+        .Err(_err) => {
+            assert false
+            return
+        }
+    }
+
+    // Next claim advances monotonic attempt to 3 while preserving retry_attempt == 2,
+    // and fences stale worker-b holding attempt 2.
+    let c3 = try flatline.workflow.Store.claim_intent(
+        PROTO_INTENT_KEY,
+        "worker-a",
+        t_exp,
+        PROTO_LEASE_TTL_NS,
+    )
+    match c3 {
+        .Ok(intent) => {
+            assert intent.status == flatline.workflow.ActivityStatus.InFlight
+            assert intent.attempt == 3
+            assert intent.retry_attempt == 2
+        }
+        .Err(_err) => {
+            assert false
+            return
+        }
+    }
+    let stale_hb = try flatline.workflow.Store.heartbeat_intent(
+        PROTO_INTENT_KEY,
+        2,
+        "worker-b",
+        t_exp,
+        PROTO_LEASE_TTL_NS,
+        .None,
+    )
+    assert stale_hb == .Err(flatline.workflow.StoreError.StaleAttempt {
+        expected_attempt: 2
+        actual_attempt: 3
+    })
+}
+
+priv fn verify_noop_transition_conformance(
+    reset_store: () -> (),
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    reset_store_and_clock(reset_store)
+    let t0 = wall_now_ns()
+
+    for wf_id in ["wf-noop", "wf-noop-other"] {
+        assert (try flatline.workflow.Store.create_workflow(
+            flatline.workflow.SnapshotEnvelope {
+                workflow_id: wf_id.clone()
+                workflow_type: "noop.test"
+                schema_version: 1
+                revision: 0
+                state_json: r#"{"step":"idle"}"#
+                created_at_ns: t0
+                updated_at_ns: t0
+            },
+            .None,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: wf_id.clone()
+                revision: 0
+                at_ns: t0
+                kind: flatline.workflow.AuditKind.Initialized
+            },
+        )).is_ok()
+    }
+
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-noop-1"
+        workflow_id: "wf-noop"
+        signal_name: "LateEvent"
+        created_at_ns: t0
+    })) == .Ok(true)
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-noop-conflict"
+        workflow_id: "wf-noop"
+        signal_name: "StaleEvent"
+        created_at_ns: std.u64.saturating_add(t0, 1)
+    })) == .Ok(true)
+    assert (try flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "sig-noop-other"
+        workflow_id: "wf-noop-other"
+        signal_name: "OtherEvent"
+        created_at_ns: t0
+    })) == .Ok(true)
+
+    let .Ok(noop_claims) = (try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-noop"),
+        "w1",
+        t0,
+        2_000_000_000,
+        10,
+    )) else {
+        assert false
+        return
+    }
+    assert noop_claims.len() == 2
+
+    // Missing workflow -> NotFound
+    assert (try flatline.workflow.Store.commit_noop_transition(
+        "wf-missing",
+        0,
+        .None,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: "wf-missing"
+            revision: 0
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.TransitionIgnored
+        },
+        t0,
+    )) == .Err(flatline.workflow.StoreError.NotFound { key: "wf-missing" })
+
+    // Missing ack_signal -> NotFound without appending audit
+    assert (try flatline.workflow.Store.commit_noop_transition(
+        "wf-noop",
+        0,
+        .Some(flatline.workflow.SignalRecord { signal_id: "sig-missing", workflow_id: "wf-other", signal_name: "other" }),
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: "wf-noop"
+            revision: 0
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.TransitionIgnored
+        },
+        t0,
+    )) == .Err(flatline.workflow.StoreError.NotFound { key: "sig-missing" })
+    match (try flatline.workflow.Store.audit_log("wf-noop")) {
+        .Ok(entries) => assert entries.len() == 1
+        .Err(_err) => assert false
+    }
+
+    // Stale expected_revision -> Conflict; neither audit appended nor signal acked
+    assert (try flatline.workflow.Store.commit_noop_transition(
+        "wf-noop",
+        7,
+        .Some(noop_claims[1].clone()),
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: "wf-noop"
+            revision: 0
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.TransitionRejected
+            event_name: "StaleEvent"
+        },
+        t0,
+    )) == .Err(flatline.workflow.StoreError.Conflict {
+        expected_revision: 7
+        actual_revision: 0
+    })
+    match (try flatline.workflow.Store.audit_log("wf-noop")) {
+        .Ok(entries) => assert entries.len() == 1
+        .Err(_err) => assert false
+    }
+
+    // Cross-workflow ack_signal -> InvalidState; audit untouched and other workflow's signal still pending
+    assert (try flatline.workflow.Store.commit_noop_transition(
+        "wf-noop",
+        0,
+        .Some(flatline.workflow.SignalRecord { signal_id: "sig-noop-other", workflow_id: "wf-other", signal_name: "other" }),
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: "wf-noop"
+            revision: 0
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.TransitionRejected
+        },
+        t0,
+    )) is .Err(.InvalidState { .. })
+    match (try flatline.workflow.Store.audit_log("wf-noop")) {
+        .Ok(entries) => assert entries.len() == 1
+        .Err(_err) => assert false
+    }
+    match (try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-noop-other"),
+        "w-other",
+        t0,
+        2_000_000_000,
+        10,
+    )) {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].signal_id == "sig-noop-other"
+        }
+        .Err(_err) => assert false
+    }
+
+    // Valid commit_noop_transition: preserves revision, acks signal, appends audit at cur.revision
+    assert (try flatline.workflow.Store.commit_noop_transition(
+        "wf-noop",
+        0,
+        .Some(noop_claims[0].clone()),
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: "wf-noop"
+            revision: 99
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.TransitionIgnored
+            event_name: "LateEvent"
+            detail: "ignored at rev 0"
+        },
+        t0,
+    )).is_ok()
+    match (try flatline.workflow.Store.load_workflow("wf-noop")) {
+        .Ok(env) => assert env.revision == 0
+        .Err(_err) => assert false
+    }
+    match (try flatline.workflow.Store.audit_log("wf-noop")) {
+        .Ok(entries) => {
+            assert entries.len() == 2
+            assert entries[1].revision == 0
+            assert entries[1].kind == flatline.workflow.AuditKind.TransitionIgnored
+        }
+        .Err(_err) => assert false
+    }
+
+    // Advance past lease expiry: sig-noop-1 is Processed (not reclaimed), sig-noop-conflict IS reclaimed
+    std.sys.Clock.Test.advance(std.time.seconds(5))
+    let t_after = wall_now_ns()
+    match (try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-noop"),
+        "w2",
+        t_after,
+        2_000_000_000,
+        10,
+    )) {
+        .Ok(rows) => {
+            assert rows.len() == 1
+            assert rows[0].signal_id == "sig-noop-conflict"
+        }
+        .Err(_err) => assert false
+    }
+
+    // Re-acking an already-Processed signal via commit_noop_transition -> AlreadyProcessed + no audit appended
+    assert (try flatline.workflow.Store.commit_noop_transition(
+        "wf-noop",
+        0,
+        .Some(noop_claims[0].clone()),
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: "wf-noop"
+            revision: 0
+            at_ns: t_after
+            kind: flatline.workflow.AuditKind.TransitionIgnored
+        },
+        t_after,
+    )) == .Err(flatline.workflow.StoreError.AlreadyProcessed { key: "sig-noop-1" })
+    match (try flatline.workflow.Store.audit_log("wf-noop")) {
+        .Ok(entries) => assert entries.len() == 2
+        .Err(_err) => assert false
+    }
+}

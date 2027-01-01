@@ -1,0 +1,180 @@
+namespace flatline.store.sqlite
+
+priv fn insert_timer_tx(
+    mut tx: bsqlite.Database,
+    timer: flatline.workflow.TimerRecord,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let (kind_str, cron_expr, cron_missed) = match timer.kind {
+        .OneShot => ("OneShot", "", "")
+        .Cron { expr, missed } => ("Cron", expr.clone(), cron_missed_to_str(missed))
+    }
+    sql_exec_params(
+        mut tx,
+        "INSERT INTO timers (timer_id, workflow_id, event_name, payload_json, kind, cron_expr, cron_missed_policy, fire_at_ns, status, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(timer.timer_id),
+            bsqlite.OwnedVal.text(timer.workflow_id),
+            bsqlite.OwnedVal.text(timer.event_name),
+            bsqlite.OwnedVal.text(timer.payload_json),
+            bsqlite.OwnedVal.text(kind_str),
+            bsqlite.OwnedVal.text(cron_expr),
+            bsqlite.OwnedVal.text(cron_missed),
+            encode_u64(timer.fire_at_ns),
+            bsqlite.OwnedVal.text(timer_status_to_str(timer.status)),
+            encode_u64(timer.created_at_ns),
+            encode_u64(timer.updated_at_ns),
+        ],
+    )?
+}
+
+priv fn schedule_timer_tx(
+    mut tx: bsqlite.Database,
+    timer: flatline.workflow.TimerRecord,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    flatline.workflow.validate_timer(timer)?
+    flatline.workflow.require_open(receiver_tx(mut tx, timer.workflow_id)?)?
+    let dup = sql_query_params(
+        mut tx,
+        "SELECT 1 FROM timers WHERE timer_id = ?",
+        [bsqlite.OwnedVal.text(timer.timer_id)],
+    )?
+    if !dup.is_empty() {
+        fail flatline.workflow.StoreError.AlreadyExists { key: timer.timer_id.clone() }
+    }
+    insert_timer_tx(mut tx, timer)?
+}
+
+priv fn cancel_timer_tx(
+    mut tx: bsqlite.Database,
+    timer_id: str,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut tx,
+        "SELECT workflow_id, event_name, status FROM timers WHERE timer_id = ?",
+        [bsqlite.OwnedVal.text(timer_id)],
+    )?
+    if rs.is_empty() {
+        return false
+    }
+    let status = timer_status_from_str(cell_str(rs, 0, 2, "status")?)?
+    if status != flatline.workflow.TimerStatus.Scheduled {
+        return false
+    }
+    let wf_id = cell_str(rs, 0, 0, "workflow_id")?
+    let event_name = cell_str(rs, 0, 1, "event_name")?
+    sql_exec_params(
+        mut tx,
+        "UPDATE timers SET status = 'Cancelled', updated_at_ns = ? WHERE timer_id = ?",
+        [encode_u64(now_ns), bsqlite.OwnedVal.text(timer_id)],
+    )?
+    let wf_rev = workflow_revision_or_zero_tx(mut tx, wf_id)?
+    push_audit_tx(
+        mut tx,
+        wf_id,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: wf_id.clone()
+            revision: wf_rev
+            at_ns: now_ns
+            kind: flatline.workflow.AuditKind.TimerCancelled
+            event_name
+            detail: timer_id.clone()
+        },
+    )?
+    true
+}
+
+priv fn claim_due_timers_tx(
+    mut tx: bsqlite.Database,
+    now_ns: u64,
+    limit: u64,
+    definition_version: u32,
+) -> Vec<flatline.workflow.TimerRecord> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    if limit == 0 {
+        return []
+    }
+    let rs = sql_query_params(
+        mut tx,
+        "SELECT $TIMER_COLS FROM timers WHERE (status = 'Scheduled' AND fire_at_ns <= ?) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = timers.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = ?) ORDER BY fire_at_ns ASC, timer_id ASC LIMIT ?",
+        [encode_u64(now_ns), bsqlite.OwnedVal.Int(definition_version.to_i64()), bsqlite.OwnedVal.Int(clamp_limit_i64(limit))],
+    )?
+    let plans: Vec<PlannedTimerFire> = Vec.with_capacity(rs.len())
+    for row in 0..rs.len() {
+        let timer = decode_timer_row(rs, row)?
+        let fired_at_ns = timer.fire_at_ns
+        let signal_id = flatline.workflow.new_timer_signal_id(timer.timer_id, fired_at_ns) catch {
+            err => fail flatline.workflow.StoreError.InvalidState { detail: std.text.show(err) }
+        }
+        let sig = flatline.workflow.SignalRecord {
+            signal_id
+            workflow_id: timer.workflow_id.clone()
+            signal_name: timer.event_name.clone()
+            payload_json: timer.payload_json.clone()
+            status: flatline.workflow.SignalStatus.Pending
+            created_at_ns: now_ns
+        }
+        match timer.kind {
+            .OneShot => {
+                timer.status = flatline.workflow.TimerStatus.Fired
+                timer.updated_at_ns = now_ns
+            }
+            .Cron { expr, missed } => {
+                let next_fire = flatline.workflow.next_cron_fire_ns(
+                    expr,
+                    fired_at_ns,
+                    now_ns,
+                    missed,
+                ) catch {
+                    err => fail flatline.workflow.StoreError.InvalidState {
+                        detail: std.text.show(err)
+                    }
+                }
+                match next_fire {
+                    .Some(next_ns) => {
+                        timer.status = flatline.workflow.TimerStatus.Scheduled
+                        timer.fire_at_ns = next_ns
+                        timer.updated_at_ns = now_ns
+                    }
+                    .None => {
+                        timer.status = flatline.workflow.TimerStatus.Fired
+                        timer.updated_at_ns = now_ns
+                    }
+                }
+            }
+        }
+        plans.push(PlannedTimerFire { updated: move timer, signal: move sig, fired_at_ns })
+    }
+
+    let out: Vec<flatline.workflow.TimerRecord> = Vec.with_capacity(plans.len())
+    for plan in move plans {
+        let PlannedTimerFire { updated, signal, fired_at_ns } = move plan
+        sql_exec_params(
+            mut tx,
+            "UPDATE timers SET status = ?, fire_at_ns = ?, updated_at_ns = ? WHERE timer_id = ?",
+            [
+                bsqlite.OwnedVal.text(timer_status_to_str(updated.status)),
+                encode_u64(updated.fire_at_ns),
+                encode_u64(updated.updated_at_ns),
+                bsqlite.OwnedVal.text(updated.timer_id),
+            ],
+        )?
+        insert_signal_tx(mut tx, signal)?
+        let wf_rev = workflow_revision_or_zero_tx(mut tx, updated.workflow_id)?
+        push_audit_tx(
+            mut tx,
+            updated.workflow_id,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: updated.workflow_id.clone()
+                revision: wf_rev
+                at_ns: now_ns
+                kind: flatline.workflow.AuditKind.TimerFired
+                event_name: updated.event_name.clone()
+                detail: "${updated.timer_id}@${fired_at_ns}"
+            },
+        )?
+        out.push(move updated)
+    }
+    out
+}

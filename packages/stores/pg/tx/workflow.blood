@@ -1,0 +1,405 @@
+namespace flatline.store.pg
+
+priv fn validate_create_workflow_args(
+    env: flatline.workflow.SnapshotEnvelope,
+    dedupe_key: Option<str>,
+) fails { flatline.workflow.StoreError } {
+    flatline.workflow.require_open(env.closure)?
+    flatline.workflow.require_definition(env.definition_version, env.definition_version)?
+    if env.workflow_id.is_empty() {
+        fail flatline.workflow.StoreError.InvalidState { detail: "workflow_id must not be empty" }
+    }
+    match dedupe_key {
+        .Some(dk) => {
+            if dk.is_empty() {
+                fail flatline.workflow.StoreError.InvalidState {
+                    detail: "dedupe_key must not be empty"
+                }
+            }
+            if !env.dedupe_key.is_empty() && env.dedupe_key != dk {
+                fail flatline.workflow.StoreError.InvalidState {
+                    detail: "envelope dedupe_key does not match dedupe_key argument"
+                }
+            }
+        }
+        .None => {
+            if !env.dedupe_key.is_empty() {
+                fail flatline.workflow.StoreError.InvalidState {
+                    detail: "envelope dedupe_key must be empty when dedupe_key argument is None"
+                }
+            }
+        }
+    }
+}
+
+priv fn start_workflow_tx(
+    mut tx: pg.Conn,
+    req: flatline.workflow.StartWorkflowRequest,
+    injected: bool,
+) -> flatline.workflow.CreateWorkflowResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let result = create_workflow_tx(
+        mut tx, req.initial, .Some(req.initial.dedupe_key.clone()), req.initialized, req.identity,
+    )?
+    if result is .Deduplicated { .. } { return result }
+    commit_transition_tx(mut tx, req.first, injected)?
+    for sig in req.signals {
+        if try_insert_signal_tx(mut tx, sig)? != 1 {
+            fail flatline.workflow.StoreError.AlreadyExists { key: sig.signal_id.clone() }
+        }
+    }
+    flatline.workflow.CreateWorkflowResult.Created(req.first.next.clone())
+}
+
+priv fn create_workflow_tx(
+    mut tx: pg.Conn,
+    env: flatline.workflow.SnapshotEnvelope,
+    dedupe_key: Option<str>,
+    audit: flatline.workflow.AuditEntry,
+    identity: str,
+) -> flatline.workflow.CreateWorkflowResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    // A preflight workflow-ID lookup can see a concurrent commit after a dedupe miss.
+    // Let the unique indexes choose the winner, then read its committed business key.
+    let normalized = env.clone()
+    if dedupe_key is .Some(dk) {
+        normalized.dedupe_key = dk.clone()
+    }
+    // Use unnamed execution because param_nullable_text switches OID between NULL (0) and TEXT (25).
+    let ins_rs = pg_query(
+        mut tx,
+        "INSERT INTO workflows (workflow_id, workflow_type, parent_workflow_id, barrier_id, dedupe_key, status_tag, schema_version, revision, state_json, created_at_ns, updated_at_ns, definition_version, request_identity) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING RETURNING workflow_id",
+        [
+            param_text(normalized.workflow_id),
+            param_text(normalized.workflow_type),
+            param_text(normalized.parent_workflow_id),
+            param_text(normalized.barrier_id),
+            param_nullable_text(normalized.dedupe_key),
+            param_text(normalized.status_tag),
+            param_i64(normalized.schema_version.to_i64()),
+            param_u64(normalized.revision),
+            param_text(normalized.state_json),
+            param_u64(normalized.created_at_ns),
+            param_u64(normalized.updated_at_ns),
+            param_i64(normalized.definition_version.to_i64()),
+            param_text(identity),
+        ],
+        0,
+        pg.PrepareMode.None,
+    )?
+    if ins_rs.rows.is_empty() {
+        if dedupe_key is .Some(dk) {
+            let existing = pg_query(
+                mut tx,
+                "SELECT $WORKFLOW_COLS, request_identity FROM workflows WHERE dedupe_key = $1",
+                [param_text(dk)],
+                STMT_LOAD_WORKFLOW_BY_DEDUPE,
+                pg.PrepareMode.Auto,
+            )?
+            if !existing.rows.is_empty() {
+                if cell_str(existing, 0, 13, "request_identity")? != identity {
+                    fail flatline.workflow.StoreError.AlreadyExists { key: dk.clone() }
+                }
+                let existing_env = decode_workflow_row(existing, 0)?
+                return flatline.workflow.CreateWorkflowResult.Deduplicated {
+                    existing_workflow_id: existing_env.workflow_id.clone()
+                    envelope: existing_env
+                }
+            }
+        }
+        fail flatline.workflow.StoreError.AlreadyExists { key: normalized.workflow_id }
+    }
+
+    push_audit_tx(mut tx, normalized.workflow_id, audit)?
+    flatline.workflow.CreateWorkflowResult.Created(normalized)
+}
+
+priv fn load_workflow_conn(
+    mut conn: pg.Conn,
+    workflow_id: str,
+) -> flatline.workflow.SnapshotEnvelope needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut conn,
+        "SELECT $WORKFLOW_COLS FROM workflows WHERE workflow_id = $1",
+        [param_text(workflow_id)],
+        STMT_LOAD_WORKFLOW,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+    }
+    decode_workflow_row(rs, 0)?
+}
+
+priv fn find_by_dedupe_key_conn(
+    mut conn: pg.Conn,
+    dedupe_key: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut conn,
+        "SELECT workflow_id FROM workflows WHERE dedupe_key = $1",
+        [param_text(dedupe_key)],
+        STMT_FIND_BY_DEDUPE_KEY,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        .None
+    } else {
+        .Some(cell_str(rs, 0, 0, "workflow_id")?)
+    }
+}
+
+priv fn list_workflows_conn(
+    mut conn: pg.Conn,
+    filter: flatline.workflow.Filter,
+) -> Vec<flatline.workflow.SnapshotEnvelope> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let out: Vec<flatline.workflow.SnapshotEnvelope> = []
+    let sql = "SELECT $WORKFLOW_COLS FROM workflows"
+    let preds: Vec<str> = []
+    let params: Vec<pg.Param> = []
+    let idx: u64 = 1
+    if filter.workflow_type is .Some(wt) {
+        preds.push("workflow_type = $$${idx}")
+        params.push(param_text(wt))
+        idx += 1
+    }
+    if filter.definition_version is .Some(version) {
+        preds.push("definition_version = $$${idx}")
+        params.push(param_i64(version.to_i64()))
+        idx += 1
+    }
+    if filter.status_tag is .Some(tag) {
+        preds.push("status_tag = $$${idx}")
+        params.push(param_text(tag))
+        idx += 1
+    }
+    if filter.parent_workflow_id is .Some(pid) {
+        preds.push("parent_workflow_id = $$${idx}")
+        params.push(param_text(pid))
+        idx += 1
+    }
+    if !preds.is_empty() {
+        sql.push(" WHERE ")
+        sql.push(std.text.join(preds, " AND "))
+    }
+    sql.push(" ORDER BY workflow_id ASC LIMIT $$${idx}")
+    params.push(param_i64(clamp_limit_i64(filter.limit)))
+
+    let rs = pg_query(mut conn, sql, params, 0, pg.PrepareMode.None)?
+    for row in 0..rs.rows.len() {
+        out.push(decode_workflow_row(rs, row)?)
+    }
+    out
+}
+
+priv fn pending_delivery_conn(
+    mut conn: pg.Conn,
+    now_ns: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rows = pg_query(
+        mut conn, "SELECT workflow_id FROM signals WHERE status <> 'Processed' UNION ALL SELECT workflow_id FROM timers WHERE status = 'Scheduled' AND fire_at_ns <= $1 LIMIT 1",
+        [param_u64(now_ns)], 0, pg.PrepareMode.None,
+    )?
+    if rows.rows.is_empty() { .None } else { .Some(cell_str(rows, 0, 0, "workflow_id")?) }
+}
+
+priv fn commit_transition_tx(
+    mut tx: pg.Conn,
+    req: flatline.workflow.CommitTransitionRequest,
+    injected: bool,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let wf_id = req.next.workflow_id.clone()
+    let cur_rs = pg_query(
+        mut tx,
+        "SELECT revision, dedupe_key, definition_version, workflow_type, closure, parent_workflow_id, barrier_id FROM workflows WHERE workflow_id = $1 FOR UPDATE",
+        [param_text(wf_id)],
+        STMT_LOCK_WORKFLOW_FOR_COMMIT,
+        pg.PrepareMode.Auto,
+    )?
+    if cur_rs.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: wf_id }
+    }
+    let actual_rev = cell_u64(cur_rs, 0, 0, "revision")?
+    let cur_dedupe_key = cell_nullable_str(cur_rs, 0, 1, "dedupe_key")?
+    if actual_rev != req.expected_revision {
+        fail flatline.workflow.StoreError.Conflict {
+            expected_revision: req.expected_revision
+            actual_revision: actual_rev
+        }
+    }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(cur_rs, 0, 4, "closure")?)?)?
+    if req.next.parent_workflow_id != cell_str(cur_rs, 0, 5, "parent_workflow_id")?
+        || req.next.barrier_id != cell_str(cur_rs, 0, 6, "barrier_id")? {
+        fail flatline.workflow.StoreError.InvalidState { detail: "workflow membership is immutable" }
+    }
+    flatline.workflow.validate_definition_transition(
+        cell_u32(cur_rs, 0, 2, "definition_version")?,
+        cell_str(cur_rs, 0, 3, "workflow_type")?,
+        req,
+    )?
+    if req.next.revision <= req.expected_revision {
+        fail flatline.workflow.StoreError.InvalidState {
+            detail: "next revision must be strictly greater than expected_revision"
+        }
+    }
+    if !req.next.dedupe_key.is_empty() && req.next.dedupe_key != cur_dedupe_key {
+        fail flatline.workflow.StoreError.InvalidState {
+            detail: "workflows.dedupe_key is immutable after create_workflow"
+        }
+    }
+
+    let seen_intents: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for intent in req.intents {
+        flatline.workflow.validate_initial_intent(intent)?
+        if intent.workflow_id != wf_id {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "intent workflow_id does not match transition workflow_id"
+            }
+        }
+        if seen_intents.contains(intent.idempotency_key) {
+            fail flatline.workflow.StoreError.AlreadyExists { key: intent.idempotency_key.clone() }
+        }
+        seen_intents.insert(intent.idempotency_key.clone(), true)
+    }
+
+    let seen_timers: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for timer in req.timers {
+        flatline.workflow.validate_timer(timer)?
+        if timer.workflow_id != wf_id {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "timer workflow_id does not match transition workflow_id"
+            }
+        }
+        if seen_timers.contains(timer.timer_id) {
+            fail flatline.workflow.StoreError.AlreadyExists { key: timer.timer_id.clone() }
+        }
+        seen_timers.insert(timer.timer_id.clone(), true)
+    }
+
+    for cancel_id in req.cancel_timer_ids {
+        let t_rs = pg_query(
+            mut tx,
+            "SELECT workflow_id FROM timers WHERE timer_id = $1 FOR UPDATE",
+            [param_text(cancel_id)],
+            STMT_LOCK_TIMER_WORKFLOW,
+            pg.PrepareMode.Auto,
+        )?
+        if !t_rs.rows.is_empty() {
+            let t_wf = cell_str(t_rs, 0, 0, "workflow_id")?
+            if t_wf != wf_id {
+                fail flatline.workflow.StoreError.InvalidState {
+                    detail: "cancel_timer_id belongs to a different workflow"
+                }
+            }
+        }
+    }
+
+    if req.barrier is .Some(b) {
+        flatline.workflow.validate_barrier(b)?
+        if b.parent_workflow_id != wf_id {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "barrier parent_workflow_id does not match transition workflow_id"
+            }
+        }
+    }
+
+    if req.ack_signal is .Some(claim) {
+        acknowledge_tx(mut tx, wf_id, claim, false, false, injected)?
+    }
+
+    let commit_ts = if req.audit.at_ns > 0 { req.audit.at_ns } else { req.next.updated_at_ns }
+    // The workflow row is locked and the optional delivery was acknowledged
+    // in this transaction. Any refusal rolls back the acknowledgement too.
+    if req.next.closure != .Open {
+        let pending = pg_query(mut tx, "SELECT 1 FROM signals WHERE workflow_id = $1 AND status <> 'Processed' UNION ALL SELECT 1 FROM intents WHERE workflow_id = $2 AND status NOT IN ('Succeeded','Failed') UNION ALL SELECT 1 FROM barriers WHERE parent_workflow_id = $3 AND (completed = FALSE OR dead_lettered <> $4) LIMIT 1", [param_text(wf_id), param_text(wf_id), param_text(wf_id), param_u64(0)], 0, pg.PrepareMode.None)?
+        flatline.workflow.validate_closure(req, !pending.rows.is_empty())?
+        let _ = pg_exec(mut tx, "UPDATE timers SET status = 'Cancelled', updated_at_ns = $1 WHERE workflow_id = $2 AND status = 'Scheduled'", [param_u64(commit_ts), param_text(wf_id)], 0, pg.PrepareMode.None)?
+    }
+
+
+    let _ = pg_exec(
+        mut tx,
+        "UPDATE workflows SET workflow_type = $1, parent_workflow_id = $2, barrier_id = $3, status_tag = $4, schema_version = $5, revision = $6, state_json = $7, created_at_ns = $8, updated_at_ns = $9, closure = $10 WHERE workflow_id = $11",
+        [
+            param_text(req.next.workflow_type),
+            param_text(req.next.parent_workflow_id),
+            param_text(req.next.barrier_id),
+            param_text(req.next.status_tag),
+            param_i64(req.next.schema_version.to_i64()),
+            param_u64(req.next.revision),
+            param_text(req.next.state_json),
+            param_u64(req.next.created_at_ns),
+            param_u64(req.next.updated_at_ns),
+            param_text(flatline.workflow.closure_name(req.next.closure)),
+            param_text(wf_id),
+        ],
+        STMT_UPDATE_WORKFLOW,
+        pg.PrepareMode.Auto,
+    )?
+
+    for cancel_id in req.cancel_timer_ids {
+        let _ = pg_exec(
+            mut tx,
+            "UPDATE timers SET status = 'Cancelled', updated_at_ns = $1 WHERE timer_id = $2 AND workflow_id = $3 AND status = 'Scheduled'",
+            [
+                param_u64(commit_ts),
+                param_text(cancel_id),
+                param_text(wf_id),
+            ],
+            STMT_CANCEL_TIMER_SCOPED,
+            pg.PrepareMode.Auto,
+        )?
+    }
+
+    for intent in req.intents {
+        insert_intent_tx(mut tx, intent)?
+    }
+
+    for timer in req.timers {
+        insert_timer_tx(mut tx, timer)?
+    }
+
+    if req.barrier is .Some(b) {
+        insert_barrier_tx(mut tx, b)?
+    }
+
+
+    push_audit_tx(mut tx, wf_id, req.audit)?
+}
+
+priv fn commit_noop_transition_tx(
+    mut tx: pg.Conn,
+    workflow_id: str,
+    expected_revision: u64,
+    ack_signal: Option<flatline.workflow.SignalRecord>,
+    audit: flatline.workflow.AuditEntry,
+    now_ns: u64,
+    injected: bool,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let cur_rs = pg_query(
+        mut tx,
+        "SELECT revision, definition_version, closure FROM workflows WHERE workflow_id = $1 FOR UPDATE",
+        [param_text(workflow_id)],
+        STMT_LOCK_WORKFLOW_REVISION,
+        pg.PrepareMode.Auto,
+    )?
+    if cur_rs.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+    }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(cur_rs, 0, 2, "closure")?)?)?
+    let version = cell_u32(cur_rs, 0, 1, "definition_version")?
+    flatline.workflow.require_definition(version, version)?
+    let cur_rev = cell_u64(cur_rs, 0, 0, "revision")?
+    if cur_rev != expected_revision {
+        fail flatline.workflow.StoreError.Conflict {
+            expected_revision
+            actual_revision: cur_rev
+        }
+    }
+
+    if ack_signal is .Some(claim) {
+        acknowledge_tx(mut tx, workflow_id, claim, false, false, injected, audit.kind == .SignalParked)?
+    }
+
+    let pinned_audit = audit.clone()
+    pinned_audit.revision = cur_rev
+    push_audit_tx(mut tx, workflow_id, pinned_audit)?
+}

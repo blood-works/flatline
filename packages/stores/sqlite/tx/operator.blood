@@ -1,0 +1,87 @@
+namespace flatline.store.sqlite
+
+priv fn reconcile_intent_tx(
+    mut tx: bsqlite.Database,
+    idempotency_key: str,
+    expected_attempt: u64,
+    outcome: flatline.workflow.ReconciliationOutcome,
+    now_ns: u64,
+    evidence: flatline.workflow.OperatorEvidence,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let next = load_intent_db(mut tx, idempotency_key)?
+    let detail = flatline.workflow.apply_reconciliation(mut next, expected_attempt, outcome, now_ns, evidence)?
+    let maybe_signal = flatline.workflow.intent_outbox_signal(next, now_ns)?
+
+    sql_exec_params(
+        mut tx,
+        "UPDATE intents SET status = ?, lease_owner = ?, lease_expires_at_ns = ?, next_attempt_at_ns = ?, output_json = ?, error_detail = ?, updated_at_ns = ? WHERE idempotency_key = ?",
+        [
+            bsqlite.OwnedVal.text(activity_status_to_str(next.status)),
+            bsqlite.OwnedVal.text(next.lease_owner),
+            encode_u64(next.lease_expires_at_ns),
+            encode_u64(next.next_attempt_at_ns),
+            bsqlite.OwnedVal.text(next.output_json),
+            bsqlite.OwnedVal.text(next.error_detail),
+            encode_u64(next.updated_at_ns),
+            bsqlite.OwnedVal.text(next.idempotency_key),
+        ],
+    )?
+    if maybe_signal is .Some(sig) {
+        insert_signal_tx(mut tx, sig)?
+    }
+    push_audit_tx(
+        mut tx,
+        next.workflow_id,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: next.workflow_id.clone()
+            revision: next.workflow_revision
+            at_ns: now_ns
+            kind: flatline.workflow.AuditKind.ActivityReconciled
+            detail
+            idempotency_key: next.idempotency_key.clone()
+        },
+    )?
+    next
+}
+
+priv fn replay_dead_letter_tx(
+    mut tx: bsqlite.Database,
+    idempotency_key: str,
+    expected_attempt: u64,
+    now_ns: u64,
+    reason: str,
+    evidence: flatline.workflow.OperatorEvidence,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let next = load_intent_db(mut tx, idempotency_key)?
+    let detail = flatline.workflow.apply_dead_letter_replay(mut next, expected_attempt, now_ns, reason, evidence)?
+
+    sql_exec_params(
+        mut tx,
+        "UPDATE intents SET status = ?, retry_attempt = ?, lease_owner = ?, lease_expires_at_ns = ?, next_attempt_at_ns = ?, error_detail = ?, updated_at_ns = ? WHERE idempotency_key = ?",
+        [
+            bsqlite.OwnedVal.text(activity_status_to_str(next.status)),
+            encode_u64(next.retry_attempt),
+            bsqlite.OwnedVal.text(next.lease_owner),
+            encode_u64(next.lease_expires_at_ns),
+            encode_u64(next.next_attempt_at_ns),
+            bsqlite.OwnedVal.text(next.error_detail),
+            encode_u64(next.updated_at_ns),
+            bsqlite.OwnedVal.text(next.idempotency_key),
+        ],
+    )?
+    push_audit_tx(
+        mut tx,
+        next.workflow_id,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: next.workflow_id.clone()
+            revision: next.workflow_revision
+            at_ns: now_ns
+            kind: flatline.workflow.AuditKind.DeadLetterReplayed
+            detail
+            idempotency_key: next.idempotency_key.clone()
+        },
+    )?
+    next
+}

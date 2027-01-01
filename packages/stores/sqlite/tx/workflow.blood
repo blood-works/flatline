@@ -1,0 +1,406 @@
+namespace flatline.store.sqlite
+
+priv fn start_workflow_tx(
+    mut tx: bsqlite.Database,
+    req: flatline.workflow.StartWorkflowRequest,
+) -> flatline.workflow.CreateWorkflowResult needs { std.sys.Clock, std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let result = create_workflow_tx(
+        mut tx, req.initial, .Some(req.initial.dedupe_key.clone()), req.initialized, req.identity,
+    )?
+    if result is .Deduplicated { .. } { return result }
+    commit_transition_tx(mut tx, req.first)?
+    for sig in req.signals {
+        let dup = sql_query_params(
+            mut tx,
+            "SELECT 1 FROM signals WHERE signal_id = ?",
+            [bsqlite.OwnedVal.text(sig.signal_id)],
+        )?
+        if !dup.is_empty() {
+            fail flatline.workflow.StoreError.AlreadyExists { key: sig.signal_id.clone() }
+        }
+        insert_signal_tx(mut tx, sig)?
+    }
+    flatline.workflow.CreateWorkflowResult.Created(req.first.next.clone())
+}
+
+priv fn create_workflow_tx(
+    mut tx: bsqlite.Database,
+    env: flatline.workflow.SnapshotEnvelope,
+    dedupe_key: Option<str>,
+    audit: flatline.workflow.AuditEntry,
+    identity: str,
+) -> flatline.workflow.CreateWorkflowResult needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    flatline.workflow.require_open(env.closure)?
+    flatline.workflow.require_definition(env.definition_version, env.definition_version)?
+    if env.workflow_id.is_empty() {
+        fail flatline.workflow.StoreError.InvalidState { detail: "workflow_id must not be empty" }
+    }
+    match dedupe_key {
+        .Some(dk) => {
+            if dk.is_empty() {
+                fail flatline.workflow.StoreError.InvalidState {
+                    detail: "dedupe_key must not be empty"
+                }
+            }
+            if !env.dedupe_key.is_empty() && env.dedupe_key != dk {
+                fail flatline.workflow.StoreError.InvalidState {
+                    detail: "envelope dedupe_key does not match dedupe_key argument"
+                }
+            }
+            let existing = sql_query_params(
+                mut tx,
+                "SELECT $WORKFLOW_COLS, request_identity FROM workflows WHERE dedupe_key = ?",
+                [bsqlite.OwnedVal.text(dk)],
+            )?
+            if !existing.is_empty() {
+                if cell_str(existing, 0, 13, "request_identity")? != identity {
+                    fail flatline.workflow.StoreError.AlreadyExists { key: dk.clone() }
+                }
+                let existing_env = decode_workflow_row(existing, 0)?
+                return flatline.workflow.CreateWorkflowResult.Deduplicated {
+                    existing_workflow_id: existing_env.workflow_id.clone()
+                    envelope: existing_env
+                }
+            }
+        }
+        .None => {
+            if !env.dedupe_key.is_empty() {
+                fail flatline.workflow.StoreError.InvalidState {
+                    detail: "envelope dedupe_key must be empty when dedupe_key argument is None"
+                }
+            }
+        }
+    }
+
+    let dup_wf = sql_query_params(
+        mut tx,
+        "SELECT 1 FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(env.workflow_id)],
+    )?
+    if !dup_wf.is_empty() {
+        fail flatline.workflow.StoreError.AlreadyExists { key: env.workflow_id.clone() }
+    }
+
+    let normalized = env.clone()
+    if dedupe_key is .Some(dk) {
+        normalized.dedupe_key = dk.clone()
+    }
+    sql_exec_params(
+        mut tx,
+        "INSERT INTO workflows (workflow_id, workflow_type, parent_workflow_id, barrier_id, dedupe_key, status_tag, schema_version, revision, state_json, created_at_ns, updated_at_ns, definition_version, request_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(normalized.workflow_id),
+            bsqlite.OwnedVal.text(normalized.workflow_type),
+            bsqlite.OwnedVal.text(normalized.parent_workflow_id),
+            bsqlite.OwnedVal.text(normalized.barrier_id),
+            encode_nullable_text(normalized.dedupe_key),
+            bsqlite.OwnedVal.text(normalized.status_tag),
+            bsqlite.OwnedVal.Int(normalized.schema_version.to_i64()),
+            encode_u64(normalized.revision),
+            bsqlite.OwnedVal.text(normalized.state_json),
+            encode_u64(normalized.created_at_ns),
+            encode_u64(normalized.updated_at_ns),
+            bsqlite.OwnedVal.Int(normalized.definition_version.to_i64()),
+            bsqlite.OwnedVal.text(identity),
+        ],
+    )?
+    push_audit_tx(mut tx, normalized.workflow_id, audit)?
+    flatline.workflow.CreateWorkflowResult.Created(normalized)
+}
+
+priv fn load_workflow_db(
+    mut db: bsqlite.Database,
+    workflow_id: str,
+) -> flatline.workflow.SnapshotEnvelope needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut db,
+        "SELECT $WORKFLOW_COLS FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(workflow_id)],
+    )?
+    if rs.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+    }
+    decode_workflow_row(rs, 0)?
+}
+
+priv fn find_by_dedupe_key_db(
+    mut db: bsqlite.Database,
+    dedupe_key: str,
+) -> Option<str> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut db,
+        "SELECT workflow_id FROM workflows WHERE dedupe_key = ?",
+        [bsqlite.OwnedVal.text(dedupe_key)],
+    )?
+    if rs.is_empty() {
+        .None
+    } else {
+        .Some(cell_str(rs, 0, 0, "workflow_id")?)
+    }
+}
+
+priv fn list_workflows_db(
+    mut db: bsqlite.Database,
+    filter: flatline.workflow.Filter,
+) -> Vec<flatline.workflow.SnapshotEnvelope> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let out: Vec<flatline.workflow.SnapshotEnvelope> = []
+    if filter.limit == 0 {
+        return out
+    }
+    let sql = "SELECT $WORKFLOW_COLS FROM workflows"
+    let preds: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    if filter.workflow_type is .Some(wt) {
+        preds.push("workflow_type = ?")
+        params.push(bsqlite.OwnedVal.text(wt))
+    }
+    if filter.definition_version is .Some(version) {
+        preds.push("definition_version = ?")
+        params.push(bsqlite.OwnedVal.Int(version.to_i64()))
+    }
+    if filter.status_tag is .Some(tag) {
+        preds.push("status_tag = ?")
+        params.push(bsqlite.OwnedVal.text(tag))
+    }
+    if filter.parent_workflow_id is .Some(pid) {
+        preds.push("parent_workflow_id = ?")
+        params.push(bsqlite.OwnedVal.text(pid))
+    }
+    if !preds.is_empty() {
+        sql.push(" WHERE ")
+        sql.push(std.text.join(preds, " AND "))
+    }
+    sql.push(" ORDER BY workflow_id ASC LIMIT ?")
+    params.push(bsqlite.OwnedVal.Int(clamp_limit_i64(filter.limit)))
+
+    let rs = sql_query_params(mut db, sql, params)?
+    for row in 0..rs.len() {
+        out.push(decode_workflow_row(rs, row)?)
+    }
+    out
+}
+
+priv fn pending_delivery_db(
+    mut db: bsqlite.Database,
+    now_ns: u64,
+) -> Option<str> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rows = sql_query_params(
+        mut db,
+        "SELECT workflow_id FROM signals WHERE status <> 'Processed' UNION ALL SELECT workflow_id FROM timers WHERE status = 'Scheduled' AND fire_at_ns <= ? LIMIT 1",
+        [encode_u64(now_ns)],
+    )?
+    if rows.is_empty() { .None } else { .Some(cell_str(rows, 0, 0, "workflow_id")?) }
+}
+
+priv fn commit_transition_tx(
+    mut tx: bsqlite.Database,
+    req: flatline.workflow.CommitTransitionRequest,
+) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let wf_id = req.next.workflow_id.clone()
+    let cur_rs = sql_query_params(
+        mut tx,
+        "SELECT revision, dedupe_key, definition_version, workflow_type, closure, parent_workflow_id, barrier_id FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(wf_id)],
+    )?
+    if cur_rs.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: wf_id }
+    }
+    let actual_rev = cell_u64(cur_rs, 0, 0, "revision")?
+    let cur_dedupe_key = cell_nullable_str(cur_rs, 0, 1, "dedupe_key")?
+    if actual_rev != req.expected_revision {
+        fail flatline.workflow.StoreError.Conflict {
+            expected_revision: req.expected_revision
+            actual_revision: actual_rev
+        }
+    }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(cur_rs, 0, 4, "closure")?)?)?
+    if req.next.parent_workflow_id != cell_str(cur_rs, 0, 5, "parent_workflow_id")?
+        || req.next.barrier_id != cell_str(cur_rs, 0, 6, "barrier_id")? {
+        fail flatline.workflow.StoreError.InvalidState { detail: "workflow membership is immutable" }
+    }
+    flatline.workflow.validate_definition_transition(
+        cell_u32(cur_rs, 0, 2, "definition_version")?,
+        cell_str(cur_rs, 0, 3, "workflow_type")?,
+        req,
+    )?
+    if req.next.revision <= req.expected_revision {
+        fail flatline.workflow.StoreError.InvalidState {
+            detail: "next revision must be strictly greater than expected_revision"
+        }
+    }
+    if !req.next.dedupe_key.is_empty() && req.next.dedupe_key != cur_dedupe_key {
+        fail flatline.workflow.StoreError.InvalidState {
+            detail: "workflows.dedupe_key is immutable after create_workflow"
+        }
+    }
+
+    let seen_intents: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for intent in req.intents {
+        flatline.workflow.validate_initial_intent(intent)?
+        if intent.workflow_id != wf_id {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "intent workflow_id does not match transition workflow_id"
+            }
+        }
+        if seen_intents.contains(intent.idempotency_key) {
+            fail flatline.workflow.StoreError.AlreadyExists { key: intent.idempotency_key.clone() }
+        }
+        let dup = sql_query_params(
+            mut tx,
+            "SELECT 1 FROM intents WHERE idempotency_key = ?",
+            [bsqlite.OwnedVal.text(intent.idempotency_key)],
+        )?
+        if !dup.is_empty() {
+            fail flatline.workflow.StoreError.AlreadyExists { key: intent.idempotency_key.clone() }
+        }
+        seen_intents.insert(intent.idempotency_key.clone(), true)
+    }
+
+    let seen_timers: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for timer in req.timers {
+        flatline.workflow.validate_timer(timer)?
+        if timer.workflow_id != wf_id {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "timer workflow_id does not match transition workflow_id"
+            }
+        }
+        if seen_timers.contains(timer.timer_id) {
+            fail flatline.workflow.StoreError.AlreadyExists { key: timer.timer_id.clone() }
+        }
+        let dup = sql_query_params(
+            mut tx,
+            "SELECT 1 FROM timers WHERE timer_id = ?",
+            [bsqlite.OwnedVal.text(timer.timer_id)],
+        )?
+        if !dup.is_empty() {
+            fail flatline.workflow.StoreError.AlreadyExists { key: timer.timer_id.clone() }
+        }
+        seen_timers.insert(timer.timer_id.clone(), true)
+    }
+
+    for cancel_id in req.cancel_timer_ids {
+        let t_rs = sql_query_params(
+            mut tx,
+            "SELECT workflow_id FROM timers WHERE timer_id = ?",
+            [bsqlite.OwnedVal.text(cancel_id)],
+        )?
+        if !t_rs.is_empty() {
+            let t_wf = cell_str(t_rs, 0, 0, "workflow_id")?
+            if t_wf != wf_id {
+                fail flatline.workflow.StoreError.InvalidState {
+                    detail: "cancel_timer_id belongs to a different workflow"
+                }
+            }
+        }
+    }
+
+    if req.barrier is .Some(b) {
+        flatline.workflow.validate_barrier(b)?
+        if b.parent_workflow_id != wf_id {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "barrier parent_workflow_id does not match transition workflow_id"
+            }
+        }
+        let dup = sql_query_params(
+            mut tx,
+            "SELECT 1 FROM barriers WHERE barrier_id = ?",
+            [bsqlite.OwnedVal.text(b.barrier_id)],
+        )?
+        if !dup.is_empty() {
+            fail flatline.workflow.StoreError.AlreadyExists { key: b.barrier_id.clone() }
+        }
+    }
+
+    if req.ack_signal is .Some(claim) {
+        acknowledge_tx(mut tx, wf_id, claim, false, false)?
+    }
+
+    let commit_ts = if req.audit.at_ns > 0 { req.audit.at_ns } else { req.next.updated_at_ns }
+    // The workflow row is locked and the optional delivery was acknowledged
+    // in this transaction. Any refusal rolls back the acknowledgement too.
+    if req.next.closure != .Open {
+        let pending = sql_query_params(mut tx, "SELECT 1 FROM signals WHERE workflow_id = ? AND status <> 'Processed' UNION ALL SELECT 1 FROM intents WHERE workflow_id = ? AND status NOT IN ('Succeeded','Failed') UNION ALL SELECT 1 FROM barriers WHERE parent_workflow_id = ? AND (completed = FALSE OR dead_lettered <> ?) LIMIT 1", [bsqlite.OwnedVal.text(wf_id), bsqlite.OwnedVal.text(wf_id), bsqlite.OwnedVal.text(wf_id), encode_u64(0)])?
+        flatline.workflow.validate_closure(req, !pending.is_empty())?
+        sql_exec_params(mut tx, "UPDATE timers SET status = 'Cancelled', updated_at_ns = ? WHERE workflow_id = ? AND status = 'Scheduled'", [encode_u64(commit_ts), bsqlite.OwnedVal.text(wf_id)])?
+    }
+
+    sql_exec_params(
+        mut tx,
+        "UPDATE workflows SET workflow_type = ?, parent_workflow_id = ?, barrier_id = ?, status_tag = ?, schema_version = ?, revision = ?, state_json = ?, created_at_ns = ?, updated_at_ns = ?, closure = ? WHERE workflow_id = ?",
+        [
+            bsqlite.OwnedVal.text(req.next.workflow_type),
+            bsqlite.OwnedVal.text(req.next.parent_workflow_id),
+            bsqlite.OwnedVal.text(req.next.barrier_id),
+            bsqlite.OwnedVal.text(req.next.status_tag),
+            bsqlite.OwnedVal.Int(req.next.schema_version.to_i64()),
+            encode_u64(req.next.revision),
+            bsqlite.OwnedVal.text(req.next.state_json),
+            encode_u64(req.next.created_at_ns),
+            encode_u64(req.next.updated_at_ns),
+            bsqlite.OwnedVal.text(flatline.workflow.closure_name(req.next.closure)),
+            bsqlite.OwnedVal.text(wf_id),
+        ],
+    )?
+
+    for cancel_id in req.cancel_timer_ids {
+        sql_exec_params(
+            mut tx,
+            "UPDATE timers SET status = 'Cancelled', updated_at_ns = ? WHERE timer_id = ? AND workflow_id = ? AND status = 'Scheduled'",
+            [
+                encode_u64(commit_ts),
+                bsqlite.OwnedVal.text(cancel_id),
+                bsqlite.OwnedVal.text(wf_id),
+            ],
+        )?
+    }
+
+    for intent in req.intents {
+        insert_intent_tx(mut tx, intent)?
+    }
+
+    for timer in req.timers {
+        insert_timer_tx(mut tx, timer)?
+    }
+
+    if req.barrier is .Some(b) {
+        insert_barrier_tx(mut tx, b)?
+    }
+
+    push_audit_tx(mut tx, wf_id, req.audit)?
+}
+
+priv fn commit_noop_transition_tx(
+    mut tx: bsqlite.Database,
+    workflow_id: str,
+    expected_revision: u64,
+    ack_signal: Option<flatline.workflow.SignalRecord>,
+    audit: flatline.workflow.AuditEntry,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let cur_rs = sql_query_params(
+        mut tx,
+        "SELECT revision, definition_version, closure FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(workflow_id)],
+    )?
+    if cur_rs.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+    }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(cur_rs, 0, 2, "closure")?)?)?
+    let version = cell_u32(cur_rs, 0, 1, "definition_version")?
+    flatline.workflow.require_definition(version, version)?
+    let cur_rev = cell_u64(cur_rs, 0, 0, "revision")?
+    if cur_rev != expected_revision {
+        fail flatline.workflow.StoreError.Conflict {
+            expected_revision
+            actual_revision: cur_rev
+        }
+    }
+
+    if ack_signal is .Some(claim) {
+        acknowledge_tx(mut tx, workflow_id, claim, false, false, audit.kind == .SignalParked)?
+    }
+
+    let pinned_audit = audit.clone()
+    pinned_audit.revision = cur_rev
+    push_audit_tx(mut tx, workflow_id, pinned_audit)?
+}

@@ -1,0 +1,146 @@
+namespace flatline.store.sqlite
+
+priv fn insert_signal_tx(
+    mut tx: bsqlite.Database,
+    signal: flatline.workflow.SignalRecord,
+    default_created_at_ns: u64 = 0,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let _ = tx.exec_params(
+        "INSERT INTO signals (signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(signal.signal_id),
+            bsqlite.OwnedVal.text(signal.workflow_id),
+            bsqlite.OwnedVal.text(signal.signal_name),
+            bsqlite.OwnedVal.text(signal.payload_json),
+            bsqlite.OwnedVal.text(signal_status_to_str(signal.status)),
+            bsqlite.OwnedVal.text(signal.lease_owner),
+            encode_u64(signal.lease_expires_at_ns),
+            encode_u64(if signal.created_at_ns == 0 { default_created_at_ns } else { signal.created_at_ns }),
+            encode_u64(signal.processed_at_ns),
+        ],
+    ) catch {
+        bsqlite.Error.Constraint => {
+            let dup = sql_query_params(
+                mut tx,
+                "SELECT 1 FROM signals WHERE signal_id = ?",
+                [bsqlite.OwnedVal.text(signal.signal_id)],
+            )?
+            if !dup.is_empty() {
+                fail flatline.workflow.StoreError.AlreadyExists {
+                    key: signal.signal_id.clone()
+                }
+            }
+            fail map_bsqlite_err(bsqlite.Error.Constraint)
+        }
+        err => fail map_bsqlite_err(err)
+    }
+}
+
+priv fn acknowledge_tx(
+    mut tx: bsqlite.Database,
+    workflow_id: str,
+    claim: flatline.workflow.SignalRecord,
+    direct: bool,
+    confirm_only: bool,
+    park: bool = false,
+) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let rs = sql_query_params(
+        mut tx, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = ?",
+        [bsqlite.OwnedVal.text(claim.signal_id)],
+    )?
+    if rs.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: claim.signal_id.clone() }
+    }
+    let current = decode_signal_row(rs, 0)?
+    let decision = flatline.workflow.lease_clock_ns()?
+    if !flatline.workflow.should_ack_signal(current, claim, workflow_id, decision, direct)? {
+        return
+    }
+    if confirm_only {
+        fail flatline.workflow.StoreError.InvalidState { detail: "driver did not acknowledge this delivery" }
+    }
+    if park {
+        sql_exec_params(mut tx,
+            "UPDATE signals SET status = 'Parked', lease_owner = '', lease_expires_at_ns = ? WHERE signal_id = ?",
+            [encode_u64(0), bsqlite.OwnedVal.text(claim.signal_id)],
+        )?
+        return
+    }
+    sql_exec_params(
+        mut tx,
+        "UPDATE signals SET status = 'Processed', processed_by = lease_owner, lease_owner = '', lease_expires_at_ns = ?, processed_at_ns = ? WHERE signal_id = ?",
+        [encode_u64(0), encode_u64(decision), bsqlite.OwnedVal.text(claim.signal_id)],
+    )?
+}
+
+priv fn enqueue_signal_tx(
+    mut tx: bsqlite.Database,
+    signal: flatline.workflow.SignalRecord,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    flatline.workflow.validate_initial_signal(signal)?
+    let exists = sql_query_params(
+        mut tx,
+        "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = ?",
+        [bsqlite.OwnedVal.text(signal.signal_id)],
+    )?
+    if !exists.is_empty() {
+        flatline.workflow.validate_signal_duplicate(decode_signal_row(exists, 0)?, signal)?
+        return false
+    }
+    flatline.workflow.require_open(receiver_tx(mut tx, signal.workflow_id)?)?
+    let stamp = if signal.created_at_ns == 0 { flatline.workflow.lease_clock_ns()? } else { 0u64 }
+    insert_signal_tx(mut tx, signal, stamp)?
+    true
+}
+
+priv fn claim_pending_signals_tx(
+    mut tx: bsqlite.Database,
+    workflow_id: Option<str>,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    limit: u64,
+    definition_version: u32,
+) -> Vec<flatline.workflow.SignalRecord> needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
+    if limit == 0 {
+        return []
+    }
+    let lim = bsqlite.OwnedVal.Int(clamp_limit_i64(limit))
+    let rs = match workflow_id {
+        .Some(wf) => sql_query_params(
+            mut tx,
+            "SELECT $SIGNAL_COLS FROM signals WHERE claim_generation < 9223372036854775807 AND (workflow_id = ? AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= ?))) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = ?) ORDER BY created_at_ns ASC, signal_id ASC LIMIT ?",
+            [bsqlite.OwnedVal.text(wf), encode_u64(now_ns), bsqlite.OwnedVal.Int(definition_version.to_i64()), move lim],
+        )?
+        .None => sql_query_params(
+            mut tx,
+            "SELECT * FROM (SELECT $SIGNAL_COLS FROM signals WHERE claim_generation < 9223372036854775807 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= ?)) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = ?) ORDER BY CASE WHEN status = 'InFlight' THEN lease_expires_at_ns ELSE created_at_ns END ASC, created_at_ns ASC, signal_id ASC LIMIT ?) ORDER BY created_at_ns ASC, signal_id ASC",
+            [encode_u64(now_ns), bsqlite.OwnedVal.Int(definition_version.to_i64()), move lim],
+        )?
+    }
+
+    let out: Vec<flatline.workflow.SignalRecord> = Vec.with_capacity(rs.len())
+    let lease_exp = std.u64.saturating_add(now_ns, lease_ttl_ns)
+    for row in 0..rs.len() {
+        let sig = decode_signal_row(rs, row)?
+        sig.status = flatline.workflow.SignalStatus.InFlight
+        sig.claim_generation += 1
+        sig.claimed_at_ns = now_ns
+        sig.lease_owner = owner.clone()
+        sig.lease_expires_at_ns = lease_exp
+        sql_exec_params(
+            mut tx,
+            "UPDATE signals SET status = 'InFlight', lease_owner = ?, lease_expires_at_ns = ?, claim_generation = ?, claimed_at_ns = ? WHERE signal_id = ?",
+            [
+                bsqlite.OwnedVal.text(sig.lease_owner),
+                encode_u64(sig.lease_expires_at_ns),
+                encode_u64(sig.claim_generation),
+                encode_u64(sig.claimed_at_ns),
+                bsqlite.OwnedVal.text(sig.signal_id),
+            ],
+        )?
+        out.push(move sig)
+    }
+    out
+}

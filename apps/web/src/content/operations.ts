@@ -59,7 +59,7 @@ curl -fsS "$base/admin/v1/intents/dead-letters?queue=payments"`),
       ],
       examples: [
         test("Drain the active handler", "packages/runner/runner_tests.blood", "drains mid-flight activity"),
-        test("Reopen a file-backed store", "packages/stores/sqlite/sqlite_tests.blood", "survives close and reopen"),
+        test("Reopen a file-backed store", "packages/stores/sqlite/tests/core/reopen_tests.blood", "survives close and reopen"),
         source.fault, test("Check the failed write", "packages/workflow/workflow_tests.blood", "receipt write fault"),
       ],
       callout: { tone: "info", title: "Acceptance criteria", body: "The drain leaves the next intent unclaimed. The reopened store retains the workflow, signals and progress. After receipt loss the intent remains InFlight until expiry and recovery mark it UnknownOutcome. [Simulated power cuts](/docs/workflows#oracles) cover another failure mode." },

@@ -755,7 +755,7 @@ export function build(folder: string, legacy = false, opts: BuildOptions = {}): 
     copyFileSync(resolve(import.meta.dir, "fault_race.blood.in"), join(demo, "race.blood"));
   }
   copyFileSync(resolve(import.meta.dir, "fault_saga.blood.in"), join(demo, "recovery.blood"));
-  const machine = readFileSync(join(ROOT, "packages/stores/conformance/fault_order.blood"), "utf8");
+  const machine = readFileSync(join(ROOT, "packages/stores/conformance/suites/faults/fault_order.blood"), "utf8");
   writeFileSync(
     join(demo, "order.blood"),
     machine.replace("namespace flatline.store.conformance", "namespace flatline.example.demo"),

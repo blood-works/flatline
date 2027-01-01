@@ -744,7 +744,7 @@ export function buildFaultWriter(folder: string): string {
   copyFileSync(raceSrc, join(demo, "race.blood"));
   copyFileSync(sagaSrc, join(demo, "recovery.blood"));
 
-  const machine = readFileSync(join(ROOT, "packages/stores/conformance/fault_order.blood"), "utf8");
+  const machine = readFileSync(join(ROOT, "packages/stores/conformance/suites/faults/fault_order.blood"), "utf8");
   writeFileSync(
     join(demo, "order.blood"),
     machine.replace("namespace flatline.store.conformance", "namespace flatline.example.demo"),

@@ -1,0 +1,251 @@
+namespace flatline.store.sqlite.tests
+
+test "u64_to_sql_i64 preserves round-trip and unsigned ordering at boundaries" {
+    let vals: Vec<u64> = [
+        0,
+        1,
+        std.i64.MAX.to_u64(),
+        std.i64.MAX.to_u64() + 1,
+        std.u64.MAX - 1,
+        std.u64.MAX,
+    ]
+
+    assert flatline.store.sqlite.u64_to_sql_i64(0) == std.i64.MIN
+    assert flatline.store.sqlite.u64_to_sql_i64(std.i64.MAX.to_u64()) == -1
+    assert flatline.store.sqlite.u64_to_sql_i64(std.i64.MAX.to_u64() + 1) == 0
+    assert flatline.store.sqlite.u64_to_sql_i64(std.u64.MAX) == std.i64.MAX
+
+    for i in 0..vals.len() {
+        let v = vals[i]
+        let encoded = flatline.store.sqlite.u64_to_sql_i64(v)
+        assert flatline.store.sqlite.sql_i64_to_u64(encoded) == v
+        if i > 0 {
+            let prev = vals[i - 1]
+            assert prev < v
+            assert flatline.store.sqlite.u64_to_sql_i64(prev) < encoded
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sqlite_u64_codec_loop(vals: [u64]) -> u64 {
+    let acc: u64 = 0
+    let prev_enc: i64 = std.i64.MIN
+    for i in 0u64..vals.len() {
+        let v = vals[i]
+        let enc = flatline.store.sqlite.u64_to_sql_i64(v)
+        let dec = flatline.store.sqlite.sql_i64_to_u64(enc)
+        if dec != v {
+            return 0
+        }
+        if i > 0 && !(prev_enc < enc) {
+            return 0
+        }
+        prev_enc = enc
+        acc = acc ^ dec
+    }
+    acc | 1
+}
+
+test "u64_to_sql_i64 and sql_i64_to_u64 perform zero heap allocations" {
+    let vals: Vec<u64> = [
+        0,
+        1,
+        42,
+        std.i64.MAX.to_u64() - 1,
+        std.i64.MAX.to_u64(),
+        std.i64.MAX.to_u64() + 1,
+        std.u64.MAX - 1,
+        std.u64.MAX,
+    ]
+    assert zero_alloc_sqlite_u64_codec_loop(vals) != 0
+}
+
+@tag("vm_only")
+test "u64_to_sql_i64 preserves unsigned order across fuzzed pairs" (seed: u64, mut t: std.Tape) {
+    let a = if t.bool() { t.draw<u64>() } else { t.pick_any() }
+    let b = if t.bool() { t.draw<u64>() } else { t.pick_any() }
+    t.show("a", a)
+    t.show("b", b)
+
+    let ea = flatline.store.sqlite.u64_to_sql_i64(a)
+    let eb = flatline.store.sqlite.u64_to_sql_i64(b)
+
+    assert flatline.store.sqlite.sql_i64_to_u64(ea) == a
+    assert flatline.store.sqlite.sql_i64_to_u64(eb) == b
+    assert (a < b) == (ea < eb)
+    assert (a == b) == (ea == eb)
+}
+
+test "init_schema creates all 8 tables idempotently and sorts u64.MAX after 0 in SQL" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+
+        // Idempotent initialization.
+        flatline.store.sqlite.init_schema(mut db)?
+        flatline.store.sqlite.init_schema(mut db)?
+
+        // Verify schema_meta records SCHEMA_VERSION.
+        let meta = db.query("SELECT value FROM schema_meta WHERE key = 'schema_version'")?
+        assert meta.len() == 1
+        assert meta.cell(0, 0) is .Some(v) && v.as_str() == .Some("${flatline.store.sqlite.SCHEMA_VERSION}")
+
+        // Verify all 8 domain tables plus schema_meta exist.
+        let expected_tables: Vec<str> = [
+            "schema_meta",
+            "workflows",
+            "intents",
+            "timers",
+            "signals",
+            "barriers",
+            "barrier_children",
+            "queues",
+            "audit_log",
+        ]
+        for table in expected_tables {
+            let rs = db.query_params(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?",
+                [bsqlite.OwnedVal.text(table)],
+            )?
+            assert rs.len() == 1
+        }
+
+        // Verify all 5 required composite indexes exist.
+        let expected_indexes: Vec<str> = [
+            "idx_intents_queue_due",
+            "idx_intents_inflight_lease",
+            "idx_timers_due",
+            "idx_signals_claim",
+            "idx_workflows_filter",
+        ]
+        for idx in expected_indexes {
+            let rs = db.query_params(
+                "SELECT name FROM sqlite_schema WHERE type = 'index' AND name = ?",
+                [bsqlite.OwnedVal.text(idx)],
+            )?
+            assert rs.len() == 1
+        }
+
+        // Verify nullable workflows.dedupe_key UNIQUE allows multiple NULLs and rejects duplicates.
+        let zero_i64 = flatline.store.sqlite.u64_to_sql_i64(0)
+        let _ = db.exec_params(
+            "INSERT INTO workflows (workflow_id, dedupe_key, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text("wf-null-1"),
+                bsqlite.OwnedVal.Null,
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO workflows (workflow_id, dedupe_key, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text("wf-null-2"),
+                bsqlite.OwnedVal.Null,
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO workflows (workflow_id, dedupe_key, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text("wf-dk-1"),
+                bsqlite.OwnedVal.text("dk-same"),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )?
+        let dup_dk = try db.exec_params(
+            "INSERT INTO workflows (workflow_id, dedupe_key, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text("wf-dk-2"),
+                bsqlite.OwnedVal.text("dk-same"),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )
+        assert dup_dk == .Err(bsqlite.Error.Constraint)
+        assert db.last_constraint_kind() == .Some(bsqlite.ConstraintKind.Unique)
+
+        // Insert intents with next_attempt_at_ns = 0 and std.u64.MAX and verify SQL ordering + WHERE <= 1000.
+        let insert_intent_sql = "INSERT INTO intents (idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        let _ = db.exec_params(
+            insert_intent_sql,
+            [
+                bsqlite.OwnedVal.text("k-max"),
+                bsqlite.OwnedVal.text("wf-null-1"),
+                bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(1)),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text("default"),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.text("act"),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.text("Pending"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(std.u64.MAX)),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )?
+        let _ = db.exec_params(
+            insert_intent_sql,
+            [
+                bsqlite.OwnedVal.text("k-zero"),
+                bsqlite.OwnedVal.text("wf-null-1"),
+                bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(1)),
+                bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(1)),
+                bsqlite.OwnedVal.text("default"),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.text("act"),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.text("Pending"),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.Int(zero_i64),
+                bsqlite.OwnedVal.Int(zero_i64),
+            ],
+        )?
+
+        let due = db.query_params(
+            "SELECT idempotency_key, next_attempt_at_ns FROM intents WHERE next_attempt_at_ns <= ? ORDER BY next_attempt_at_ns ASC",
+            [bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(1000))],
+        )?
+        assert due.len() == 1
+        assert due.cell(0, 0) is .Some(k) && k.as_str() == .Some("k-zero")
+        assert due.cell(0, 1) is .Some(ts) && ts.as_i64() is .Some(raw) && flatline.store.sqlite.sql_i64_to_u64(raw) == 0
+
+        let ordered = db.query(
+            "SELECT idempotency_key, next_attempt_at_ns FROM intents ORDER BY next_attempt_at_ns ASC",
+        )?
+        assert ordered.len() == 2
+        assert ordered.cell(0, 0) is .Some(k0) && k0.as_str() == .Some("k-zero")
+        assert ordered.cell(0, 1) is .Some(t0) && t0.as_i64() is .Some(r0) && flatline.store.sqlite.sql_i64_to_u64(r0) == 0
+        assert ordered.cell(1, 0) is .Some(k1) && k1.as_str() == .Some("k-max")
+        assert ordered.cell(1, 1) is .Some(t1) && t1.as_i64() is .Some(r1) && flatline.store.sqlite.sql_i64_to_u64(r1) == std.u64.MAX
+    }
+}

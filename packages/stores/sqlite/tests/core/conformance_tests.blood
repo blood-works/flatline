@@ -1,0 +1,148 @@
+namespace flatline.store.sqlite.tests
+
+test "sqlite memory store passes full flatline.store.conformance suite" {
+    provide { std.sys.MemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        provide {
+            std.sys.Clock.Test
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+        } {
+            flatline.store.conformance.verify_store_conformance({ =>
+                assert (try store.clear()).is_ok()
+            })
+        }
+    }
+}
+
+test "sqlite file-backed store passes full flatline.store.conformance suite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("flatline-sqlite-conf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("conformance.db")?
+        let store = flatline.store.sqlite.Store.open(db_path)?
+        defer flatline.store.sqlite.Store.close(move store)
+        provide {
+            std.sys.Clock.Test
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+        } {
+            flatline.store.conformance.verify_store_conformance({ =>
+                assert (try store.clear()).is_ok()
+            })
+        }
+    }
+}
+
+test "sqlite open activates WAL, preserves synchronous FULL across reopen, and closes cleanly on WAL failure" {
+    // 1. Verify on real disk (SystemFs) that fresh open and reopen both activate WAL and keep synchronous = FULL (2).
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("flatline-sqlite-pragmas")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("pragmas.db")?
+
+        {
+            let store = flatline.store.sqlite.Store.open(db_path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            let h = store.handle()
+            defer std.sync.Shared.release_mutex_with(move h) { move db =>
+                bsqlite.Database.close(move db)
+            }
+            std.sync.Shared.with_mutex(h) { mut db =>
+                let jm = db.query("PRAGMA journal_mode")?
+                assert jm.len() == 1
+                assert jm.cell(0, 0) is .Some(v) && v.as_str() == .Some("wal")
+
+                let sync = db.query("PRAGMA synchronous")?
+                assert sync.len() == 1
+                assert sync.cell(0, 0) is .Some(v) && v.as_i64() == .Some(2)
+
+                let bt = db.query("PRAGMA busy_timeout")?
+                assert bt.len() == 1
+                assert bt.cell(0, 0) is .Some(v) && v.as_i64() == .Some(5000)
+            }
+
+            // Persist a workflow so reopening exercises an existing populated WAL database.
+            provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                let created = flatline.workflow.Store.create_workflow(
+                    flatline.workflow.SnapshotEnvelope {
+                        workflow_id: "wf-pragma"
+                        workflow_type: "pragma.test"
+                        status_tag: "Active"
+                        schema_version: 1
+                        revision: 0
+                        state_json: r#"{"ok":true}"#
+                        created_at_ns: 1_000
+                        updated_at_ns: 1_000
+                    },
+                    .None,
+                    flatline.workflow.AuditEntry {
+                        seq: 0
+                        workflow_id: "wf-pragma"
+                        revision: 0
+                        at_ns: 1_000
+                        kind: flatline.workflow.AuditKind.Initialized
+                    },
+                )?
+                assert created is .Created(_)
+            }
+        }
+
+        // Reopen existing WAL DB fresh: synchronous must remain FULL (2), not Apple's WAL default (1).
+        let store2 = flatline.store.sqlite.Store.open(db_path)?
+        defer flatline.store.sqlite.Store.close(move store2)
+        let h2 = store2.handle()
+        defer std.sync.Shared.release_mutex_with(move h2) { move db =>
+            bsqlite.Database.close(move db)
+        }
+        std.sync.Shared.with_mutex(h2) { mut db =>
+            let jm = db.query("PRAGMA journal_mode")?
+            assert jm.len() == 1
+            assert jm.cell(0, 0) is .Some(v) && v.as_str() == .Some("wal")
+
+            let sync = db.query("PRAGMA synchronous")?
+            assert sync.len() == 1
+            assert sync.cell(0, 0) is .Some(v) && v.as_i64() == .Some(2)
+        }
+        provide { std.sys.Clock.Test, flatline.store.sqlite.Store.Sqlite(store2.handle()) } {
+            let wf = flatline.workflow.Store.load_workflow("wf-pragma")?
+            assert wf.status_tag == "Active"
+        }
+    }
+
+    // 2. Verify WAL activation failure fails with StoreError.Backend and closes the DB handle cleanly.
+    provide { std.sys.MemFs } {
+        let blocked_path = "/wal-blocked.db"
+        {
+            let seed = bsqlite.Database.open_rw(blocked_path)?
+            defer bsqlite.Database.close(move seed)
+            // Create the database file without turning it into an unversioned journal.
+            let _ = seed.exec("CREATE TABLE probe (id INTEGER PRIMARY KEY); DROP TABLE probe;")?
+        }
+        std.sys.Fs.make_dir_all("/wal-blocked.db-wal")?
+        let open_res = try flatline.store.sqlite.Store.open(blocked_path)
+        match move open_res {
+            .Ok(s) => {
+                flatline.store.sqlite.Store.close(move s)
+                assert false
+            }
+            .Err(err) => assert err is .Backend { .. }
+        }
+
+        // After clearing the blocking directory, reopening succeeds cleanly (proving the failed open closed its handle).
+        std.sys.Fs.remove_tree("/wal-blocked.db-wal")?
+        let recovered = flatline.store.sqlite.Store.open(blocked_path)?
+        defer flatline.store.sqlite.Store.close(move recovered)
+        let hr = recovered.handle()
+        defer std.sync.Shared.release_mutex_with(move hr) { move db =>
+            bsqlite.Database.close(move db)
+        }
+        std.sync.Shared.with_mutex(hr) { mut db =>
+            let jm = db.query("PRAGMA journal_mode")?
+            assert jm.len() == 1
+            assert jm.cell(0, 0) is .Some(v) && v.as_str() == .Some("wal")
+            let sync = db.query("PRAGMA synchronous")?
+            assert sync.len() == 1
+            assert sync.cell(0, 0) is .Some(v) && v.as_i64() == .Some(2)
+        }
+    }
+}

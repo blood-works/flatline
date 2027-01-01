@@ -1,0 +1,127 @@
+namespace flatline.store.pg
+
+priv fn lock_workflow_audit_tx(
+    mut tx: pg.Conn,
+    workflow_id: str,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let _ = pg_query(
+        mut tx,
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))",
+        [param_text(workflow_id), param_i64(AUDIT_LOCK_SALT)],
+        STMT_LOCK_WORKFLOW_AUDIT,
+        pg.PrepareMode.Auto,
+    )?
+}
+
+priv fn push_audit_locked_tx(
+    mut tx: pg.Conn,
+    workflow_id: str,
+    entry: flatline.workflow.AuditEntry,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let _ = pg_exec(
+        mut tx,
+        "INSERT INTO audit_log (workflow_id, seq, revision, at_ns, kind, event_name, detail, idempotency_key) VALUES ($1, COALESCE((SELECT CASE WHEN MAX(seq) = 9223372036854775807 THEN 9223372036854775807 ELSE MAX(seq) + 1 END FROM audit_log WHERE workflow_id = $1), -9223372036854775807), $2, $3, $4, $5, $6, $7)",
+        [
+            param_text(workflow_id),
+            param_u64(entry.revision),
+            param_u64(entry.at_ns),
+            param_text(audit_kind_to_str(entry.kind)),
+            param_text(entry.event_name),
+            param_text(entry.detail),
+            param_text(entry.idempotency_key),
+        ],
+        STMT_INSERT_AUDIT,
+        pg.PrepareMode.Auto,
+    )?
+}
+
+priv fn push_audit_tx(
+    mut tx: pg.Conn,
+    workflow_id: str,
+    entry: flatline.workflow.AuditEntry,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    lock_workflow_audit_tx(mut tx, workflow_id)?
+    push_audit_locked_tx(mut tx, workflow_id, entry)?
+}
+
+priv fn receiver_tx(
+    mut tx: pg.Conn, id: str,
+) -> flatline.workflow.Closure needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let row = pg_query(mut tx, "SELECT closure FROM workflows WHERE workflow_id = $1 FOR UPDATE", [param_text(id)], 0, pg.PrepareMode.None)?
+    if row.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: id.clone() }
+    }
+    flatline.workflow.parse_closure(cell_str(row, 0, 0, "closure")?)?
+}
+
+priv fn workflow_revision_or_zero_tx(
+    mut tx: pg.Conn,
+    workflow_id: str,
+) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut tx,
+        "SELECT revision FROM workflows WHERE workflow_id = $1",
+        [param_text(workflow_id)],
+        STMT_WORKFLOW_REVISION,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        0
+    } else {
+        cell_u64(rs, 0, 0, "revision")?
+    }
+}
+
+priv fn append_audit_tx(
+    mut tx: pg.Conn,
+    workflow_id: str,
+    audit: flatline.workflow.AuditEntry,
+    once_for_definition: Option<u32>,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let exists = pg_query(
+        mut tx,
+        "SELECT revision, definition_version FROM workflows WHERE workflow_id = $1 FOR UPDATE",
+        [param_text(workflow_id)],
+        STMT_WORKFLOW_EXISTS,
+        pg.PrepareMode.Auto,
+    )?
+    if exists.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+    }
+    if once_for_definition is .Some(version) {
+        flatline.workflow.validate_audit_target(
+            workflow_id, audit, version, cell_u32(exists, 0, 1, "definition_version")?, cell_u64(exists, 0, 0, "revision")?,
+        )?
+        lock_workflow_audit_tx(mut tx, workflow_id)?
+        let prior = pg_query(
+            mut tx,
+            "SELECT 1 FROM audit_log WHERE workflow_id = $1 AND revision = $2 AND kind = $3 AND event_name = $4 AND detail = $5 AND idempotency_key = $6 LIMIT 1",
+            [
+                param_text(workflow_id), param_u64(audit.revision), param_text(audit_kind_to_str(audit.kind)),
+                param_text(audit.event_name), param_text(audit.detail), param_text(audit.idempotency_key),
+            ], 0, pg.PrepareMode.None,
+        )?
+        if !prior.rows.is_empty() { return }
+        push_audit_locked_tx(mut tx, workflow_id, audit)?
+        return
+    }
+    push_audit_tx(mut tx, workflow_id, audit)?
+}
+
+priv fn audit_log_conn(
+    mut conn: pg.Conn,
+    workflow_id: str,
+) -> Vec<flatline.workflow.AuditEntry> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut conn,
+        "SELECT workflow_id, seq, revision, at_ns, kind, event_name, detail, idempotency_key FROM audit_log WHERE workflow_id = $1 ORDER BY seq ASC",
+        [param_text(workflow_id)],
+        STMT_AUDIT_LOG,
+        pg.PrepareMode.Auto,
+    )?
+    let out: Vec<flatline.workflow.AuditEntry> = Vec.with_capacity(rs.rows.len())
+    for row in 0..rs.rows.len() {
+        out.push(decode_audit_row(rs, row)?)
+    }
+    out
+}

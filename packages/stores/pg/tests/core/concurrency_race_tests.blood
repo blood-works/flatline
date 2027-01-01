@@ -1,0 +1,511 @@
+namespace flatline.store.pg
+
+priv fn dedupe_race_worker(
+    ready: std.sync.Shared<std.sync.Mutex<u64>>,
+    go: std.tasks.CancelSource,
+    worker_idx: u64,
+    t0: u64,
+    conflict: bool,
+) -> flatline.workflow.CreateWorkflowResult needs { flatline.workflow.Store, std.tasks.Tasks } fails { flatline.workflow.StoreError } {
+    wait_start_barrier(ready, go, 4)
+    let wf_id = "wf-dedupe-$conflict-$worker_idx"
+    flatline.workflow.Store.create_workflow(
+        flatline.workflow.SnapshotEnvelope {
+            workflow_id: wf_id.clone()
+            workflow_type: "dedupe.race"
+            status_tag: "Init"
+            schema_version: 1
+            revision: 0
+            state_json: if conflict { "{\"worker\":$worker_idx}" } else { "1" }
+            created_at_ns: t0
+            updated_at_ns: t0
+        },
+        .Some(if conflict { "dk-race-2" } else { "dk-race-1" }),
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: wf_id
+            revision: 0
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.Initialized
+        },
+    )?
+}
+
+priv fn occ_race_worker(
+    ready: std.sync.Shared<std.sync.Mutex<u64>>,
+    go: std.tasks.CancelSource,
+    worker_idx: u64,
+    t0: u64,
+) needs { flatline.workflow.Store, std.tasks.Tasks } fails { flatline.workflow.StoreError } {
+    wait_start_barrier(ready, go, 4)
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: flatline.workflow.SnapshotEnvelope {
+            workflow_id: "wf-occ"
+            workflow_type: "occ.race"
+            status_tag: "Updated"
+            schema_version: 1
+            revision: 1
+            state_json: "{\"winner\":$worker_idx}"
+            created_at_ns: t0
+            updated_at_ns: t0 + 10 + worker_idx
+        }
+        audit: flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: "wf-occ"
+            revision: 1
+            at_ns: t0 + 10 + worker_idx
+            kind: flatline.workflow.AuditKind.TransitionAccepted
+            event_name: "RaceCommit"
+            detail: "w$worker_idx"
+        }
+    })?
+}
+
+priv fn audit_race_worker(
+    ready: std.sync.Shared<std.sync.Mutex<u64>>,
+    go: std.tasks.CancelSource,
+    worker_idx: u64,
+    t0: u64,
+) needs { flatline.workflow.Store, std.tasks.Tasks } fails { flatline.workflow.StoreError } {
+    wait_start_barrier(ready, go, 4)
+    for j in 0u64..5 {
+        flatline.workflow.Store.append_audit(
+            "wf-audit",
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-audit"
+                revision: 0
+                at_ns: t0 + worker_idx * 10 + j
+                kind: flatline.workflow.AuditKind.TransitionIgnored
+                event_name: "AuditBurst"
+                detail: "w$worker_idx-$j"
+            },
+        )?
+    }
+}
+
+priv fn barrier_race_worker(
+    ready: std.sync.Shared<std.sync.Mutex<u64>>,
+    go: std.tasks.CancelSource,
+    worker_idx: u64,
+    t0: u64,
+) needs { flatline.workflow.Store, std.tasks.Tasks } fails { flatline.workflow.StoreError } {
+    wait_start_barrier(ready, go, 4)
+    let outcomes: Vec<flatline.workflow.ChildOutcome> = [
+        flatline.workflow.ChildOutcome.Succeeded,
+        flatline.workflow.ChildOutcome.Failed,
+        flatline.workflow.ChildOutcome.Succeeded,
+    ]
+    for j in 0u64..3 {
+        let _ = flatline.workflow.Store.record_child_outcome(
+            "bar-race",
+            "child-$worker_idx-$j",
+            outcomes[j],
+            t0 + worker_idx * 10 + j,
+        )?
+    }
+}
+
+priv fn run_dedupe_race(
+    t0: u64, conflict: bool,
+) -> Vec<Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>> needs {
+    flatline.workflow.Store,
+    std.tasks.Tasks,
+} {
+    let out: Vec<Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>> = []
+    let ready = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move ready)
+    let go = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move go)
+    scope {
+        let t0_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            dedupe_race_worker(r, g, 0, t0, conflict)?
+        }
+        let t1_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            dedupe_race_worker(r, g, 1, t0, conflict)?
+        }
+        let t2_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            dedupe_race_worker(r, g, 2, t0, conflict)?
+        }
+        let t3_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            dedupe_race_worker(r, g, 3, t0, conflict)?
+        }
+        out.push(std.tasks.Task.join(move t0_task))
+        out.push(std.tasks.Task.join(move t1_task))
+        out.push(std.tasks.Task.join(move t2_task))
+        out.push(std.tasks.Task.join(move t3_task))
+    }
+    out
+}
+
+priv fn run_occ_race(
+    t0: u64,
+) -> Vec<Result<(), flatline.workflow.StoreError>> needs {
+    flatline.workflow.Store,
+    std.tasks.Tasks,
+} {
+    let out: Vec<Result<(), flatline.workflow.StoreError>> = []
+    let ready = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move ready)
+    let go = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move go)
+    scope {
+        let t0_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            occ_race_worker(r, g, 0, t0)?
+        }
+        let t1_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            occ_race_worker(r, g, 1, t0)?
+        }
+        let t2_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            occ_race_worker(r, g, 2, t0)?
+        }
+        let t3_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            occ_race_worker(r, g, 3, t0)?
+        }
+        out.push(std.tasks.Task.join(move t0_task))
+        out.push(std.tasks.Task.join(move t1_task))
+        out.push(std.tasks.Task.join(move t2_task))
+        out.push(std.tasks.Task.join(move t3_task))
+    }
+    out
+}
+
+priv fn run_audit_race(
+    t0: u64,
+) -> Vec<Result<(), flatline.workflow.StoreError>> needs {
+    flatline.workflow.Store,
+    std.tasks.Tasks,
+} {
+    let out: Vec<Result<(), flatline.workflow.StoreError>> = []
+    let ready = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move ready)
+    let go = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move go)
+    scope {
+        let t0_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            audit_race_worker(r, g, 0, t0)?
+        }
+        let t1_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            audit_race_worker(r, g, 1, t0)?
+        }
+        let t2_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            audit_race_worker(r, g, 2, t0)?
+        }
+        let t3_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            audit_race_worker(r, g, 3, t0)?
+        }
+        out.push(std.tasks.Task.join(move t0_task))
+        out.push(std.tasks.Task.join(move t1_task))
+        out.push(std.tasks.Task.join(move t2_task))
+        out.push(std.tasks.Task.join(move t3_task))
+    }
+    out
+}
+
+priv fn run_barrier_race(
+    t0: u64,
+) -> Vec<Result<(), flatline.workflow.StoreError>> needs {
+    flatline.workflow.Store,
+    std.tasks.Tasks,
+} {
+    let out: Vec<Result<(), flatline.workflow.StoreError>> = []
+    let ready = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move ready)
+    let go = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move go)
+    scope {
+        let t0_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            barrier_race_worker(r, g, 0, t0)?
+        }
+        let t1_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            barrier_race_worker(r, g, 1, t0)?
+        }
+        let t2_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            barrier_race_worker(r, g, 2, t0)?
+        }
+        let t3_task = fork {
+            let r = ready.share()
+            defer std.sync.Shared.release_mutex(move r)
+            let g = go.share()
+            defer std.tasks.CancelSource.close(move g)
+            barrier_race_worker(r, g, 3, t0)?
+        }
+        out.push(std.tasks.Task.join(move t0_task))
+        out.push(std.tasks.Task.join(move t1_task))
+        out.push(std.tasks.Task.join(move t2_task))
+        out.push(std.tasks.Task.join(move t3_task))
+    }
+    out
+}
+
+@tag("pg")
+test "pg store serializes concurrent dedupe, OCC commit conflicts, same-workflow audits, and barrier convergence" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_races")?
+        let store = open_pg_pool(url, 8)?
+        defer Store.close(move store)
+        store.clear()?
+
+        let t0: u64 = 5_000_000_000
+
+        provide { Store.Postgres(store) } {
+            // 1. Dedupe race: 4 workers create distinct workflow_ids with identical dedupe_key.
+            let dedupe_results = run_dedupe_race(t0, false)
+            let created_count: u64 = 0
+            let deduped_count: u64 = 0
+            let winner_id = ""
+            let deduped_targets: Vec<str> = []
+            for res in move dedupe_results {
+                match move res {
+                    .Ok(flatline.workflow.CreateWorkflowResult.Created(env)) => {
+                        created_count += 1
+                        winner_id = env.workflow_id
+                    }
+                    .Ok(flatline.workflow.CreateWorkflowResult.Deduplicated {
+                        existing_workflow_id,
+                        envelope,
+                    }) => {
+                        assert existing_workflow_id == envelope.workflow_id
+                        deduped_count += 1
+                        deduped_targets.push(existing_workflow_id)
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            assert created_count == 1
+            assert deduped_count == 3
+            assert !winner_id.is_empty()
+            for target in deduped_targets {
+                assert target == winner_id
+            }
+            assert flatline.workflow.Store.find_by_dedupe_key("dk-race-1")? == .Some(winner_id)
+
+            // With distinct immutable inputs the other three writers must see a conflict.
+            let conflicts: u64 = 0
+            let different = run_dedupe_race(t0, true)
+            for res in move different {
+                match move res {
+                    .Ok(.Created(_)) => {}
+                    .Err(.AlreadyExists { key }) => {
+                        assert key == "dk-race-2"
+                        conflicts += 1
+                    }
+                    _ => assert false
+                }
+            }
+            assert conflicts == 3
+
+            // 2. OCC race: 4 workers race commit_transition 0 -> 1 on wf-occ.
+            let occ_init = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-occ"
+                    workflow_type: "occ.race"
+                    status_tag: "Init"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "{}"
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-occ"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            assert occ_init is .Created(_)
+
+            let occ_results = run_occ_race(t0)
+            let occ_ok: u64 = 0
+            let occ_conflicts: u64 = 0
+            for res in move occ_results {
+                match move res {
+                    .Ok(()) => occ_ok += 1
+                    .Err(flatline.workflow.StoreError.Conflict {
+                        expected_revision: 0,
+                        actual_revision: 1,
+                    }) => occ_conflicts += 1
+                    .Err(_) => assert false
+                }
+            }
+            assert occ_ok == 1
+            assert occ_conflicts == 3
+            assert flatline.workflow.Store.load_workflow("wf-occ")?.revision == 1
+            assert flatline.workflow.Store.audit_log("wf-occ")?.len() == 2
+
+            // 3. Same-workflow audit race: 4 workers each append 5 audit entries concurrently.
+            let audit_init = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-audit"
+                    workflow_type: "audit.race"
+                    status_tag: "Init"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "{}"
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-audit"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            assert audit_init is .Created(_)
+
+            let audit_results = run_audit_race(t0)
+            for res in move audit_results {
+                assert res.is_ok()
+            }
+
+            let audit = flatline.workflow.Store.audit_log("wf-audit")?
+            assert audit.len() == 21
+            let details: Vec<str> = []
+            for i in 0u64..audit.len() {
+                assert audit[i].seq == i + 1
+                if i > 0 {
+                    details.push(audit[i].detail.clone())
+                }
+            }
+            assert_unique_ids([details], 20)
+
+            // 4. Barrier convergence race: 4 workers record 3 children each (8 Succeeded, 4 Failed) on a 12-child barrier.
+            let parent_init = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-bar-parent"
+                    workflow_type: "barrier.race"
+                    status_tag: "Waiting"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "{}"
+                    created_at_ns: t0
+                    updated_at_ns: t0
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-bar-parent"
+                    revision: 0
+                    at_ns: t0
+                    kind: flatline.workflow.AuditKind.Initialized
+                },
+            )?
+            assert parent_init is .Created(_)
+
+            flatline.workflow.Store.create_barrier(flatline.workflow.BatchBarrier {
+                barrier_id: "bar-race"
+                parent_workflow_id: "wf-bar-parent"
+                completion_event: "BatchDone"
+                total: 12
+                created_at_ns: t0
+                updated_at_ns: t0
+            })?
+
+            let bar_results = run_barrier_race(t0)
+            for res in move bar_results {
+                assert res.is_ok()
+            }
+
+            let final_bar = flatline.workflow.Store.load_barrier("bar-race")?
+            assert final_bar.completed
+            assert final_bar.revision == 1
+            assert final_bar.succeeded == 8
+            assert final_bar.failed == 4
+            assert final_bar.dead_lettered == 0
+            assert final_bar.succeeded + final_bar.failed == 12
+
+            let expected_bar_sig = flatline.workflow.new_barrier_signal_id("bar-race", 1)?
+            let bar_sigs = flatline.workflow.Store.claim_pending_signals(
+                .Some("wf-bar-parent"),
+                "bar-checker",
+                t0 + 1_000,
+                10_000_000_000,
+                10,
+            )?
+            assert bar_sigs.len() == 1
+            assert bar_sigs[0].signal_id == expected_bar_sig
+            assert bar_sigs[0].signal_name == "BatchDone"
+            let decoded_bar = std.json.decode<flatline.workflow.BatchBarrier>(bar_sigs[0].payload_json)?
+            assert decoded_bar == final_bar
+        }
+        assert store.stats().in_use == 0
+    }
+}

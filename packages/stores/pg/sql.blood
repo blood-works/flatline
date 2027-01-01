@@ -1,0 +1,129 @@
+namespace flatline.store.pg
+
+priv struct TxStoreError {
+    err: flatline.workflow.StoreError
+}
+
+priv struct PlannedTimerFire {
+    updated: flatline.workflow.TimerRecord
+    signal: flatline.workflow.SignalRecord
+    fired_at_ns: u64
+}
+
+priv const AUDIT_LOCK_SALT: i64 = 7731
+
+priv const STMT_LOCK_WORKFLOW_AUDIT: u64 = 1
+priv const STMT_INSERT_AUDIT: u64 = 2
+priv const STMT_INSERT_INTENT: u64 = 3
+priv const STMT_INSERT_TIMER: u64 = 4
+priv const STMT_INSERT_BARRIER: u64 = 5
+priv const STMT_TRY_INSERT_SIGNAL: u64 = 6
+priv const STMT_IS_QUEUE_PAUSED: u64 = 7
+priv const STMT_IS_QUEUE_PAUSED_LOCKED: u64 = 8
+priv const STMT_SET_QUEUE_PAUSED: u64 = 9
+priv const STMT_LOAD_WORKFLOW: u64 = 10
+priv const STMT_FIND_BY_DEDUPE_KEY: u64 = 11
+priv const STMT_LOAD_WORKFLOW_BY_DEDUPE: u64 = 12
+priv const STMT_WORKFLOW_EXISTS: u64 = 13
+priv const STMT_WORKFLOW_REVISION: u64 = 14
+priv const STMT_LOCK_WORKFLOW_FOR_COMMIT: u64 = 15
+priv const STMT_LOCK_WORKFLOW_REVISION: u64 = 16
+priv const STMT_UPDATE_WORKFLOW: u64 = 17
+priv const STMT_LOCK_TIMER_WORKFLOW: u64 = 18
+priv const STMT_CANCEL_TIMER_SCOPED: u64 = 19
+priv const STMT_LOCK_SIGNAL_FOR_ACK: u64 = 20
+priv const STMT_MARK_SIGNAL_PROCESSED: u64 = 21
+priv const STMT_AUDIT_LOG: u64 = 22
+priv const STMT_LOAD_INTENT: u64 = 23
+priv const STMT_LOCK_INTENT: u64 = 24
+priv const STMT_LIST_INTENTS: u64 = 25
+priv const STMT_LIST_OUTCOMES_ALL: u64 = 27
+priv const STMT_CLAIM_NEXT_DUE: u64 = 28
+priv const STMT_CLAIM_UPDATE_INTENT: u64 = 29
+priv const STMT_HEARTBEAT_INTENT: u64 = 30
+priv const STMT_UPDATE_INTENT: u64 = 31
+priv const STMT_RECONCILE_INTENT: u64 = 32
+priv const STMT_REPLAY_DEAD_LETTER: u64 = 33
+priv const STMT_RECOVER_EXPIRED_WF: u64 = 34
+priv const STMT_RECOVER_EXPIRED_ALL: u64 = 35
+priv const STMT_RECOVER_UPDATE_INTENT: u64 = 36
+priv const STMT_LOCK_TIMER_FOR_CANCEL: u64 = 37
+priv const STMT_CANCEL_TIMER: u64 = 38
+priv const STMT_CLAIM_DUE_TIMERS: u64 = 39
+priv const STMT_UPDATE_FIRED_TIMER: u64 = 40
+priv const STMT_CLAIM_SIGNALS_WF: u64 = 41
+priv const STMT_CLAIM_SIGNALS_ALL: u64 = 42
+priv const STMT_LOAD_BARRIER: u64 = 44
+priv const STMT_LOCK_BARRIER: u64 = 45
+priv const STMT_LOAD_BARRIER_CHILD: u64 = 46
+priv const STMT_UPSERT_BARRIER_CHILD: u64 = 47
+priv const STMT_UPDATE_BARRIER: u64 = 48
+priv const STMT_CLEAR_ALL: u64 = 49
+priv const STMT_LEASE_CLOCK: u64 = 50
+priv const STMT_SIGNAL_DUPLICATE: u64 = 51
+
+@inline
+priv fn with_conn<T>(
+    pool: sql.pg.Pool,
+    body: (mut pg.Conn) -> T from { body } fails E,
+) -> T needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { flatline.workflow.StoreError, E } {
+    let lease = pool.acquire() catch { err => fail map_sql_err(pool, err) }
+    defer sql.pg.Pool.release(pool, move lease)
+    body(mut lease.conn)?
+}
+
+priv fn pg_exec(
+    mut conn: pg.Conn,
+    sql: str,
+    params: [pg.Param],
+    stmt_id: u64,
+    prepare: pg.PrepareMode,
+) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    conn.exec(sql, params, stmt_id, prepare) catch { err => fail map_pg_err(err) }
+}
+
+priv fn pg_query(
+    mut conn: pg.Conn,
+    sql: str,
+    params: [pg.Param],
+    stmt_id: u64,
+    prepare: pg.PrepareMode,
+) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    conn.query(sql, params, stmt_id, prepare) catch { err => fail map_pg_err(err) }
+}
+
+/// Only the package's deterministic fixtures opt into the injected clock.
+/// clock_timestamp() samples the server after the row lock, unlike transaction time.
+priv fn lease_now_tx(
+    mut tx: pg.Conn,
+    injected: bool,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
+    if injected {
+        return flatline.workflow.lease_clock_ns()?
+    }
+    let rs = pg_query(mut tx, "SELECT (extract(epoch FROM clock_timestamp()) * 1000000000)::bigint", [], STMT_LEASE_CLOCK, pg.PrepareMode.Auto)?
+    let t = cell_i64(rs, 0, 0, "lease_clock")?
+    if t < 0 {
+        fail flatline.workflow.StoreError.InvalidState { detail: "lease clock before Unix epoch" }
+    }
+    t.to_u64()
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}

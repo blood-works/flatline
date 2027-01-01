@@ -1,0 +1,272 @@
+namespace flatline.store.conformance
+
+priv fn verify_converging_barrier_conformance(
+    reset_store: () -> (),
+) needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+    std.test.Asserts,
+} {
+    reset_store_and_clock(reset_store)
+    let t0 = wall_now_ns()
+
+    let parent_env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: "wf-batch-parent"
+        workflow_type: "batch.parent"
+        schema_version: 1
+        revision: 0
+        state_json: r#"{"waiting":true}"#
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    assert (try flatline.workflow.Store.create_workflow(
+        parent_env,
+        .None,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: "wf-batch-parent"
+            revision: 0
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.Initialized
+        },
+    )).is_ok()
+
+    let barrier = flatline.workflow.BatchBarrier {
+        barrier_id: "bar-1"
+        parent_workflow_id: "wf-batch-parent"
+        completion_event: "BatchReport"
+        total: 4
+        created_at_ns: t0
+        updated_at_ns: t0
+    }
+    assert (try flatline.workflow.Store.create_barrier(barrier)).is_ok()
+
+    let b1 = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-1",
+        flatline.workflow.ChildOutcome.Succeeded,
+        t0,
+    )
+    match b1 {
+        .Ok(b) => {
+            assert b.succeeded == 1
+            assert !b.completed
+            assert b.revision == 0
+        }
+        .Err(_err) => assert false
+    }
+
+    // Duplicate identical child outcome is an idempotent no-op
+    let b1_dup = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-1",
+        flatline.workflow.ChildOutcome.Succeeded,
+        t0,
+    )
+    assert b1_dup == b1
+
+    // Terminal Succeeded outcome is immutable
+    let mutate_succeeded = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-1",
+        flatline.workflow.ChildOutcome.Failed,
+        t0,
+    )
+    assert mutate_succeeded is .Err(.InvalidState { .. })
+
+    let b2 = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-2",
+        flatline.workflow.ChildOutcome.Failed,
+        t0,
+    )
+    match b2 {
+        .Ok(b) => {
+            assert b.succeeded == 1
+            assert b.failed == 1
+            assert !b.completed
+            assert b.revision == 0
+        }
+        .Err(_err) => assert false
+    }
+    let b3 = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-3",
+        flatline.workflow.ChildOutcome.DeadLettered,
+        t0,
+    )
+    match b3 {
+        .Ok(b) => {
+            assert b.succeeded == 1
+            assert b.failed == 1
+            assert b.dead_lettered == 1
+            assert !b.completed
+            assert b.revision == 0
+        }
+        .Err(_err) => assert false
+    }
+    let premature_sigs = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-batch-parent"),
+        "w1",
+        t0,
+        PROTO_LEASE_TTL_NS,
+        10,
+    )
+    assert premature_sigs == .Ok([])
+
+    // Fourth child dead-letters -> barrier completes at revision 1 with atomic signal
+    let b4 = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-4",
+        flatline.workflow.ChildOutcome.DeadLettered,
+        t0,
+    )
+    match b4 {
+        .Ok(b) => {
+            assert b.succeeded == 1
+            assert b.failed == 1
+            assert b.dead_lettered == 2
+            assert b.completed
+            assert b.revision == 1
+        }
+        .Err(_err) => assert false
+    }
+
+    let sigs_rev1 = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-batch-parent"),
+        "w1",
+        t0,
+        PROTO_LEASE_TTL_NS,
+        10,
+    )
+    let expected_sig1 = try flatline.workflow.new_barrier_signal_id("bar-1", 1)
+    match (sigs_rev1, expected_sig1) {
+        (.Ok(rows), .Ok(sig_id)) => {
+            assert rows.len() == 1
+            assert rows[0].signal_id == sig_id
+            assert rows[0].signal_name == "BatchReport"
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t0)).is_ok()
+        }
+        _ => assert false
+    }
+
+    // Extra child beyond total fails InvalidState
+    let overflow = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-5",
+        flatline.workflow.ChildOutcome.Succeeded,
+        t0,
+    )
+    assert overflow is .Err(.InvalidState { .. })
+
+    // Terminal Failed outcome is immutable
+    let mutate_failed = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-2",
+        flatline.workflow.ChildOutcome.Succeeded,
+        t0,
+    )
+    assert mutate_failed is .Err(.InvalidState { .. })
+
+    // Convergence 1: DeadLettered -> Succeeded decrements dead_lettered, increments succeeded & revision, emits rev-2 signal
+    std.sys.Clock.Test.advance(std.time.seconds(5))
+    let t_conv = wall_now_ns()
+    let b_conv = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-3",
+        flatline.workflow.ChildOutcome.Succeeded,
+        t_conv,
+    )
+    match b_conv {
+        .Ok(b) => {
+            assert b.succeeded == 2
+            assert b.failed == 1
+            assert b.dead_lettered == 1
+            assert b.completed
+            assert b.revision == 2
+        }
+        .Err(_err) => assert false
+    }
+
+    let sigs_rev2 = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-batch-parent"),
+        "w1",
+        t_conv,
+        PROTO_LEASE_TTL_NS,
+        10,
+    )
+    let expected_sig2 = try flatline.workflow.new_barrier_signal_id("bar-1", 2)
+    match (sigs_rev2, expected_sig2) {
+        (.Ok(rows), .Ok(sig_id)) => {
+            assert rows.len() == 1
+            assert rows[0].signal_id == sig_id
+            let decoded = try std.json.decode<flatline.workflow.BatchBarrier>(rows[0].payload_json)
+            match decoded {
+                .Ok(b) => {
+                    assert b.succeeded == 2
+                    assert b.failed == 1
+                    assert b.dead_lettered == 1
+                    assert b.revision == 2
+                }
+                .Err(_err) => assert false
+            }
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t_conv)).is_ok()
+        }
+        _ => assert false
+    }
+
+    // Convergence 2: DeadLettered -> Failed decrements dead_lettered to 0, increments failed & revision, emits rev-3 signal
+    let b_conv2 = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-4",
+        flatline.workflow.ChildOutcome.Failed,
+        t_conv,
+    )
+    match b_conv2 {
+        .Ok(b) => {
+            assert b.succeeded == 2
+            assert b.failed == 2
+            assert b.dead_lettered == 0
+            assert b.completed
+            assert b.revision == 3
+        }
+        .Err(_err) => assert false
+    }
+
+    let sigs_rev3 = try flatline.workflow.Store.claim_pending_signals(
+        .Some("wf-batch-parent"),
+        "w1",
+        t_conv,
+        PROTO_LEASE_TTL_NS,
+        10,
+    )
+    let expected_sig3 = try flatline.workflow.new_barrier_signal_id("bar-1", 3)
+    match (sigs_rev3, expected_sig3) {
+        (.Ok(rows), .Ok(sig_id)) => {
+            assert rows.len() == 1
+            assert rows[0].signal_id == sig_id
+            assert (try flatline.workflow.Store.ack_signal(rows[0], t_conv)).is_ok()
+        }
+        _ => assert false
+    }
+
+    // Converged Succeeded/Failed children are now immutable
+    let mutate_converged = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-3",
+        flatline.workflow.ChildOutcome.DeadLettered,
+        t_conv,
+    )
+    assert mutate_converged is .Err(.InvalidState { .. })
+    let mutate_converged2 = try flatline.workflow.Store.record_child_outcome(
+        "bar-1",
+        "child-4",
+        flatline.workflow.ChildOutcome.Succeeded,
+        t_conv,
+    )
+    assert mutate_converged2 is .Err(.InvalidState { .. })
+
+    let loaded = try flatline.workflow.Store.load_barrier("bar-1")
+    assert loaded == b_conv2
+}
