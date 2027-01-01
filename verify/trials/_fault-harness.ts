@@ -446,8 +446,8 @@ export function buildFaultWriter(
     src = options.transform(src, legacy);
   }
   if (legacy) {
-    src = src.replace(', std.sys.Env.var("FAULT_UPGRADE").is_some()', "");
-    src = src.replace("ack_signal: .Some(approval)", "ack_signal_id: .Some(approval.signal_id)");
+    src = src.replaceAll(', std.sys.Env.var("FAULT_UPGRADE").is_some()', "");
+    src = src.replaceAll("ack_signal: .Some(approval)", "ack_signal_id: .Some(approval.signal_id)");
     const start = src.indexOf("        // Candidate operations");
     const end = src.indexOf(
       '        _ => fail flatline.workflow.StoreError.InvalidState { detail: "unknown fault step" }',
