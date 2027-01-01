@@ -1,0 +1,136 @@
+namespace flatline.store.conformance
+
+// This table is the contract. Do not use the machine to populate it.
+priv fn order_inputs() -> Vec<OrderInput> {
+    [
+        OrderInput.Pay(0), OrderInput.Pay(1), OrderInput.Pay(9),
+        OrderInput.Pay(10), OrderInput.Pay(11), OrderInput.Pay(19),
+        OrderInput.Pay(20), OrderInput.Pay(21), OrderInput.Pay(std.u64.MAX),
+        OrderInput.Ship, OrderInput.Cancel, OrderInput.Refresh,
+    ]
+}
+
+priv fn order_contract(s: OrderPhase, e: OrderInput) -> flatline.state.Transition<OrderPhase, OrderAction> {
+    match e {
+        .Pay(n) => {
+            if n == 0 { return flatline.state.reject(s, "zero amount") }
+            match s {
+                .Unpaid => match n {
+                    _ if n < 10 => flatline.state.ignore(s, "below minimum")
+                    _ if n < 20 => flatline.state.accept(OrderPhase.Paid, [OrderAction.Exit, OrderAction.Book(n), OrderAction.Enter])
+                    _ => flatline.state.accept(OrderPhase.Paid, [OrderAction.Exit, OrderAction.Review(n), OrderAction.Enter])
+                }
+                .Paid | .Shipped => flatline.state.ignore(s, "already paid")
+                .Cancelled => flatline.state.reject(s, "cancelled")
+            }
+        }
+        .Ship => match s {
+            .Unpaid | .Cancelled => flatline.state.reject(s, "shipment forbidden")
+            .Paid => flatline.state.accept(OrderPhase.Shipped, [OrderAction.Dispatch])
+            .Shipped => flatline.state.ignore(s, "already shipped")
+        }
+        .Cancel => match s {
+            .Unpaid | .Paid => flatline.state.accept_quiet(OrderPhase.Cancelled)
+            .Shipped => flatline.state.reject(s, "too late")
+            .Cancelled => flatline.state.ignore(s, "already cancelled")
+        }
+        .Refresh => match s {
+            .Unpaid => flatline.state.accept_quiet(s)
+            .Paid | .Shipped | .Cancelled => flatline.state.ignore(s, "already decided")
+        }
+    }
+}
+
+@derive(Eq, Show)
+priv struct CatalogueRow {
+    prefix: Vec<OrderInput>
+    source: OrderPhase
+}
+
+priv fn order_sources() -> Vec<CatalogueRow> {
+    let rows: Vec<CatalogueRow> = [CatalogueRow { prefix: [], source: .Unpaid }]
+    let found: Vec<OrderPhase> = [OrderPhase.Unpaid]
+    let i = 0u64
+    while i < rows.len() {
+        let row = rows[i].clone()
+        for input in order_inputs() {
+            if order_contract(row.source, input) is .Accepted(d) {
+                if !found.contains(d.next) {
+                    let prefix = row.prefix.clone()
+                    prefix.push(input)
+                    rows.push(CatalogueRow { prefix, source: d.next })
+                    found.push(d.next)
+                }
+            }
+        }
+        i += 1
+    }
+    rows
+}
+
+priv fn order_apply(id: str, e: OrderInput, options: flatline.workflow.ApplyEventOptions)
+    -> flatline.workflow.AppliedTransition<OrderPhase, OrderAction>
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.apply_event<CoverageMachine, OrderPhase, OrderInput, OrderAction>(
+        CoverageMachine {}, id, 1, e, options, { _version, raw => raw.clone() }, encode_order,
+    )?
+}
+
+priv fn expected_order_payload(cmd: OrderAction) -> (str, str) {
+    match cmd {
+        .Exit => ("exit", "0")
+        .Enter => ("enter", "1")
+        .Book(n) => ("book", std.json.encode(n))
+        .Review(n) => ("review", std.json.encode(n))
+        .Dispatch => ("ship", "2")
+    }
+}
+
+/// Every case runs in its own journal row from the independently reached source.
+pub fn check_order_catalogue(reopened: bool) needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    let cases = 0u64
+    for row in order_sources() {
+        let source = row.source
+        for input in order_inputs() {
+            let id = "catalogue-$cases"
+            cases += 1
+            let expected = order_contract(source, input)
+            let rev = if expected.is_accepted() { 1u64 } else { 0u64 }
+            let keys: Vec<str> = []
+            if expected is .Accepted(decision) {
+                for i in 0..decision.commands.len() {
+                    let (name, _) = expected_order_payload(decision.commands[i])
+                    keys.push("${id.len()}:$id/1/$i/${name.len()}:$name")
+                }
+            }
+            if !reopened {
+                let _ = flatline.workflow.init_workflow<CoverageMachine, OrderPhase, OrderInput, OrderAction>(
+                    CoverageMachine { start: source }, id, 1,
+                )?
+                let actual = order_apply(id, input, flatline.workflow.ApplyEventOptions {})?
+                assert actual.transition == expected && actual.revision == rev && actual.scheduled_keys == keys
+            }
+            let snapshot = flatline.workflow.Store.load_workflow(id)?
+            assert snapshot.revision == rev && snapshot.state_json == std.json.encode(expected.state_cloned())
+            let audit = flatline.workflow.Store.audit_log(id)?
+            assert audit.len() == 2 && audit[1].revision == rev && audit[1].event_name == std.text.show(input)
+            let intents = flatline.workflow.Store.list_intents(id)?
+            assert intents.len() == keys.len()
+            match expected {
+                .Accepted(d) => {
+                    assert audit[1].kind == .TransitionAccepted
+                    for i in 0..d.commands.len() {
+                        let (name, payload) = expected_order_payload(d.commands[i])
+                        assert intents[i].cmd_index == i && intents[i].idempotency_key == keys[i]
+                        assert intents[i].activity_name == name && intents[i].payload_json == payload
+                    }
+                }
+                .Ignored { reason, .. } => assert audit[1].kind == .TransitionIgnored && audit[1].detail == reason
+                .Rejected { reason, .. } => assert audit[1].kind == .TransitionRejected && audit[1].detail == reason
+            }
+        }
+    }
+    assert cases == 48
+}

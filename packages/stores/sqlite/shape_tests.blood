@@ -1,0 +1,54 @@
+namespace flatline.store.sqlite
+
+test "sqlite refuses malformed journal keys and field types before migration and on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("flatline-shape")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        for (table, expected, broken) in [
+            ("workflows", "dedupe_key TEXT UNIQUE", "dedupe_key TEXT"),
+            ("intents", "idempotency_key TEXT PRIMARY KEY", "idempotency_key TEXT"),
+            ("barrier_children", "PRIMARY KEY (barrier_id, child_workflow_id)", "PRIMARY KEY (child_workflow_id, barrier_id)"),
+            ("audit_log", "PRIMARY KEY (workflow_id, seq)", "PRIMARY KEY (seq)"),
+            ("intents", "attempt INTEGER NOT NULL", "attempt TEXT NOT NULL"),
+            ("timers", "fire_at_ns INTEGER NOT NULL", "fire_at_ns INTEGER"),
+            ("signals", "signal_id TEXT PRIMARY KEY", "signal_id TEXT"),
+            ("barriers", "barrier_id TEXT PRIMARY KEY", "barrier_id TEXT"),
+            ("queues", "paused INTEGER NOT NULL", "paused TEXT NOT NULL"),
+            ("schema_meta", "value TEXT NOT NULL", "value TEXT"),
+        ] {
+            let path = td.join("$table-$expected.db")?
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(std.text.replace(SCHEMA_DDL, expected, broken))?
+            let _ = db.exec("INSERT INTO schema_meta VALUES ('schema_version', '1')")?
+            assert (try init_schema(mut db, true)) is .Err(.InvalidState { detail }) && detail.contains(table)
+            let marker = sql_query_params(mut db, "SELECT value FROM schema_meta", [])?
+            assert marker.len() == 1 && cell_str(marker, 0, 0, "value")? == "1"
+            let _ = db.exec("DROP TABLE $table")?
+            let _ = db.exec(SCHEMA_DDL)?
+            if table == "schema_meta" {
+                let _ = db.exec("INSERT INTO schema_meta VALUES ('schema_version', '1')")?
+            }
+            init_schema(mut db, true)?
+            let rows = sql_query_params(mut db, "SELECT sql FROM sqlite_schema WHERE type='table' AND name='$table'", [])?
+            let original = cell_str(rows, 0, 0, "sql")?
+            assert original.contains(expected)
+            let _ = db.exec("DROP TABLE $table")?
+            let _ = db.exec(std.text.replace(original, expected, broken))?
+            if table == "schema_meta" {
+                let _ = db.exec("INSERT INTO schema_meta VALUES ('schema_version','2'), ('reader_version','2'), ('writer_version','2'), ('active_protocol','2'), ('migration_state','active')")?
+            }
+            let _ = db.exec(SCHEMA_DDL)?
+            assert (try init_schema(mut db)) is .Err(.InvalidState { detail }) && detail.contains(table)
+        }
+        let current = bsqlite.Database.open_rw(td.join("v2.db")?)?
+        defer bsqlite.Database.close(move current)
+        init_schema(mut current)?
+        let rows = sql_query_params(mut current, "SELECT sql FROM sqlite_schema WHERE type='table' AND name='signals'", [])?
+        let definition = cell_str(rows, 0, 0, "sql")?
+        let _ = current.exec("DROP TABLE signals")?
+        let _ = current.exec(std.text.replace(definition, "claim_generation INTEGER", "claim_generation TEXT"))?
+        let _ = current.exec(SCHEMA_DDL)?
+        assert (try init_schema(mut current)) is .Err(.InvalidState { detail }) && detail.contains("signals.claim_generation")
+    }
+}

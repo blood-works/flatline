@@ -1,0 +1,99 @@
+namespace flatline.runner
+
+test "workers skip unavailable definitions without starving ready peers" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    let seen = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move seen)
+    provide {
+        std.tasks.PoolTasks
+        std.sys.Clock.Test
+        flatline.workflow.Store.Memory(store.handle())
+        DispatchProbe(calls.share())
+        StubDriver(seen.share())
+    } {
+        let older = seed_typed_workflow_with_intent("A", "approval", "ocr", "publish")?
+        let newer = seed_typed_workflow_with_intent("B", "approval", "ocr", "publish")?
+        flatline.workflow.Store.migrate_definition(flatline.workflow.DefinitionMigration {
+            workflow_id: "A"
+            workflow_type: "approval"
+            expected_revision: 1
+            expected_definition: 1
+            target_definition: 2
+            accepted_events: ["activity.succeeded", "activity.failed", "activity.dead_letter", "activity.unknown_outcome"]
+            accepted_activities: ["publish"]
+            operator: "reviewer"
+            evidence_ref: "test-revision"
+        })?
+        for id in ["A", "B"] {
+            assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+                workflow_id: id.clone(), signal_id: id.clone(), signal_name: "approve"
+            })?
+        }
+
+        // With limit one, an incompatible first candidate must never hide B.
+        assert run_signal_pump_once("worker", 1_000_000, 1)?.delivered == 1
+        assert run_signal_pump_once("worker", 1_000_000, 1)?.claimed == 0
+        assert std.sync.Shared.with_mutex(seen) { mut log => log.clone() } == ["approval:B:B"]
+        assert run_signal_pump_once("restored", 1_000_000, 1, 2)?.delivered == 1
+        assert run_signal_pump_once("restored", 1_000_000, 1, 2)?.claimed == 0
+        assert std.sync.Shared.with_mutex(seen) { mut log => log.clone() } == ["approval:B:B", "approval:A:A"]
+
+        let cfg = test_queue_config("ocr", test_retry_policy()?)
+        assert poll_queue_once(cfg, "worker", .None, .None, 1)?.succeeded == 1
+        assert poll_queue_once(cfg, "worker", .None, .None, 1)?.claimed == 0
+        assert flatline.workflow.Store.load_intent(newer)?.status == .Succeeded
+        assert flatline.workflow.Store.load_intent(older)?.attempt == 0
+        assert std.sync.Shared.with_mutex(calls) { mut count => count } == 1
+        cfg.definition_version = 2
+        assert poll_queue_once(cfg, "restored", .None, .None, 1)?.succeeded == 1
+        assert poll_queue_once(cfg, "restored", .None, .None, 1)?.claimed == 0
+        assert flatline.workflow.Store.load_intent(older)?.status == .Succeeded
+        assert std.sync.Shared.with_mutex(calls) { mut count => count } == 2
+    }
+}
+
+test "temporary handler teardown preserves a suspended definition and its wake" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let original = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move original)
+    let temporary = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move temporary)
+    let v1 = HandlerRegistration {
+        scope: "team", workflow_type: "approval", definition_version: 1, handler_id: "once"
+    }
+    let v2 = HandlerRegistration {
+        scope: "team", workflow_type: "approval", definition_version: 2, handler_id: "twice"
+    }
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        validate_handlers([v1.clone()])?
+        let _ = seed_typed_workflow_with_intent("paused", "approval", "docs", "publish")?
+        assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+            workflow_id: "paused", signal_id: "wake", signal_name: "approve"
+        })?
+        let pending = flatline.workflow.Store.load_workflow("paused")?
+        let history = flatline.workflow.Store.audit_log("paused")?
+
+        // A second driver comes online while the first is unavailable. It
+        // cannot consume the pending wake even when it reuses the worker ID.
+        validate_handlers([v2.clone(), v1.clone()])?
+        provide { StubDriver(temporary.share()) } {
+            let result = run_signal_pump_once("shared", 1_000_000, 1, v2.definition_version)?
+            assert result.claimed == 0
+        }
+        assert std.sync.Shared.with_mutex(temporary) { mut log => log.is_empty() }
+        assert flatline.workflow.Store.load_workflow("paused")? == pending
+        assert flatline.workflow.Store.audit_log("paused")? == history
+
+        validate_handlers([v1.clone()])?
+        provide { StubDriver(original.share()) } {
+            assert run_signal_pump_once("shared", 1_000_000, 1, v1.definition_version)?.delivered == 1
+            assert run_signal_pump_once("shared", 1_000_000, 1, v1.definition_version)?.claimed == 0
+        }
+        assert std.sync.Shared.with_mutex(original) { mut log => log.clone() } == ["approval:paused:wake"]
+        assert flatline.workflow.Store.load_workflow("paused")?.definition_version == 1
+    }
+}

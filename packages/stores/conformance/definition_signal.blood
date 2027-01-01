@@ -1,0 +1,79 @@
+namespace flatline.store.conformance
+
+priv fn signal_migration(id: str) -> flatline.workflow.DefinitionMigration {
+    flatline.workflow.DefinitionMigration {
+        workflow_id: id.clone(), workflow_type: "", expected_revision: 0, expected_definition: 1,
+        target_definition: 2, accepted_events: ["new-event"], operator: "reviewer", evidence_ref: "ticket-17"
+    }
+}
+
+/// A v1 consumer cannot decode this event. The operator cannot evict a live consumer.
+pub fn seed_definition_signal(id: str) -> flatline.workflow.SignalRecord
+    needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError } {
+    open_receiver(id)?
+    assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        workflow_id: id.clone(), signal_id: "signal-$id", signal_name: "new-event", payload_json: "42"
+    })?
+    let claims = flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "worker", 0, 1_000_000_000, 1)?
+    assert claims.len() == 1 && claims[0].claim_generation == 1
+    assert (try flatline.workflow.Store.migrate_definition(signal_migration(id))) is .Err(.InvalidState { .. })
+    assert (try flatline.workflow.quarantine_workflow(id, 0, repair_evidence())) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.audit_log(id)?.len() == 1
+    claims[0].clone()
+}
+
+/// At exact expiry only a compatible definition or quarantine may take over.
+pub fn move_definition_signal(id: str) needs { flatline.workflow.Store, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    let req = signal_migration(id)
+    req.accepted_events = []
+    assert (try flatline.workflow.Store.migrate_definition(req)) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.load_workflow(id)?.revision == 0
+    assert flatline.workflow.Store.audit_log(id)?.len() == 1
+    if id == "hold" {
+        flatline.workflow.quarantine_workflow(id, 0, repair_evidence())?
+    } else {
+        flatline.workflow.Store.migrate_definition(signal_migration(id))?
+    }
+    let log = flatline.workflow.Store.audit_log(id)?
+    assert log.len() == 2 && log[1].kind == .DefinitionMigrated
+}
+
+/// Roll the clock back into the old lease after reopening. Expiry alone cannot fence this ack.
+pub fn verify_definition_signal(old: flatline.workflow.SignalRecord)
+    needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError } {
+    let id = old.workflow_id.clone()
+    let wf = flatline.workflow.Store.load_workflow(id)?
+    assert wf.revision == 1 && wf.state_json == "0"
+    assert (try flatline.workflow.Store.ack_signal(old, 0)) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "worker", 0, 1000, 1)?.is_empty()
+    if id == "hold" {
+        assert wf.definition_version == 0
+        assert flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "worker", 0, 1000, 1, 2)?.is_empty()
+        let req = signal_migration(id)
+        req.expected_revision = 1
+        req.expected_definition = 0
+        flatline.workflow.Store.migrate_definition(req)?
+    }
+    let fresh = flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "worker", 0, 1000, 1, 2)?
+    assert fresh.len() == 1 && fresh[0].claim_generation == 2 && fresh[0].signal_id == old.signal_id
+    assert fresh[0].signal_name == old.signal_name && fresh[0].payload_json == old.payload_json
+    assert (try flatline.workflow.Store.ack_signal(old, 0)) is .Err(.InvalidState { .. })
+    flatline.workflow.Store.ack_signal(fresh[0], 0)?
+    assert flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "worker", 0, 1000, 1, 2)?.is_empty()
+    assert flatline.workflow.Store.list_intents(id)?.is_empty()
+}
+
+test "memory expired signal permits migration and quarantine" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        for id in ["move", "hold"] {
+            let old = seed_definition_signal(id)?
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            move_definition_signal(id)?
+            std.sys.Clock.Test.reset()
+            verify_definition_signal(old)?
+        }
+    }
+}

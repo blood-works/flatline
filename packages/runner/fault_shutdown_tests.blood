@@ -1,0 +1,108 @@
+namespace flatline.runner
+
+// The database commits normally. Keep the response inside the store boundary
+// until a second task has observed the lease and requested a graceful stop.
+priv layer Store.DelayedClaim(
+    move committed: std.tasks.CancelSource,
+    move shutdown: std.tasks.CancelSource,
+): flatline.workflow.Store needs { flatline.workflow.Store, std.tasks.Tasks } {
+    defer std.tasks.CancelSource.close(move committed)
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    fn claim_next_due(
+        queue: str,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        definition_version: u32,
+    ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        let result = flatline.workflow.Store.claim_next_due(queue, owner, now_ns, lease_ttl_ns, definition_version)?
+        if result is .Some(_) {
+            committed.cancel()
+            if !shutdown.token().wait_timeout(10_000_000_000) {
+                fail flatline.workflow.StoreError.FaultInjected { op: "shutdown did not arrive" }
+            }
+        }
+        result
+    }
+    ..
+}
+
+test "sqlite shutdown during a committed claim drains one ticket and parks an ambiguous reply" {
+    provide {
+        std.sys.SystemFs
+        std.sys.SystemEnv
+        std.sys.Clock.Live
+        std.sys.Stdio.Null
+        std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-shutdown")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for name in ["ok", "unknown"] {
+            let path = dir.join("${name}.db")?
+            let id = "waiting"
+            let key = flatline.workflow.new_idempotency_key(id, 1, 0, name)?
+            let shutdown = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move shutdown)
+            let committed = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move committed)
+            {
+                let store = flatline.store.sqlite.Store.open(path)?
+                defer flatline.store.sqlite.Store.close(move store)
+                provide {
+                    flatline.store.sqlite.Store.Sqlite(store.handle())
+                    Store.DelayedClaim(committed.share(), shutdown.share())
+                    OutcomeRouterExecutor
+                    NoopWorkflowDriver
+                } {
+                    let keys = seed_workflow_with_intents(id, "orders", [name.clone()])?
+                    assert keys == [key.clone()]
+                    let cfg = Config {
+                        worker_id: "drain"
+                        queues: [QueueConfig {
+                            queue: "orders", max_concurrency: 1, retry_policy: test_retry_policy()?,
+                            lease_ttl_ns: 30_000_000_000, heartbeat_interval_ns: 5_000_000_000,
+                        }]
+                    }
+                    scope {
+                        let running = fork {
+                            let stop = shutdown.share()
+                            defer std.tasks.CancelSource.close(move stop)
+                            run_until_cancelled(cfg, stop)?
+                        }
+                        let ready = committed.token().wait_timeout(10_000_000_000)
+                        let before = try flatline.workflow.Store.load_intent(key)
+                        shutdown.cancel()
+                        let stats = std.tasks.Task.join(move running)?
+                        assert ready
+                        let held = before?
+                        assert held.status == .InFlight && held.attempt == 1
+                        assert stats.claimed == 1 && stats.retried == 0
+                        assert stats.succeeded == (if name == "ok" { 1u64 } else { 0u64 })
+                        assert stats.unknown_outcomes == 1 - stats.succeeded
+                    }
+                }
+            }
+            for _pass in 0..2 {
+                let reopened = flatline.store.sqlite.Store.open(path)?
+                defer flatline.store.sqlite.Store.close(move reopened)
+                provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+                    let result = flatline.workflow.Store.load_intent(key)?
+                    assert result.attempt == 1 && result.lease_owner.is_empty()
+                    if name == "ok" {
+                        assert result.status == .Succeeded && result.output_json == "{\"ok\":true}"
+                    } else {
+                        assert result.status == .UnknownOutcome && result.error_detail == "ambiguous rpc"
+                    }
+                    assert flatline.workflow.Store.recover_expired(.None, std.u64.MAX, 10)? == []
+                    assert flatline.workflow.Store.claim_next_due("orders", "drain", 1, 100)? == .None
+                    let history = flatline.workflow.Store.audit_log(id)?
+                    assert history.len() == 3
+                    assert history[2].kind == (if name == "ok" {
+                        flatline.workflow.AuditKind.ActivityCompleted
+                    } else { flatline.workflow.AuditKind.ActivityUnknownOutcome })
+                }
+            }
+        }
+    }
+}

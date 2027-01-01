@@ -1,0 +1,447 @@
+namespace flatline.example.demo
+
+// Copied only into the disposable build used by scripts/fault_transactions.py.
+priv const FAULT_TTL: u64 = 3_600_000_000_000
+priv const FAULT_TICK: u64 = 60_000_000_000
+
+priv fn fault_audit(revision: u64, kind: flatline.workflow.AuditKind) -> flatline.workflow.AuditEntry {
+    flatline.workflow.AuditEntry {
+        workflow_id: "batch"
+        revision
+        kind
+        seq: 0
+        at_ns: 1
+    }
+}
+
+priv fn fault_intent(name: str, index: u64) -> flatline.workflow.ActivityIntent fails { flatline.workflow.KeyError } {
+    flatline.workflow.ActivityIntent {
+        idempotency_key: flatline.workflow.new_idempotency_key("batch", 1, index, name)?
+        workflow_id: "batch"
+        workflow_revision: 1
+        cmd_index: index
+        activity_name: name.clone()
+        payload_json: r#"{"amount":12}"#
+        status: .Pending
+    }
+}
+
+priv fn fault_step(step: str) -> str needs { flatline.workflow.Store, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails {
+    std.sys.IoError,
+    flatline.workflow.StoreError, flatline.workflow.KeyError, std.json.Bad,
+} {
+    let charge = fault_intent("charge", 0)?
+    let ship = fault_intent("ship", 1)?
+    let timer = flatline.workflow.TimerRecord {
+        timer_id: "cancel"
+        workflow_id: "batch"
+        event_name: "wake"
+        kind: .OneShot
+        fire_at_ns: FAULT_TICK
+    }
+    match step {
+        "read" => {
+            let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {})?
+            let intents = flatline.workflow.Store.list_intents("batch")?
+            let audit = flatline.workflow.Store.audit_log("batch")?
+            return "READ ${std.json.encode(workflows)} ${std.json.encode(intents)} ${std.json.encode(audit)}"
+        }
+        "create" => {
+            let _ = flatline.workflow.Store.create_workflow(flatline.workflow.SnapshotEnvelope {
+                workflow_id: "batch"
+                workflow_type: "fault"
+                schema_version: 1
+                revision: 0
+                state_json: "0"
+            }, .Some("order-1"), fault_audit(0, .Initialized))?
+        }
+        "schedule" => flatline.workflow.Store.schedule_timer(timer)?
+        "cancel-submission" => {
+            // v1 encoded cancellation in application state, before Closure existed.
+            let next = flatline.workflow.Store.load_workflow("batch")?
+            next.revision = 1
+            next.state_json = r#"{"cancelled":"cancel-17"}"#
+            next.status_tag = "Cancelled"
+            let note = fault_audit(1, .TransitionAccepted)
+            note.event_name = "Cancel"
+            note.detail = "cancel-17"
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0, next, audit: note
+            })?
+        }
+        "occupy" => {
+            let id = flatline.workflow.new_intent_signal_id(charge.idempotency_key, 1, "succeeded")?
+            let inserted = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                signal_id: id, workflow_id: "batch", signal_name: "approved",
+                payload_json: "prior public approval", created_at_ns: 1
+            })?
+            if !inserted { return "DUPLICATE" }
+        }
+        "send" | "resend" => {
+            let _ = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                signal_id: if step == "send" { "approval" } else { "recheck" }
+                workflow_id: "batch"
+                signal_name: "approved"
+                created_at_ns: if step == "send" { 1 } else { 0 }
+            })?
+        }
+        "claim" => {
+            let rows = flatline.workflow.Store.claim_pending_signals(.Some("batch"), "worker", 1, FAULT_TTL, 1)?
+            if rows.len() != 1 {
+                fail flatline.workflow.StoreError.InvalidState { detail: "expected one approval" }
+            }
+        }
+        "advance" => {
+            let approval = std.json.decode<flatline.workflow.SignalRecord>(std.sys.Env.var("FAULT_APPROVAL") ?? "")?
+            let next = flatline.workflow.Store.load_workflow("batch")?
+            next.state_json = "1"
+            next.revision = 1
+            let once = timer.clone()
+            once.timer_id = "once"
+            let cron = timer.clone()
+            cron.timer_id = "cron"
+            cron.kind = .Cron { expr: "* * * * *", missed: .CatchUp }
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0
+                next
+                intents: [charge, ship]
+                timers: [once, cron]
+                cancel_timer_ids: ["cancel"]
+                barrier: .Some(flatline.workflow.BatchBarrier {
+                    barrier_id: "join"
+                    parent_workflow_id: "batch"
+                    completion_event: "joined"
+                    total: 2
+                })
+                ack_signal: .Some(approval)
+                audit: fault_audit(1, .TransitionAccepted)
+            })?
+        }
+        "timers" | "catchup" => {
+            let _ = flatline.workflow.Store.claim_due_timers(FAULT_TICK * 3, 3)?
+        }
+        "retry-charge" | "retry-ship" => {
+            // The legacy handler's fixed one-retry policy is external to 0.1.0 journals.
+            // Use that same handler after explicit version binding. One deadline is
+            // far ahead and the other is due by the first cold reopen.
+            let key = if step == "retry-charge" { charge.idempotency_key } else { ship.idempotency_key }
+            let delay = if step == "retry-charge" { FAULT_TTL } else { 1u64 }
+            let policy = flatline.workflow.RetryPolicy.exponential_capped(
+                delay, delay, 1, .Range { min_bps: 10000, max_bps: 10000 },
+            ) catch { _ => fail flatline.workflow.StoreError.InvalidState { detail: "invalid retry policy" } }
+            let ticket = flatline.workflow.begin_activity(key, "worker", FAULT_TTL) catch {
+                flatline.workflow.WorkflowError.IntentNotReady { next_attempt_at_ns, .. } => return "EARLY $next_attempt_at_ns"
+                _ => fail flatline.workflow.StoreError.InvalidState { detail: "retry claim failed" }
+            }
+            let _ = flatline.workflow.fail_activity(
+                move ticket, policy, true, .SendToDeadLetter, "synthetic retry", 0, .None,
+            ) catch { _ => fail flatline.workflow.StoreError.InvalidState { detail: "retry settlement failed" } }
+        }
+        "take-charge" | "take-ship" => {
+            let key = if step == "take-charge" { charge.idempotency_key } else { ship.idempotency_key }
+            let _ = flatline.workflow.Store.claim_intent(key, "worker", 1, FAULT_TTL)?
+        }
+        "paid" | "dead" | "sent" => {
+            let key = if step == "paid" { charge.idempotency_key } else { ship.idempotency_key }
+            let intent = flatline.workflow.Store.load_intent(key)?
+            let audit = fault_audit(intent.workflow_revision, .ActivityCompleted)
+            audit.idempotency_key = key.clone()
+            if step == "dead" {
+                intent.status = .DeadLetter
+                intent.retry_attempt = 2
+                intent.error_detail = "provider rejected"
+                audit.kind = .ActivityDeadLettered
+            } else {
+                intent.status = .Succeeded
+                intent.output_json = "42"
+            }
+            flatline.workflow.Store.update_intent(intent.attempt, "worker", intent, audit)?
+        }
+        "partial" | "duplicate" | "conflict" | "complete" | "converge" => {
+            let child = if step == "complete" || step == "converge" { "ship" } else { "charge" }
+            let outcome = match step {
+                "complete" => flatline.workflow.ChildOutcome.DeadLettered
+                "conflict" => flatline.workflow.ChildOutcome.Failed
+                _ => flatline.workflow.ChildOutcome.Succeeded
+            }
+            let _ = flatline.workflow.Store.record_child_outcome("join", child, outcome, 5)?
+        }
+        "result" => {
+            let key = std.sys.Env.var("FAULT_KEY") ?? ""
+            let intent = flatline.workflow.Store.load_intent(key)?
+            let audit = fault_audit(intent.workflow_revision, .ActivityCompleted)
+            audit.workflow_id = intent.workflow_id.clone()
+            audit.idempotency_key = key.clone()
+            intent.status = .Succeeded
+            intent.output_json = std.sys.Env.var("FAULT_OUTPUT") ?? "42"
+            flatline.workflow.Store.update_intent(1, "worker", intent, audit)?
+        }
+        "order-new" => {
+            let _ = flatline.workflow.init_workflow_deduped<CoverageMachine, OrderPhase, OrderInput, OrderAction>(
+                CoverageMachine {}, "batch", 1, flatline.workflow.InitWorkflowOptions { workflow_type: "fault" },
+            ) catch { _ => fail flatline.workflow.StoreError.InvalidState { detail: "init failed" } }
+        }
+        "order-pay" | "order-ship" | "order-refresh" => {
+            let event = match step {
+                "order-pay" => OrderInput.Pay(10)
+                "order-ship" => OrderInput.Ship
+                _ => OrderInput.Refresh
+            }
+            let result = flatline.workflow.apply_event<CoverageMachine, OrderPhase, OrderInput, OrderAction>(
+                CoverageMachine {}, "batch", 1, event, flatline.workflow.ApplyEventOptions {},
+                { _version, raw => raw.clone() }, encode_order,
+            ) catch {
+                flatline.workflow.WorkflowError.Store(err) => fail err
+                _ => fail flatline.workflow.StoreError.InvalidState { detail: "decision failed" }
+            }
+            let outcome = match result.transition {
+                .Accepted(_) => "accepted"
+                .Ignored { reason, .. } => "ignored-$reason"
+                .Rejected { reason, .. } => "rejected-$reason"
+            }
+            return "$outcome ${result.revision} ${std.json.encode(result.scheduled_keys)}"
+        }
+        "saga-new" | "saga-start" | "saga-advance" | "saga-accept" | "saga-reject" | "saga-receipt" => {
+            recovery_event(step) catch {
+                flatline.workflow.WorkflowError.Store(err) => fail err
+                err => fail flatline.workflow.StoreError.InvalidState { detail: std.text.show(err) }
+            }
+        }
+        "saga-claim" => {
+            let _ = flatline.workflow.Store.claim_intent(std.sys.Env.var("FAULT_KEY") ?? "", "worker", std.sys.Clock.wall().ns.to_u64(), FAULT_TTL)?
+        }
+        "decline" => {
+            let key = std.sys.Env.var("FAULT_KEY") ?? ""
+            let intent = flatline.workflow.Store.load_intent(key)?
+            let audit = fault_audit(intent.workflow_revision, .ActivityFailed)
+            audit.idempotency_key = key.clone()
+            intent.status = .Failed
+            intent.error_detail = "refund declined"
+            flatline.workflow.Store.update_intent(1, "worker", intent, audit)?
+        }
+        // Candidate operations
+        "repeat-start" | "changed-start" => {
+            let amount = if step == "repeat-start" { 12u64 } else { 13u64 }
+            let _ = flatline.workflow.start_workflow<CoverageMachine, OrderPhase, OrderInput, OrderAction, u64>(
+                CoverageMachine {}, "proposed", 1, flatline.workflow.InitWorkflowOptions {
+                    workflow_type: "fault", dedupe_key: .Some("order-1")
+                }, amount, { n => OrderInput.Pay(n) }, flatline.workflow.ApplyEventOptions {}, [], encode_order,
+            ) catch {
+                flatline.workflow.WorkflowError.Store(err) => fail err
+                _ => fail flatline.workflow.StoreError.InvalidState { detail: "start failed" }
+            }
+        }
+        _ if step.starts_with("race-") => return race_step(step)?
+        "join" | "second-join" => flatline.workflow.Store.create_barrier(flatline.workflow.BatchBarrier {
+            barrier_id: if step == "join" { "join" } else { "other" }, parent_workflow_id: "batch", completion_event: "joined", total: 1,
+        })?
+        "stranger" | "wrong-join" => {
+            let barrier = if step == "stranger" { "join" } else { "other" }
+            let id = if step == "stranger" { "stranger" } else { "child" }
+            let _ = flatline.workflow.Store.record_child_outcome(barrier, id, .Succeeded, 1)?
+        }
+        "child" | "changed" | "other" | "elsewhere" => {
+            let audit = fault_audit(0, .Initialized)
+            audit.workflow_id = "child"
+            let result = flatline.workflow.Store.create_workflow(flatline.workflow.SnapshotEnvelope {
+                workflow_id: "child"
+                workflow_type: "charge"
+                parent_workflow_id: if step == "elsewhere" { "elsewhere" } else { "batch" }
+                barrier_id: if step == "other" { "other" } else { "join" }
+                schema_version: 1
+                revision: 0
+                state_json: if step == "changed" { "13" } else { "12" }
+            }, .Some("batch-child-1"), audit)?
+            if result is .Deduplicated { .. } {
+                return "DUPLICATE"
+            }
+        }
+        "schedule-child" => {
+            let next = flatline.workflow.Store.load_workflow("child")?
+            next.revision = 1
+            let child = fault_intent("charge", 0)?
+            child.workflow_id = "child"
+            child.idempotency_key = flatline.workflow.new_idempotency_key("child", 1, 0, "charge")?
+            child.payload_json = r#"{"scope":"shop","operation":"order-1-part-1","amount":12}"#
+            let audit = fault_audit(1, .TransitionAccepted)
+            audit.workflow_id = "child"
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0, next, intents: [child], audit,
+            })?
+        }
+        "report" | "child-done" => {
+            let intent = flatline.workflow.Store.load_intent("5:child/1/0/6:charge")?
+            if intent.status != .Succeeded {
+                fail flatline.workflow.StoreError.InvalidState { detail: "child has no confirmed receipt" }
+            }
+            if step == "report" {
+                let _ = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                    signal_id: "child-report-1", workflow_id: "batch", signal_name: "receipt",
+                    created_at_ns: 1, payload_json: intent.output_json.clone(),
+                })?
+            } else {
+                let _ = flatline.workflow.Store.record_child_outcome("join", "child", .Succeeded, 1)?
+            }
+        }
+        "consume" => {
+            let rows = flatline.workflow.Store.claim_pending_signals(.Some("batch"), "parent", 1, FAULT_TTL, 1)?
+            if rows.is_empty() { return "EMPTY" }
+            let sig = rows[0].clone()
+            let next = flatline.workflow.Store.load_workflow("batch")?
+            let rev = next.revision
+            let state = match sig.signal_name {
+                "joined" if next.state_json == "0" => "1"
+                "receipt" if next.state_json == "0" => "2"
+                "joined" if next.state_json == "2" => "3"
+                "receipt" if next.state_json == "1" => "3"
+                _ => fail flatline.workflow.StoreError.InvalidState { detail: "unexpected report" }
+            }
+            next.state_json = state.clone()
+            next.revision = rev + 1
+            let intents = Vec.new<flatline.workflow.ActivityIntent>()
+            if state == "3" {
+                let decision = fault_intent("final", 0)?
+                decision.workflow_revision = 2
+                decision.idempotency_key = flatline.workflow.new_idempotency_key("batch", 2, 0, "final")?
+                intents.push(decision)
+            }
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: rev, next, intents, ack_signal: .Some(sig), audit: fault_audit(rev+1, .TransitionAccepted),
+            })?
+        }
+        "recover" => {
+            let _ = flatline.workflow.Store.recover_expired(.None, 1, 10)?
+        }
+        "original" | "restored" => {
+            // The operation ID lives in the immutable command payload. It stays
+            // the same when restoring a backup and inserting a prior command.
+            let restored = step == "restored"
+            let first = fault_intent("charge", if restored { 1 } else { 0 })?
+            first.payload_json = r#"{"scope":"shop","operation":"order-1-part-1","amount":12}"#
+            let intents = Vec.new<flatline.workflow.ActivityIntent>()
+            if restored {
+                intents.push(fault_intent("notify", 0)?)
+            }
+            intents.push(first)
+            let second = fault_intent("charge", if restored { 2 } else { 1 })?
+            second.payload_json = r#"{"scope":"shop","operation":"order-1-part-2","amount":12}"#
+            intents.push(second)
+            let next = flatline.workflow.Store.load_workflow("batch")?
+            next.state_json = "1"
+            next.revision = 1
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0
+                next
+                intents
+                audit: fault_audit(1, .TransitionAccepted)
+            })?
+        }
+        "reserve" | "park" | "review" | "receipt" => {
+            let key = std.sys.Env.var("FAULT_KEY") ?? ""
+            if step == "reserve" {
+                let _ = flatline.workflow.Store.claim_intent(key, "worker", 1, if std.sys.Env.var("FAULT_SHORT").is_some() { 2_000_000_000 } else { FAULT_TTL })?
+            } else if step == "review" {
+                let _ = flatline.workflow.Store.reconcile_intent_record(
+                    key, 1, .ConfirmedSucceeded { output_json: std.sys.Env.var("FAULT_OUTPUT") ?? "42" }, 2,
+                    flatline.workflow.OperatorEvidence { actor: "reviewer", reference: std.sys.Env.var("FAULT_REFERENCE") ?? "shop/order-1-part-1/42" },
+                )?
+            } else {
+                let intent = flatline.workflow.Store.load_intent(key)?
+                let audit = fault_audit(intent.workflow_revision, .ActivityCompleted)
+                audit.idempotency_key = key.clone()
+                audit.workflow_id = intent.workflow_id.clone()
+                if step == "park" {
+                    intent.status = .UnknownOutcome
+                    intent.error_detail = "receipt missing"
+                    audit.kind = .ActivityUnknownOutcome
+                } else {
+                    intent.status = .Succeeded
+                    intent.output_json = "43"
+                }
+                flatline.workflow.Store.update_intent(intent.attempt, "worker", intent, audit)?
+            }
+        }
+        "migrate" => {
+            let old = flatline.workflow.Store.load_workflow("batch")?
+            flatline.workflow.Store.migrate_definition(flatline.workflow.DefinitionMigration {
+                workflow_id: "batch"
+                workflow_type: "fault"
+                expected_revision: old.revision
+                expected_definition: 0
+                target_definition: 1
+                operator: "fixture"
+                evidence_ref: "fault-v1"
+                accepted_events: [
+                    "wake", "approved", "joined", "receipt",
+                    "activity.unknown_outcome", "activity.dead_letter", "activity.succeeded", "activity.failed",
+                ]
+                accepted_activities: ["reserve", "charge", "ship", "refund", "release", "exit", "book", "enter"]
+            })?
+        }
+        "stale" | "ack" => {
+            let approval = std.json.decode<flatline.workflow.SignalRecord>(std.sys.Env.var("FAULT_APPROVAL") ?? "")?
+            flatline.workflow.Store.ack_signal(approval, 1)?
+        }
+        "replay" | "retry-replay" => {
+            let reviewed = if step == "retry-replay" { 2u64 } else { 1u64 }
+            let _ = flatline.workflow.Store.replay_dead_letter(
+                ship.idempotency_key, reviewed, 1, "operator clearance",
+                flatline.workflow.OperatorEvidence { actor: "operator", reference: "ship-$reviewed", late_effect_excluded: true },
+            ) catch {
+                flatline.workflow.StoreError.StaleAttempt { expected_attempt, actual_attempt } => return "STALE $expected_attempt $actual_attempt"
+                err => fail err
+            }
+        }
+        _ => fail flatline.workflow.StoreError.InvalidState { detail: "unknown fault step" }
+    }
+    "COMMIT"
+}
+
+priv fn fault_run() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let step = std.sys.Env.var("FAULT_STEP") ?? ""
+    let result = fault_step(step) catch {
+        flatline.workflow.StoreError.Conflict { .. } => "CONFLICT"
+        flatline.workflow.StoreError.NotClaimable { .. } => "NOT-CLAIMABLE"
+        flatline.workflow.StoreError.AlreadyExists { .. } => "EXISTS"
+        flatline.workflow.StoreError.Backend { detail } => "BACKEND $detail"
+        flatline.workflow.StoreError.InvalidState { detail } => "INVALID $detail"
+        _ => "UNEXPECTED"
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("$result\n"))?
+    if step != "read" {
+        // The supervisor kills this writer before its caller receives the result.
+        let _ = std.sys.Stdio.read_all_bytes(1)?
+    }
+}
+
+pub fn main() fails { std.sys.IoError, flatline.workflow.StoreError } {
+    provide {
+        std.sys.SystemFs
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemStdio
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.awslc.Sys
+        crypto.awslc.Live
+        tls.awslc.Sys
+        tls.awslc.Live
+    } {
+        if std.sys.Env.var("FLATLINE_PG_URL") is .Some(url) {
+            let store = flatline.store.pg.Store.open_url(url, std.sys.Env.var("FAULT_UPGRADE").is_some())?
+            defer flatline.store.pg.Store.close(move store)
+            provide { flatline.store.pg.Store.Postgres(store) } {
+                fault_run()?
+            }
+        } else {
+            let store = flatline.store.sqlite.Store.open("journal.db", std.sys.Env.var("FAULT_UPGRADE").is_some())?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                fault_run()?
+            }
+        }
+    }
+}

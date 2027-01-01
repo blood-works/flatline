@@ -1,0 +1,34 @@
+namespace flatline.runner
+
+// FL-37 R03. A failed authority check with an otherwise live lease must
+// not reach the executor. The next healthy operation is the control.
+test "FL-37 failed final heartbeat prevents dispatch while the provider is available" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide {
+        std.tasks.PoolTasks
+        std.sys.Clock.Test
+        flatline.workflow.Store.Memory(store.handle())
+        DispatchProbe(calls.share())
+    } {
+        let cfg = test_queue_config("pay", test_retry_policy()?)
+        let keys = seed_workflow_with_intents("isolated", "pay", ["charge", "control"])?
+        let ticket = flatline.workflow.begin_activity(keys[0], "old", cfg.lease_ttl_ns)?
+        store.fail_next("heartbeat_intent")
+        let report = execute_claimed_ticket(move ticket, cfg, .None, 1)?
+        assert std.sync.Shared.with_mutex(calls) { mut n => n } == 0
+        assert report.final_status == .UnknownOutcome && !report.retried
+        let parked = flatline.workflow.Store.load_intent(keys[0])?
+        assert parked.status == .UnknownOutcome && parked.attempt == 1
+        assert parked.error_detail == "lease could not be verified before dispatch"
+        assert (try flatline.workflow.Store.claim_intent(keys[0], "new", 1, cfg.lease_ttl_ns)) is .Err(.NotClaimable { .. })
+
+        let other = flatline.workflow.begin_activity(keys[1], "new", cfg.lease_ttl_ns)?
+        let drained = execute_claimed_ticket(move other, cfg, .None, 2)?
+        assert drained.final_status == .Succeeded
+        assert std.sync.Shared.with_mutex(calls) { mut n => n } == 1
+        assert flatline.workflow.Store.load_intent(keys[0])? == parked
+    }
+}

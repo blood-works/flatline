@@ -1,0 +1,74 @@
+namespace flatline.store.sqlite
+
+test "sqlite atomic purchase starts preserve one decision under racing retries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("flatline-start-race")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("start.db")?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        {
+            let store = Store.open(path)?
+            defer Store.close(move store)
+            let peer = Store.open(path)?
+            defer Store.close(move peer)
+            provide { Store.Sqlite(store.handle()) } {
+                flatline.store.conformance.verify_purchase_rollback()?
+                for key in ["same", "changed", "same-id"] {
+                    let amount = if key == "changed" { 500000u64 } else { 10000u64 }
+                    let other_id = if key == "same-id" { "first-$key" } else { "second-$key" }
+                    scope {
+                        let first = fork {
+                            try flatline.store.conformance.submit_purchase(key, "first-$key", 10000, "a-$key")
+                        }
+                        let second = provide { Store.Sqlite(peer.handle()) } {
+                            try flatline.store.conformance.submit_purchase(key, other_id, amount, "b-$key")
+                        }
+                        let left = std.tasks.Task.join_ok(move first)
+                        flatline.store.conformance.verify_purchase_race(key, left, second)
+                    }
+                }
+            }
+        }
+        for closed in [false, true] {
+            let reopened = Store.open(path)?
+            defer Store.close(move reopened)
+            provide { Store.Sqlite(reopened.handle()) } {
+                flatline.store.conformance.verify_purchase_repeat("same", closed)?
+                flatline.store.conformance.verify_purchase_repeat("changed", closed)?
+                flatline.store.conformance.verify_purchase_repeat("same-id", closed)?
+            }
+        }
+    }
+}
+
+test "sqlite atomic purchase rollback at every journal write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("flatline-start-cut")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("start.db")?
+        {
+            let store = Store.open(path)?
+            defer Store.close(move store)
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            provide { Store.Sqlite(store.handle()) } {
+                for (operation, table, predicate) in flatline.store.conformance.purchase_cut_points() {
+                    let _ = db.exec(
+                        "CREATE TRIGGER cut_start AFTER $operation ON $table WHEN $predicate BEGIN SELECT RAISE(ABORT, 'start interrupted'); END;",
+                    )?
+                    let result = try flatline.store.conformance.submit_purchase("cut", "cut", 10000, "cut")
+                    assert result is .Err(.Store(.Backend { .. }))
+                    let _ = db.exec("DROP TRIGGER cut_start")?
+                    flatline.store.conformance.verify_aborted_purchase()?
+                }
+            }
+        }
+        for _i in 0..2 {
+            let store = Store.open(path)?
+            defer Store.close(move store)
+            provide { Store.Sqlite(store.handle()) } {
+                flatline.store.conformance.verify_aborted_purchase()?
+            }
+        }
+    }
+}

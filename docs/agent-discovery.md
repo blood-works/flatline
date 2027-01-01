@@ -33,10 +33,10 @@ unwired export warning because the starter greeting remained unchanged.
 
 ### Live delivery check
 
-Run `python3 tools/agents/test_codex_discovery.py` for a read-only Codex
+Run `bun test tools/agents/test_codex_discovery.test.ts` for offline hook unit checks, or `bun tools/agents/test_codex_discovery.test.ts` for a read-only Codex
 registration check in a disposable package. After reviewing the commands
 in `/hooks`, add `--live` to run six new Codex tasks using your account.
-This [live runner](../tools/agents/test_codex_discovery.py) refuses to start
+This [live runner](../tools/agents/test_codex_discovery.test.ts) refuses to start
 agents if any handler is missing, disabled or untrusted. It supplies no
 additional context. It checks actual CLI invocations, package choices,
 unchanged instructions and native and VM test results. Read the returned
@@ -96,9 +96,9 @@ counts. Use a separate agent for an input-only task such as the discount
 calculation. No library should be added there. Record if an agent chose a
 reasonable alternative or never considered the library.
 
-The [installer suite](../tools/agents/test_install.py) replays deterministic
+The [installer suite](../tools/agents/test_install.ts) replays deterministic
 checks with a temporary user prefix and fresh projects, including the
 [controller produced in the guided run](../.agents/skills/blood-state-machines/references/turnstile.blood.in).
-Run `python3 tools/agents/test_install.py /absolute/path/to/flatline` after
+Run `bun tools/agents/test_install.ts /absolute/path/to/flatline` after
 building the CLI. This checks the delivered tools and examples. Agent choices
 require separate fresh sessions.

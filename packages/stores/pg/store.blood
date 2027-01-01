@@ -4,15 +4,11 @@ namespace flatline.store.pg
 /// Structurally `Shareable` and linearly tracked by `Pool`; close via `Store.close`.
 pub struct Store {
     priv pool: sql.pg.Pool
+    priv injected_clock: bool = false
 }
 
 priv struct TxStoreError {
     err: flatline.workflow.StoreError
-}
-
-priv struct PlannedRecovery {
-    intent: flatline.workflow.ActivityIntent
-    signal: flatline.workflow.SignalRecord
 }
 
 priv struct PlannedTimerFire {
@@ -28,7 +24,7 @@ priv const STMT_INSERT_AUDIT: u64 = 2
 priv const STMT_INSERT_INTENT: u64 = 3
 priv const STMT_INSERT_TIMER: u64 = 4
 priv const STMT_INSERT_BARRIER: u64 = 5
-priv const STMT_INSERT_SIGNAL_IGNORE: u64 = 6
+priv const STMT_TRY_INSERT_SIGNAL: u64 = 6
 priv const STMT_IS_QUEUE_PAUSED: u64 = 7
 priv const STMT_IS_QUEUE_PAUSED_LOCKED: u64 = 8
 priv const STMT_SET_QUEUE_PAUSED: u64 = 9
@@ -48,8 +44,7 @@ priv const STMT_AUDIT_LOG: u64 = 22
 priv const STMT_LOAD_INTENT: u64 = 23
 priv const STMT_LOCK_INTENT: u64 = 24
 priv const STMT_LIST_INTENTS: u64 = 25
-priv const STMT_LIST_DEAD_LETTERS_QUEUE: u64 = 26
-priv const STMT_LIST_DEAD_LETTERS_ALL: u64 = 27
+priv const STMT_LIST_OUTCOMES_ALL: u64 = 27
 priv const STMT_CLAIM_NEXT_DUE: u64 = 28
 priv const STMT_CLAIM_UPDATE_INTENT: u64 = 29
 priv const STMT_HEARTBEAT_INTENT: u64 = 30
@@ -65,13 +60,14 @@ priv const STMT_CLAIM_DUE_TIMERS: u64 = 39
 priv const STMT_UPDATE_FIRED_TIMER: u64 = 40
 priv const STMT_CLAIM_SIGNALS_WF: u64 = 41
 priv const STMT_CLAIM_SIGNALS_ALL: u64 = 42
-priv const STMT_ACK_SIGNAL: u64 = 43
 priv const STMT_LOAD_BARRIER: u64 = 44
 priv const STMT_LOCK_BARRIER: u64 = 45
 priv const STMT_LOAD_BARRIER_CHILD: u64 = 46
 priv const STMT_UPSERT_BARRIER_CHILD: u64 = 47
 priv const STMT_UPDATE_BARRIER: u64 = 48
 priv const STMT_CLEAR_ALL: u64 = 49
+priv const STMT_LEASE_CLOCK: u64 = 50
+priv const STMT_SIGNAL_DUPLICATE: u64 = 51
 
 @inline
 priv fn with_conn<T>(
@@ -116,6 +112,7 @@ priv fn pg_query(
 /// the Flatline PostgreSQL schema.
 pub fn Store.open(
     config: sql.pg.PoolConfig,
+    isolated_v1: bool = false,
 ) -> Store needs {
     std.sys.Net,
     std.sys.Dns,
@@ -130,13 +127,14 @@ pub fn Store.open(
     let pool = sql.pg.Pool.open(config) catch {
         err => fail flatline.workflow.StoreError.Backend { detail: format_sql_err(err) }
     }
-    Store.from_pool(move pool)?
+    Store.from_pool(move pool, isolated_v1)?
 }
 
 /// Parse `url` via `pg.Config.from_url`, open a default-sized `sql.pg.Pool`,
 /// and idempotently initialize the Flatline PostgreSQL schema.
 pub fn Store.open_url(
     url: str,
+    isolated_v1: bool = false,
 ) -> Store needs {
     std.sys.Net,
     std.sys.Dns,
@@ -148,13 +146,14 @@ pub fn Store.open_url(
     tls.Tls,
 } fails { flatline.workflow.StoreError } {
     let cfg = pg.Config.from_url(url) catch { err => fail map_pg_err(err) }
-    Store.open(sql.pg.PoolConfig.from_pg(cfg))?
+    Store.open(sql.pg.PoolConfig.from_pg(cfg), isolated_v1)?
 }
 
 /// Wrap an existing `sql.pg.Pool` and idempotently initialize the Flatline
 /// PostgreSQL schema, closing `pool` cleanly if initialization fails.
 pub fn Store.from_pool(
     move pool: sql.pg.Pool,
+    isolated_v1: bool = false,
 ) -> Store needs {
     std.sys.Net,
     std.sys.Dns,
@@ -166,7 +165,7 @@ pub fn Store.from_pool(
     tls.Tls,
 } fails { flatline.workflow.StoreError } {
     let init_res = try with_conn(pool) { mut conn =>
-        init_schema(mut conn) catch { err => fail map_pg_err(err) }
+        init_schema(mut conn, isolated_v1)?
     }
     match init_res {
         .Ok(()) => Store { pool }
@@ -197,13 +196,21 @@ pub fn Store.clear(
     tls.Tls,
 } fails { flatline.workflow.StoreError } {
     with_conn(s.pool) { mut conn =>
-        let _ = pg_exec(
-            mut conn,
-            "WITH d1 AS (DELETE FROM workflows), d2 AS (DELETE FROM intents), d3 AS (DELETE FROM timers), d4 AS (DELETE FROM signals), d5 AS (DELETE FROM barriers), d6 AS (DELETE FROM barrier_children), d7 AS (DELETE FROM queues) DELETE FROM audit_log",
-            [],
-            STMT_CLEAR_ALL,
-            pg.PrepareMode.Auto,
-        )?
+        conn.tx { mut conn =>
+            check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+            try {
+                let _ = pg_exec(
+                    mut conn,
+                    "WITH d1 AS (DELETE FROM workflows), d2 AS (DELETE FROM intents), d3 AS (DELETE FROM timers), d4 AS (DELETE FROM signals), d5 AS (DELETE FROM barriers), d6 AS (DELETE FROM barrier_children), d7 AS (DELETE FROM queues) DELETE FROM audit_log",
+                    [],
+                    STMT_CLEAR_ALL,
+                    pg.PrepareMode.Auto,
+                )?
+            } catch { err => fail TxStoreError { err } }
+        } catch {
+            TxStoreError { err } => fail err
+            db_err => fail map_pg_err(db_err)
+        }
     }?
 }
 
@@ -226,7 +233,7 @@ priv fn pg_store_init_schema(
     tls.Tls,
 } fails { flatline.workflow.StoreError } {
     with_conn(s.pool) { mut conn =>
-        init_schema(mut conn) catch { err => fail map_pg_err(err) }
+        init_schema(mut conn)?
     }?
 }
 
@@ -344,7 +351,7 @@ priv fn insert_intent_tx(
 ) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
     let rows = pg_exec(
         mut tx,
-        "INSERT INTO intents (idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) ON CONFLICT (idempotency_key) DO NOTHING",
+        "INSERT INTO intents (idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns, retry_profile_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) ON CONFLICT (idempotency_key) DO NOTHING",
         [
             param_text(intent.idempotency_key),
             param_text(intent.workflow_id),
@@ -365,6 +372,7 @@ priv fn insert_intent_tx(
             param_text(intent.error_detail),
             param_u64(intent.created_at_ns),
             param_u64(intent.updated_at_ns),
+            param_text(flatline.workflow.encode_retry_profile(intent.retry_profile)),
         ],
         STMT_INSERT_INTENT,
         pg.PrepareMode.Auto,
@@ -410,9 +418,13 @@ priv fn insert_barrier_tx(
     mut tx: pg.Conn,
     barrier: flatline.workflow.BatchBarrier,
 ) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    for id in barrier.required_children {
+        let member = pg_query(mut tx, "SELECT 1 FROM workflows p JOIN workflows c ON c.parent_workflow_id = p.workflow_id WHERE p.workflow_id = $1 AND p.parent_workflow_id = '' AND c.workflow_id = $2 AND c.barrier_id = $3", [param_text(barrier.parent_workflow_id), param_text(id), param_text(barrier.barrier_id)], 0, pg.PrepareMode.None)?
+        flatline.workflow.validate_membership(flatline.workflow.ChildMembership { required: true, matches: !member.rows.is_empty() })?
+    }
     let rows = pg_exec(
         mut tx,
-        "INSERT INTO barriers (barrier_id, parent_workflow_id, completion_event, total, succeeded, failed, dead_lettered, revision, completed, created_at_ns, updated_at_ns) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (barrier_id) DO NOTHING",
+        "INSERT INTO barriers (barrier_id, parent_workflow_id, completion_event, total, succeeded, failed, dead_lettered, revision, completed, created_at_ns, updated_at_ns, required_children_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (barrier_id) DO NOTHING",
         [
             param_text(barrier.barrier_id),
             param_text(barrier.parent_workflow_id),
@@ -425,6 +437,7 @@ priv fn insert_barrier_tx(
             param_bool(barrier.completed),
             param_u64(barrier.created_at_ns),
             param_u64(barrier.updated_at_ns),
+            param_text(std.json.encode(barrier.required_children)),
         ],
         STMT_INSERT_BARRIER,
         pg.PrepareMode.Auto,
@@ -434,9 +447,10 @@ priv fn insert_barrier_tx(
     }
 }
 
-priv fn insert_signal_ignore_tx(
+priv fn try_insert_signal_tx(
     mut tx: pg.Conn,
     signal: flatline.workflow.SignalRecord,
+    default_created_at_ns: u64 = 0,
 ) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
     pg_exec(
         mut tx,
@@ -449,12 +463,21 @@ priv fn insert_signal_ignore_tx(
             param_text(signal_status_to_str(signal.status)),
             param_text(signal.lease_owner),
             param_u64(signal.lease_expires_at_ns),
-            param_u64(signal.created_at_ns),
+            param_u64(if signal.created_at_ns == 0 { default_created_at_ns } else { signal.created_at_ns }),
             param_u64(signal.processed_at_ns),
         ],
-        STMT_INSERT_SIGNAL_IGNORE,
+        STMT_TRY_INSERT_SIGNAL,
         pg.PrepareMode.Auto,
     )?
+}
+
+priv fn insert_outbox_tx(
+    mut tx: pg.Conn,
+    signal: flatline.workflow.SignalRecord,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    if try_insert_signal_tx(mut tx, signal)? != 1 {
+        fail flatline.workflow.StoreError.AlreadyExists { key: signal.signal_id.clone() }
+    }
 }
 
 priv fn is_queue_paused_conn(
@@ -525,48 +548,42 @@ priv fn lock_intent_tx(
     decode_intent_row(rs, 0)?
 }
 
-priv fn check_ack_signal_tx(
+priv fn acknowledge_tx(
     mut tx: pg.Conn,
     workflow_id: str,
-    sig_id: str,
-) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    claim: flatline.workflow.SignalRecord,
+    direct: bool,
+    confirm_only: bool,
+    injected: bool,
+    park: bool = false,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { flatline.workflow.StoreError } {
     let rs = pg_query(
-        mut tx,
-        "SELECT workflow_id, status FROM signals WHERE signal_id = $1 FOR UPDATE",
-        [param_text(sig_id)],
-        STMT_LOCK_SIGNAL_FOR_ACK,
-        pg.PrepareMode.Auto,
+        mut tx, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1 FOR UPDATE",
+        [param_text(claim.signal_id)], STMT_LOCK_SIGNAL_FOR_ACK, pg.PrepareMode.Auto,
     )?
     if rs.rows.is_empty() {
-        fail flatline.workflow.StoreError.NotFound { key: sig_id.clone() }
+        fail flatline.workflow.StoreError.NotFound { key: claim.signal_id.clone() }
     }
-    let sig_wf = cell_str(rs, 0, 0, "workflow_id")?
-    if sig_wf != workflow_id {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "ack_signal_id belongs to a different workflow"
-        }
+    let current = decode_signal_row(rs, 0)?
+    let decision = lease_now_tx(mut tx, injected)?
+    if !flatline.workflow.should_ack_signal(current, claim, workflow_id, decision, direct)? {
+        return
     }
-    let status = signal_status_from_str(cell_str(rs, 0, 1, "status")?)?
-    if status == flatline.workflow.SignalStatus.Processed {
-        fail flatline.workflow.StoreError.AlreadyProcessed { key: sig_id.clone() }
+    if confirm_only {
+        fail flatline.workflow.StoreError.InvalidState { detail: "driver did not acknowledge this delivery" }
     }
-}
-
-priv fn mark_signal_processed_tx(
-    mut tx: pg.Conn,
-    sig_id: str,
-    processed_at_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    if park {
+        let _ = pg_exec(mut tx,
+            "UPDATE signals SET status = 'Parked', lease_owner = '', lease_expires_at_ns = $1 WHERE signal_id = $2",
+            [param_u64(0), param_text(claim.signal_id)], 0, pg.PrepareMode.None,
+        )?
+        return
+    }
     let _ = pg_exec(
         mut tx,
-        "UPDATE signals SET status = 'Processed', lease_owner = '', lease_expires_at_ns = $1, processed_at_ns = $2 WHERE signal_id = $3",
-        [
-            param_u64(0),
-            param_u64(processed_at_ns),
-            param_text(sig_id),
-        ],
-        STMT_MARK_SIGNAL_PROCESSED,
-        pg.PrepareMode.Auto,
+        "UPDATE signals SET status = 'Processed', processed_by = lease_owner, lease_owner = '', lease_expires_at_ns = $1, processed_at_ns = $2 WHERE signal_id = $3",
+        [param_u64(0), param_u64(decision), param_text(claim.signal_id)],
+        STMT_MARK_SIGNAL_PROCESSED, pg.PrepareMode.Auto,
     )?
 }
 
@@ -592,6 +609,8 @@ priv fn validate_create_workflow_args(
     env: flatline.workflow.SnapshotEnvelope,
     dedupe_key: Option<str>,
 ) fails { flatline.workflow.StoreError } {
+    flatline.workflow.require_open(env.closure)?
+    flatline.workflow.require_definition(env.definition_version, env.definition_version)?
     if env.workflow_id.is_empty() {
         fail flatline.workflow.StoreError.InvalidState { detail: "workflow_id must not be empty" }
     }
@@ -618,40 +637,33 @@ priv fn validate_create_workflow_args(
     }
 }
 
+priv fn start_workflow_tx(
+    mut tx: pg.Conn,
+    req: flatline.workflow.StartWorkflowRequest,
+    injected: bool,
+) -> flatline.workflow.CreateWorkflowResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let result = create_workflow_tx(
+        mut tx, req.initial, .Some(req.initial.dedupe_key.clone()), req.initialized, req.identity,
+    )?
+    if result is .Deduplicated { .. } { return result }
+    commit_transition_tx(mut tx, req.first, injected)?
+    for sig in req.signals {
+        if try_insert_signal_tx(mut tx, sig)? != 1 {
+            fail flatline.workflow.StoreError.AlreadyExists { key: sig.signal_id.clone() }
+        }
+    }
+    flatline.workflow.CreateWorkflowResult.Created(req.first.next.clone())
+}
+
 priv fn create_workflow_tx(
     mut tx: pg.Conn,
     env: flatline.workflow.SnapshotEnvelope,
     dedupe_key: Option<str>,
     audit: flatline.workflow.AuditEntry,
+    identity: str,
 ) -> flatline.workflow.CreateWorkflowResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
-    if dedupe_key is .Some(dk) {
-        let existing = pg_query(
-            mut tx,
-            "SELECT $WORKFLOW_COLS FROM workflows WHERE dedupe_key = $1",
-            [param_text(dk)],
-            STMT_LOAD_WORKFLOW_BY_DEDUPE,
-            pg.PrepareMode.Auto,
-        )?
-        if !existing.rows.is_empty() {
-            let existing_env = decode_workflow_row(existing, 0)?
-            return flatline.workflow.CreateWorkflowResult.Deduplicated {
-                existing_workflow_id: existing_env.workflow_id.clone()
-                envelope: existing_env
-            }
-        }
-    }
-
-    let dup_wf = pg_query(
-        mut tx,
-        "SELECT 1 FROM workflows WHERE workflow_id = $1",
-        [param_text(env.workflow_id)],
-        STMT_WORKFLOW_EXISTS,
-        pg.PrepareMode.Auto,
-    )?
-    if !dup_wf.rows.is_empty() {
-        fail flatline.workflow.StoreError.AlreadyExists { key: env.workflow_id.clone() }
-    }
-
+    // A preflight workflow-ID lookup can see a concurrent commit after a dedupe miss.
+    // Let the unique indexes choose the winner, then read its committed business key.
     let normalized = env.clone()
     if dedupe_key is .Some(dk) {
         normalized.dedupe_key = dk.clone()
@@ -659,7 +671,7 @@ priv fn create_workflow_tx(
     // Use unnamed execution because param_nullable_text switches OID between NULL (0) and TEXT (25).
     let ins_rs = pg_query(
         mut tx,
-        "INSERT INTO workflows (workflow_id, workflow_type, parent_workflow_id, barrier_id, dedupe_key, status_tag, schema_version, revision, state_json, created_at_ns, updated_at_ns) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING RETURNING workflow_id",
+        "INSERT INTO workflows (workflow_id, workflow_type, parent_workflow_id, barrier_id, dedupe_key, status_tag, schema_version, revision, state_json, created_at_ns, updated_at_ns, definition_version, request_identity) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING RETURNING workflow_id",
         [
             param_text(normalized.workflow_id),
             param_text(normalized.workflow_type),
@@ -672,6 +684,8 @@ priv fn create_workflow_tx(
             param_text(normalized.state_json),
             param_u64(normalized.created_at_ns),
             param_u64(normalized.updated_at_ns),
+            param_i64(normalized.definition_version.to_i64()),
+            param_text(identity),
         ],
         0,
         pg.PrepareMode.None,
@@ -680,12 +694,15 @@ priv fn create_workflow_tx(
         if dedupe_key is .Some(dk) {
             let existing = pg_query(
                 mut tx,
-                "SELECT $WORKFLOW_COLS FROM workflows WHERE dedupe_key = $1",
+                "SELECT $WORKFLOW_COLS, request_identity FROM workflows WHERE dedupe_key = $1",
                 [param_text(dk)],
                 STMT_LOAD_WORKFLOW_BY_DEDUPE,
                 pg.PrepareMode.Auto,
             )?
             if !existing.rows.is_empty() {
+                if cell_str(existing, 0, 13, "request_identity")? != identity {
+                    fail flatline.workflow.StoreError.AlreadyExists { key: dk.clone() }
+                }
                 let existing_env = decode_workflow_row(existing, 0)?
                 return flatline.workflow.CreateWorkflowResult.Deduplicated {
                     existing_workflow_id: existing_env.workflow_id.clone()
@@ -714,6 +731,11 @@ priv fn list_workflows_conn(
         params.push(param_text(wt))
         idx += 1
     }
+    if filter.definition_version is .Some(version) {
+        preds.push("definition_version = $$${idx}")
+        params.push(param_i64(version.to_i64()))
+        idx += 1
+    }
     if filter.status_tag is .Some(tag) {
         preds.push("status_tag = $$${idx}")
         params.push(param_text(tag))
@@ -738,14 +760,25 @@ priv fn list_workflows_conn(
     out
 }
 
+priv fn receiver_tx(
+    mut tx: pg.Conn, id: str,
+) -> flatline.workflow.Closure needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let row = pg_query(mut tx, "SELECT closure FROM workflows WHERE workflow_id = $1 FOR UPDATE", [param_text(id)], 0, pg.PrepareMode.None)?
+    if row.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: id.clone() }
+    }
+    flatline.workflow.parse_closure(cell_str(row, 0, 0, "closure")?)?
+}
+
 priv fn commit_transition_tx(
     mut tx: pg.Conn,
     req: flatline.workflow.CommitTransitionRequest,
-) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    injected: bool,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { flatline.workflow.StoreError } {
     let wf_id = req.next.workflow_id.clone()
     let cur_rs = pg_query(
         mut tx,
-        "SELECT revision, dedupe_key FROM workflows WHERE workflow_id = $1 FOR UPDATE",
+        "SELECT revision, dedupe_key, definition_version, workflow_type, closure, parent_workflow_id, barrier_id FROM workflows WHERE workflow_id = $1 FOR UPDATE",
         [param_text(wf_id)],
         STMT_LOCK_WORKFLOW_FOR_COMMIT,
         pg.PrepareMode.Auto,
@@ -761,6 +794,16 @@ priv fn commit_transition_tx(
             actual_revision: actual_rev
         }
     }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(cur_rs, 0, 4, "closure")?)?)?
+    if req.next.parent_workflow_id != cell_str(cur_rs, 0, 5, "parent_workflow_id")?
+        || req.next.barrier_id != cell_str(cur_rs, 0, 6, "barrier_id")? {
+        fail flatline.workflow.StoreError.InvalidState { detail: "workflow membership is immutable" }
+    }
+    flatline.workflow.validate_definition_transition(
+        cell_u32(cur_rs, 0, 2, "definition_version")?,
+        cell_str(cur_rs, 0, 3, "workflow_type")?,
+        req,
+    )?
     if req.next.revision <= req.expected_revision {
         fail flatline.workflow.StoreError.InvalidState {
             detail: "next revision must be strictly greater than expected_revision"
@@ -774,7 +817,7 @@ priv fn commit_transition_tx(
 
     let seen_intents: std.BTreeMap<str, bool> = std.BTreeMap.new()
     for intent in req.intents {
-        validate_initial_intent(intent)?
+        flatline.workflow.validate_initial_intent(intent)?
         if intent.workflow_id != wf_id {
             fail flatline.workflow.StoreError.InvalidState {
                 detail: "intent workflow_id does not match transition workflow_id"
@@ -788,7 +831,7 @@ priv fn commit_transition_tx(
 
     let seen_timers: std.BTreeMap<str, bool> = std.BTreeMap.new()
     for timer in req.timers {
-        validate_timer(timer)?
+        flatline.workflow.validate_timer(timer)?
         if timer.workflow_id != wf_id {
             fail flatline.workflow.StoreError.InvalidState {
                 detail: "timer workflow_id does not match transition workflow_id"
@@ -819,7 +862,7 @@ priv fn commit_transition_tx(
     }
 
     if req.barrier is .Some(b) {
-        validate_barrier(b)?
+        flatline.workflow.validate_barrier(b)?
         if b.parent_workflow_id != wf_id {
             fail flatline.workflow.StoreError.InvalidState {
                 detail: "barrier parent_workflow_id does not match transition workflow_id"
@@ -827,15 +870,23 @@ priv fn commit_transition_tx(
         }
     }
 
-    if req.ack_signal_id is .Some(sig_id) {
-        check_ack_signal_tx(mut tx, wf_id, sig_id)?
+    if req.ack_signal is .Some(claim) {
+        acknowledge_tx(mut tx, wf_id, claim, false, false, injected)?
     }
 
     let commit_ts = if req.audit.at_ns > 0 { req.audit.at_ns } else { req.next.updated_at_ns }
+    // The workflow row is locked and the optional delivery was acknowledged
+    // in this transaction. Any refusal rolls back the acknowledgement too.
+    if req.next.closure != .Open {
+        let pending = pg_query(mut tx, "SELECT 1 FROM signals WHERE workflow_id = $1 AND status <> 'Processed' UNION ALL SELECT 1 FROM intents WHERE workflow_id = $2 AND status NOT IN ('Succeeded','Failed') UNION ALL SELECT 1 FROM barriers WHERE parent_workflow_id = $3 AND (completed = FALSE OR dead_lettered <> $4) LIMIT 1", [param_text(wf_id), param_text(wf_id), param_text(wf_id), param_u64(0)], 0, pg.PrepareMode.None)?
+        flatline.workflow.validate_closure(req, !pending.rows.is_empty())?
+        let _ = pg_exec(mut tx, "UPDATE timers SET status = 'Cancelled', updated_at_ns = $1 WHERE workflow_id = $2 AND status = 'Scheduled'", [param_u64(commit_ts), param_text(wf_id)], 0, pg.PrepareMode.None)?
+    }
+
 
     let _ = pg_exec(
         mut tx,
-        "UPDATE workflows SET workflow_type = $1, parent_workflow_id = $2, barrier_id = $3, status_tag = $4, schema_version = $5, revision = $6, state_json = $7, created_at_ns = $8, updated_at_ns = $9 WHERE workflow_id = $10",
+        "UPDATE workflows SET workflow_type = $1, parent_workflow_id = $2, barrier_id = $3, status_tag = $4, schema_version = $5, revision = $6, state_json = $7, created_at_ns = $8, updated_at_ns = $9, closure = $10 WHERE workflow_id = $11",
         [
             param_text(req.next.workflow_type),
             param_text(req.next.parent_workflow_id),
@@ -846,6 +897,7 @@ priv fn commit_transition_tx(
             param_text(req.next.state_json),
             param_u64(req.next.created_at_ns),
             param_u64(req.next.updated_at_ns),
+            param_text(flatline.workflow.closure_name(req.next.closure)),
             param_text(wf_id),
         ],
         STMT_UPDATE_WORKFLOW,
@@ -878,9 +930,6 @@ priv fn commit_transition_tx(
         insert_barrier_tx(mut tx, b)?
     }
 
-    if req.ack_signal_id is .Some(sig_id) {
-        mark_signal_processed_tx(mut tx, sig_id, commit_ts)?
-    }
 
     push_audit_tx(mut tx, wf_id, req.audit)?
 }
@@ -889,13 +938,14 @@ priv fn commit_noop_transition_tx(
     mut tx: pg.Conn,
     workflow_id: str,
     expected_revision: u64,
-    ack_signal_id: Option<str>,
+    ack_signal: Option<flatline.workflow.SignalRecord>,
     audit: flatline.workflow.AuditEntry,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    injected: bool,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { flatline.workflow.StoreError } {
     let cur_rs = pg_query(
         mut tx,
-        "SELECT revision FROM workflows WHERE workflow_id = $1 FOR UPDATE",
+        "SELECT revision, definition_version, closure FROM workflows WHERE workflow_id = $1 FOR UPDATE",
         [param_text(workflow_id)],
         STMT_LOCK_WORKFLOW_REVISION,
         pg.PrepareMode.Auto,
@@ -903,6 +953,9 @@ priv fn commit_noop_transition_tx(
     if cur_rs.rows.is_empty() {
         fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
     }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(cur_rs, 0, 2, "closure")?)?)?
+    let version = cell_u32(cur_rs, 0, 1, "definition_version")?
+    flatline.workflow.require_definition(version, version)?
     let cur_rev = cell_u64(cur_rs, 0, 0, "revision")?
     if cur_rev != expected_revision {
         fail flatline.workflow.StoreError.Conflict {
@@ -911,9 +964,8 @@ priv fn commit_noop_transition_tx(
         }
     }
 
-    if ack_signal_id is .Some(sig_id) {
-        check_ack_signal_tx(mut tx, workflow_id, sig_id)?
-        mark_signal_processed_tx(mut tx, sig_id, now_ns)?
+    if ack_signal is .Some(claim) {
+        acknowledge_tx(mut tx, workflow_id, claim, false, false, injected, audit.kind == .SignalParked)?
     }
 
     let pinned_audit = audit.clone()
@@ -925,10 +977,11 @@ priv fn append_audit_tx(
     mut tx: pg.Conn,
     workflow_id: str,
     audit: flatline.workflow.AuditEntry,
+    once_for_definition: Option<u32>,
 ) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
     let exists = pg_query(
         mut tx,
-        "SELECT 1 FROM workflows WHERE workflow_id = $1",
+        "SELECT revision, definition_version FROM workflows WHERE workflow_id = $1 FOR UPDATE",
         [param_text(workflow_id)],
         STMT_WORKFLOW_EXISTS,
         pg.PrepareMode.Auto,
@@ -936,16 +989,51 @@ priv fn append_audit_tx(
     if exists.rows.is_empty() {
         fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
     }
+    if once_for_definition is .Some(version) {
+        flatline.workflow.validate_audit_target(
+            workflow_id, audit, version, cell_u32(exists, 0, 1, "definition_version")?, cell_u64(exists, 0, 0, "revision")?,
+        )?
+        lock_workflow_audit_tx(mut tx, workflow_id)?
+        let prior = pg_query(
+            mut tx,
+            "SELECT 1 FROM audit_log WHERE workflow_id = $1 AND revision = $2 AND kind = $3 AND event_name = $4 AND detail = $5 AND idempotency_key = $6 LIMIT 1",
+            [
+                param_text(workflow_id), param_u64(audit.revision), param_text(audit_kind_to_str(audit.kind)),
+                param_text(audit.event_name), param_text(audit.detail), param_text(audit.idempotency_key),
+            ], 0, pg.PrepareMode.None,
+        )?
+        if !prior.rows.is_empty() { return }
+        push_audit_locked_tx(mut tx, workflow_id, audit)?
+        return
+    }
     push_audit_tx(mut tx, workflow_id, audit)?
+}
+
+/// Only the package's deterministic fixtures opt into the injected clock.
+/// clock_timestamp() samples the server after the row lock, unlike transaction time.
+priv fn lease_now_tx(
+    mut tx: pg.Conn,
+    injected: bool,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
+    if injected {
+        return flatline.workflow.lease_clock_ns()?
+    }
+    let rs = pg_query(mut tx, "SELECT (extract(epoch FROM clock_timestamp()) * 1000000000)::bigint", [], STMT_LEASE_CLOCK, pg.PrepareMode.Auto)?
+    let t = cell_i64(rs, 0, 0, "lease_clock")?
+    if t < 0 {
+        fail flatline.workflow.StoreError.InvalidState { detail: "lease clock before Unix epoch" }
+    }
+    t.to_u64()
 }
 
 priv fn claim_intent_tx(
     mut tx: pg.Conn,
     idempotency_key: str,
     owner: str,
-    now_ns: u64,
+    injected: bool,
     lease_ttl_ns: u64,
-) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    definition_version: u32,
+) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
     let cur = lock_intent_tx(mut tx, idempotency_key)?
     if cur.status != flatline.workflow.ActivityStatus.Pending {
         fail flatline.workflow.StoreError.NotClaimable {
@@ -953,60 +1041,57 @@ priv fn claim_intent_tx(
             status: cur.status
         }
     }
+    let binding = pg_query(
+        mut tx,
+        "SELECT definition_version, closure FROM workflows WHERE workflow_id = $1 FOR KEY SHARE",
+        [param_text(cur.workflow_id)], 0, pg.PrepareMode.None,
+    )?
+    if binding.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: cur.workflow_id.clone() }
+    }
+    flatline.workflow.require_open(flatline.workflow.parse_closure(cell_str(binding, 0, 1, "closure")?)?)?
+    flatline.workflow.require_definition(cell_u32(binding, 0, 0, "definition_version")?, definition_version)?
     if is_queue_paused_locked_tx(mut tx, cur.queue)? {
         fail flatline.workflow.StoreError.QueuePaused { queue: cur.queue.clone() }
     }
-    if cur.next_attempt_at_ns > now_ns {
-        fail flatline.workflow.StoreError.NotReady {
-            idempotency_key: idempotency_key.clone()
-            next_attempt_at_ns: cur.next_attempt_at_ns
-        }
-    }
-
-    cur.status = flatline.workflow.ActivityStatus.InFlight
-    cur.attempt = std.u64.saturating_add(cur.attempt, 1)
-    cur.lease_owner = owner.clone()
-    cur.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
-    cur.updated_at_ns = now_ns
+    let now_ns = lease_now_tx(mut tx, injected)?
+    let claimed = flatline.workflow.next_claim(cur, owner, now_ns, lease_ttl_ns)?
 
     let _ = pg_exec(
         mut tx,
         "UPDATE intents SET status = $1, attempt = $2, lease_owner = $3, lease_expires_at_ns = $4, updated_at_ns = $5 WHERE idempotency_key = $6",
         [
-            param_text(activity_status_to_str(cur.status)),
-            param_u64(cur.attempt),
-            param_text(cur.lease_owner),
-            param_u64(cur.lease_expires_at_ns),
-            param_u64(cur.updated_at_ns),
-            param_text(cur.idempotency_key),
+            param_text(activity_status_to_str(claimed.status)),
+            param_u64(claimed.attempt),
+            param_text(claimed.lease_owner),
+            param_u64(claimed.lease_expires_at_ns),
+            param_u64(claimed.updated_at_ns),
+            param_text(claimed.idempotency_key),
         ],
         STMT_CLAIM_UPDATE_INTENT,
         pg.PrepareMode.Auto,
     )?
-    cur
+    claimed
 }
 
 priv fn claim_next_due_tx(
     mut tx: pg.Conn,
     queue: str,
     owner: str,
-    now_ns: u64,
+    injected: bool,
     lease_ttl_ns: u64,
-) -> Option<flatline.workflow.ActivityIntent> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    definition_version: u32,
+) -> Option<flatline.workflow.ActivityIntent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
     if is_queue_paused_locked_tx(mut tx, queue)? {
         return .None
     }
-    let lease_exp = std.u64.saturating_add(now_ns, lease_ttl_ns)
+    // Materialize the locked pick before taking the lease sample. Arithmetic
+    // on the biased BIGINT runs in numeric to saturate the deadline safely.
+    let now_ns = lease_now_tx(mut tx, injected)?
     let rs = pg_query(
         mut tx,
-        "WITH picked AS (SELECT idempotency_key FROM intents WHERE queue = $1 AND status = 'Pending' AND next_attempt_at_ns <= $2 ORDER BY priority DESC, next_attempt_at_ns ASC, created_at_ns ASC, idempotency_key ASC LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE intents SET status = 'InFlight', attempt = CASE WHEN attempt = 9223372036854775807 THEN 9223372036854775807 ELSE attempt + 1 END, lease_owner = $3, lease_expires_at_ns = $4, updated_at_ns = $5 FROM picked WHERE intents.idempotency_key = picked.idempotency_key RETURNING intents.idempotency_key, intents.workflow_id, intents.workflow_revision, intents.cmd_index, intents.queue, intents.priority, intents.activity_name, intents.payload_json, intents.status, intents.attempt, intents.retry_attempt, intents.lease_owner, intents.lease_expires_at_ns, intents.next_attempt_at_ns, intents.progress_json, intents.output_json, intents.error_detail, intents.created_at_ns, intents.updated_at_ns",
-        [
-            param_text(queue),
-            param_u64(now_ns),
-            param_text(owner),
-            param_u64(lease_exp),
-            param_u64(now_ns),
-        ],
+        "WITH picked AS MATERIALIZED (SELECT idempotency_key, next_attempt_at_ns FROM intents WHERE (queue = $1 AND status = 'Pending' AND attempt < 9223372036854775807 AND next_attempt_at_ns <= $2) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = intents.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $6 FOR KEY SHARE SKIP LOCKED) ORDER BY priority DESC, next_attempt_at_ns ASC, created_at_ns ASC, idempotency_key ASC LIMIT 1 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $5 THEN $2 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE intents SET status = 'InFlight', attempt = attempt + 1, lease_owner = $3, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $4::text::numeric)::bigint, updated_at_ns = decision.stamp FROM decision WHERE intents.idempotency_key = decision.idempotency_key AND decision.next_attempt_at_ns <= decision.stamp RETURNING intents.idempotency_key, intents.workflow_id, intents.workflow_revision, intents.cmd_index, intents.queue, intents.priority, intents.activity_name, intents.payload_json, intents.status, intents.attempt, intents.retry_attempt, intents.lease_owner, intents.lease_expires_at_ns, intents.next_attempt_at_ns, intents.progress_json, intents.output_json, intents.error_detail, intents.created_at_ns, intents.updated_at_ns, intents.retry_profile_json",
+        [param_text(queue), param_u64(now_ns), param_text(owner), param_text("$lease_ttl_ns"), param_bool(injected), param_i64(definition_version.to_i64())],
         STMT_CLAIM_NEXT_DUE,
         pg.PrepareMode.Auto,
     )?
@@ -1016,34 +1101,47 @@ priv fn claim_next_due_tx(
     .Some(decode_intent_row(rs, 0)?)
 }
 
+priv fn select_outcomes(
+    mut conn: pg.Conn,
+    status: flatline.workflow.ActivityStatus,
+    workflow_id: Option<str>,
+    queue: Option<str>,
+    after: Option<flatline.workflow.ReviewCursor>,
+    limit: u64,
+) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    if queue == .Some("") || workflow_id == .Some("") {
+        return []
+    }
+    let status_name = activity_status_to_str(status)
+    let lim = param_i64(clamp_limit_i64(limit))
+    let stamp = if after is .Some(c) { c.updated_at_ns } else { 0 }
+    let key = if after is .Some(c) { c.idempotency_key.clone() } else { "" }
+    let rs = pg_query(
+        mut conn,
+        "SELECT $INTENT_COLS FROM intents WHERE status = $1 AND ($2::text = '' OR workflow_id = $2) AND ($3::text = '' OR queue = $3) AND (updated_at_ns > $4 OR (updated_at_ns = $4 AND idempotency_key > $5)) ORDER BY updated_at_ns ASC, idempotency_key ASC LIMIT $6",
+        [param_text(status_name), param_text(workflow_id ?? ""), param_text(queue ?? ""), param_u64(stamp), param_text(key), move lim],
+        STMT_LIST_OUTCOMES_ALL,
+        pg.PrepareMode.Auto,
+    )?
+    let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.rows.len())
+    for row in 0..rs.rows.len() {
+        out.push(decode_intent_row(rs, row)?)
+    }
+    out
+}
+
 priv fn heartbeat_intent_tx(
     mut tx: pg.Conn,
     idempotency_key: str,
     expected_attempt: u64,
     owner: str,
-    now_ns: u64,
+    injected: bool,
     lease_ttl_ns: u64,
     progress_json: Option<str>,
-) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
     let cur = lock_intent_tx(mut tx, idempotency_key)?
-    if cur.attempt != expected_attempt {
-        fail flatline.workflow.StoreError.StaleAttempt {
-            expected_attempt
-            actual_attempt: cur.attempt
-        }
-    }
-    if cur.status != flatline.workflow.ActivityStatus.InFlight {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "cannot heartbeat intent that is not in flight"
-        }
-    }
-    if cur.lease_owner != owner {
-        fail flatline.workflow.StoreError.WrongLeaseOwner {
-            expected_owner: owner.clone()
-            actual_owner: cur.lease_owner.clone()
-        }
-    }
-
+    let now_ns = lease_now_tx(mut tx, injected)?
+    flatline.workflow.validate_active_lease(cur, expected_attempt, owner, now_ns)?
     cur.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
     let updated_progress = progress_json is .Some(_)
     if progress_json is .Some(p) {
@@ -1086,59 +1184,18 @@ priv fn update_intent_tx(
     expected_owner: str,
     intent: flatline.workflow.ActivityIntent,
     audit: flatline.workflow.AuditEntry,
-) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    injected: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
     let cur = lock_intent_tx(mut tx, intent.idempotency_key)?
-    if cur.attempt != expected_attempt {
-        fail flatline.workflow.StoreError.StaleAttempt {
-            expected_attempt
-            actual_attempt: cur.attempt
-        }
-    }
-    if cur.status != flatline.workflow.ActivityStatus.InFlight {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "cannot update intent that is not in flight"
-        }
-    }
-    if cur.lease_owner != expected_owner {
-        fail flatline.workflow.StoreError.WrongLeaseOwner {
-            expected_owner: expected_owner.clone()
-            actual_owner: cur.lease_owner.clone()
-        }
-    }
-    if intent.workflow_id != cur.workflow_id {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "cannot change intent workflow_id"
-        }
-    }
-    if intent.attempt != cur.attempt {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "intent attempt must match active attempt"
-        }
-    }
-    if intent.status == flatline.workflow.ActivityStatus.InFlight {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "update_intent must transition out of InFlight"
-        }
-    }
-
-    let next = intent.clone()
-    next.lease_owner = ""
-    next.lease_expires_at_ns = 0
+    let next = flatline.workflow.prepare_intent_update(cur, expected_attempt, expected_owner, intent, lease_now_tx(mut tx, injected)?)?
     let sig_ts = if next.updated_at_ns > 0 { next.updated_at_ns } else { audit.at_ns }
-    let maybe_signal = intent_outbox_signal(next, sig_ts)?
+    let maybe_signal = flatline.workflow.intent_outbox_signal(next, sig_ts)?
 
     let _ = pg_exec(
         mut tx,
-        "UPDATE intents SET workflow_revision = $1, cmd_index = $2, queue = $3, priority = $4, activity_name = $5, payload_json = $6, status = $7, attempt = $8, retry_attempt = $9, lease_owner = $10, lease_expires_at_ns = $11, next_attempt_at_ns = $12, progress_json = $13, output_json = $14, error_detail = $15, created_at_ns = $16, updated_at_ns = $17 WHERE idempotency_key = $18",
+        "UPDATE intents SET status = $1, retry_attempt = $2, lease_owner = $3, lease_expires_at_ns = $4, next_attempt_at_ns = $5, progress_json = $6, output_json = $7, error_detail = $8, updated_at_ns = $9 WHERE idempotency_key = $10",
         [
-            param_u64(next.workflow_revision),
-            param_u64(next.cmd_index),
-            param_text(next.queue),
-            param_i32(next.priority),
-            param_text(next.activity_name),
-            param_text(next.payload_json),
             param_text(activity_status_to_str(next.status)),
-            param_u64(next.attempt),
             param_u64(next.retry_attempt),
             param_text(next.lease_owner),
             param_u64(next.lease_expires_at_ns),
@@ -1146,7 +1203,6 @@ priv fn update_intent_tx(
             param_text(next.progress_json),
             param_text(next.output_json),
             param_text(next.error_detail),
-            param_u64(next.created_at_ns),
             param_u64(next.updated_at_ns),
             param_text(next.idempotency_key),
         ],
@@ -1154,7 +1210,7 @@ priv fn update_intent_tx(
         pg.PrepareMode.Auto,
     )?
     if maybe_signal is .Some(sig) {
-        let _ = insert_signal_ignore_tx(mut tx, sig)?
+        insert_outbox_tx(mut tx, sig)?
     }
     push_audit_tx(mut tx, next.workflow_id, audit)?
 }
@@ -1162,41 +1218,14 @@ priv fn update_intent_tx(
 priv fn reconcile_intent_tx(
     mut tx: pg.Conn,
     idempotency_key: str,
+    expected_attempt: u64,
     outcome: flatline.workflow.ReconciliationOutcome,
     now_ns: u64,
+    evidence: flatline.workflow.OperatorEvidence,
 ) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
     let next = lock_intent_tx(mut tx, idempotency_key)?
-    if next.status != flatline.workflow.ActivityStatus.UnknownOutcome {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "only UnknownOutcome intents can be reconciled"
-        }
-    }
-
-    next.lease_owner = ""
-    next.lease_expires_at_ns = 0
-    next.updated_at_ns = now_ns
-
-    let detail = match outcome {
-        .ConfirmedSucceeded { output_json } => {
-            next.status = flatline.workflow.ActivityStatus.Succeeded
-            next.output_json = output_json.clone()
-            next.error_detail = ""
-            "confirmed_succeeded"
-        }
-        .ConfirmedNotExecuted => {
-            next.status = flatline.workflow.ActivityStatus.Pending
-            next.next_attempt_at_ns = now_ns
-            next.error_detail = ""
-            "confirmed_not_executed"
-        }
-        .ConfirmedFailed { detail } => {
-            next.status = flatline.workflow.ActivityStatus.Failed
-            next.error_detail = detail.clone()
-            "confirmed_failed: $detail"
-        }
-    }
-
-    let maybe_signal = intent_outbox_signal(next, now_ns)?
+    let detail = flatline.workflow.apply_reconciliation(mut next, expected_attempt, outcome, now_ns, evidence)?
+    let maybe_signal = flatline.workflow.intent_outbox_signal(next, now_ns)?
 
     let _ = pg_exec(
         mut tx,
@@ -1215,7 +1244,7 @@ priv fn reconcile_intent_tx(
         pg.PrepareMode.Auto,
     )?
     if maybe_signal is .Some(sig) {
-        let _ = insert_signal_ignore_tx(mut tx, sig)?
+        insert_outbox_tx(mut tx, sig)?
     }
     push_audit_tx(
         mut tx,
@@ -1236,23 +1265,13 @@ priv fn reconcile_intent_tx(
 priv fn replay_dead_letter_tx(
     mut tx: pg.Conn,
     idempotency_key: str,
+    expected_attempt: u64,
     now_ns: u64,
     reason: str,
+    evidence: flatline.workflow.OperatorEvidence,
 ) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
     let next = lock_intent_tx(mut tx, idempotency_key)?
-    if next.status != flatline.workflow.ActivityStatus.DeadLetter {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "only DeadLetter intents can be replayed"
-        }
-    }
-
-    next.status = flatline.workflow.ActivityStatus.Pending
-    next.retry_attempt = 0
-    next.lease_owner = ""
-    next.lease_expires_at_ns = 0
-    next.next_attempt_at_ns = now_ns
-    next.error_detail = ""
-    next.updated_at_ns = now_ns
+    let detail = flatline.workflow.apply_dead_letter_replay(mut next, expected_attempt, now_ns, reason, evidence)?
 
     let _ = pg_exec(
         mut tx,
@@ -1279,7 +1298,7 @@ priv fn replay_dead_letter_tx(
             revision: next.workflow_revision
             at_ns: now_ns
             kind: flatline.workflow.AuditKind.DeadLetterReplayed
-            detail: reason.clone()
+            detail
             idempotency_key: next.idempotency_key.clone()
         },
     )?
@@ -1289,22 +1308,23 @@ priv fn replay_dead_letter_tx(
 priv fn recover_expired_tx(
     mut tx: pg.Conn,
     workflow_id: Option<str>,
-    now_ns: u64,
+    injected: bool,
     limit: u64,
-) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
+    let cutoff = lease_now_tx(mut tx, injected)?
     let lim = param_i64(clamp_limit_i64(limit))
     let rs = match workflow_id {
         .Some(wf) => pg_query(
             mut tx,
             "SELECT $INTENT_COLS FROM intents WHERE status = 'InFlight' AND lease_expires_at_ns <= $1 AND workflow_id = $2 ORDER BY lease_expires_at_ns ASC, idempotency_key ASC LIMIT $3 FOR UPDATE SKIP LOCKED",
-            [param_u64(now_ns), param_text(wf), move lim],
+            [param_u64(cutoff), param_text(wf), move lim],
             STMT_RECOVER_EXPIRED_WF,
             pg.PrepareMode.Auto,
         )?
         .None => pg_query(
             mut tx,
             "SELECT $INTENT_COLS FROM intents WHERE status = 'InFlight' AND lease_expires_at_ns <= $1 ORDER BY lease_expires_at_ns ASC, idempotency_key ASC LIMIT $2 FOR UPDATE SKIP LOCKED",
-            [param_u64(now_ns), move lim],
+            [param_u64(cutoff), move lim],
             STMT_RECOVER_EXPIRED_ALL,
             pg.PrepareMode.Auto,
         )?
@@ -1313,27 +1333,18 @@ priv fn recover_expired_tx(
         return []
     }
 
-    let plans: Vec<PlannedRecovery> = Vec.with_capacity(rs.rows.len())
+    let now_ns = lease_now_tx(mut tx, injected)?
+    let plans: Vec<(flatline.workflow.ActivityIntent, flatline.workflow.SignalRecord)> = Vec.with_capacity(rs.rows.len())
     let lock_wf_set: std.BTreeMap<str, bool> = std.BTreeMap.new()
     for row in 0..rs.rows.len() {
-        let next = decode_intent_row(rs, row)?
-        next.status = flatline.workflow.ActivityStatus.UnknownOutcome
-        next.lease_owner = ""
-        next.lease_expires_at_ns = 0
-        next.error_detail = "lease expired"
-        next.updated_at_ns = now_ns
-        let .Some(sig) = intent_outbox_signal(next, now_ns)? else {
-            fail flatline.workflow.StoreError.InvalidState {
-                detail: "missing outbox signal for UnknownOutcome"
-            }
-        }
-        lock_wf_set.insert(next.workflow_id.clone(), true)
-        plans.push(PlannedRecovery { intent: move next, signal: move sig })
+        let current = decode_intent_row(rs, row)?
+        let .Some((intent, signal)) = flatline.workflow.plan_recovery(current, now_ns)? else { continue }
+        lock_wf_set.insert(intent.workflow_id.clone(), true)
+        plans.push((intent, signal))
     }
 
     let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(plans.len())
-    for plan in move plans {
-        let PlannedRecovery { intent, signal } = move plan
+    for (intent, signal) in move plans {
         let _ = pg_exec(
             mut tx,
             "UPDATE intents SET status = $1, lease_owner = $2, lease_expires_at_ns = $3, error_detail = $4, updated_at_ns = $5 WHERE idempotency_key = $6",
@@ -1348,7 +1359,7 @@ priv fn recover_expired_tx(
             STMT_RECOVER_UPDATE_INTENT,
             pg.PrepareMode.Auto,
         )?
-        let _ = insert_signal_ignore_tx(mut tx, signal)?
+        insert_outbox_tx(mut tx, signal)?
         out.push(move intent)
     }
 
@@ -1365,15 +1376,7 @@ priv fn recover_expired_tx(
         push_audit_locked_tx(
             mut tx,
             intent.workflow_id,
-            flatline.workflow.AuditEntry {
-                seq: 0
-                workflow_id: intent.workflow_id.clone()
-                revision: intent.workflow_revision
-                at_ns: now_ns
-                kind: flatline.workflow.AuditKind.LeaseRecovered
-                detail: "lease expired; transitioned to UnknownOutcome"
-                idempotency_key: intent.idempotency_key.clone()
-            },
+            flatline.workflow.recovery_audit(intent),
         )?
     }
     out
@@ -1428,11 +1431,12 @@ priv fn claim_due_timers_tx(
     mut tx: pg.Conn,
     now_ns: u64,
     limit: u64,
+    definition_version: u32,
 ) -> Vec<flatline.workflow.TimerRecord> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
     let rs = pg_query(
         mut tx,
-        "SELECT $TIMER_COLS FROM timers WHERE status = 'Scheduled' AND fire_at_ns <= $1 ORDER BY fire_at_ns ASC, timer_id ASC LIMIT $2 FOR UPDATE SKIP LOCKED",
-        [param_u64(now_ns), param_i64(clamp_limit_i64(limit))],
+        "SELECT $TIMER_COLS FROM timers WHERE (status = 'Scheduled' AND fire_at_ns <= $1) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = timers.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $3 FOR KEY SHARE SKIP LOCKED) ORDER BY fire_at_ns ASC, timer_id ASC LIMIT $2 FOR UPDATE SKIP LOCKED",
+        [param_u64(now_ns), param_i64(clamp_limit_i64(limit)), param_i64(definition_version.to_i64())],
         STMT_CLAIM_DUE_TIMERS,
         pg.PrepareMode.Auto,
     )?
@@ -1505,7 +1509,7 @@ priv fn claim_due_timers_tx(
             STMT_UPDATE_FIRED_TIMER,
             pg.PrepareMode.Auto,
         )?
-        let _ = insert_signal_ignore_tx(mut tx, signal)?
+        insert_outbox_tx(mut tx, signal)?
         fired_at_list.push(fired_at_ns)
         out.push(move updated)
     }
@@ -1554,24 +1558,25 @@ priv fn claim_pending_signals_conn(
     mut conn: pg.Conn,
     workflow_id: Option<str>,
     owner: str,
-    now_ns: u64,
+    injected: bool,
     lease_ttl_ns: u64,
     limit: u64,
-) -> Vec<flatline.workflow.SignalRecord> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
-    let lease_exp = std.u64.saturating_add(now_ns, lease_ttl_ns)
+    definition_version: u32,
+) -> Vec<flatline.workflow.SignalRecord> needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let now_ns = lease_now_tx(mut conn, injected)?
     let lim = param_i64(clamp_limit_i64(limit))
     let rs = match workflow_id {
         .Some(wf) => pg_query(
             mut conn,
-            "WITH picked AS (SELECT signal_id FROM signals WHERE workflow_id = $1 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= $2)) ORDER BY created_at_ns ASC, signal_id ASC LIMIT $3 FOR UPDATE SKIP LOCKED) UPDATE signals SET status = 'InFlight', lease_owner = $4, lease_expires_at_ns = $5 FROM picked WHERE signals.signal_id = picked.signal_id RETURNING signals.signal_id, signals.workflow_id, signals.signal_name, signals.payload_json, signals.status, signals.lease_owner, signals.lease_expires_at_ns, signals.created_at_ns, signals.processed_at_ns",
-            [param_text(wf), param_u64(now_ns), move lim, param_text(owner), param_u64(lease_exp)],
+            "WITH picked AS MATERIALIZED (SELECT signal_id, status, lease_expires_at_ns FROM signals WHERE workflow_id = $1 AND claim_generation < 9223372036854775807 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= $2)) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $7 FOR KEY SHARE SKIP LOCKED) ORDER BY created_at_ns ASC, signal_id ASC LIMIT $3 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $6 THEN $2 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE signals SET status = 'InFlight', lease_owner = $4, claim_generation = signals.claim_generation + 1, claimed_at_ns = decision.stamp, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $5::text::numeric)::bigint FROM decision WHERE signals.signal_id = decision.signal_id AND (decision.status = 'Pending' OR decision.lease_expires_at_ns <= decision.stamp) RETURNING signals.signal_id, signals.workflow_id, signals.signal_name, signals.payload_json, signals.status, signals.lease_owner, signals.lease_expires_at_ns, signals.created_at_ns, signals.processed_at_ns, signals.claim_generation, signals.claimed_at_ns, signals.processed_by",
+            [param_text(wf), param_u64(now_ns), move lim, param_text(owner), param_text("$lease_ttl_ns"), param_bool(injected), param_i64(definition_version.to_i64())],
             STMT_CLAIM_SIGNALS_WF,
             pg.PrepareMode.Auto,
         )?
         .None => pg_query(
             mut conn,
-            "WITH picked AS (SELECT signal_id FROM signals WHERE status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= $1) ORDER BY created_at_ns ASC, signal_id ASC LIMIT $2 FOR UPDATE SKIP LOCKED) UPDATE signals SET status = 'InFlight', lease_owner = $3, lease_expires_at_ns = $4 FROM picked WHERE signals.signal_id = picked.signal_id RETURNING signals.signal_id, signals.workflow_id, signals.signal_name, signals.payload_json, signals.status, signals.lease_owner, signals.lease_expires_at_ns, signals.created_at_ns, signals.processed_at_ns",
-            [param_u64(now_ns), move lim, param_text(owner), param_u64(lease_exp)],
+            "WITH picked AS MATERIALIZED (SELECT signal_id, status, lease_expires_at_ns FROM signals WHERE claim_generation < 9223372036854775807 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= $1)) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $6 FOR KEY SHARE SKIP LOCKED) ORDER BY CASE WHEN status = 'InFlight' THEN lease_expires_at_ns ELSE created_at_ns END ASC, created_at_ns ASC, signal_id ASC LIMIT $2 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $5 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE signals SET status = 'InFlight', lease_owner = $3, claim_generation = signals.claim_generation + 1, claimed_at_ns = decision.stamp, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $4::text::numeric)::bigint FROM decision WHERE signals.signal_id = decision.signal_id AND (decision.status = 'Pending' OR decision.lease_expires_at_ns <= decision.stamp) RETURNING signals.signal_id, signals.workflow_id, signals.signal_name, signals.payload_json, signals.status, signals.lease_owner, signals.lease_expires_at_ns, signals.created_at_ns, signals.processed_at_ns, signals.claim_generation, signals.claimed_at_ns, signals.processed_by",
+            [param_u64(now_ns), move lim, param_text(owner), param_text("$lease_ttl_ns"), param_bool(injected), param_i64(definition_version.to_i64())],
             STMT_CLAIM_SIGNALS_ALL,
             pg.PrepareMode.Auto,
         )?
@@ -1587,23 +1592,6 @@ priv fn claim_pending_signals_conn(
         }
     }
     out
-}
-
-priv fn ack_signal_conn(
-    mut conn: pg.Conn,
-    signal_id: str,
-    now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
-    let rows = pg_exec(
-        mut conn,
-        "UPDATE signals SET status = 'Processed', lease_owner = CASE WHEN status = 'Processed' THEN lease_owner ELSE '' END, lease_expires_at_ns = CASE WHEN status = 'Processed' THEN lease_expires_at_ns ELSE $1 END, processed_at_ns = CASE WHEN status = 'Processed' THEN processed_at_ns ELSE $2 END WHERE signal_id = $3",
-        [param_u64(0), param_u64(now_ns), param_text(signal_id)],
-        STMT_ACK_SIGNAL,
-        pg.PrepareMode.Auto,
-    )?
-    if rows == 0 {
-        fail flatline.workflow.StoreError.NotFound { key: signal_id.clone() }
-    }
 }
 
 priv fn load_barrier_conn(
@@ -1648,9 +1636,6 @@ priv fn record_child_outcome_tx(
     now_ns: u64,
 ) -> flatline.workflow.BatchBarrier needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
     let next = lock_barrier_tx(mut tx, barrier_id)?
-    let was_completed = next.completed
-    let converged = false
-
     let child_rs = pg_query(
         mut tx,
         "SELECT outcome FROM barrier_children WHERE barrier_id = $1 AND child_workflow_id = $2",
@@ -1658,76 +1643,48 @@ priv fn record_child_outcome_tx(
         STMT_LOAD_BARRIER_CHILD,
         pg.PrepareMode.Auto,
     )?
-    if !child_rs.rows.is_empty() {
-        let prev = child_outcome_from_str(cell_str(child_rs, 0, 0, "outcome")?)?
-        if prev == outcome {
-            return next
+    let member = pg_query(
+        mut tx,
+        "SELECT parent_workflow_id, barrier_id, closure FROM workflows WHERE workflow_id = $1 FOR KEY SHARE",
+        [param_text(child_workflow_id)],
+        0,
+        pg.PrepareMode.None,
+    )?
+    let (registered, matches, closure) = if !member.rows.is_empty() {
+        let same_barrier = cell_str(member, 0, 0, "parent_workflow_id")? == next.parent_workflow_id
+            && cell_str(member, 0, 1, "barrier_id")? == barrier_id
+        let cl = if same_barrier {
+            flatline.workflow.parse_closure(cell_str(member, 0, 2, "closure")?)?
+        } else {
+            flatline.workflow.Closure.Open
         }
-        match prev {
-            .Succeeded | .Failed => {
-                fail flatline.workflow.StoreError.InvalidState {
-                    detail: "terminal child outcome is immutable"
-                }
-            }
-            .DeadLettered => {
-                if next.dead_lettered == 0 {
-                    fail flatline.workflow.StoreError.InvalidState {
-                        detail: "barrier dead_lettered counter underflow"
-                    }
-                }
-                next.dead_lettered -= 1
-                match outcome {
-                    .Succeeded => next.succeeded = std.u64.saturating_add(next.succeeded, 1)
-                    .Failed => next.failed = std.u64.saturating_add(next.failed, 1)
-                    .DeadLettered => {}
-                }
-                converged = true
-            }
-        }
+        (true, same_barrier, cl)
+    } else if !next.required_children.is_empty() {
+        (true, false, flatline.workflow.Closure.Open)
     } else {
-        let recorded = std.u64.saturating_add(
-            std.u64.saturating_add(next.succeeded, next.failed),
-            next.dead_lettered,
-        )
-        if recorded >= next.total {
-            fail flatline.workflow.StoreError.InvalidState {
-                detail: "barrier already recorded all expected children"
-            }
-        }
-        match outcome {
-            .Succeeded => next.succeeded = std.u64.saturating_add(next.succeeded, 1)
-            .Failed => next.failed = std.u64.saturating_add(next.failed, 1)
-            .DeadLettered => next.dead_lettered = std.u64.saturating_add(next.dead_lettered, 1)
-        }
+        let peer = pg_query(
+            mut tx,
+            "SELECT 1 FROM workflows WHERE barrier_id = $1 AND parent_workflow_id = $2 LIMIT 1",
+            [param_text(barrier_id), param_text(next.parent_workflow_id)],
+            0,
+            pg.PrepareMode.None,
+        )?
+        (!peer.rows.is_empty(), false, flatline.workflow.Closure.Open)
     }
-
-    next.updated_at_ns = now_ns
-    let total_recorded = std.u64.saturating_add(
-        std.u64.saturating_add(next.succeeded, next.failed),
-        next.dead_lettered,
-    )
-    let became_completed = !was_completed && total_recorded == next.total
-    if became_completed {
-        next.completed = true
-    }
-
-    let should_signal = became_completed || (was_completed && converged)
-    let maybe_signal: Option<flatline.workflow.SignalRecord> = if should_signal {
-        next.revision = std.u64.saturating_add(next.revision, 1)
-        let signal_id = flatline.workflow.new_barrier_signal_id(next.barrier_id, next.revision) catch {
-            err => fail flatline.workflow.StoreError.InvalidState { detail: std.text.show(err) }
-        }
-        .Some(flatline.workflow.SignalRecord {
-            signal_id
-            workflow_id: next.parent_workflow_id.clone()
-            signal_name: next.completion_event.clone()
-            payload_json: std.json.encode(next)
-            status: flatline.workflow.SignalStatus.Pending
-            created_at_ns: now_ns
-        })
-    } else {
+    flatline.workflow.validate_membership(flatline.workflow.ChildMembership {
+        required: registered || !next.required_children.is_empty()
+        matches
+    })?
+    flatline.workflow.validate_reporter(next, child_workflow_id, outcome, closure)?
+    let previous: Option<flatline.workflow.ChildOutcome> = if child_rs.rows.is_empty() {
         .None
+    } else {
+        .Some(child_outcome_from_str(cell_str(child_rs, 0, 0, "outcome")?)?)
     }
+    let .Some((planned, became_completed, maybe_signal)) = flatline.workflow.plan_child_report(
+        next, previous, outcome, now_ns,
+    )? else { return next }
+    next = move planned
 
     let _ = pg_exec(
         mut tx,
@@ -1758,7 +1715,7 @@ priv fn record_child_outcome_tx(
     )?
 
     if maybe_signal is .Some(sig) {
-        let _ = insert_signal_ignore_tx(mut tx, sig)?
+        insert_outbox_tx(mut tx, sig)?
         let audit_kind = if became_completed {
             flatline.workflow.AuditKind.BarrierCompleted
         } else {
@@ -1797,6 +1754,23 @@ pub layer Store.Postgres(
     crypto.Crypto,
     tls.Tls,
 } {
+    fn start_workflow(
+        req: flatline.workflow.StartWorkflowRequest,
+    ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
+        validate_create_workflow_args(req.initial, .Some(req.initial.dedupe_key.clone()))?
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                start_workflow_tx(mut tx, req, store.injected_clock) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
+        }?
+    }
+
     fn create_workflow(
         env: flatline.workflow.SnapshotEnvelope,
         dedupe_key: Option<str>,
@@ -1805,7 +1779,8 @@ pub layer Store.Postgres(
         validate_create_workflow_args(env, dedupe_key)?
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
-                create_workflow_tx(mut tx, env, dedupe_key, audit) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                create_workflow_tx(mut tx, env, dedupe_key, audit, flatline.workflow.creation_identity(env)) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -1819,17 +1794,25 @@ pub layer Store.Postgres(
         workflow_id: str,
     ) -> flatline.workflow.SnapshotEnvelope fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
-            let rs = pg_query(
-                mut conn,
-                "SELECT $WORKFLOW_COLS FROM workflows WHERE workflow_id = $1",
-                [param_text(workflow_id)],
-                STMT_LOAD_WORKFLOW,
-                pg.PrepareMode.Auto,
-            )?
-            if rs.rows.is_empty() {
-                fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    let rs = pg_query(
+                        mut conn,
+                        "SELECT $WORKFLOW_COLS FROM workflows WHERE workflow_id = $1",
+                        [param_text(workflow_id)],
+                        STMT_LOAD_WORKFLOW,
+                        pg.PrepareMode.Auto,
+                    )?
+                    if rs.rows.is_empty() {
+                        fail flatline.workflow.StoreError.NotFound { key: workflow_id.clone() }
+                    }
+                    decode_workflow_row(rs, 0)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
             }
-            decode_workflow_row(rs, 0)?
         }?
     }
 
@@ -1838,17 +1821,25 @@ pub layer Store.Postgres(
             return .None
         }
         with_conn(store.pool) { mut conn =>
-            let rs = pg_query(
-                mut conn,
-                "SELECT workflow_id FROM workflows WHERE dedupe_key = $1",
-                [param_text(dedupe_key)],
-                STMT_FIND_BY_DEDUPE_KEY,
-                pg.PrepareMode.Auto,
-            )?
-            if rs.rows.is_empty() {
-                .None
-            } else {
-                .Some(cell_str(rs, 0, 0, "workflow_id")?)
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    let rs = pg_query(
+                        mut conn,
+                        "SELECT workflow_id FROM workflows WHERE dedupe_key = $1",
+                        [param_text(dedupe_key)],
+                        STMT_FIND_BY_DEDUPE_KEY,
+                        pg.PrepareMode.Auto,
+                    )?
+                    if rs.rows.is_empty() {
+                        .None
+                    } else {
+                        .Some(cell_str(rs, 0, 0, "workflow_id")?)
+                    }
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
             }
         }?
     }
@@ -1860,7 +1851,49 @@ pub layer Store.Postgres(
             return []
         }
         with_conn(store.pool) { mut conn =>
-            list_workflows_conn(mut conn, filter)?
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    list_workflows_conn(mut conn, filter)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
+        }?
+    }
+
+    fn pending_delivery(now_ns: u64) -> Option<str> fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    let rows = pg_query(
+                        mut conn, "SELECT workflow_id FROM signals WHERE status <> 'Processed' UNION ALL SELECT workflow_id FROM timers WHERE status = 'Scheduled' AND fire_at_ns <= $1 LIMIT 1",
+                        [param_u64(now_ns)], 0, pg.PrepareMode.None,
+                    )?
+                    if rows.rows.is_empty() { .None } else { .Some(cell_str(rows, 0, 0, "workflow_id")?) }
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
+        }?
+    }
+
+    fn migrate_definition(
+        req: flatline.workflow.DefinitionMigration,
+    ) fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                migrate_definition_tx(mut tx, req, store.injected_clock) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
         }?
     }
 
@@ -1869,7 +1902,8 @@ pub layer Store.Postgres(
     ) fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
-                commit_transition_tx(mut tx, req) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                commit_transition_tx(mut tx, req, store.injected_clock) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -1882,19 +1916,21 @@ pub layer Store.Postgres(
     fn commit_noop_transition(
         workflow_id: str,
         expected_revision: u64,
-        ack_signal_id: Option<str>,
+        ack_signal: Option<flatline.workflow.SignalRecord>,
         audit: flatline.workflow.AuditEntry,
         now_ns: u64,
     ) fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 commit_noop_transition_tx(
                     mut tx,
                     workflow_id,
                     expected_revision,
-                    ack_signal_id,
+                    ack_signal,
                     audit,
                     now_ns,
+                    store.injected_clock,
                 ) catch {
                     err => fail TxStoreError { err }
                 }
@@ -1908,10 +1944,12 @@ pub layer Store.Postgres(
     fn append_audit(
         workflow_id: str,
         audit: flatline.workflow.AuditEntry,
+        once_for_definition: Option<u32>,
     ) fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
-                append_audit_tx(mut tx, workflow_id, audit) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                append_audit_tx(mut tx, workflow_id, audit, once_for_definition) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -1925,18 +1963,26 @@ pub layer Store.Postgres(
         workflow_id: str,
     ) -> Vec<flatline.workflow.AuditEntry> fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
-            let rs = pg_query(
-                mut conn,
-                "SELECT workflow_id, seq, revision, at_ns, kind, event_name, detail, idempotency_key FROM audit_log WHERE workflow_id = $1 ORDER BY seq ASC",
-                [param_text(workflow_id)],
-                STMT_AUDIT_LOG,
-                pg.PrepareMode.Auto,
-            )?
-            let out: Vec<flatline.workflow.AuditEntry> = Vec.with_capacity(rs.rows.len())
-            for row in 0..rs.rows.len() {
-                out.push(decode_audit_row(rs, row)?)
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    let rs = pg_query(
+                        mut conn,
+                        "SELECT workflow_id, seq, revision, at_ns, kind, event_name, detail, idempotency_key FROM audit_log WHERE workflow_id = $1 ORDER BY seq ASC",
+                        [param_text(workflow_id)],
+                        STMT_AUDIT_LOG,
+                        pg.PrepareMode.Auto,
+                    )?
+                    let out: Vec<flatline.workflow.AuditEntry> = Vec.with_capacity(rs.rows.len())
+                    for row in 0..rs.rows.len() {
+                        out.push(decode_audit_row(rs, row)?)
+                    }
+                    out
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
             }
-            out
         }?
     }
 
@@ -1944,7 +1990,15 @@ pub layer Store.Postgres(
         idempotency_key: str,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
-            load_intent_conn(mut conn, idempotency_key)?
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    load_intent_conn(mut conn, idempotency_key)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
         }?
     }
 
@@ -1952,18 +2006,26 @@ pub layer Store.Postgres(
         workflow_id: str,
     ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
-            let rs = pg_query(
-                mut conn,
-                "SELECT $INTENT_COLS FROM intents WHERE workflow_id = $1 ORDER BY workflow_revision ASC, cmd_index ASC, idempotency_key ASC",
-                [param_text(workflow_id)],
-                STMT_LIST_INTENTS,
-                pg.PrepareMode.Auto,
-            )?
-            let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.rows.len())
-            for row in 0..rs.rows.len() {
-                out.push(decode_intent_row(rs, row)?)
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    let rs = pg_query(
+                        mut conn,
+                        "SELECT $INTENT_COLS FROM intents WHERE workflow_id = $1 ORDER BY workflow_revision ASC, cmd_index ASC, idempotency_key ASC",
+                        [param_text(workflow_id)],
+                        STMT_LIST_INTENTS,
+                        pg.PrepareMode.Auto,
+                    )?
+                    let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.rows.len())
+                    for row in 0..rs.rows.len() {
+                        out.push(decode_intent_row(rs, row)?)
+                    }
+                    out
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
             }
-            out
         }?
     }
 
@@ -1975,28 +2037,55 @@ pub layer Store.Postgres(
             return []
         }
         with_conn(store.pool) { mut conn =>
-            let lim = param_i64(clamp_limit_i64(limit))
-            let rs = match queue {
-                .Some(q) => pg_query(
-                    mut conn,
-                    "SELECT $INTENT_COLS FROM intents WHERE status = 'DeadLetter' AND queue = $1 ORDER BY updated_at_ns ASC, idempotency_key ASC LIMIT $2",
-                    [param_text(q), move lim],
-                    STMT_LIST_DEAD_LETTERS_QUEUE,
-                    pg.PrepareMode.Auto,
-                )?
-                .None => pg_query(
-                    mut conn,
-                    "SELECT $INTENT_COLS FROM intents WHERE status = 'DeadLetter' ORDER BY updated_at_ns ASC, idempotency_key ASC LIMIT $1",
-                    [move lim],
-                    STMT_LIST_DEAD_LETTERS_ALL,
-                    pg.PrepareMode.Auto,
-                )?
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    select_outcomes(mut conn, .DeadLetter, .None, queue, .None, limit)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
             }
-            let out: Vec<flatline.workflow.ActivityIntent> = Vec.with_capacity(rs.rows.len())
-            for row in 0..rs.rows.len() {
-                out.push(decode_intent_row(rs, row)?)
+        }?
+    }
+
+    fn list_unknown_outcomes(
+        queue: Option<str>,
+        limit: u64,
+    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        if limit == 0 {
+            return []
+        }
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    select_outcomes(mut conn, .UnknownOutcome, .None, queue, .None, limit)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
             }
-            out
+        }?
+    }
+
+    fn review_page(
+        status: flatline.workflow.ActivityStatus,
+        workflow_id: Option<str>,
+        queue: Option<str>,
+        after: Option<flatline.workflow.ReviewCursor>,
+        limit: u64,
+    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        with_conn(store.pool) { mut conn =>
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    select_outcomes(mut conn, status, workflow_id, queue, after, limit)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
         }?
     }
 
@@ -2005,11 +2094,13 @@ pub layer Store.Postgres(
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
+        definition_version: u32,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
-        validate_lease_args(owner, lease_ttl_ns)?
+        flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
-                claim_intent_tx(mut tx, idempotency_key, owner, now_ns, lease_ttl_ns) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                claim_intent_tx(mut tx, idempotency_key, owner, store.injected_clock, lease_ttl_ns, definition_version) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2024,11 +2115,13 @@ pub layer Store.Postgres(
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
+        definition_version: u32,
     ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
-        validate_lease_args(owner, lease_ttl_ns)?
+        flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
-                claim_next_due_tx(mut tx, queue, owner, now_ns, lease_ttl_ns) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                claim_next_due_tx(mut tx, queue, owner, store.injected_clock, lease_ttl_ns, definition_version) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2046,15 +2139,16 @@ pub layer Store.Postgres(
         lease_ttl_ns: u64,
         progress_json: Option<str>,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
-        validate_lease_args(owner, lease_ttl_ns)?
+        flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 heartbeat_intent_tx(
                     mut tx,
                     idempotency_key,
                     expected_attempt,
                     owner,
-                    now_ns,
+                    store.injected_clock,
                     lease_ttl_ns,
                     progress_json,
                 ) catch {
@@ -2073,10 +2167,10 @@ pub layer Store.Postgres(
         intent: flatline.workflow.ActivityIntent,
         audit: flatline.workflow.AuditEntry,
     ) fails { flatline.workflow.StoreError } {
-        validate_intent_fields(intent)?
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
-                update_intent_tx(mut tx, expected_attempt, expected_owner, intent, audit) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                update_intent_tx(mut tx, expected_attempt, expected_owner, intent, audit, store.injected_clock) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2088,12 +2182,15 @@ pub layer Store.Postgres(
 
     fn reconcile_intent_record(
         idempotency_key: str,
+        expected_attempt: u64,
         outcome: flatline.workflow.ReconciliationOutcome,
         now_ns: u64,
+        evidence: flatline.workflow.OperatorEvidence,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
-                reconcile_intent_tx(mut tx, idempotency_key, outcome, now_ns) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                reconcile_intent_tx(mut tx, idempotency_key, expected_attempt, outcome, now_ns, evidence) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2105,12 +2202,15 @@ pub layer Store.Postgres(
 
     fn replay_dead_letter(
         idempotency_key: str,
+        expected_attempt: u64,
         now_ns: u64,
         reason: str,
+        evidence: flatline.workflow.OperatorEvidence,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
-                replay_dead_letter_tx(mut tx, idempotency_key, now_ns, reason) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                replay_dead_letter_tx(mut tx, idempotency_key, expected_attempt, now_ns, reason, evidence) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2130,7 +2230,8 @@ pub layer Store.Postgres(
         }
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
-                recover_expired_tx(mut tx, workflow_id, now_ns, limit) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                recover_expired_tx(mut tx, workflow_id, store.injected_clock, limit) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2151,13 +2252,21 @@ pub layer Store.Postgres(
             }
         }
         with_conn(store.pool) { mut conn =>
-            let _ = pg_exec(
-                mut conn,
-                "INSERT INTO queues (queue, paused, updated_at_ns) VALUES ($1, $2, $3) ON CONFLICT (queue) DO UPDATE SET paused = EXCLUDED.paused, updated_at_ns = EXCLUDED.updated_at_ns",
-                [param_text(queue), param_bool(paused), param_u64(now_ns)],
-                STMT_SET_QUEUE_PAUSED,
-                pg.PrepareMode.Auto,
-            )?
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    let _ = pg_exec(
+                        mut conn,
+                        "INSERT INTO queues (queue, paused, updated_at_ns) VALUES ($1, $2, $3) ON CONFLICT (queue) DO UPDATE SET paused = EXCLUDED.paused, updated_at_ns = EXCLUDED.updated_at_ns",
+                        [param_text(queue), param_bool(paused), param_u64(now_ns)],
+                        STMT_SET_QUEUE_PAUSED,
+                        pg.PrepareMode.Auto,
+                    )?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
         }?
     }
 
@@ -2166,20 +2275,38 @@ pub layer Store.Postgres(
             return false
         }
         with_conn(store.pool) { mut conn =>
-            is_queue_paused_conn(mut conn, queue)?
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    is_queue_paused_conn(mut conn, queue)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
         }?
     }
 
     fn schedule_timer(timer: flatline.workflow.TimerRecord) fails { flatline.workflow.StoreError } {
-        validate_timer(timer)?
+        flatline.workflow.validate_timer(timer)?
         with_conn(store.pool) { mut conn =>
-            insert_timer_tx(mut conn, timer)?
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    flatline.workflow.require_open(receiver_tx(mut conn, timer.workflow_id)?)?
+                    insert_timer_tx(mut conn, timer)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
         }?
     }
 
     fn cancel_timer(timer_id: str, now_ns: u64) -> bool fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 cancel_timer_tx(mut tx, timer_id, now_ns) catch {
                     err => fail TxStoreError { err }
                 }
@@ -2193,13 +2320,15 @@ pub layer Store.Postgres(
     fn claim_due_timers(
         now_ns: u64,
         limit: u64,
+        definition_version: u32,
     ) -> Vec<flatline.workflow.TimerRecord> fails { flatline.workflow.StoreError } {
         if limit == 0 {
             return []
         }
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
-                claim_due_timers_tx(mut tx, now_ns, limit) catch {
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                claim_due_timers_tx(mut tx, now_ns, limit, definition_version) catch {
                     err => fail TxStoreError { err }
                 }
             } catch {
@@ -2212,10 +2341,45 @@ pub layer Store.Postgres(
     fn enqueue_signal(
         signal: flatline.workflow.SignalRecord,
     ) -> bool fails { flatline.workflow.StoreError } {
-        validate_initial_signal(signal)?
+        flatline.workflow.validate_initial_signal(signal)?
         with_conn(store.pool) { mut conn =>
-            let rows = insert_signal_ignore_tx(mut conn, signal)?
-            rows > 0
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    let existing = pg_query(
+                        mut conn, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1",
+                        [param_text(signal.signal_id)], STMT_SIGNAL_DUPLICATE, pg.PrepareMode.Auto,
+                    )?
+                    if !existing.rows.is_empty() {
+                        flatline.workflow.validate_signal_duplicate(decode_signal_row(existing, 0)?, signal)?
+                        false
+                    } else {
+                        let closure = receiver_tx(mut conn, signal.workflow_id)?
+                        let stamp = if closure == .Open && signal.created_at_ns == 0 {
+                            lease_now_tx(mut conn, store.injected_clock)?
+                        } else { 0u64 }
+                        if closure == .Open && try_insert_signal_tx(mut conn, signal, stamp)? == 1 {
+                            true
+                        } else {
+                            // The conflicting insert has finished. Read immutable columns
+                            // in a fresh statement so a concurrent winner is visible.
+                            let rs = pg_query(
+                                mut conn, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1",
+                                [param_text(signal.signal_id)], STMT_SIGNAL_DUPLICATE, pg.PrepareMode.Auto,
+                            )?
+                            if rs.rows.is_empty() {
+                                flatline.workflow.require_open(closure)?
+                                fail flatline.workflow.StoreError.AlreadyExists { key: signal.signal_id.clone() }
+                            }
+                            flatline.workflow.validate_signal_duplicate(decode_signal_row(rs, 0)?, signal)?
+                            false
+                        }
+                    }
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
         }?
     }
 
@@ -2225,33 +2389,60 @@ pub layer Store.Postgres(
         now_ns: u64,
         lease_ttl_ns: u64,
         limit: u64,
+        definition_version: u32,
     ) -> Vec<flatline.workflow.SignalRecord> fails { flatline.workflow.StoreError } {
-        validate_lease_args(owner, lease_ttl_ns)?
+        flatline.workflow.validate_lease_args(owner, lease_ttl_ns)?
         if limit == 0 {
             return []
         }
         with_conn(store.pool) { mut conn =>
-            claim_pending_signals_conn(
-                mut conn,
-                workflow_id,
-                owner,
-                now_ns,
-                lease_ttl_ns,
-                limit,
-            )?
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    claim_pending_signals_conn(
+                        mut conn,
+                        workflow_id,
+                        owner,
+                        store.injected_clock,
+                        lease_ttl_ns,
+                        limit,
+                        definition_version,
+                    )?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
         }?
     }
 
-    fn ack_signal(signal_id: str, now_ns: u64) fails { flatline.workflow.StoreError } {
+    fn ack_signal(claim: flatline.workflow.SignalRecord, now_ns: u64, confirm_only: bool) fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
-            ack_signal_conn(mut conn, signal_id, now_ns)?
+            conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
+                acknowledge_tx(mut tx, claim.workflow_id, claim, true, confirm_only, store.injected_clock) catch {
+                    err => fail TxStoreError { err }
+                }
+            } catch {
+                TxStoreError { err } => fail err
+                pg_err => fail map_pg_err(pg_err)
+            }
         }?
     }
 
     fn create_barrier(barrier: flatline.workflow.BatchBarrier) fails { flatline.workflow.StoreError } {
-        validate_barrier(barrier)?
+        flatline.workflow.validate_barrier(barrier)?
         with_conn(store.pool) { mut conn =>
-            insert_barrier_tx(mut conn, barrier)?
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    flatline.workflow.require_open(receiver_tx(mut conn, barrier.parent_workflow_id)?)?
+                    insert_barrier_tx(mut conn, barrier)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
         }?
     }
 
@@ -2268,6 +2459,7 @@ pub layer Store.Postgres(
         }
         with_conn(store.pool) { mut conn =>
             conn.tx { mut tx =>
+                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
                 record_child_outcome_tx(mut tx, barrier_id, child_workflow_id, outcome, now_ns) catch {
                     err => fail TxStoreError { err }
                 }
@@ -2282,7 +2474,15 @@ pub layer Store.Postgres(
         barrier_id: str,
     ) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
         with_conn(store.pool) { mut conn =>
-            load_barrier_conn(mut conn, barrier_id)?
+            conn.tx { mut conn =>
+                check_protocol(mut conn) catch { err => fail TxStoreError { err } }
+                try {
+                    load_barrier_conn(mut conn, barrier_id)?
+                } catch { err => fail TxStoreError { err } }
+            } catch {
+                TxStoreError { err } => fail err
+                db_err => fail map_pg_err(db_err)
+            }
         }?
     }
 }

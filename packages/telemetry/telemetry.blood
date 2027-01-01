@@ -472,6 +472,126 @@ priv fn finish_span_err(
 pub layer Store.Instrumented(
     recorder: Recorder,
 ): flatline.workflow.Store needs { flatline.workflow.Store, std.sys.Clock, std.Log } {
+    fn start_workflow(
+        req: flatline.workflow.StartWorkflowRequest,
+    ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
+        let span = start_store_span(recorder, "flatline.store.start_workflow")
+        span.set_str("workflow_id", req.initial.workflow_id)
+        span.set_str("workflow_type", req.initial.workflow_type)
+        span.set_int("intents_count", u64_to_otel_i64(req.first.intents.len()))
+        span.set_int("signals_count", u64_to_otel_i64(req.signals.len()))
+        let res = try flatline.workflow.Store.start_workflow(req)
+        match res {
+            .Ok(created) => {
+                match created {
+                    .Created(ref_env) => {
+                        inc_counter(recorder.transitions_total, METRIC_TRANSITIONS_TOTAL, ["accepted"])
+                        span.set_str("result", "created")
+                        span.set_str("outcome", "accepted")
+                        finish_span_ok(recorder, move span)
+                        std.Log.info(
+                            "workflow started",
+                            [
+                                std.log.Field.Str("workflow_id", ref_env.workflow_id),
+                                std.log.Field.Str("workflow_type", ref_env.workflow_type),
+                                std.log.Field.Uint("revision", ref_env.revision),
+                                std.log.Field.Str("result", "created"),
+                            ],
+                        )
+                    }
+                    .Deduplicated { existing_workflow_id, .. } => {
+                        span.set_str("result", "deduplicated")
+                        span.set_str("existing_workflow_id", existing_workflow_id)
+                        finish_span_ok(recorder, move span)
+                        std.Log.info(
+                            "workflow start deduplicated",
+                            [
+                                std.log.Field.Str("workflow_id", req.initial.workflow_id),
+                                std.log.Field.Str("existing_workflow_id", existing_workflow_id),
+                                std.log.Field.Str("result", "deduplicated"),
+                            ],
+                        )
+                    }
+                }
+                created
+            }
+            .Err(err) => {
+                let outcome = if err is .Conflict { .. } { "conflict" } else { "error" }
+                inc_counter(recorder.transitions_total, METRIC_TRANSITIONS_TOTAL, [outcome.clone()])
+                span.set_str("outcome", outcome)
+                finish_span_err(recorder, move span, err)
+                let err_msg = std.text.show(err)
+                std.Log.warn(
+                    "start_workflow failed",
+                    [
+                        std.log.Field.Str("workflow_id", req.initial.workflow_id),
+                        std.log.Field.Str("outcome", outcome),
+                        std.log.Field.Str("error", err_msg),
+                    ],
+                )
+                fail err
+            }
+        }
+    }
+
+    fn migrate_definition(
+        req: flatline.workflow.DefinitionMigration,
+    ) fails { flatline.workflow.StoreError } {
+        let span = start_store_span(recorder, "flatline.store.migrate_definition")
+        span.set_str("workflow_id", req.workflow_id)
+        span.set_str("workflow_type", req.workflow_type)
+        span.set_int("expected_revision", u64_to_otel_i64(req.expected_revision))
+        span.set_int("expected_definition", req.expected_definition.to_i64())
+        span.set_int("target_definition", req.target_definition.to_i64())
+        span.set_bool("quarantine", req.quarantine)
+        let res = try flatline.workflow.Store.migrate_definition(req)
+        match res {
+            .Ok(()) => {
+                finish_span_ok(recorder, move span)
+                if req.quarantine {
+                    std.Log.warn(
+                        "workflow definition quarantined",
+                        [
+                            std.log.Field.Str("workflow_id", req.workflow_id),
+                            std.log.Field.Str("workflow_type", req.workflow_type),
+                            std.log.Field.Uint("expected_definition", req.expected_definition.to_u64()),
+                            std.log.Field.Str("operator", req.operator),
+                            std.log.Field.Str("evidence_ref", req.evidence_ref),
+                        ],
+                    )
+                } else {
+                    std.Log.info(
+                        "workflow definition migrated",
+                        [
+                            std.log.Field.Str("workflow_id", req.workflow_id),
+                            std.log.Field.Str("workflow_type", req.workflow_type),
+                            std.log.Field.Uint("expected_definition", req.expected_definition.to_u64()),
+                            std.log.Field.Uint("target_definition", req.target_definition.to_u64()),
+                            std.log.Field.Str("operator", req.operator),
+                            std.log.Field.Str("evidence_ref", req.evidence_ref),
+                        ],
+                    )
+                }
+            }
+            .Err(err) => {
+                finish_span_err(recorder, move span, err)
+                let err_msg = std.text.show(err)
+                std.Log.warn(
+                    "migrate_definition failed",
+                    [
+                        std.log.Field.Str("workflow_id", req.workflow_id),
+                        std.log.Field.Str("workflow_type", req.workflow_type),
+                        std.log.Field.Uint("expected_definition", req.expected_definition.to_u64()),
+                        std.log.Field.Uint("target_definition", req.target_definition.to_u64()),
+                        std.log.Field.Bool("quarantine", req.quarantine),
+                        std.log.Field.Str("error", err_msg),
+                    ],
+                )
+                fail err
+            }
+        }
+    }
+
     fn create_workflow(
         env: flatline.workflow.SnapshotEnvelope,
         dedupe_key: Option<str>,
@@ -576,7 +696,7 @@ pub layer Store.Instrumented(
     fn commit_noop_transition(
         workflow_id: str,
         expected_revision: u64,
-        ack_signal_id: Option<str>,
+        ack_signal: Option<flatline.workflow.SignalRecord>,
         audit: flatline.workflow.AuditEntry,
         now_ns: u64,
     ) fails { flatline.workflow.StoreError } {
@@ -586,7 +706,7 @@ pub layer Store.Instrumented(
         let res = try flatline.workflow.Store.commit_noop_transition(
             workflow_id,
             expected_revision,
-            ack_signal_id,
+            ack_signal,
             audit,
             now_ns,
         )
@@ -634,6 +754,7 @@ pub layer Store.Instrumented(
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
+        definition_version: u32,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         let span = start_store_span(recorder, "flatline.store.claim_intent")
         span.set_str("idempotency_key", idempotency_key)
@@ -643,6 +764,7 @@ pub layer Store.Instrumented(
             owner,
             now_ns,
             lease_ttl_ns,
+            definition_version,
         )
         match res {
             .Ok(intent) => {
@@ -691,11 +813,12 @@ pub layer Store.Instrumented(
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
+        definition_version: u32,
     ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
         let span = start_store_span(recorder, "flatline.store.claim_next_due")
         span.set_str("queue", queue)
         span.set_str("owner", owner)
-        let res = try flatline.workflow.Store.claim_next_due(queue, owner, now_ns, lease_ttl_ns)
+        let res = try flatline.workflow.Store.claim_next_due(queue, owner, now_ns, lease_ttl_ns, definition_version)
         match res {
             .Ok(maybe_intent) => {
                 match maybe_intent {
@@ -851,17 +974,22 @@ pub layer Store.Instrumented(
 
     fn reconcile_intent_record(
         idempotency_key: str,
+        expected_attempt: u64,
         outcome: flatline.workflow.ReconciliationOutcome,
         now_ns: u64,
+        evidence: flatline.workflow.OperatorEvidence,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         let outcome_str = reconciliation_outcome_label(outcome)
         let span = start_store_span(recorder, "flatline.store.reconcile_intent_record")
         span.set_str("idempotency_key", idempotency_key)
         span.set_str("reconciliation_outcome", outcome_str)
+        span.set_int("expected_attempt", u64_to_otel_i64(expected_attempt))
         let res = try flatline.workflow.Store.reconcile_intent_record(
             idempotency_key,
+            expected_attempt,
             outcome,
             now_ns,
+            evidence,
         )
         match res {
             .Ok(intent) => {
@@ -900,13 +1028,15 @@ pub layer Store.Instrumented(
 
     fn replay_dead_letter(
         idempotency_key: str,
+        expected_attempt: u64,
         now_ns: u64,
         reason: str,
+        evidence: flatline.workflow.OperatorEvidence,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         let span = start_store_span(recorder, "flatline.store.replay_dead_letter")
         span.set_str("idempotency_key", idempotency_key)
-        span.set_str("reason", reason)
-        let res = try flatline.workflow.Store.replay_dead_letter(idempotency_key, now_ns, reason)
+        span.set_int("expected_attempt", u64_to_otel_i64(expected_attempt))
+        let res = try flatline.workflow.Store.replay_dead_letter(idempotency_key, expected_attempt, now_ns, reason, evidence)
         match res {
             .Ok(intent) => {
                 span.set_str("workflow_id", intent.workflow_id)
@@ -1031,10 +1161,11 @@ pub layer Store.Instrumented(
     fn claim_due_timers(
         now_ns: u64,
         limit: u64,
+        definition_version: u32,
     ) -> Vec<flatline.workflow.TimerRecord> fails { flatline.workflow.StoreError } {
         let span = start_store_span(recorder, "flatline.store.claim_due_timers")
         span.set_int("limit", u64_to_otel_i64(limit))
-        let res = try flatline.workflow.Store.claim_due_timers(now_ns, limit)
+        let res = try flatline.workflow.Store.claim_due_timers(now_ns, limit, definition_version)
         match res {
             .Ok(timers) => {
                 span.set_int("fired_count", u64_to_otel_i64(timers.len()))

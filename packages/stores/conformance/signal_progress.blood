@@ -1,0 +1,69 @@
+namespace flatline.store.conformance
+
+/// A consumer cannot decode the first message and lets its lease expire.
+/// A one-slot poll after restart must give another workflow a turn.
+pub fn seed_signal_progress() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    for id in ["broken", "ready"] {
+        open_receiver(id)?
+        assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+            workflow_id: id.clone()
+            signal_id: "first-$id"
+            signal_name: "receive"
+            payload_json: if id == "broken" { "{bad" } else { "1" }
+            created_at_ns: if id == "broken" { 1u64 } else { 2u64 }
+        })?
+    }
+    let first = flatline.workflow.Store.claim_pending_signals(.None, "worker", wall_now_ns(), 1000000000, 1)?
+    assert first.len() == 1 && first[0].signal_id == "first-broken" && first[0].claim_generation == 1
+    assert (try std.json.decode<u64>(first[0].payload_json)).is_err()
+}
+
+pub fn verify_signal_progress() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    let now = wall_now_ns()
+    let next = flatline.workflow.Store.claim_pending_signals(.None, "worker", now, 1000000000, 1)?
+    assert next.len() == 1 && next[0].signal_id == "first-ready" && next[0].payload_json == "1"
+    flatline.workflow.Store.ack_signal(next[0], now)?
+    // Always preferring new messages would starve legitimate redelivery.
+    assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        workflow_id: "ready", signal_id: "fresh", signal_name: "receive", payload_json: "2", created_at_ns: now
+    })?
+    let retry = flatline.workflow.Store.claim_pending_signals(.None, "review", now, 1000000000, 1)?
+    assert retry.len() == 1 && retry[0].signal_id == "first-broken" && retry[0].claim_generation == 2
+    assert retry[0].payload_json == "{bad" && retry[0].status == .InFlight
+    let fresh = flatline.workflow.Store.claim_pending_signals(.None, "worker", now, 1000000000, 1)?
+    assert fresh.len() == 1 && fresh[0].signal_id == "fresh" && fresh[0].claim_generation == 1
+    flatline.workflow.Store.ack_signal(fresh[0], now)?
+    // A producer omitting created_at_ns must not jump ahead of an expired claim.
+    // Repeat with a fresh arrival on each one-slot poll, including a duplicate.
+    for turn in 0u64..4 {
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let at = wall_now_ns()
+        let arriving = flatline.workflow.SignalRecord {
+            workflow_id: "ready", signal_id: "arrival-$turn", signal_name: "receive", payload_json: "3"
+        }
+        assert flatline.workflow.Store.enqueue_signal(arriving)?
+        let expired = flatline.workflow.Store.claim_pending_signals(.None, "review", at, 1000000000, 1)?
+        assert expired.len() == 1 && expired[0].signal_id == "first-broken"
+        assert expired[0].claim_generation == turn + 3 && expired[0].payload_json == "{bad"
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert !flatline.workflow.Store.enqueue_signal(arriving)?
+        let ready = flatline.workflow.Store.claim_pending_signals(.None, "worker", wall_now_ns(), 1000000000, 1)?
+        assert ready.len() == 1 && ready[0].signal_id == arriving.signal_id && ready[0].created_at_ns == at
+        flatline.workflow.Store.ack_signal(ready[0], wall_now_ns())?
+    }
+    assert flatline.workflow.Store.audit_log("broken")?.len() == 1
+    assert flatline.workflow.Store.list_intents("broken")?.is_empty()
+}
+
+test "memory expired undecodable signal yields one poll to a waiting peer" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        seed_signal_progress()?
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        verify_signal_progress()?
+    }
+}

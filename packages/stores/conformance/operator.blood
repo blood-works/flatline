@@ -1,0 +1,158 @@
+namespace flatline.store.conformance
+
+/// Exercise an operator reviewing one dead letter twice, followed by two
+/// ambiguous attempts. None of the rejected decisions may leave an audit or outbox write.
+pub fn verify_operator_attempts() needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError } {
+    seed_protocol_fixture(wall_now_ns())?
+    let key = PROTO_INTENT_KEY
+    let evidence = flatline.workflow.OperatorEvidence {
+        actor: "reviewer-a"
+        reference: "case-71"
+        late_effect_excluded: true
+    }
+    let first = flatline.workflow.begin_activity(key, "worker", PROTO_LEASE_TTL_NS)?
+    let dlq = flatline.workflow.dead_letter_activity(move first, "outage")?
+    let batch = flatline.workflow.reviewed_attempts([dlq.clone()])
+    let _ = flatline.workflow.replay_reviewed(batch[0], .Some(PROTO_QUEUE), "restored", evidence, wall_now_ns())?
+    let second = flatline.workflow.begin_activity(key, "worker", PROTO_LEASE_TTL_NS)?
+    let current = flatline.workflow.dead_letter_activity(move second, "new error")?
+    assert current.attempt == 2
+    let before = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    assert (try flatline.workflow.replay_reviewed(batch[0], .Some(PROTO_QUEUE), "restored", evidence, wall_now_ns()))
+        is .Err(.StaleAttempt { .. })
+    assert flatline.workflow.Store.load_intent(key)? == current
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == before
+    let _ = flatline.workflow.replay_dead_letter(key, current.attempt, "fixed", evidence)?
+    let third = flatline.workflow.begin_activity(key, "worker", PROTO_LEASE_TTL_NS)?
+    let old = flatline.workflow.mark_unknown_outcome(move third, "lost receipt")?
+    let lookup = flatline.workflow.OperatorEvidence { actor: "reviewer-a", reference: "lookup-empty" }
+    assert (try flatline.workflow.reconcile_intent(key, old.attempt, .ConfirmedNotExecuted, lookup))
+        is .Err(.Store(.InvalidState { .. }))
+    assert flatline.workflow.Store.load_intent(key)? == old
+    let _ = flatline.workflow.reconcile_intent(key, old.attempt, .ConfirmedNotExecuted, evidence)?
+    let fourth = flatline.workflow.begin_activity(key, "worker", PROTO_LEASE_TTL_NS)?
+    let parked = flatline.workflow.mark_unknown_outcome(move fourth, "another lost receipt")?
+    let unchanged = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    let decisions: Vec<flatline.workflow.ReconciliationOutcome> = [
+        .ConfirmedNotExecuted,
+        .ConfirmedFailed { detail: "rejected" },
+        .ConfirmedSucceeded { output_json: "{}" },
+    ]
+    for outcome in decisions {
+        assert (try flatline.workflow.reconcile_intent(key, old.attempt, outcome, evidence))
+            is .Err(.Store(.StaleAttempt { .. }))
+    }
+    assert flatline.workflow.Store.load_intent(key)? == parked
+    assert flatline.workflow.Store.audit_log(PROTO_WF_ID)? == unchanged
+    assert flatline.workflow.Store.claim_next_due(PROTO_QUEUE, "no-retry", wall_now_ns(), PROTO_LEASE_TTL_NS)? == .None
+    let page = flatline.workflow.review_page(.UnknownOutcome, .Some(PROTO_WF_ID), .Some(PROTO_QUEUE), .None, 1)?
+    assert !page.truncated && page.items == [parked.clone()]
+    assert flatline.workflow.query_unknown_outcomes(.Some(PROTO_WF_ID), .Some(PROTO_QUEUE), 1)? == page.items
+    assert flatline.workflow.query_unknown_outcomes(.None, .Some(PROTO_QUEUE), 1)? == page.items
+    assert flatline.workflow.query_unknown_outcomes(.Some(PROTO_WF_ID), .None, 0)?.is_empty()
+    assert flatline.workflow.query_unknown_outcomes(.Some(PROTO_WF_ID), .Some("other"), 1)?.is_empty()
+    assert (try flatline.workflow.query_unknown_outcomes(.Some("missing"), .None, 0)) is .Err(.NotFound { .. })
+    assert flatline.workflow.review_page(.UnknownOutcome, .None, .Some("other"), .None, 1)?.items.is_empty()
+}
+
+/// Read the evidence after restart, including the winning decision, with a
+/// separate check of every notification left by the trace.
+pub fn verify_operator_history() needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError, std.json.Bad } {
+    let settled = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+    assert settled.attempt == 4 && (settled.status == .Succeeded || settled.status == .Failed)
+    let log = flatline.workflow.Store.audit_log(PROTO_WF_ID)?
+    let reviewed: Vec<u64> = []
+    for entry in log {
+        if entry.kind == .ActivityReconciled || entry.kind == .DeadLetterReplayed {
+            let review = std.json.decode<flatline.workflow.OperatorDecision>(entry.detail)?
+            assert entry.idempotency_key == PROTO_INTENT_KEY && entry.at_ns > 0
+            reviewed.push(review.expected_attempt)
+            if review.expected_attempt < 4 {
+                assert review.evidence.actor == "reviewer-a" && review.evidence.reference == "case-71"
+                if review.expected_attempt == 3 {
+                    assert review.outcome == "confirmed_not_executed" && review.evidence.late_effect_excluded
+                } else {
+                    assert review.outcome == "dead_letter_replayed"
+                }
+            } else if settled.status == .Succeeded {
+                assert review.outcome == "confirmed_succeeded" && review.evidence.actor == "paid"
+                assert review.evidence.reference == "receipt-4"
+            } else {
+                assert review.outcome == "confirmed_failed" && review.evidence.actor == "declined"
+                assert review.evidence.reference == "decline-4"
+                assert !entry.detail.contains("private failure detail")
+            }
+        }
+    }
+    assert reviewed == [1u64, 2u64, 3u64, 4u64]
+    let signals = flatline.workflow.Store.claim_pending_signals(.Some(PROTO_WF_ID), "observe", wall_now_ns(), PROTO_LEASE_TTL_NS, 10)?
+    assert signals.len() == 5
+    let final_count: u64 = 0
+    for sig in signals {
+        let intent = std.json.decode<flatline.workflow.ActivityIntent>(sig.payload_json)?
+        assert intent.idempotency_key == PROTO_INTENT_KEY
+        if intent.status == .Succeeded || intent.status == .Failed {
+            assert intent == settled
+            final_count += 1
+        }
+    }
+    assert final_count == 1
+}
+
+/// Park four more intents on the same tick and remove the last seen row before
+/// continuing. An offset cursor would skip the first unreviewed item.
+pub fn verify_operator_cursor() needs {
+    flatline.workflow.Store, std.sys.Clock, std.test.Asserts,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError } {
+    let env = flatline.workflow.Store.load_workflow(PROTO_WF_ID)?
+    let next = env.clone()
+    next.revision = env.revision + 1
+    let items: Vec<flatline.workflow.ActivityIntent> = []
+    for i in 0u64..4 {
+        items.push(flatline.workflow.ActivityIntent {
+            idempotency_key: flatline.workflow.new_idempotency_key(PROTO_WF_ID, next.revision, i, "review")?
+            workflow_id: PROTO_WF_ID
+            workflow_revision: next.revision
+            cmd_index: i
+            queue: if i == 0 { "other" } else { PROTO_QUEUE }
+            activity_name: "review"
+            payload_json: "{}"
+            status: .Pending
+        })
+    }
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: env.revision
+        next: next.clone()
+        intents: items.clone()
+        audit: flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: PROTO_WF_ID
+            revision: next.revision
+            at_ns: wall_now_ns()
+            kind: .TransitionAccepted
+        }
+    })?
+    for item in items {
+        let ticket = flatline.workflow.begin_activity(item.idempotency_key, "worker", PROTO_LEASE_TTL_NS)?
+        let _ = flatline.workflow.mark_unknown_outcome(move ticket, "lost receipt")?
+    }
+    let first = flatline.workflow.review_page(.UnknownOutcome, .None, .Some(PROTO_QUEUE), .None, 1)?
+    assert first.truncated && first.items.len() == 1 && first.next_cursor.is_some()
+    assert first.items[0] == flatline.workflow.Store.load_intent(items[1].idempotency_key)?
+    let _ = flatline.workflow.reconcile_intent(
+        first.items[0].idempotency_key, first.items[0].attempt, .ConfirmedSucceeded { output_json: "{}" },
+        flatline.workflow.OperatorEvidence { actor: "paid", reference: "receipt-5" },
+    )?
+    let rest = flatline.workflow.review_page(.UnknownOutcome, .None, .Some(PROTO_QUEUE), first.next_cursor, 2)?
+    assert !rest.truncated && rest.next_cursor.is_none() && rest.items.len() == 2
+    assert rest.items[0] == flatline.workflow.Store.load_intent(items[2].idempotency_key)?
+    assert rest.items[1] == flatline.workflow.Store.load_intent(items[3].idempotency_key)?
+    assert (try flatline.workflow.review_page(.UnknownOutcome, .None, .Some("other"), first.next_cursor, 1))
+        is .Err(.InvalidState { .. })
+    assert (try flatline.workflow.review_page(.DeadLetter, .None, .Some(PROTO_QUEUE), first.next_cursor, 1))
+        is .Err(.InvalidState { .. })
+}

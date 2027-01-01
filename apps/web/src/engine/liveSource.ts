@@ -183,6 +183,9 @@ export function createLiveClusterSource(options: LiveSourceOptions = {}): SimDat
           break;
         }
         case "reconcile_intent": {
+          if (!Number.isSafeInteger(action.expectedAttempt) || action.expectedAttempt < 1) {
+            throw new Error("Invalid reconciliation attempt");
+          }
           const outcome =
             action.outcome === "ConfirmedSucceeded"
               ? { ConfirmedSucceeded: { output_json: action.outputJson ?? "{}" } }
@@ -191,13 +194,20 @@ export function createLiveClusterSource(options: LiveSourceOptions = {}): SimDat
                 : "ConfirmedNotExecuted";
           res = await postJson("/admin/v1/intents/reconcile", {
             idempotency_key: action.idempotencyKey,
+            expected_attempt: action.expectedAttempt,
             outcome,
+            evidence: action.evidence,
           });
           break;
         }
         case "replay_dlq":
+          if (!Number.isSafeInteger(action.expectedAttempt) || action.expectedAttempt < 1) {
+            throw new Error("Invalid replay attempt");
+          }
           res = await postJson("/admin/v1/intents/replay", {
             idempotency_key: action.idempotencyKey,
+            expected_attempt: action.expectedAttempt,
+            evidence: action.evidence,
             reason: action.reason ?? "operator replay via web console",
           });
           break;

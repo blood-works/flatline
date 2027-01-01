@@ -1,0 +1,128 @@
+namespace flatline.store.conformance
+
+@derive(Eq, Show, std.Json)
+priv enum DeliveryFailure { Timeout { cause: str }, Rejected }
+
+/// Persist a command-free decision just before expiry. No workflow replay or
+/// reconstruction from the current clock is involved on the next open.
+pub fn record_expiring_decision() needs {
+    flatline.workflow.Store, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    let run = flatline.workflow.SnapshotEnvelope {
+        workflow_id: "expiry", workflow_type: "delivery", definition_version: 11,
+        schema_version: 1, revision: 0, state_json: "0", created_at_ns: 1, updated_at_ns: 1
+    }
+    let _ = flatline.workflow.Store.create_workflow(run, .None, flatline.workflow.AuditEntry {
+        workflow_id: "expiry", revision: 0, seq: 0, at_ns: 1, kind: .Initialized
+    })?
+    run.state_json = "1"
+    run.revision = 1
+    run.updated_at_ns = 99
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0, next: run,
+        timers: [flatline.workflow.TimerRecord {
+            workflow_id: "expiry", timer_id: "delivery-timeout", event_name: "expired",
+            fire_at_ns: 100, kind: .OneShot
+        }],
+        audit: flatline.workflow.AuditEntry {
+            workflow_id: "expiry", revision: 1, seq: 0, at_ns: 99, kind: .TransitionAccepted, event_name: "hold"
+        }
+    })?
+    assert flatline.workflow.Store.claim_due_timers(99, 8, 11)? == []
+    assert flatline.workflow.Store.list_intents("expiry")? == []
+}
+
+/// The second input commits after the expiry. Two like-named operations finish
+/// in reverse order. Only the first one should retry.
+pub fn record_expired_delivery() needs {
+    flatline.workflow.Store, std.test.Asserts, std.sys.Clock,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, flatline.workflow.KeyError } {
+    let run = flatline.workflow.Store.load_workflow("expiry")?
+    assert run.revision == 1 && run.state_json == "1" && run.updated_at_ns == 99
+    let timers = flatline.workflow.Store.claim_due_timers(101, 8, 11)?
+    assert timers.len() == 1 && timers[0].fire_at_ns == 100
+    let batch = flatline.workflow.Store.claim_pending_signals(.Some("expiry"), "handler", 101, PROTO_LEASE_TTL_NS, 1, 11)?
+    assert batch.len() == 1 && batch[0].signal_name == "expired"
+    let work: Vec<flatline.workflow.ActivityIntent> = []
+    for index in 0..2 {
+        work.push(flatline.workflow.ActivityIntent {
+            idempotency_key: flatline.workflow.new_idempotency_key("expiry", 2, index, "deliver")?,
+            activity_name: "deliver", workflow_id: "expiry", workflow_revision: 2, cmd_index: index,
+            payload_json: std.json.encode(index), status: .Pending, created_at_ns: 101, updated_at_ns: 101,
+            retry_profile: .Some(flatline.workflow.RetryProfile {
+                version: 1, base_ns: 1, max_ns: 1, max_retries: 1, jitter: .Fixed, on_exhausted: .SendToDeadLetter
+            })
+        })
+    }
+    run.state_json = "2"
+    run.revision = 2
+    run.updated_at_ns = 101
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 1, next: run, intents: work.clone(), ack_signal: .Some(batch[0].clone()),
+        audit: flatline.workflow.AuditEntry {
+            workflow_id: "expiry", revision: 2, seq: 0, at_ns: 101,
+            kind: .TransitionAccepted, event_name: "expired"
+        }
+    })?
+    let second = flatline.workflow.begin_activity(work[1].idempotency_key, "worker", PROTO_LEASE_TTL_NS, 11)?
+    let _ = flatline.workflow.complete_activity(move second, "1")?
+    let failure = DeliveryFailure.Timeout { cause: "provider acknowledgement" }
+    let .Some(policy) = work[0].retry_profile else {
+        fail flatline.workflow.StoreError.InvalidState { detail: "missing pinned retry policy" }
+    }
+    let chosen = policy.policy()?
+    let first = flatline.workflow.begin_activity(work[0].idempotency_key, "worker", PROTO_LEASE_TTL_NS, 11)?
+    let result = flatline.workflow.fail_activity(move first, chosen, true, .MarkFailed, std.json.encode(failure), 0, .None)?
+    assert result.status == .Pending && result.retry_attempt == 1
+    let recorded = flatline.workflow.Store.load_intent(work[1].idempotency_key)?
+    assert recorded.status == .Succeeded
+    let proposed = flatline.workflow.CommandSpec {
+        activity_name: "deliver", payload_json: "1", retry_profile: recorded.retry_profile
+    }
+    flatline.workflow.verify_definition_command(recorded, 2, 1, proposed)?
+    assert (try flatline.workflow.verify_definition_command(recorded, 2, 0, proposed)) is .Err(.InvalidState { .. })
+    proposed.payload_json = "0"
+    assert (try flatline.workflow.verify_definition_command(recorded, 2, 1, proposed)) is .Err(.InvalidState { .. })
+    proposed.payload_json = "1"
+    proposed.activity_name = "renamed"
+    assert (try flatline.workflow.verify_definition_command(recorded, 2, 1, proposed)) is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.load_intent(work[1].idempotency_key)? == recorded
+    flatline.workflow.Store.migrate_definition(flatline.workflow.DefinitionMigration {
+        workflow_id: "expiry", workflow_type: "delivery", expected_revision: 2,
+        expected_definition: 11, target_definition: 12, operator: "reviewer", evidence_ref: "delivery-v12",
+        accepted_activities: ["deliver"],
+        accepted_events: ["activity.succeeded", "activity.failed", "activity.dead_letter", "activity.unknown_outcome"]
+    })?
+}
+
+pub fn verify_expired_delivery() needs {
+    flatline.workflow.Store, std.test.Asserts, std.sys.Clock,
+} fails { flatline.workflow.StoreError, flatline.workflow.WorkflowError, std.json.Bad } {
+    let run = flatline.workflow.Store.load_workflow("expiry")?
+    assert run.definition_version == 12 && run.revision == 3 && run.state_json == "2"
+    let log = flatline.workflow.Store.audit_log("expiry")?
+    let decisions: Vec<u64> = []
+    for item in log {
+        if item.kind == .TransitionAccepted {
+            decisions.push(item.at_ns)
+        }
+    }
+    assert decisions == [99u64, 101u64]
+    let work = flatline.workflow.Store.list_intents("expiry")?
+    assert work.len() == 2 && work[0].idempotency_key != work[1].idempotency_key
+    assert work[1].payload_json == "1" && work[1].output_json == "1" && work[1].status == .Succeeded
+    assert work[0].payload_json == "0" && work[0].status == .Pending && work[0].retry_attempt == 1
+    let failure = std.json.decode<DeliveryFailure>(work[0].error_detail)?
+    assert failure == DeliveryFailure.Timeout { cause: "provider acknowledgement" }
+    assert (try flatline.workflow.Store.claim_intent(work[1].idempotency_key, "wrong", 101, PROTO_LEASE_TTL_NS, 12)).is_err()
+    match failure {
+        .Timeout { .. } => {
+            let retry = flatline.workflow.begin_activity(work[0].idempotency_key, "restart", PROTO_LEASE_TTL_NS, 12)?
+            let completed = flatline.workflow.complete_activity(move retry, "0")?
+            assert completed.attempt == 2 && completed.output_json == "0"
+        }
+        .Rejected => assert false
+    }
+    assert flatline.workflow.Store.load_intent(work[1].idempotency_key)? == work[1]
+    assert flatline.workflow.Store.claim_due_timers(102, 8, 12)? == []
+}

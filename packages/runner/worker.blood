@@ -23,9 +23,12 @@ priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
 
 priv fn is_lease_lost_store_error(err: flatline.workflow.StoreError) -> bool {
     match err {
-        .StaleAttempt { .. }
-        | .WrongLeaseOwner { .. }
-        | .InvalidState { .. } => true
+        .StaleAttempt { .. } | .WrongLeaseOwner { .. } => true
+        .InvalidState { detail } => {
+            detail == "activity lease expired"
+                || detail == "intent is not in flight"
+                || detail == "lease clock moved backwards"
+        }
         _ => false
     }
 }
@@ -120,12 +123,31 @@ pub fn execute_claimed_ticket(
     std.sys.Clock,
     std.tasks.Tasks,
 } fails { RunnerError } {
+    if ticket.definition_version() != config.definition_version {
+        let result = try flatline.workflow.mark_unknown_outcome(
+            move ticket, "worker cannot execute the claimed workflow definition",
+        )
+        return finish_commit(move result, 0, false)?
+    }
+    // Validate the restored snapshot before the final lease renewal. A failed
+    // read cannot be treated as permission to execute a persisted command.
+    let snapshot = try flatline.workflow.Store.load_workflow(ticket.workflow_id())
+    let refusal: Option<str> = match snapshot {
+        .Ok(env) if env.closure == .Open && env.definition_version == ticket.definition_version() =>
+            ActivityExecutor.dispatch_refusal(env)
+        _ => .Some("cannot validate workflow before dispatch")
+    }
+    if refusal is .Some(reason) {
+        let result = try flatline.workflow.mark_unknown_outcome(move ticket, reason)
+        return finish_commit(move result, 0, false)?
+    }
     let hb_key = ticket.idempotency_key()
     let hb_attempt = ticket.attempt()
     let hb_owner = ticket.lease_owner()
     let initial_progress = ticket.progress_json()
 
     let ctx_init = ActivityContextInit {
+        definition_version: ticket.definition_version()
         idempotency_key: hb_key.clone()
         workflow_id: ticket.workflow_id()
         queue: ticket.queue()
@@ -165,7 +187,7 @@ pub fn execute_claimed_ticket(
     })
     defer std.sync.Shared.release_mutex(move hb_state)
 
-    let started_at_ns = wall_now_ns()
+    let started_at_ns = std.sys.Clock.now()
     let outcome = ActivityOutcome.UnknownOutcome { reason: "activity did not complete" }
 
     scope {
@@ -176,6 +198,7 @@ pub fn execute_claimed_ticket(
             defer std.tasks.CancelSource.close(move h_done)
             let ctx = make_activity_context(
                 ActivityContextInit {
+                    definition_version: ctx_init.definition_version
                     idempotency_key: ctx_init.idempotency_key.clone()
                     workflow_id: ctx_init.workflow_id.clone()
                     queue: ctx_init.queue.clone()
@@ -190,7 +213,28 @@ pub fn execute_claimed_ticket(
                 cancel.share(),
             )
             defer close_activity_context(move ctx)
-            let out = ActivityExecutor.execute(ctx)
+            // A queued handler can wake up after its original claim has expired.
+            // Ask the store to fence and renew immediately before dispatch.
+            let check = try flatline.workflow.Store.heartbeat_intent(
+                hb_key, hb_attempt, hb_owner, wall_now_ns(), effective_lease_ttl_ns, .None,
+            )
+            let out = match check {
+                .Ok(_) => {
+                    if max_exec_ns > 0 && std.u64.saturating_sub(std.sys.Clock.now(), started_at_ns) >= max_exec_ns {
+                        ActivityOutcome.UnknownOutcome { reason: "execution deadline reached before dispatch" }
+                    } else {
+                        ActivityExecutor.execute(ctx)
+                    }
+                }
+                .Err(err) => {
+                    if is_lease_lost_store_error(err) {
+                        std.sync.Shared.with_mutex(hb_state) { mut st =>
+                            st.lease_lost = true
+                        }
+                    }
+                    ActivityOutcome.UnknownOutcome { reason: "lease could not be verified before dispatch" }
+                }
+            }
             h_done.cancel()
             out
         }
@@ -211,8 +255,7 @@ pub fn execute_claimed_ticket(
                     break
                 }
 
-                let now_ns = wall_now_ns()
-                let elapsed_ns = std.u64.saturating_sub(now_ns, started_at_ns)
+                let elapsed_ns = std.u64.saturating_sub(std.sys.Clock.now(), started_at_ns)
 
                 let wait_ns = if max_exec_ns > 0 {
                     if elapsed_ns >= max_exec_ns {
@@ -233,8 +276,7 @@ pub fn execute_claimed_ticket(
                     break
                 }
 
-                let tick_now_ns = wall_now_ns()
-                let tick_elapsed_ns = std.u64.saturating_sub(tick_now_ns, started_at_ns)
+                let tick_elapsed_ns = std.u64.saturating_sub(std.sys.Clock.now(), started_at_ns)
                 if max_exec_ns > 0 && tick_elapsed_ns >= max_exec_ns {
                     std.sync.Shared.with_mutex(hb_st) { mut st =>
                         st.timed_out = true
@@ -260,7 +302,7 @@ pub fn execute_claimed_ticket(
                     hb_key,
                     hb_attempt,
                     hb_owner,
-                    tick_now_ns,
+                    wall_now_ns(),
                     effective_lease_ttl_ns,
                     progress_arg,
                 )
@@ -290,10 +332,12 @@ pub fn execute_claimed_ticket(
         std.tasks.Task.join_ok(move hb_task)
     }
 
-    let (hb_lease_lost, hb_timed_out, hb_count, last_checkpoint) =
+    let (hb_lease_lost, timer_fired, hb_count, last_checkpoint) =
         std.sync.Shared.with_mutex(hb_state) { mut st =>
             (st.lease_lost, st.timed_out, st.heartbeats, st.last_checkpoint.clone())
         }
+    let hb_timed_out = timer_fired || (max_exec_ns > 0
+        && std.u64.saturating_sub(std.sys.Clock.now(), started_at_ns) >= max_exec_ns)
     let final_progress = std.sync.Shared.with_mutex(progress) { mut p => p.clone() }
 
     let lease_lost = hb_lease_lost
@@ -468,6 +512,7 @@ pub fn poll_queue_once(
         config.queue,
         worker_id,
         config.lease_ttl_ns,
+        config.definition_version,
     ) catch {
         err => fail RunnerError.Workflow(err)
     }

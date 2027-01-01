@@ -1,11 +1,46 @@
 namespace flatline.runner
 
-/// Counters produced by a single `run_signal_pump_once` sweep.
 @derive(Copy, Eq, Show)
+pub enum SignalFailureKind {
+    LoadWorkflow
+    DefinitionMismatch
+    DriverError
+    Unsupported
+    Acknowledgement
+}
+
+/// Identify one failed delivery without retaining its payload or driver error text.
+@derive(Eq, Show)
+pub struct SignalFailure {
+    pub workflow_id: str
+    pub signal_id: str
+    pub claim_generation: u64
+    pub kind: SignalFailureKind
+}
+
+/// Counters and the first failure in delivery order for one sweep.
+@derive(Eq, Show)
 pub struct SignalPumpResult {
     pub claimed: u64 = 0
     pub delivered: u64 = 0
     pub failed: u64 = 0
+    pub first_failure: Option<SignalFailure> = .None
+}
+
+priv fn record_signal_failure(
+    mut result: SignalPumpResult,
+    signal: flatline.workflow.SignalRecord,
+    kind: SignalFailureKind,
+) {
+    result.failed = std.u64.saturating_add(result.failed, 1)
+    if result.first_failure.is_none() {
+        result.first_failure = .Some(SignalFailure {
+            workflow_id: signal.workflow_id.clone()
+            signal_id: signal.signal_id.clone()
+            claim_generation: signal.claim_generation
+            kind
+        })
+    }
 }
 
 /// Sweep up to `limit` expired `InFlight` activity leases into `UnknownOutcome` and return
@@ -22,8 +57,9 @@ pub fn run_reaper_once(
 /// Fire up to `limit` due one-shot or cron timers and return the number of fired timers.
 pub fn run_timer_sweep_once(
     limit: u64,
+    definition_version: u32 = 1,
 ) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { RunnerError } {
-    let fired = flatline.workflow.poll_due_timers(limit) catch {
+    let fired = flatline.workflow.poll_due_timers(limit, definition_version) catch {
         err => fail RunnerError.Workflow(err)
     }
     fired.len()
@@ -32,14 +68,14 @@ pub fn run_timer_sweep_once(
 /// Claim up to `limit` pending or lease-expired signals for `owner` and dispatch each one
 /// to `WorkflowDriver.deliver_signal` with per-signal error isolation.
 ///
-/// Failed signals are left unacknowledged so they remain reclaimable after `lease_ttl_ns`
-/// expires without stalling delivery of subsequent signals. Successful deliveries execute an
-/// idempotent `ack_signal` safeguard so drivers that do not pass `ack_signal_id` still avoid
-/// duplicate redelivery after lease expiry.
+/// Unsupported or malformed messages keep their lease until expiry. The
+/// driver must commit a transition with its claim, or explicitly request
+/// an atomic no-op receipt. A bare successful return cannot consume work.
 pub fn run_signal_pump_once(
     owner: str,
     lease_ttl_ns: u64,
     limit: u64,
+    definition_version: u32 = 1,
 ) -> SignalPumpResult needs {
     flatline.workflow.Store,
     WorkflowDriver,
@@ -52,15 +88,27 @@ pub fn run_signal_pump_once(
         fail RunnerError.InvalidConfig { detail: "signal pump lease_ttl_ns must be > 0" }
     }
 
-    let signals = flatline.workflow.claim_signals(.None, owner, lease_ttl_ns, limit) catch {
+    let batch_started_ns = std.sys.Clock.now()
+    let signals = flatline.workflow.claim_signals(.None, owner, lease_ttl_ns, limit, definition_version) catch {
         err => fail RunnerError.Workflow(err)
     }
     let result = SignalPumpResult { claimed: signals.len() }
 
-    for sig in signals {
+    for idx in 0u64..signals.len() {
+        // Stop dispatching subsequent signals in the batch once the batch's local monotonic
+        // elapsed time reaches `lease_ttl_ns`, avoiding doomed store writes on expired leases.
+        if idx > 0 && std.u64.saturating_sub(std.sys.Clock.now(), batch_started_ns) >= lease_ttl_ns {
+            break
+        }
+        let sig = signals[idx]
         let env_res = try flatline.workflow.Store.load_workflow(sig.workflow_id)
         let .Ok(env) = env_res else {
-            result.failed = std.u64.saturating_add(result.failed, 1)
+            record_signal_failure(mut result, sig, .LoadWorkflow)
+            continue
+        }
+
+        if env.definition_version == 0 || env.definition_version != definition_version {
+            record_signal_failure(mut result, sig, .DefinitionMismatch)
             continue
         }
 
@@ -69,16 +117,37 @@ pub fn run_signal_pump_once(
             env.workflow_type,
             sig,
         )
-        if deliver_res.is_err() {
-            result.failed = std.u64.saturating_add(result.failed, 1)
+        let .Ok(disposition) = deliver_res else {
+            record_signal_failure(mut result, sig, .DriverError)
             continue
         }
-
-        let ack_res = try flatline.workflow.ack_signal(sig.signal_id)
+        if disposition == .Unsupported {
+            record_signal_failure(mut result, sig, .Unsupported)
+            continue
+        }
+        let ack_res = if disposition == .Committed {
+            // Verify the driver's atomic acknowledgement without consuming an
+            // unprocessed message on its behalf.
+            try flatline.workflow.Store.ack_signal(sig, 0, true)
+        } else {
+            let at = wall_now_ns()
+            try flatline.workflow.Store.commit_noop_transition(
+                sig.workflow_id, env.revision, .Some(sig.clone()),
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: sig.workflow_id.clone()
+                    revision: env.revision
+                    at_ns: at
+                    kind: .SignalProcessed
+                    event_name: sig.signal_name.clone()
+                    detail: sig.signal_id.clone()
+                }, at,
+            )
+        }
         if ack_res.is_ok() {
             result.delivered = std.u64.saturating_add(result.delivered, 1)
         } else {
-            result.failed = std.u64.saturating_add(result.failed, 1)
+            record_signal_failure(mut result, sig, .Acknowledgement)
         }
     }
 

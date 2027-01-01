@@ -1,0 +1,54 @@
+namespace flatline.store.pg
+
+@tag("pg")
+test "pg refuses malformed journal keys and field types before migration and on reopen" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_shape")?
+        let store = open_pg_pool(url, 1)?
+        defer Store.close(move store)
+        for (table, damage) in [
+            ("workflows", "ALTER TABLE workflows DROP CONSTRAINT workflows_dedupe_key_key"),
+            ("intents", "ALTER TABLE intents DROP CONSTRAINT intents_pkey"),
+            ("barrier_children", "ALTER TABLE barrier_children DROP CONSTRAINT barrier_children_pkey, ADD PRIMARY KEY (child_workflow_id, barrier_id)"),
+            ("audit_log", "ALTER TABLE audit_log DROP CONSTRAINT audit_log_pkey, ADD PRIMARY KEY (seq)"),
+            ("intents", "ALTER TABLE intents ALTER COLUMN attempt TYPE TEXT"),
+            ("timers", "ALTER TABLE timers ALTER COLUMN fire_at_ns DROP NOT NULL"),
+            ("signals", "ALTER TABLE signals DROP CONSTRAINT signals_pkey"),
+            ("barriers", "ALTER TABLE barriers DROP CONSTRAINT barriers_pkey"),
+            ("queues", "ALTER TABLE queues DROP CONSTRAINT queues_pkey"),
+            ("schema_meta", "ALTER TABLE schema_meta ALTER COLUMN value DROP NOT NULL"),
+        ] {
+            with_conn(store.pool) { mut conn =>
+                let _ = conn.simple_query("DROP TABLE workflows,intents,timers,signals,barriers,barrier_children,queues,audit_log,schema_meta; $SCHEMA_DDL INSERT INTO schema_meta VALUES ('schema_version','1'); $damage") catch { err => fail map_pg_err(err) }
+                let check = try init_schema(mut conn, true)
+                if !(check is .Err(.InvalidState { detail }) && detail.contains(table)) {
+                    fail flatline.workflow.StoreError.InvalidState { detail: "unexpected migration result for $table" }
+                }
+            }?
+            let marker = pg_store_query_raw(store, "SELECT value FROM schema_meta", [])?
+            assert marker.rows.len() == 1 && cell_str(marker, 0, 0, "value")? == "1"
+            with_conn(store.pool) { mut conn =>
+                let reset = if table == "schema_meta" { "INSERT INTO schema_meta VALUES ('schema_version','1')" } else { "" }
+                let _ = conn.simple_query("DROP TABLE $table; $SCHEMA_DDL $reset") catch { err => fail map_pg_err(err) }
+                init_schema(mut conn, true)?
+            }?
+            let _ = pg_store_exec_raw(store, damage, [])?
+            assert (try pg_store_init_schema(store)) is .Err(.InvalidState { detail }) && detail.contains(table)
+        }
+        let current = open_pg_pool(prepare_isolated_pg_url(require_pg_url(), "flatline_shape_v2")?, 1)?
+        defer Store.close(move current)
+        let _ = pg_store_exec_raw(current, "ALTER TABLE signals ALTER COLUMN claim_generation TYPE TEXT", [])?
+        assert (try pg_store_init_schema(current)) is .Err(.InvalidState { detail }) && detail.contains("signals.claim_generation")
+    }
+}

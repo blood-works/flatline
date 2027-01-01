@@ -1,0 +1,228 @@
+namespace flatline.store.conformance
+
+@derive(Copy)
+priv struct Purchase {}
+
+impl flatline.state.Machine<u64, u64, u64> for Purchase {
+    fn initial(_m: Purchase) -> u64 { 0 }
+
+    fn step(_m: Purchase, state: u64, amount: u64) -> flatline.state.Transition<u64, u64> {
+        if amount == 0 {
+            return flatline.state.reject(state, "zero amount")
+        }
+        if state != 0 {
+            return flatline.state.accept_quiet(0)
+        }
+        flatline.state.accept(amount, [amount])
+    }
+
+    fn events(_m: Purchase, _state: u64, mut out: Vec<u64>) { out.push(10000) }
+    fn event_name(_m: Purchase, _amount: u64) -> str { "submit" }
+}
+
+priv fn purchase_command(amount: u64) -> flatline.workflow.CommandSpec {
+    flatline.workflow.CommandSpec { activity_name: "reserve", payload_json: std.json.encode(amount) }
+}
+
+/// The candidate ID, timers and signal IDs are derived locally, outside request identity.
+pub fn submit_purchase(key: str, id: str, amount: u64, signal_id: str)
+    -> flatline.workflow.CreateWorkflowResult needs { flatline.workflow.Store, std.sys.Clock }
+    fails { flatline.workflow.WorkflowError } {
+    flatline.workflow.start_workflow<Purchase, u64, u64, u64, u64>(
+        Purchase {}, id, 1,
+        flatline.workflow.InitWorkflowOptions {
+            workflow_type: "purchase"
+            dedupe_key: .Some(key.clone())
+        },
+        amount, { value => value },
+        flatline.workflow.ApplyEventOptions {
+            status_tag: "Reserved"
+            timers: [flatline.workflow.TimerRecord {
+                timer_id: "due-$id", workflow_id: id.clone(), event_name: "expiry", fire_at_ns: 9, kind: .OneShot
+            }]
+        },
+        [flatline.workflow.SignalRequest {
+            workflow_id: id.clone(), signal_id: signal_id.clone(), signal_name: "submitted"
+        }],
+        purchase_command,
+    )?
+}
+
+pub fn verify_purchase_rollback() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    verify_purchase_keys()?
+    let rejected = try submit_purchase("rejected", "invalid", 0, "invalid")
+    assert rejected is .Err(.Store(.InvalidState { .. }))
+    assert flatline.workflow.Store.find_by_dedupe_key("rejected")? is .None
+    assert (try submit_purchase("valid", "valid", 10000, "occupied")) is .Ok(.Created(_))
+    // The signal collision happens after the snapshot, audit, command and timer writes in SQL.
+    assert (try submit_purchase("aborted", "aborted", 10000, "occupied")) is .Err(.Store(.AlreadyExists { .. }))
+    assert flatline.workflow.Store.find_by_dedupe_key("aborted")? is .None
+    assert (try flatline.workflow.Store.load_workflow("aborted")) is .Err(.NotFound { .. })
+    assert flatline.workflow.Store.list_intents("aborted")?.is_empty()
+    assert flatline.workflow.Store.audit_log("aborted")?.is_empty()
+    assert !flatline.workflow.Store.cancel_timer("due-aborted", 10)?
+    assert (try submit_purchase("aborted", "aborted", 10000, "retry")) is .Ok(.Created(_))
+}
+
+// C013/C014. A new start cannot consume the predecessor's delivery, even
+// when the caller supplies a distinct key, command and first notification.
+priv fn refuse_handover(key: str, claim: flatline.workflow.SignalRecord)
+    needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } {
+    let successor = "successor-$key"
+    let result = try flatline.workflow.start_workflow<Purchase, u64, u64, u64, u64>(
+        Purchase {}, successor, 1,
+        flatline.workflow.InitWorkflowOptions {
+            workflow_type: "purchase", dedupe_key: .Some(successor.clone())
+        },
+        10000, { value => value },
+        flatline.workflow.ApplyEventOptions { ack_signal: .Some(claim.clone()) },
+        [flatline.workflow.SignalRequest {
+            workflow_id: successor.clone(), signal_id: "first-$successor", signal_name: "submitted"
+        }],
+        purchase_command,
+    )
+    assert result is .Err(.Store(.InvalidState { .. }))
+}
+
+/// Run after reopening. The immutable input must survive a state change and a lost reply.
+pub fn verify_purchase_repeat(key: str, closed: bool) needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError } {
+    let .Some(id) = flatline.workflow.Store.find_by_dedupe_key(key)? else {
+        assert false
+        return
+    }
+    let env = flatline.workflow.Store.load_workflow(id)?
+    let intents = flatline.workflow.Store.list_intents(id)?
+    assert intents.len() == 1 && intents[0].workflow_revision == 1
+    let amount = if intents[0].payload_json == "10000" { 10000u64 } else { 500000u64 }
+    assert std.json.encode(amount) == intents[0].payload_json
+    if key == "changed" {
+        assert (id == "first-changed" && amount == 10000) || (id == "second-changed" && amount == 500000)
+    }
+    let audit = flatline.workflow.Store.audit_log(id)?
+    assert audit[0].kind == .Initialized && audit[1].kind == .TransitionAccepted
+    if closed {
+        assert env.revision == 2 && env.status_tag == "Closed" && env.closure == .Completed
+        assert intents[0].status == .Succeeded && intents[0].attempt == 1
+        assert audit.len() == 5 && audit[2].kind == .TimerCancelled
+        assert audit[3].kind == .ActivityCompleted && audit[4].kind == .TransitionAccepted
+        let late = flatline.workflow.SignalRecord {
+            workflow_id: id.clone(), signal_id: "late-$key", signal_name: "submitted"
+        }
+        assert (try flatline.workflow.Store.enqueue_signal(late)) is .Err(.InvalidState { .. })
+        assert flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "late", 10, 1000000000, 10)?.is_empty()
+    } else {
+        assert env.revision == 1 && env.state_json == intents[0].payload_json && audit.len() == 2
+    }
+    let repeated = submit_purchase(key, "different-id", amount, "unused")?
+    assert repeated is .Deduplicated { existing_workflow_id, envelope } && existing_workflow_id == id && envelope == env
+    let changed = if amount == 10000 { 500000u64 } else { 10000u64 }
+    assert (try submit_purchase(key, "other", changed, "other")) is .Err(.Store(.AlreadyExists { .. }))
+    assert (try flatline.workflow.Store.load_workflow("different-id")) is .Err(.NotFound { .. })
+    assert flatline.workflow.Store.audit_log(id)? == audit
+    assert flatline.workflow.Store.list_intents(id)? == intents
+    if !closed {
+        let signals = flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "review", 10, 1000000000, 10)?
+        assert signals.len() == 1 && signals[0].signal_name == "submitted"
+        refuse_handover(key, signals[0])
+        assert flatline.workflow.Store.load_workflow(id)? == env
+        assert flatline.workflow.Store.audit_log(id)? == audit
+        flatline.workflow.Store.ack_signal(signals[0], 10)?
+        assert flatline.workflow.Store.cancel_timer("due-$id", 10)?
+        let ticket = flatline.workflow.begin_activity(intents[0].idempotency_key, "buyer", 1000000000)?
+        let _ = flatline.workflow.complete_activity(move ticket, "1")?
+        let results = flatline.workflow.claim_signals(.Some(id.clone()), "closer", 1000000000, 2)?
+        assert results.len() == 1 && results[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED
+        let _ = flatline.workflow.apply_event<Purchase, u64, u64, u64>(
+            Purchase {}, id, 1, 1,
+            flatline.workflow.ApplyEventOptions {
+                status_tag: "Closed", closure: .Completed, ack_signal: .Some(results[0].clone())
+            },
+            { _version, raw => raw.clone() }, purchase_command,
+        )?
+    }
+    let successor = "successor-$key"
+    assert flatline.workflow.Store.find_by_dedupe_key(successor)? is .None
+    assert (try flatline.workflow.Store.load_workflow(successor)) is .Err(.NotFound { .. })
+    assert flatline.workflow.Store.audit_log(successor)?.is_empty()
+    assert flatline.workflow.Store.list_intents(successor)?.is_empty()
+    assert flatline.workflow.Store.claim_pending_signals(.Some(successor), "check", 10, 1000000000, 2)?.is_empty()
+}
+
+pub fn verify_purchase_race(
+    key: str,
+    left: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.WorkflowError>,
+    right: Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.WorkflowError>,
+) needs { std.test.Asserts } {
+    if key == "changed" {
+        assert (left is .Ok(.Created(_)) && right is .Err(.Store(.AlreadyExists { .. })))
+            || (right is .Ok(.Created(_)) && left is .Err(.Store(.AlreadyExists { .. })))
+    } else {
+        assert (left is .Ok(.Created(_)) && right is .Ok(.Deduplicated { .. }))
+            || (right is .Ok(.Created(_)) && left is .Ok(.Deduplicated { .. }))
+    }
+}
+
+/// Abort the SQL transaction after each durable write, including both audit rows.
+pub fn purchase_cut_points() -> Vec<(str, str, str)> {
+    [
+        ("INSERT", "workflows", "1 = 1"),
+        ("INSERT", "audit_log", "NEW.kind = 'Initialized'"),
+        ("UPDATE", "workflows", "1 = 1"),
+        ("INSERT", "intents", "1 = 1"),
+        ("INSERT", "timers", "1 = 1"),
+        ("INSERT", "audit_log", "NEW.kind = 'TransitionAccepted'"),
+        ("INSERT", "signals", "1 = 1"),
+    ]
+}
+
+pub fn verify_aborted_purchase() needs { flatline.workflow.Store, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    assert flatline.workflow.Store.find_by_dedupe_key("cut")? is .None
+    assert (try flatline.workflow.Store.load_workflow("cut")) is .Err(.NotFound { .. })
+    assert flatline.workflow.Store.list_intents("cut")?.is_empty()
+    assert flatline.workflow.Store.audit_log("cut")?.is_empty()
+    assert flatline.workflow.Store.claim_pending_signals(.None, "cut", 10, 1000, 10)?.is_empty()
+    assert !flatline.workflow.Store.cancel_timer("due-cut", 10)?
+}
+
+/// Empty keys never create a durable record. Only explicitly waiting workflows can omit a key.
+pub fn verify_purchase_keys() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.StoreError } {
+    let keys: Vec<Option<str>> = [.Some(""), .None, .Some("keyed")]
+    for key in keys {
+        let options = flatline.workflow.InitWorkflowOptions {
+            workflow_type: "purchase", dedupe_key: key.clone()
+        }
+        let candidate = if key == .Some("keyed") { "waiting-valid" } else { "waiting" }
+        let waiting = try flatline.workflow.init_workflow_deduped<Purchase, u64, u64, u64>(
+            Purchase {}, candidate, 1, options,
+        )
+        let submit_options = options.clone()
+        if key == .Some("keyed") {
+            submit_options.dedupe_key = .Some("submission-key")
+        }
+        let start = try flatline.workflow.start_workflow<Purchase, u64, u64, u64, u64>(
+            Purchase {}, "submitted", 1, submit_options, 10000, { value => value },
+            flatline.workflow.ApplyEventOptions {}, [], purchase_command,
+        )
+        if key is .None {
+            assert waiting is .Ok(.Created(_))
+            assert start is .Err(.Store(.InvalidState { .. }))
+        } else if key == .Some("") {
+            assert waiting is .Err(.Store(.InvalidState { .. }))
+            assert start is .Err(.Store(.InvalidState { .. }))
+            assert flatline.workflow.Store.audit_log("waiting")?.is_empty()
+            assert flatline.workflow.Store.audit_log("submitted")?.is_empty()
+            assert flatline.workflow.Store.list_intents("submitted")?.is_empty()
+        } else {
+            assert waiting is .Ok(.Created(_))
+            assert start is .Ok(.Created(_))
+        }
+    }
+    assert flatline.workflow.Store.audit_log("waiting")?.len() == 1
+    assert flatline.workflow.Store.list_intents("waiting")?.is_empty()
+    assert flatline.workflow.Store.audit_log("submitted")?.len() == 2
+    assert flatline.workflow.Store.list_intents("submitted")?.len() == 1
+}

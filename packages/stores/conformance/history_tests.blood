@@ -1,0 +1,137 @@
+namespace flatline.store.conformance.tests
+
+// A history records the observed reply as part of each action. Both intents
+// use one linearization key because they share the same queue and pause flag.
+@derive(Copy, Eq, Hash)
+priv enum Phase { Ready, Held, Parked, Released, Retried, SettledFirst, Done }
+
+@derive(Copy, Eq, Hash)
+priv struct PairState {
+    first: Phase = .Ready
+    second: Phase = .Ready
+    paused: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Reply {
+    TookFirst
+    TookSecond
+    Paused
+    Resumed
+    ParkedFirst
+    SecondDone
+    NoWork
+    Reviewed
+    TookRetry
+    RefusedStale
+    AcceptedFirst
+    RetryDone
+}
+
+@derive(Copy)
+priv struct SharedQueue {}
+
+impl verify.Named<Reply> for SharedQueue {
+    fn action_name(_m: SharedQueue, r: Reply) -> str {
+        match r {
+            .TookFirst => "claim A1"
+            .TookSecond => "claim B1"
+            .Paused => "pause"
+            .Resumed => "resume"
+            .ParkedFirst => "reap A1"
+            .SecondDone => "complete B1"
+            .NoWork => "empty poll"
+            .Reviewed => "confirmed A1 never sent"
+            .TookRetry => "claim A2"
+            .AcceptedFirst => "complete A1"
+            .RefusedStale => "refuse A1"
+            .RetryDone => "complete A2"
+        }
+    }
+}
+
+impl verify.Model<PairState, Reply> for SharedQueue {
+    fn init(_m: SharedQueue, mut out: Vec<PairState>) { out.push(PairState {}) }
+
+    fn actions(m: SharedQueue, s: PairState, mut out: Vec<Reply>) {
+        for r in [Reply.TookFirst, Reply.TookSecond, Reply.Paused, Reply.Resumed,
+                  Reply.ParkedFirst, Reply.SecondDone, Reply.NoWork, Reply.Reviewed,
+                  Reply.TookRetry, Reply.AcceptedFirst, Reply.RefusedStale, Reply.RetryDone] {
+            if m.step(s, r).is_some() { out.push(r) }
+        }
+    }
+
+    fn step(_m: SharedQueue, s: PairState, r: Reply) -> Option<PairState> {
+        let next = s
+        match r {
+            .TookFirst if !s.paused && s.first == .Ready => { next.first = .Held }
+            .TookSecond if !s.paused && s.second == .Ready => { next.second = .Held }
+            .Paused if !s.paused => { next.paused = true }
+            .Resumed if s.paused => { next.paused = false }
+            .ParkedFirst if s.first == .Held => { next.first = .Parked }
+            .SecondDone if s.second == .Held => { next.second = .Done }
+            .NoWork if s.paused || (s.first != .Ready && s.first != .Released && s.second != .Ready) => {}
+            .Reviewed if s.first == .Parked => { next.first = .Released }
+            .TookRetry if !s.paused && s.first == .Released => { next.first = .Retried }
+            .AcceptedFirst if s.first == .Held => { next.first = .SettledFirst }
+            .RefusedStale if s.first == .Retried || s.first == .Done => {}
+            .RetryDone if s.first == .Retried => { next.first = .Done }
+            _ => { return .None }
+        }
+        .Some(next)
+    }
+}
+
+priv fn recorded_pair(retry_start: u64, retry_end: u64) -> Vec<verify.Call<Reply>> {
+    [
+        verify.Call.completed(1, 1, 5, 1, Reply.TookFirst),
+        verify.Call.completed(2, 2, 4, 1, Reply.TookSecond),
+        verify.Call.completed(3, 6, 7, 1, Reply.Paused),
+        verify.Call.completed(3, 8, 12, 1, Reply.ParkedFirst),
+        verify.Call.completed(2, 9, 11, 1, Reply.SecondDone),
+        verify.Call.completed(3, 13, 14, 1, Reply.Resumed),
+        verify.Call.completed(2, 15, 16, 1, Reply.NoWork),
+        verify.Call.completed(2, retry_start, retry_end, 1, Reply.TookRetry),
+        verify.Call.completed(3, 20, 23, 1, Reply.Reviewed),
+        verify.Call.completed(1, 25, 28, 1, Reply.RefusedStale),
+        verify.Call.completed(2, 26, 27, 1, Reply.RetryDone)
+    ]
+}
+
+test "two shared intents reject silent retries before review and stale success" {
+    let model = verify.spec<SharedQueue, PairState, Reply>(SharedQueue {})
+    let found = model.try_explore(.{ name: "shared-queue-v1", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted() && found.space.states_len() == 42
+    // A poll overlapping review can linearize after it, even when invoked first.
+    let valid = verify.Spec.try_linearizable(
+        verify.spec<SharedQueue, PairState, Reply>(SharedQueue {}), recorded_pair(18, 24), .{ name: "overlap" },
+    )
+    assert valid is .Proved { stats: .Linear { calls: 11, keys: 1, .. } }
+    // Only the reply time changes. Completing before the review starts
+    // would be a silent retry despite the same eventual completed states.
+    let early = verify.Spec.try_linearizable(
+        verify.spec<SharedQueue, PairState, Reply>(SharedQueue {}), recorded_pair(18, 19), .{ name: "early" },
+    )
+    assert early is .Violated { id, .. } && id.kind == .Linearizability
+    let prefix = recorded_pair(18, 19)
+    prefix.truncate(7)
+    verify.Spec.linearizable(
+        verify.spec<SharedQueue, PairState, Reply>(SharedQueue {}), move prefix, .{ name: "through-empty-poll" },
+    )
+    let paused = recorded_pair(18, 24)
+    paused[1].invoke_t = 8
+    paused[1].return_t = .Some(9)
+    paused[4].invoke_t = 10
+    let during_pause = verify.Spec.try_linearizable(
+        verify.spec<SharedQueue, PairState, Reply>(SharedQueue {}), move paused, .{ name: "paused" },
+    )
+    assert during_pause is .Violated { id, .. } && id.kind == .Linearizability
+    let bad = recorded_pair(18, 24)
+    bad[9].op = .AcceptedFirst
+    let stale = verify.Spec.try_linearizable(
+        verify.spec<SharedQueue, PairState, Reply>(SharedQueue {}), move bad, .{ name: "late-A1" },
+    )
+    assert stale is .Violated { id, .. } && id.kind == .Linearizability
+}
+

@@ -1,0 +1,173 @@
+namespace flatline.example.demo
+
+// All three inputs for occurrence 1 are eligible. The first successful revision
+// compare-and-swap wins, including ties. A loser can only receive a disposition.
+@derive(std.Json)
+priv struct WaitResult {
+    run: str
+    occurrence: u64
+    winner: str
+    signal_id: str
+}
+
+priv fn before_decision() needs { std.sys.Stdio } fails { std.sys.IoError, flatline.workflow.StoreError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("READY\n"))?
+    let gate = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in_max(mut gate, 1)? != 1 {
+        fail flatline.workflow.StoreError.InvalidState { detail: "missing decision gate" }
+    }
+}
+
+priv fn race_step(step: str) -> str needs {
+    flatline.workflow.Store, std.sys.Clock, std.sys.Env, std.sys.Stdio,
+} fails { flatline.workflow.StoreError, flatline.workflow.KeyError, std.json.Bad, std.sys.IoError } {
+    let env = flatline.workflow.Store.load_workflow("batch")?
+    let occurrence = r#"{"wait":1}"#
+    match step {
+        "race-order-pay" => {
+            before_decision()?
+            std.sys.Stdio.write_out(std.bytes.of_str("SENDING\n"))?
+            return fault_step("order-pay")?
+        }
+        "race-enter" | "race-enter-cut" => {
+            env.revision = 1
+            env.state_json = occurrence
+            let audit = fault_audit(1, .TransitionAccepted)
+            audit.event_name = if step == "race-enter-cut" { "cut_wait" } else { "enter_wait" }
+            before_decision()?
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0, next: env, audit
+            })?
+        }
+        "race-payment" | "race-cancel" | "race-send-cancel" => {
+            if step == "race-send-cancel" {
+                before_decision()?
+                std.sys.Stdio.write_out(std.bytes.of_str("SENDING\n"))?
+            }
+            let name = if step == "race-payment" { "payment" } else { "cancel" }
+            let sent = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                workflow_id: "batch", signal_id: "wait-1-$name", signal_name: name,
+                payload_json: occurrence, created_at_ns: 100
+            })?
+            if !sent { return "DUPLICATE" }
+        }
+        "race-end-cancel" => {
+            // No payment or fulfilment is outstanding in the registration case.
+            let signal = std.json.decode<flatline.workflow.SignalRecord>(std.sys.Env.var("RACE_SIGNAL") ?? "")?
+            if env.revision != 1 || env.state_json != occurrence || signal.payload_json != occurrence
+                || signal.signal_name != "cancel" || signal.signal_id != "wait-1-cancel" {
+                return "INELIGIBLE"
+            }
+            env.revision = 2
+            env.closure = .Cancelled
+            env.state_json = std.json.encode(WaitResult {
+                run: "batch", occurrence: 1, winner: "cancel", signal_id: signal.signal_id.clone()
+            })
+            let audit = fault_audit(2, .TransitionAccepted)
+            audit.event_name = "cancel"
+            audit.detail = env.state_json.clone()
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 1, next: env, audit, ack_signal: .Some(signal)
+            })?
+        }
+        "race-timeout" => {
+            flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+                workflow_id: "batch", timer_id: "wait-1", kind: .OneShot, fire_at_ns: 100,
+                payload_json: occurrence, event_name: "timeout"
+            })?
+            let _ = flatline.workflow.Store.claim_due_timers(100, 1)?
+        }
+        "race-claim" => {
+            let owner = std.sys.Env.var("RACE_WORKER") ?? "reader"
+            let ttl = if std.sys.Env.var("RACE_SHORT").is_some() { 1000000000u64 } else { FAULT_TTL }
+            let claimed = flatline.workflow.Store.claim_pending_signals(.Some("batch"), owner, 1, ttl, 1)?
+            if claimed.len() != 1 { return "EMPTY" }
+        }
+        "race-decide" => {
+            let signal = std.json.decode<flatline.workflow.SignalRecord>(std.sys.Env.var("RACE_SIGNAL") ?? "")?
+            if env.revision != 1 || env.state_json != occurrence || signal.payload_json != occurrence {
+                return "INELIGIBLE"
+            }
+            let winner = signal.signal_name.clone()
+            let name = if winner == "payment" { "fulfill" } else { "stop" }
+            env.revision = 2
+            env.state_json = std.json.encode(WaitResult {
+                run: "batch", occurrence: 1, winner: winner.clone(), signal_id: signal.signal_id.clone()
+            })
+            let audit = fault_audit(2, .TransitionAccepted)
+            audit.event_name = winner
+            audit.detail = env.state_json.clone()
+            let command = flatline.workflow.ActivityIntent {
+                workflow_id: "batch", workflow_revision: 2, cmd_index: 0,
+                idempotency_key: flatline.workflow.new_idempotency_key("batch", 2, 0, name)?,
+                activity_name: name, payload_json: env.state_json.clone(), status: .Pending
+            }
+            let req = flatline.workflow.CommitTransitionRequest {
+                expected_revision: 1, next: env, audit, ack_signal: .Some(signal), intents: [command]
+            }
+            before_decision()?
+            flatline.workflow.Store.commit_transition(req) catch {
+                flatline.workflow.StoreError.Conflict { .. } => return "LOST"
+                err => fail err
+            }
+        }
+        "race-next-wait" => {
+            // Wait for a release of the selected branch. Keep the first result intact.
+            env.revision = 3
+            env.status_tag = "waiting-release-2"
+            let audit = fault_audit(3, .TransitionAccepted)
+            audit.event_name = "waiting_release"
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 2, next: env, audit
+            })?
+        }
+        "race-next-send" => {
+            let _ = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                workflow_id: "batch", signal_id: "wait-2-release", signal_name: "release",
+                payload_json: r#"{"wait":2}"#, created_at_ns: 101
+            })?
+        }
+        "race-next-wake" => {
+            let signal = std.json.decode<flatline.workflow.SignalRecord>(std.sys.Env.var("RACE_SIGNAL") ?? "")?
+            if env.status_tag != "waiting-release-2" || signal.payload_json != r#"{"wait":2}"# {
+                return "WRONG-WAIT"
+            }
+            env.revision = 4
+            env.status_tag = "released-2"
+            let audit = fault_audit(4, .TransitionAccepted)
+            audit.event_name = signal.signal_name.clone()
+            audit.detail = signal.signal_id.clone()
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 3, next: env, audit, ack_signal: .Some(signal)
+            })?
+        }
+        "race-dispose" => {
+            let signal = std.json.decode<flatline.workflow.SignalRecord>(std.sys.Env.var("RACE_SIGNAL") ?? "")?
+            let winner = std.json.decode<WaitResult>(env.state_json)?
+            if signal.signal_id == winner.signal_id { return "WINNER" }
+            let receipt = fault_audit(env.revision, .TransitionIgnored)
+            receipt.event_name = signal.signal_name.clone()
+            let id = signal.signal_id.clone()
+            receipt.detail = if signal.signal_name == "payment" {
+                "review-required:shop/order-1/42"
+            } else {
+                "superseded:$id"
+            }
+            flatline.workflow.Store.commit_noop_transition("batch", env.revision, .Some(signal), receipt, 1)?
+        }
+        "race-close" => {
+            let winner = std.json.decode<WaitResult>(env.state_json)?
+            let receipt = fault_audit(5, .TransitionAccepted)
+            receipt.event_name = if winner.winner == "payment" { "receipt_confirmed" } else { "late_receipt_reviewed" }
+            receipt.detail = std.sys.Env.var("RACE_EVIDENCE") ?? ""
+            if receipt.detail.is_empty() { return "REVIEW" }
+            env.revision = 5
+            env.closure = if winner.winner == "payment" { .Completed } else { .Cancelled }
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 4, next: env, audit: receipt
+            })?
+        }
+        _ => return "UNKNOWN"
+    }
+    "COMMIT"
+}

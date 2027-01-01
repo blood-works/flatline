@@ -1,7 +1,7 @@
 // Compile published graphs and explicit cross-record policies to native Blood.
 // Each reducer has its own transition function. No runtime graph parser, network
 // provider or string evaluation. The tests compare each compiled function against the
-// projected pairs. Use extract-ofbiz.py --check to verify the source projection.
+// projected pairs. Use bun scripts/extract-ofbiz.ts --check to verify the source projection.
 import { readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { ofbizMachines, ofbizStack } from "../src/catalogue/ofbizStack.ts";

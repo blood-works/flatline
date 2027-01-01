@@ -79,43 +79,12 @@ priv fn decode_json_workflow<T: std.Json>(raw: str) -> T fails { flatline.workfl
     }
 }
 
-priv fn apply_order_submit(
-    workflow_id: str,
-    req: CreateOrderRequest,
-) -> str from {} needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.admin.Error } {
-    let pending_tag = order_phase_tag(OrderPhase.Pending)
-    let next_tag = order_phase_tag(OrderPhase.Reserving)
-    let applied = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
-        OrderMachine {},
-        workflow_id,
-        ORDER_SCHEMA_VERSION,
-        OrderEvent.Submit {
-            order_id: req.order_id.clone()
-            customer_id: req.customer_id.clone()
-            amount_cents: req.amount_cents
-            simulate_crash_on_charge: req.simulate_crash_on_charge
-        },
-        flatline.workflow.ApplyEventOptions { status_tag: next_tag },
-        identity_upcast,
-        encode_order_cmd,
-    ) catch {
-        flatline.workflow.WorkflowError.Store(flatline.workflow.StoreError.Conflict { .. }) => {
-            let current = flatline.workflow.Store.load_workflow(workflow_id) catch {
-                err => fail map_workflow_error(flatline.workflow.WorkflowError.Store(err))
-            }
-            if current.revision > 0 && current.status_tag != pending_tag {
-                return current.status_tag.clone()
-            }
-            fail flatline.admin.Error.Conflict {
-                detail: "concurrent transition conflict while submitting $workflow_id"
-            }
-        }
-        err => fail map_workflow_error(err)
-    }
-    match applied.transition {
-        .Accepted(decision) => order_phase_tag(decision.next.phase)
-        .Ignored { state, .. } => order_phase_tag(state.phase)
-        .Rejected { state, .. } => order_phase_tag(state.phase)
+priv fn order_submission(req: CreateOrderRequest) -> OrderEvent {
+    OrderEvent.Submit {
+        order_id: req.order_id.clone()
+        customer_id: req.customer_id.clone()
+        amount_cents: req.amount_cents
+        simulate_crash_on_charge: req.simulate_crash_on_charge
     }
 }
 
@@ -136,40 +105,37 @@ priv fn submit_order_workflow(
     }
 
     let workflow_id = "order:${req.order_id}"
-    let pending_tag = order_phase_tag(OrderPhase.Pending)
-    let created = flatline.workflow.init_workflow_deduped<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+    let created = flatline.workflow.start_workflow<OrderMachine, OrderState, OrderEvent, OrderCmd, CreateOrderRequest>(
         OrderMachine {},
         workflow_id,
         ORDER_SCHEMA_VERSION,
         flatline.workflow.InitWorkflowOptions {
             workflow_type: WORKFLOW_TYPE
             dedupe_key: .Some(workflow_id.clone())
-            status_tag: pending_tag.clone()
         },
+        req,
+        order_submission,
+        flatline.workflow.ApplyEventOptions { status_tag: order_phase_tag(OrderPhase.Reserving) },
+        [],
+        encode_order_cmd,
     ) catch {
-        err => fail map_workflow_error(err)
-    }
-
-    match created {
-        .Created(_) => {
-            let status_tag = apply_order_submit(workflow_id, req)?
-            CreateOrderResponse {
-                workflow_id
-                deduplicated: false
-                status_tag
+        flatline.workflow.WorkflowError.Store(flatline.workflow.StoreError.AlreadyExists { .. }) => {
+            fail flatline.admin.Error.Conflict {
+                detail: "order input differs or is missing from the original journal, review before proceeding"
             }
         }
-        .Deduplicated { existing_workflow_id, envelope } => {
-            let status_tag: str = if envelope.revision == 0 || envelope.status_tag == pending_tag {
-                apply_order_submit(existing_workflow_id, req)?
-            } else {
-                envelope.status_tag.clone()
-            }
-            CreateOrderResponse {
-                workflow_id: existing_workflow_id
-                deduplicated: true
-                status_tag
-            }
+        err => fail map_workflow_error(err)
+    }
+    match created {
+        .Created(env) => CreateOrderResponse {
+            workflow_id
+            deduplicated: false
+            status_tag: env.status_tag.clone()
+        }
+        .Deduplicated { existing_workflow_id, envelope } => CreateOrderResponse {
+            workflow_id: existing_workflow_id
+            deduplicated: true
+            status_tag: envelope.status_tag.clone()
         }
     }
 }
@@ -207,6 +173,15 @@ pub layer Api.Live(
 
 /// Demo `ActivityExecutor` executing inventory, payment (with optional `UnknownOutcome` simulation), shipping, and LIFO compensation activities.
 pub layer DemoExecutor: flatline.runner.ActivityExecutor {
+    fn dispatch_refusal(env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        if env.workflow_type != WORKFLOW_TYPE || env.definition_version != 1 {
+            return .Some("unsupported order definition")
+        }
+        flatline.workflow.dispatch_refusal<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {}, env, ORDER_SCHEMA_VERSION,
+        )
+    }
+
     fn execute(ctx: flatline.runner.ActivityContext) -> flatline.runner.ActivityOutcome {
         match ctx.activity_name {
             "reserve_inventory" => {
@@ -306,20 +281,98 @@ priv fn target_status_tag_for_event(event: OrderEvent) -> str {
     }
 }
 
+priv fn matches_order_notification(signal: flatline.workflow.SignalRecord, intent: flatline.workflow.ActivityIntent) -> bool {
+    let expected = try flatline.workflow.new_intent_outbox_signal(intent, signal.created_at_ns)
+    match expected {
+        .Ok(.Some(record)) => record.workflow_id == signal.workflow_id
+            && record.signal_id == signal.signal_id && record.signal_name == signal.signal_name
+        _ => false
+    }
+}
+
+@derive(std.Json)
+priv struct OrderReceiptConflict {
+    signal_id: str
+    generation: u64
+    expected_attempt: u64
+    reason: str
+}
+
+// A review can settle an uncertain attempt or reopen a dead letter before
+// its original notice is delivered. Only that exact review supersedes it.
+priv fn reviewed_notice(notice: flatline.workflow.ActivityIntent) -> bool
+    needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let kind = match notice.status {
+        .UnknownOutcome => flatline.workflow.AuditKind.ActivityReconciled
+        .DeadLetter => flatline.workflow.AuditKind.DeadLetterReplayed
+        _ => return false
+    }
+    for entry in flatline.workflow.Store.audit_log(notice.workflow_id)? {
+        if entry.kind != kind || entry.idempotency_key != notice.idempotency_key
+            || entry.revision != notice.workflow_revision { continue }
+        let review = try std.json.decode<flatline.workflow.OperatorDecision>(entry.detail)
+        if review is .Ok(r) && r.expected_attempt == notice.attempt { return true }
+    }
+    false
+}
+
+priv fn park_order_notice(signal: flatline.workflow.SignalRecord, expected_attempt: u64)
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let env = flatline.workflow.Store.load_workflow(signal.workflow_id)?
+    let at = flatline.workflow.lease_clock_ns()?
+    let audit = flatline.workflow.AuditEntry {
+        seq: 0, at_ns: at, workflow_id: signal.workflow_id.clone(), revision: env.revision,
+        kind: .SignalParked, event_name: signal.signal_name.clone(),
+        detail: std.json.encode(OrderReceiptConflict {
+            signal_id: signal.signal_id.clone(), generation: signal.claim_generation,
+            expected_attempt, reason: "notification disagrees with the recorded activity"
+        })
+    }
+    flatline.workflow.Store.commit_noop_transition(
+        signal.workflow_id, env.revision, .Some(signal.clone()), audit, at,
+    )?
+}
+
 /// Demo `WorkflowDriver` advancing `OrderMachine` from durable activity outbox signals.
 pub layer DemoDriver: flatline.runner.WorkflowDriver needs { flatline.workflow.Store, std.sys.Clock } {
     fn deliver_signal(
         workflow_id: str,
         workflow_type: str,
         signal: flatline.workflow.SignalRecord,
-    ) fails { flatline.workflow.WorkflowError } {
-        if workflow_type != WORKFLOW_TYPE {
-            flatline.workflow.ack_signal(signal.signal_id)?
-            return
+    ) -> flatline.runner.SignalDisposition fails { flatline.workflow.WorkflowError } {
+        if workflow_type != WORKFLOW_TYPE || signal.workflow_id != workflow_id {
+            return .Unsupported
+        }
+
+        if !signal.signal_id.starts_with("intent:") || (signal.signal_name != flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED
+            && signal.signal_name != flatline.workflow.SIGNAL_ACTIVITY_FAILED
+            && signal.signal_name != flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
+            && signal.signal_name != flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME) {
+            return .Unsupported
+        }
+        // A canonical ID only binds key, attempt and outcome. The durable
+        // intent owns the result. Compare decoded fields across wire versions.
+        let notice = decode_json_workflow<flatline.workflow.ActivityIntent>(signal.payload_json)?
+        let intent = flatline.workflow.Store.load_intent(notice.idempotency_key) catch {
+            err => fail flatline.workflow.WorkflowError.Store(err)
+        }
+        if intent.workflow_id != workflow_id { return .Unsupported }
+        if intent != notice || !matches_order_notification(signal, intent) {
+            if matches_order_notification(signal, notice) && notice.attempt <= intent.attempt {
+                let reviewed = reviewed_notice(notice) catch {
+                    err => fail flatline.workflow.WorkflowError.Store(err)
+                }
+                if reviewed { return .Handled }
+            }
+            park_order_notice(signal, intent.attempt) catch {
+                err => fail flatline.workflow.WorkflowError.Store(err)
+            }
+            fail flatline.workflow.WorkflowError.Store(
+                flatline.workflow.StoreError.InvalidState { detail: "order notification parked for review" }
+            )
         }
 
         let event = if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
-            let intent = decode_json_workflow<flatline.workflow.ActivityIntent>(signal.payload_json)?
             match intent.activity_name {
                 "reserve_inventory" => {
                     let out = decode_json_workflow<ReserveInventoryOutput>(intent.output_json)?
@@ -340,14 +393,12 @@ pub layer DemoDriver: flatline.runner.WorkflowDriver needs { flatline.workflow.S
                     step: OrderStep.ReserveInventory
                 }
                 _ => {
-                    flatline.workflow.ack_signal(signal.signal_id)?
-                    return
+                    return .Unsupported
                 }
             }
         } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_FAILED
             || signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
         {
-            let intent = decode_json_workflow<flatline.workflow.ActivityIntent>(signal.payload_json)?
             match intent.activity_name {
                 "reserve_inventory" => OrderEvent.InventoryFailed { reason: intent.error_detail }
                 "charge_payment" => OrderEvent.PaymentFailed { reason: intent.error_detail }
@@ -361,24 +412,19 @@ pub layer DemoDriver: flatline.runner.WorkflowDriver needs { flatline.workflow.S
                     reason: intent.error_detail
                 }
                 _ => {
-                    flatline.workflow.ack_signal(signal.signal_id)?
-                    return
+                    return .Unsupported
                 }
             }
         } else if signal.signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME {
-            let intent = decode_json_workflow<flatline.workflow.ActivityIntent>(signal.payload_json)?
             match intent.activity_name {
                 "charge_payment" => OrderEvent.PaymentOutcomeUnknown {
                     idempotency_key: intent.idempotency_key
                 }
-                _ => {
-                    flatline.workflow.ack_signal(signal.signal_id)?
-                    return
-                }
+                "reserve_inventory" | "release_inventory" | "refund_payment" | "ship_order" => return .Handled
+                _ => return .Unsupported
             }
         } else {
-            flatline.workflow.ack_signal(signal.signal_id)?
-            return
+            return .Unsupported
         }
 
         let next_tag = target_status_tag_for_event(event)
@@ -388,12 +434,15 @@ pub layer DemoDriver: flatline.runner.WorkflowDriver needs { flatline.workflow.S
             ORDER_SCHEMA_VERSION,
             event,
             flatline.workflow.ApplyEventOptions {
+                // Escalations and dead letters stay available for operator review.
+                closure: if next_tag == "Completed" { .Completed } else { .Open }
                 status_tag: next_tag
-                ack_signal_id: .Some(signal.signal_id.clone())
+                ack_signal: .Some(signal.clone())
             },
             identity_upcast,
             encode_order_cmd,
         )?
+        .Committed
     }
 }
 
@@ -408,6 +457,12 @@ priv fn build_runner_config(
         .Equal,
     )?
     flatline.runner.Config {
+        handlers: [flatline.runner.HandlerRegistration {
+            scope: "demo"
+            workflow_type: WORKFLOW_TYPE
+            definition_version: 1
+            handler_id: "order-fulfillment-v1"
+        }]
         worker_id: worker_id.clone()
         queues: [
             flatline.runner.QueueConfig {

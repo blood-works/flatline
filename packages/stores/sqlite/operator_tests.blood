@@ -1,0 +1,50 @@
+namespace flatline.store.sqlite
+
+test "sqlite operator decisions race and retain reviewed evidence on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("flatline-review-race")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("review.db")?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        {
+            let store = Store.open(path)?
+            defer Store.close(move store)
+            let peer = Store.open(path)?
+            defer Store.close(move peer)
+            provide { Store.Sqlite(store.handle()) } {
+                flatline.store.conformance.verify_operator_attempts()?
+                let key = "8:wf-proto/1/0/6:charge"
+                scope {
+                    let paid = fork {
+                        try flatline.workflow.reconcile_intent(
+                            key, 4, .ConfirmedSucceeded { output_json: "{}" },
+                            flatline.workflow.OperatorEvidence { actor: "paid", reference: "receipt-4" },
+                        )
+                    }
+                    let renewal = fork {
+                        try flatline.workflow.Store.heartbeat_intent(key, 4, "worker", 0, 100, .None)
+                    }
+                    let reaper = fork { try flatline.workflow.Store.recover_expired(.None, 0, 2) }
+                    let declined = provide { Store.Sqlite(peer.handle()) } {
+                        try flatline.workflow.reconcile_intent(
+                            key, 4, .ConfirmedFailed { detail: "private failure detail" },
+                            flatline.workflow.OperatorEvidence { actor: "declined", reference: "decline-4" },
+                        )
+                    }
+                    let accepted = std.tasks.Task.join_ok(move paid)
+                    let beat = std.tasks.Task.join_ok(move renewal)
+                    let sweep = std.tasks.Task.join_ok(move reaper)
+                    assert beat is .Err(.InvalidState { .. }) && sweep == .Ok([])
+                    assert (accepted.is_ok() && declined is .Err(.Store(.AlreadyProcessed { .. })))
+                        || (declined.is_ok() && accepted is .Err(.Store(.AlreadyProcessed { .. })))
+                }
+            }
+        }
+        let reopened = Store.open(path)?
+        defer Store.close(move reopened)
+        provide { Store.Sqlite(reopened.handle()) } {
+            flatline.store.conformance.verify_operator_history()?
+            flatline.store.conformance.verify_operator_cursor()?
+        }
+    }
+}

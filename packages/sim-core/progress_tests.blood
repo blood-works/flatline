@@ -1,0 +1,116 @@
+namespace flatline.sim.core
+
+// One planned command per queue in this bounded trial. The manifest comes
+// from the submitter. A parked effect still needs a matching ledger entry.
+@derive(Eq, Show)
+priv struct ExpectedDelivery {
+    key: str
+    queue: str
+    review: bool = false
+    deadline: u64
+}
+
+priv fn audit_progress(
+    world: ExternalWorld, manifest: [ExpectedDelivery], tick: u64,
+) -> Vec<InvariantViolation> needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let issues: Vec<InvariantViolation> = []
+    let effects = 0u64
+    for expected in manifest {
+        let item = flatline.workflow.Store.load_intent(expected.key)?
+        let external = world.check_execution(expected.key)
+        if item.queue != expected.queue {
+            push_violation(mut issues, "queue_identity", item.workflow_id, tick, expected.queue)
+        }
+        if expected.review || tick >= expected.deadline { effects += 1 }
+        if expected.review {
+            if item.status != .UnknownOutcome || item.attempt != 1 {
+                push_violation(mut issues, "review_lost", item.workflow_id, tick, expected.key)
+            }
+        } else if item.status != .Succeeded {
+            if tick >= expected.deadline {
+                push_violation(mut issues, "queue_stalled", item.workflow_id, tick, expected.queue)
+            }
+            if item.status != .Pending || item.attempt != 0 || external.is_some() {
+                push_violation(mut issues, "unexpected_work", item.workflow_id, tick, expected.key)
+            }
+            continue
+        } else if tick < expected.deadline {
+            effects += 1
+        }
+        let .Some(entry) = external else {
+            push_violation(mut issues, "missing_effect", item.workflow_id, tick, expected.key)
+            continue
+        }
+        if entry.truth != .Succeeded || entry.execution_count != 1 || item.attempt != 1
+            || entry.activity_name != item.activity_name || (!expected.review && entry.output_json != item.output_json) {
+            push_violation(mut issues, "receipt_mismatch", item.workflow_id, tick, expected.key)
+        }
+    }
+    let snapshot = world.snapshot()
+    if snapshot.total_executions != effects || snapshot.double_executions != 0 {
+        push_violation(mut issues, "effect_count", "trial", tick, "expected $effects, saw ${snapshot.total_executions}")
+    }
+    issues
+}
+
+priv fn progress_input(queue: str, review: bool, deadline: u64) -> ExpectedDelivery
+    needs { flatline.workflow.Store } fails { flatline.workflow.StoreError, flatline.workflow.KeyError } {
+    let key = flatline.workflow.new_idempotency_key(queue, 1, 0, "index_doc")?
+    let next = flatline.workflow.SnapshotEnvelope {
+        workflow_id: queue.clone(), schema_version: 1, revision: 0, state_json: "0"
+    }
+    let note = flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: queue.clone(), revision: 0, kind: .Initialized, at_ns: 1
+    }
+    let _ = flatline.workflow.Store.create_workflow(next, .None, note)?
+    next.revision = 1
+    note.revision = 1
+    note.kind = .TransitionAccepted
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        next, audit: note, expected_revision: 0,
+        intents: [flatline.workflow.ActivityIntent {
+            workflow_id: queue.clone(), workflow_revision: 1, cmd_index: 0, queue: queue.clone(),
+            idempotency_key: key.clone(), activity_name: "index_doc", status: .Pending,
+            payload_json: std.json.encode(queue)
+        }]
+    })?
+    ExpectedDelivery { key, queue: queue.clone(), review, deadline }
+}
+
+priv fn index_trial(world: ExternalWorld, item: ExpectedDelivery)
+    needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts } fails { flatline.workflow.WorkflowError } {
+    let ticket = flatline.workflow.begin_activity(item.key, "indexer", 10_000_000_000)?
+    let output = world.execute_index_doc(item.key, item.queue, "text")
+    if !item.review && output is .Ok(receipt) {
+        let _ = flatline.workflow.complete_activity(move ticket, receipt)?
+    } else {
+        let _ = flatline.workflow.mark_unknown_outcome(move ticket, "lost receipt")?
+        assert item.review
+    }
+}
+
+test "queue oracle detects one stalled delivery beside progress and a parked receipt" {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+    let world = ExternalWorld.new(31)
+    defer ExternalWorld.close(move world)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(mem.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let plan = [progress_input("busy", false, 1)?, progress_input("minor", false, 4)?,
+                    progress_input("review", true, 1)?]
+        index_trial(world, plan[2])?
+        index_trial(world, plan[0])?
+        assert audit_progress(world, plan, 1)?.is_empty()
+        assert audit_progress(world, plan, 3)?.is_empty()
+        let missed = audit_progress(world, plan, 4)?
+        assert missed.len() == 2 && missed[0].invariant_name == "queue_stalled"
+        assert missed[0].workflow_id == "minor" && missed[0].tick == 4
+        assert missed[1].invariant_name == "effect_count" && missed[1].detail == "expected 3, saw 2"
+        assert flatline.workflow.Store.claim_next_due("review", "other", 1_000_000_000, 100)?.is_none()
+        index_trial(world, plan[1])?
+        assert audit_progress(world, plan, 5)?.is_empty()
+        world_inject_duplicate_for_test(world, plan[0].key)
+        assert !audit_progress(world, plan, 6)?.is_empty()
+    }
+}
+

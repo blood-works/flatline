@@ -1,0 +1,98 @@
+namespace flatline.workflow
+
+/// Sealed, typed first event and all of its effects. Adapters can inspect this bundle.
+@derive(Eq, Show)
+pub struct StartWorkflowRequest {
+    pub initial: SnapshotEnvelope
+    pub initialized: AuditEntry
+    pub first: CommitTransitionRequest
+    pub identity: str
+    pub signals: Vec<SignalRecord>
+    priv sealed: bool
+}
+
+@derive(std.Json)
+priv struct StartIdentity {
+    encoding_version: u32
+    workflow_type: str
+    parent_workflow_id: str
+    barrier_id: str
+    event_name: str
+    input_json: str
+}
+
+/// Commit a typed, accepted first decision and its effects under one business key.
+/// Derive the event only from the typed input. The proposed workflow ID is not part of identity.
+pub fn start_workflow<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json, Ev, Cmd, Input: std.Json>(
+    m: M,
+    workflow_id: str,
+    schema_version: u32,
+    options: InitWorkflowOptions,
+    input: Input,
+    to_event: Input -> Ev,
+    effects: ApplyEventOptions,
+    signals: Vec<SignalRequest>,
+    encode_cmd: Cmd -> CommandSpec,
+) -> CreateWorkflowResult needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let now_ns = wall_now_ns()
+    require_definition(options.definition_version, effects.definition_version) catch {
+        err => fail map_store_error(err)
+    }
+    let state = m.initial()
+    validate_machine_state<M, S, Ev, Cmd>(m, state, workflow_id, options.definition_version, 0, "initial") catch {
+        err => fail map_store_error(err)
+    }
+    let (initial, initialized) = initial_records(workflow_id, schema_version, state, options, now_ns)
+    if initial.dedupe_key.is_empty() || initial.workflow_type.is_empty() || workflow_id.is_empty()
+        || (effects.closure != .Open && !signals.is_empty())
+        || effects.ack_signal.is_some() || !effects.cancel_timer_ids.is_empty() {
+        fail WorkflowError.Store(StoreError.InvalidState {
+            detail: "start requires a workflow ID, type and dedupe key, without prior work"
+        })
+    }
+    let event = to_event(input)
+    let event_name = m.event_name(event)
+    let .Accepted(decision) = m.step(state, event) else {
+        fail WorkflowError.Store(StoreError.InvalidState { detail: "initial event was not accepted" })
+    }
+    validate_machine_state<M, S, Ev, Cmd>(m, decision.next, workflow_id, options.definition_version, 1, event_name) catch {
+        err => fail map_store_error(err)
+    }
+    let (first, _) = prepare_decision(
+        initial, schema_version, event_name, decision, effects, encode_cmd, now_ns,
+    )?
+    let records: Vec<SignalRecord> = []
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for sig in signals {
+        let record = SignalRecord {
+            signal_id: sig.signal_id.clone()
+            workflow_id: sig.workflow_id.clone()
+            signal_name: sig.signal_name.clone()
+            payload_json: sig.payload_json.clone()
+            status: SignalStatus.Pending
+            created_at_ns: now_ns
+        }
+        validate_initial_signal(record) catch { err => fail map_store_error(err) }
+        if record.workflow_id != workflow_id || seen.contains(record.signal_id) {
+            fail WorkflowError.Store(StoreError.InvalidState { detail: "invalid start signal" })
+        }
+        seen.insert(record.signal_id.clone(), true)
+        records.push(move record)
+    }
+    let identity = std.json.encode(StartIdentity {
+        encoding_version: 1
+        workflow_type: initial.workflow_type.clone()
+        parent_workflow_id: initial.parent_workflow_id.clone()
+        barrier_id: initial.barrier_id.clone()
+        event_name
+        input_json: std.json.encode(input)
+    })
+    Store.start_workflow(StartWorkflowRequest {
+        initial
+        initialized
+        first
+        identity
+        signals: records
+        sealed: true
+    }) catch { err => fail map_store_error(err) }
+}

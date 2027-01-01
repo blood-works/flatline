@@ -4,6 +4,7 @@ namespace flatline.workflow
 @derive(Eq, Show)
 pub struct Filter {
     pub workflow_type: Option<str> = .None
+    pub definition_version: Option<u32> = .None
     pub status_tag: Option<str> = .None
     pub parent_workflow_id: Option<str> = .None
     pub limit: u64 = 100
@@ -25,7 +26,7 @@ pub struct CommitTransitionRequest {
     pub timers: Vec<TimerRecord> = []
     pub cancel_timer_ids: Vec<str> = []
     pub barrier: Option<BatchBarrier> = .None
-    pub ack_signal_id: Option<str> = .None
+    pub ack_signal: Option<SignalRecord> = .None
     pub audit: AuditEntry
 }
 
@@ -49,10 +50,14 @@ pub enum StoreError {
 /// Multi-worker durable workflow storage service protocol.
 ///
 /// All `now_ns`, `fire_at_ns`, `lease_expires_at_ns`, and `next_attempt_at_ns`
-/// timestamps are UTC Unix epoch nanoseconds (sourced from `std.sys.Clock.wall()`).
+/// timestamps are UTC Unix epoch nanoseconds.
+/// For activity claims, heartbeats and recovery, now_ns is a caller observation.
+/// Implementations must consult their trusted clock while holding the lock.
 /// Every mutating operation must validate preconditions before modifying state so
 /// failures leave durable state atomically untouched.
 pub shareable service Store {
+    /// Commit the first decision and all initial effects with the original request.
+    fn start_workflow(req: StartWorkflowRequest) -> CreateWorkflowResult fails { StoreError }
     /// Persist a new workflow snapshot and initial audit entry atomically.
     /// When `dedupe_key` is `.Some(dk)`: rejects empty `dk` or conflicting `env.dedupe_key`
     /// (`InvalidState`), returns `Deduplicated` if `dk` already exists, or creates a
@@ -70,26 +75,33 @@ pub shareable service Store {
     /// List workflows matching all non-`.None` filter predicates, ordered deterministically
     /// by `workflow_id` and capped at `filter.limit` (`0` returns `[]`).
     fn list_workflows(filter: Filter) -> Vec<SnapshotEnvelope> fails { StoreError }
+    /// Return a workflow with a due timer or undelivered signal, including
+    /// leased and unsupported work. This is a read-only drain check.
+    fn pending_delivery(now_ns: u64) -> Option<str> fails { StoreError }
+    /// Bind or migrate one workflow with a revision check and an immutable audit receipt.
+    fn migrate_definition(req: DefinitionMigration) fails { StoreError }
     /// Atomically advance a workflow snapshot (`next.revision > expected_revision`),
     /// persist workflow-scoped initial `Pending` intents, `Scheduled` timers, and optional
     /// initial `BatchBarrier`, cancel workflow-scoped `cancel_timer_ids`, mark a
-    /// workflow-scoped unprocessed `ack_signal_id` `Processed` (`AlreadyProcessed` if
+    /// workflow-scoped unprocessed `ack_signal` `Processed` (`AlreadyProcessed` if
     /// already processed), and append `req.audit`. Fails `Conflict` on revision mismatch.
     /// Preserves existing `dedupe_key` when `req.next.dedupe_key` is `""`; non-empty mismatch fails `StoreError.InvalidState`.
     fn commit_transition(req: CommitTransitionRequest) fails { StoreError }
     /// Atomically verify `expected_revision` (`Conflict` on mismatch), optionally ack a
-    /// workflow-scoped unprocessed `ack_signal_id` (`AlreadyProcessed` if already acked),
+    /// workflow-scoped unprocessed `ack_signal` (`AlreadyProcessed` if already acked),
     /// and append `audit` at `expected_revision` without mutating snapshot state.
     fn commit_noop_transition(
         workflow_id: str,
         expected_revision: u64,
-        ack_signal_id: Option<str>,
+        ack_signal: Option<SignalRecord>,
         audit: AuditEntry,
         now_ns: u64,
     ) fails { StoreError }
     /// Append an audit entry to `workflow_id`, assigning the next contiguous 1-based `seq`
-    /// scoped per workflow.
-    fn append_audit(workflow_id: str, audit: AuditEntry) fails { StoreError }
+    /// scoped per workflow. With once_for_definition, require the current definition
+    /// and revision under lock. An identical kind, event, detail and key at that
+    /// revision already records the diagnostic, regardless of its timestamp.
+    fn append_audit(workflow_id: str, audit: AuditEntry, once_for_definition: Option<u32> = .None) fails { StoreError }
     /// Return the full ordered per-workflow audit log (`seq` 1, 2, 3, ...).
     fn audit_log(workflow_id: str) -> Vec<AuditEntry> fails { StoreError }
     /// Load an `ActivityIntent` by its injective `idempotency_key` (`NotFound` if absent).
@@ -99,7 +111,18 @@ pub shareable service Store {
     /// List `DeadLetter` intents (filtered by `queue` when `.Some`, global when `.None`),
     /// ordered deterministically and capped at `limit`.
     fn list_dead_letters(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError }
-    /// Lease a specific `Pending` intent ready at `now_ns` (`lease_ttl_ns > 0`, non-empty
+    /// Select parked intents across all workflows. Filter before limiting, oldest update
+    /// first, breaking ties by idempotency key. A zero limit returns no rows.
+    fn list_unknown_outcomes(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError }
+    /// Read items strictly after the supplied update time and key, filtering before limiting.
+    fn review_page(
+        status: ActivityStatus,
+        workflow_id: Option<str>,
+        queue: Option<str>,
+        after: Option<ReviewCursor>,
+        limit: u64,
+    ) -> Vec<ActivityIntent> fails { StoreError }
+    /// Lease a specific `Pending` intent ready at the locked decision (`lease_ttl_ns > 0`, non-empty
     /// `owner`), incrementing monotonic `attempt`. Fails `QueuePaused`, `NotClaimable`
     /// (including `UnknownOutcome`), `NotReady`, or `InvalidState`.
     fn claim_intent(
@@ -107,6 +130,7 @@ pub shareable service Store {
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
+        definition_version: u32 = 1,
     ) -> ActivityIntent fails { StoreError }
     /// Claim the highest-priority ready `Pending` intent in `queue` (`priority DESC`,
     /// tie-broken FIFO by `next_attempt_at_ns ASC`, `created_at_ns ASC`,
@@ -116,6 +140,7 @@ pub shareable service Store {
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
+        definition_version: u32 = 1,
     ) -> Option<ActivityIntent> fails { StoreError }
     /// Extend an `InFlight` lease fenced by `expected_attempt` (`StaleAttempt`) and
     /// `owner` (`WrongLeaseOwner`), optionally updating `progress_json`. Appends
@@ -129,6 +154,9 @@ pub shareable service Store {
         lease_ttl_ns: u64,
         progress_json: Option<str>,
     ) -> ActivityIntent fails { StoreError }
+    /// Event timestamps in the audit and intent cannot establish lease authority.
+    /// Preserve the command identity, payload, queue, priority and creation time.
+    /// Both updates and heartbeats require a strictly unexpired lease.
     /// Fenced transition out of `InFlight` (`expected_attempt`, `expected_owner`), clearing
     /// lease fields, atomically enqueuing canonical `new_intent_outbox_signal` for
     /// terminal/`UnknownOutcome` statuses, and appending `audit`.
@@ -138,23 +166,28 @@ pub shareable service Store {
         intent: ActivityIntent,
         audit: AuditEntry,
     ) fails { StoreError }
+    /// Reject stale evidence with StaleAttempt before any change to the intent, audit or outbox.
     /// Explicit operator/workflow reconciliation of an `UnknownOutcome` intent (the ONLY
     /// valid exit from `UnknownOutcome`). `ConfirmedNotExecuted` returns to `Pending`
     /// preserving `attempt` and `retry_attempt`; `ConfirmedSucceeded`/`ConfirmedFailed`
     /// transition to terminal status and atomically enqueue the canonical outbox signal.
     fn reconcile_intent_record(
         idempotency_key: str,
+        expected_attempt: u64,
         outcome: ReconciliationOutcome,
         now_ns: u64,
+        evidence: OperatorEvidence,
     ) -> ActivityIntent fails { StoreError }
     /// Replay a `DeadLetter` intent back to `Pending` at `now_ns`, resetting
     /// `retry_attempt = 0` while preserving strictly monotonic `attempt` fencing.
     fn replay_dead_letter(
         idempotency_key: str,
+        expected_attempt: u64,
         now_ns: u64,
         reason: str,
+        evidence: OperatorEvidence,
     ) -> ActivityIntent fails { StoreError }
-    /// Transition expired `InFlight` intents (`lease_expires_at_ns <= now_ns`, workflow-scoped
+    /// Transition expired `InFlight` intents (`lease_expires_at_ns <= store time`, workflow-scoped
     /// or global when `workflow_id` is `.None`, up to `limit`) to `UnknownOutcome` and
     /// atomically enqueue canonical outbox signals + `LeaseRecovered` audit entries.
     fn recover_expired(
@@ -174,21 +207,27 @@ pub shareable service Store {
     /// Atomically fire up to `limit` due `Scheduled` timers (`fire_at_ns <= now_ns`),
     /// enqueuing idempotent timer outbox signals, marking `OneShot` timers `Fired`, and
     /// advancing `Cron` timers per `CronMissedPolicy`.
-    fn claim_due_timers(now_ns: u64, limit: u64) -> Vec<TimerRecord> fails { StoreError }
+    fn claim_due_timers(now_ns: u64, limit: u64, definition_version: u32 = 1) -> Vec<TimerRecord> fails { StoreError }
     /// Idempotently enqueue a `SignalStatus.Pending` signal (`true` if inserted, `false`
-    /// if `signal_id` already exists).
+    /// for an exact public retry). A conflicting ID fails without changing delivery state.
+    /// A zero creation time requests the store clock at insertion. Explicit event
+    /// times are preserved. A duplicate never refreshes the original timestamp.
     fn enqueue_signal(signal: SignalRecord) -> bool fails { StoreError }
     /// Lease up to `limit` `Pending` or lease-expired `InFlight` signals (workflow-scoped
     /// or global when `workflow_id` is `.None`) for `owner` until `now_ns + lease_ttl_ns`.
+    /// Global polls select by time eligible (creation or previous lease expiry)
+    /// so repeated redelivery cannot monopolise a bounded batch. Return each
+    /// batch in creation order. Workflow-scoped polls retain original ordering.
     fn claim_pending_signals(
         workflow_id: Option<str>,
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
         limit: u64,
+        definition_version: u32 = 1,
     ) -> Vec<SignalRecord> fails { StoreError }
-    /// Mark `signal_id` `Processed` directly (clearing lease fields).
-    fn ack_signal(signal_id: str, now_ns: u64) fails { StoreError }
+    /// Acknowledge the exact record returned by claim_pending_signals.
+    fn ack_signal(claim: SignalRecord, now_ns: u64, confirm_only: bool = false) fails { StoreError }
     /// Persist a new initial `BatchBarrier` (`total > 0`, zeroed counters, `completed = false`).
     fn create_barrier(barrier: BatchBarrier) fails { StoreError }
     /// Idempotently record a child workflow's `ChildOutcome` against `barrier_id`, allowing
@@ -208,6 +247,7 @@ pub shareable service Store {
 /// Deterministic `std.BTreeMap`-backed in-memory state for `Store.Memory`.
 pub struct MemoryState {
     priv workflows: std.BTreeMap<str, SnapshotEnvelope>
+    priv start_inputs: std.BTreeMap<str, str>
     priv dedupe_index: std.BTreeMap<str, str>
     priv intents: std.BTreeMap<str, ActivityIntent>
     priv timers: std.BTreeMap<str, TimerRecord>
@@ -224,9 +264,36 @@ pub linear struct MemoryStore {
     priv state: std.sync.Shared<std.sync.Mutex<MemoryState>>
 }
 
-priv struct PlannedRecovery {
-    intent: ActivityIntent
-    signal: SignalRecord
+/// The store chooses and locks candidates. All stores make the same decision
+/// against the locked row, including when time moved backwards during a wait.
+pub fn plan_recovery(
+    current: ActivityIntent, now_ns: u64,
+) -> Option<(ActivityIntent, SignalRecord)> fails { StoreError } {
+    if current.status != .InFlight || current.lease_expires_at_ns > now_ns {
+        return .None
+    }
+    let next = current.clone()
+    next.status = ActivityStatus.UnknownOutcome
+    next.lease_owner = ""
+    next.lease_expires_at_ns = 0
+    next.error_detail = "lease expired"
+    next.updated_at_ns = now_ns
+    let .Some(signal) = intent_outbox_signal(next, now_ns)? else {
+        fail StoreError.InvalidState { detail: "missing outbox signal for UnknownOutcome" }
+    }
+    .Some((next, signal))
+}
+
+pub fn recovery_audit(intent: ActivityIntent) -> AuditEntry {
+    AuditEntry {
+        seq: 0
+        workflow_id: intent.workflow_id.clone()
+        revision: intent.workflow_revision
+        at_ns: intent.updated_at_ns
+        kind: .LeaseRecovered
+        detail: "lease expired; transitioned to UnknownOutcome"
+        idempotency_key: intent.idempotency_key.clone()
+    }
 }
 
 priv struct PlannedTimerFire {
@@ -238,6 +305,7 @@ priv struct PlannedTimerFire {
 priv fn empty_memory_state() -> MemoryState {
     MemoryState {
         workflows: std.BTreeMap.new()
+        start_inputs: std.BTreeMap.new()
         dedupe_index: std.BTreeMap.new()
         intents: std.BTreeMap.new()
         timers: std.BTreeMap.new()
@@ -365,137 +433,18 @@ priv fn push_audit(mut st: MemoryState, workflow_id: str, move entry: AuditEntry
     st.audits.insert(workflow_id.clone(), move log)
 }
 
-priv fn enqueue_signal_state(mut st: MemoryState, move signal: SignalRecord) -> bool {
+// Historical reserved IDs may have come from public callers. A pre-existing
+// row cannot prove this operation delivered its notification. Preflight the
+// entire batch before any state change. Generated IDs are unique within it.
+priv fn require_outbox_slot(st: MemoryState, signal: SignalRecord) fails { StoreError } {
     if st.signals.contains(signal.signal_id) {
-        return false
+        fail StoreError.AlreadyExists { key: signal.signal_id.clone() }
     }
+}
+
+priv fn insert_signal_state(mut st: MemoryState, move signal: SignalRecord) {
     let key = signal.signal_id.clone()
     st.signals.insert(move key, move signal)
-    true
-}
-
-priv fn validate_lease_args(owner: str, lease_ttl_ns: u64) fails { StoreError } {
-    if owner.is_empty() {
-        fail StoreError.InvalidState { detail: "lease owner must not be empty" }
-    }
-    if lease_ttl_ns == 0 {
-        fail StoreError.InvalidState { detail: "lease_ttl_ns must be greater than 0" }
-    }
-}
-
-priv fn validate_intent_fields(intent: ActivityIntent) fails { StoreError } {
-    if intent.idempotency_key.is_empty() {
-        fail StoreError.InvalidState { detail: "idempotency_key must not be empty" }
-    }
-    if intent.workflow_id.is_empty() {
-        fail StoreError.InvalidState { detail: "intent workflow_id must not be empty" }
-    }
-    if intent.queue.is_empty() {
-        fail StoreError.InvalidState { detail: "intent queue must not be empty" }
-    }
-    if intent.activity_name.is_empty() {
-        fail StoreError.InvalidState { detail: "intent activity_name must not be empty" }
-    }
-}
-
-priv fn validate_initial_intent(intent: ActivityIntent) fails { StoreError } {
-    validate_intent_fields(intent)?
-    if intent.status != ActivityStatus.Pending {
-        fail StoreError.InvalidState { detail: "new intent must start in Pending status" }
-    }
-    if intent.attempt != 0 || intent.retry_attempt != 0 {
-        fail StoreError.InvalidState {
-            detail: "new intent must start with attempt 0 and retry_attempt 0"
-        }
-    }
-    if !intent.lease_owner.is_empty() || intent.lease_expires_at_ns != 0 {
-        fail StoreError.InvalidState { detail: "new intent must not carry an active lease" }
-    }
-}
-
-priv fn validate_timer(timer: TimerRecord) fails { StoreError } {
-    if timer.timer_id.is_empty() {
-        fail StoreError.InvalidState { detail: "timer_id must not be empty" }
-    }
-    if timer.workflow_id.is_empty() {
-        fail StoreError.InvalidState { detail: "timer workflow_id must not be empty" }
-    }
-    if timer.event_name.is_empty() {
-        fail StoreError.InvalidState { detail: "timer event_name must not be empty" }
-    }
-    if timer.status != TimerStatus.Scheduled {
-        fail StoreError.InvalidState { detail: "new timer must start in Scheduled status" }
-    }
-    match timer.kind {
-        .OneShot => {}
-        .Cron { expr, .. } => {
-            if timer.fire_at_ns > std.i64.MAX.to_u64() {
-                fail StoreError.InvalidState {
-                    detail: "cron timer fire_at_ns must not exceed i64 max"
-                }
-            }
-            let _ = schedule.CronSchedule.parse(expr) catch {
-                err => fail StoreError.InvalidState {
-                    detail: "invalid cron expression: ${std.text.show(err)}"
-                }
-            }
-        }
-    }
-}
-
-priv fn validate_initial_signal(signal: SignalRecord) fails { StoreError } {
-    if signal.signal_id.is_empty() {
-        fail StoreError.InvalidState { detail: "signal_id must not be empty" }
-    }
-    if signal.workflow_id.is_empty() {
-        fail StoreError.InvalidState { detail: "signal workflow_id must not be empty" }
-    }
-    if signal.signal_name.is_empty() {
-        fail StoreError.InvalidState { detail: "signal_name must not be empty" }
-    }
-    if signal.status != SignalStatus.Pending
-        || !signal.lease_owner.is_empty()
-        || signal.lease_expires_at_ns != 0
-        || signal.processed_at_ns != 0
-    {
-        fail StoreError.InvalidState {
-            detail: "new signal must start in Pending status with empty lease and zero processed_at_ns"
-        }
-    }
-}
-
-priv fn validate_barrier(barrier: BatchBarrier) fails { StoreError } {
-    if barrier.barrier_id.is_empty() {
-        fail StoreError.InvalidState { detail: "barrier_id must not be empty" }
-    }
-    if barrier.parent_workflow_id.is_empty() {
-        fail StoreError.InvalidState { detail: "parent_workflow_id must not be empty" }
-    }
-    if barrier.completion_event.is_empty() {
-        fail StoreError.InvalidState { detail: "completion_event must not be empty" }
-    }
-    if barrier.total == 0 {
-        fail StoreError.InvalidState { detail: "barrier total must be greater than 0" }
-    }
-    if barrier.succeeded != 0
-        || barrier.failed != 0
-        || barrier.dead_lettered != 0
-        || barrier.revision != 0
-        || barrier.completed
-    {
-        fail StoreError.InvalidState {
-            detail: "new barrier must start with zero counters, revision 0, and completed false"
-        }
-    }
-}
-
-priv fn intent_outbox_signal(
-    intent: ActivityIntent,
-    created_at_ns: u64,
-) -> Option<SignalRecord> fails { StoreError } {
-    new_intent_outbox_signal(intent, created_at_ns) catch {
-        err => fail StoreError.InvalidState { detail: std.text.show(err) }
-    }
 }
 
 priv fn create_workflow_in_state(
@@ -503,8 +452,11 @@ priv fn create_workflow_in_state(
     env: SnapshotEnvelope,
     dedupe_key: Option<str>,
     audit: AuditEntry,
+    identity: str,
 ) -> CreateWorkflowResult fails { StoreError } {
     consume_fault(mut st, "create_workflow")?
+    require_open(env.closure)?
+    require_definition(env.definition_version, env.definition_version)?
     if env.workflow_id.is_empty() {
         fail StoreError.InvalidState { detail: "workflow_id must not be empty" }
     }
@@ -522,6 +474,12 @@ priv fn create_workflow_in_state(
                 let existing_wf_id = existing_id.to_owned()
                 let .Some(existing_env) = st.workflows.get_view(existing_wf_id) else {
                     fail StoreError.InvalidState { detail: "dedupe index references missing workflow" }
+                }
+                let .Some(stored) = st.start_inputs.get_view(existing_wf_id) else {
+                    fail StoreError.AlreadyExists { key: dk.clone() }
+                }
+                if stored.to_owned() != identity {
+                    fail StoreError.AlreadyExists { key: dk.clone() }
                 }
                 return CreateWorkflowResult.Deduplicated {
                     existing_workflow_id: existing_wf_id
@@ -548,9 +506,43 @@ priv fn create_workflow_in_state(
     st.workflows.insert(wf_id.clone(), normalized.clone())
     if dedupe_key is .Some(dk) {
         st.dedupe_index.insert(dk.clone(), wf_id.clone())
+        st.start_inputs.insert(wf_id.clone(), identity.clone())
     }
     push_audit(mut st, wf_id, audit.clone())
     CreateWorkflowResult.Created(normalized)
+}
+
+priv fn start_workflow_in_state(
+    mut st: MemoryState,
+    req: StartWorkflowRequest,
+) -> CreateWorkflowResult needs { std.sys.Clock } fails { StoreError } {
+    let key = req.initial.dedupe_key.clone()
+    let id = req.initial.workflow_id.clone()
+    let created = create_workflow_in_state(mut st, req.initial, .Some(key.clone()), req.initialized, req.identity)?
+    if created is .Deduplicated { .. } { return created }
+    // This lock hides the provisional row. Transition validation precedes all writes.
+    commit_start_effects(mut st, req) catch {
+        err => {
+            let _ = st.workflows.remove(id)
+            let _ = st.dedupe_index.remove(key)
+            let _ = st.audits.remove(id)
+            let _ = st.start_inputs.remove(id)
+            fail err
+        }
+    }
+    CreateWorkflowResult.Created(req.first.next.clone())
+}
+
+priv fn commit_start_effects(mut st: MemoryState, req: StartWorkflowRequest) needs { std.sys.Clock } fails { StoreError } {
+    for sig in req.signals {
+        if st.signals.contains(sig.signal_id) {
+            fail StoreError.AlreadyExists { key: sig.signal_id.clone() }
+        }
+    }
+    commit_transition_in_state(mut st, req.first)?
+    for sig in req.signals {
+        st.signals.insert(sig.signal_id.clone(), sig.clone())
+    }
 }
 
 priv fn list_workflows_in_state(
@@ -569,6 +561,9 @@ priv fn list_workflows_in_state(
         if filter.workflow_type is .Some(wt) && env.workflow_type != wt {
             return
         }
+        if filter.definition_version is .Some(v) && env.definition_version != v {
+            return
+        }
         if filter.status_tag is .Some(tag) && env.status_tag != tag {
             return
         }
@@ -580,10 +575,36 @@ priv fn list_workflows_in_state(
     out
 }
 
+priv fn acknowledge_in_state(
+    mut st: MemoryState, workflow_id: str, claim: SignalRecord, direct: bool, confirm_only: bool, park: bool = false,
+) needs { std.sys.Clock } fails { StoreError } {
+    let .Some(current) = st.signals.get_view(claim.signal_id) else {
+        fail StoreError.NotFound { key: claim.signal_id.clone() }
+    }
+    let decision = lease_clock_ns()?
+    if !should_ack_signal(current, claim, workflow_id, decision, direct)? {
+        return
+    }
+    if confirm_only {
+        fail StoreError.InvalidState { detail: "driver did not acknowledge this delivery" }
+    }
+    let sig = current.to_owned()
+    if park {
+        sig.status = .Parked
+    } else {
+        sig.status = .Processed
+        sig.processed_by = claim.lease_owner.clone()
+        sig.processed_at_ns = decision
+    }
+    sig.lease_owner = ""
+    sig.lease_expires_at_ns = 0
+    st.signals.insert(sig.signal_id.clone(), move sig)
+}
+
 priv fn commit_transition_in_state(
     mut st: MemoryState,
     req: CommitTransitionRequest,
-) fails { StoreError } {
+) needs { std.sys.Clock } fails { StoreError } {
     consume_fault(mut st, "commit_transition")?
     let wf_id = req.next.workflow_id.clone()
     let .Some(cur) = st.workflows.get_view(wf_id) else {
@@ -594,6 +615,11 @@ priv fn commit_transition_in_state(
             expected_revision: req.expected_revision
             actual_revision: cur.revision
         }
+    }
+    require_open(cur.closure)?
+    validate_definition_transition(cur.definition_version, cur.workflow_type, req)?
+    if req.next.parent_workflow_id != cur.parent_workflow_id || req.next.barrier_id != cur.barrier_id {
+        fail StoreError.InvalidState { detail: "workflow membership is immutable" }
     }
     if req.next.revision <= req.expected_revision {
         fail StoreError.InvalidState {
@@ -647,6 +673,7 @@ priv fn commit_transition_in_state(
 
     if req.barrier is .Some(b) {
         validate_barrier(b)?
+        check_children(st, b)?
         if b.parent_workflow_id != wf_id {
             fail StoreError.InvalidState {
                 detail: "barrier parent_workflow_id does not match transition workflow_id"
@@ -657,18 +684,34 @@ priv fn commit_transition_in_state(
         }
     }
 
-    if req.ack_signal_id is .Some(sig_id) {
-        let .Some(sig) = st.signals.get_view(sig_id) else {
-            fail StoreError.NotFound { key: sig_id.clone() }
-        }
-        if sig.workflow_id != wf_id {
-            fail StoreError.InvalidState {
-                detail: "ack_signal_id belongs to a different workflow"
+    let retire = req.cancel_timer_ids.clone()
+    if req.next.closure != .Open {
+        let outstanding = false
+        st.signals.for_each { id, signal =>
+            if signal.workflow_id == wf_id && signal.status != .Processed {
+                if req.ack_signal is .Some(claim) && claim.signal_id == id { return }
+                outstanding = true
             }
         }
-        if sig.status == SignalStatus.Processed {
-            fail StoreError.AlreadyProcessed { key: sig_id.clone() }
+        st.intents.for_each { _key, intent =>
+            if intent.workflow_id == wf_id && intent.status != .Succeeded && intent.status != .Failed {
+                outstanding = true
+            }
         }
+        st.barriers.for_each { _key, barrier =>
+            if barrier.parent_workflow_id == wf_id && (!barrier.completed || barrier.dead_lettered > 0) {
+                outstanding = true
+            }
+        }
+        validate_closure(req, outstanding)?
+        st.timers.for_each { id, timer =>
+            if timer.workflow_id == wf_id && timer.status == .Scheduled { retire.push(id.clone()) }
+        }
+    }
+
+    // Last fallible operation before applying the in-memory writes.
+    if req.ack_signal is .Some(claim) {
+        acknowledge_in_state(mut st, wf_id, claim, false, false)?
     }
 
     let commit_ts = if req.audit.at_ns > 0 { req.audit.at_ns } else { req.next.updated_at_ns }
@@ -679,7 +722,7 @@ priv fn commit_transition_in_state(
     }
     st.workflows.insert(wf_id.clone(), move next_env)
 
-    for cancel_id in req.cancel_timer_ids {
+    for cancel_id in retire {
         let should_cancel = match st.timers.get_view(cancel_id) {
             .Some(t) => t.workflow_id == wf_id && t.status == TimerStatus.Scheduled
             .None => false
@@ -705,16 +748,6 @@ priv fn commit_transition_in_state(
         st.barriers.insert(b.barrier_id.clone(), b.clone())
     }
 
-    if req.ack_signal_id is .Some(sig_id) {
-        if st.signals.remove(sig_id) is .Some(sig) {
-            sig.status = SignalStatus.Processed
-            sig.lease_owner = ""
-            sig.lease_expires_at_ns = 0
-            sig.processed_at_ns = commit_ts
-            st.signals.insert(sig.signal_id.clone(), move sig)
-        }
-    }
-
     push_audit(mut st, wf_id, req.audit.clone())
 }
 
@@ -722,10 +755,10 @@ priv fn commit_noop_transition_in_state(
     mut st: MemoryState,
     workflow_id: str,
     expected_revision: u64,
-    ack_signal_id: Option<str>,
+    ack_signal: Option<SignalRecord>,
     audit: AuditEntry,
     now_ns: u64,
-) fails { StoreError } {
+) needs { std.sys.Clock } fails { StoreError } {
     consume_fault(mut st, "commit_noop_transition")?
     let .Some(cur) = st.workflows.get_view(workflow_id) else {
         fail StoreError.NotFound { key: workflow_id.clone() }
@@ -736,30 +769,12 @@ priv fn commit_noop_transition_in_state(
             actual_revision: cur.revision
         }
     }
+    require_open(cur.closure)?
+    require_definition(cur.definition_version, cur.definition_version)?
     let cur_rev = cur.revision
 
-    if ack_signal_id is .Some(sig_id) {
-        let .Some(sig) = st.signals.get_view(sig_id) else {
-            fail StoreError.NotFound { key: sig_id.clone() }
-        }
-        if sig.workflow_id != workflow_id {
-            fail StoreError.InvalidState {
-                detail: "ack_signal_id belongs to a different workflow"
-            }
-        }
-        if sig.status == SignalStatus.Processed {
-            fail StoreError.AlreadyProcessed { key: sig_id.clone() }
-        }
-    }
-
-    if ack_signal_id is .Some(sig_id) {
-        if st.signals.remove(sig_id) is .Some(sig) {
-            sig.status = SignalStatus.Processed
-            sig.lease_owner = ""
-            sig.lease_expires_at_ns = 0
-            sig.processed_at_ns = now_ns
-            st.signals.insert(sig.signal_id.clone(), move sig)
-        }
+    if ack_signal is .Some(claim) {
+        acknowledge_in_state(mut st, workflow_id, claim, false, false, audit.kind == .SignalParked)?
     }
 
     let audit_entry = audit.clone()
@@ -786,33 +801,67 @@ priv fn list_intents_in_state(
     out
 }
 
-priv fn list_dead_letters_in_state(
-    mut st: MemoryState,
+priv fn list_outcomes_in_state(
+    st: MemoryState,
+    status: ActivityStatus,
+    workflow_id: Option<str>,
     queue: Option<str>,
+    after: Option<ReviewCursor>,
     limit: u64,
-) -> Vec<ActivityIntent> fails { StoreError } {
-    consume_fault(mut st, "list_dead_letters")?
+) -> Vec<ActivityIntent> {
     let out: Vec<ActivityIntent> = []
     if limit == 0 {
         return out
     }
     st.intents.for_each { _k, intent =>
-        if intent.status != ActivityStatus.DeadLetter {
+        if intent.status != status {
             return
+        }
+        if workflow_id is .Some(wf) && intent.workflow_id != wf {
+            return
+        }
+        if after is .Some(c) {
+            if intent.updated_at_ns < c.updated_at_ns || (intent.updated_at_ns == c.updated_at_ns
+                && std.text.cmp(intent.idempotency_key, c.idempotency_key) != Ordering.Greater)
+            {
+                return
+            }
         }
         if queue is .Some(q) && intent.queue != q {
             return
         }
         out.push(intent.clone())
     }
-    out.sort_by { a, b =>
-        cmp_u64(a.updated_at_ns, b.updated_at_ns)
-            .then(std.text.cmp(a.idempotency_key, b.idempotency_key))
-    }
-    if out.len() > limit {
-        out.truncate(limit)
-    }
+    sort_outcomes(mut out, limit)
     out
+}
+
+priv fn check_children(st: MemoryState, b: BatchBarrier) fails { StoreError } {
+    if b.required_children.is_empty() { return }
+    let .Some(parent) = st.workflows.get_view(b.parent_workflow_id) else {
+        fail StoreError.NotFound { key: b.parent_workflow_id.clone() }
+    }
+    if !parent.parent_workflow_id.is_empty() {
+        fail StoreError.InvalidState { detail: "nested named waits are unsupported" }
+    }
+    for id in b.required_children {
+        let .Some(child) = st.workflows.get_view(id) else {
+            fail StoreError.InvalidState { detail: "missing required child" }
+        }
+        validate_membership(ChildMembership {
+            required: true, matches: child.parent_workflow_id == b.parent_workflow_id && child.barrier_id == b.barrier_id
+        })?
+    }
+}
+
+priv fn require_receiver(st: MemoryState, id: str) fails { StoreError } {
+    let .Some(env) = st.workflows.get_view(id) else { fail StoreError.NotFound { key: id.clone() } }
+    require_open(env.closure)?
+}
+
+priv fn accepts_definition(st: MemoryState, workflow_id: str, version: u32) -> bool {
+    let .Some(env) = st.workflows.get_view(workflow_id) else { return false }
+    version > 0 && env.definition_version == version && env.closure == .Open
 }
 
 priv fn claim_intent_in_state(
@@ -821,6 +870,7 @@ priv fn claim_intent_in_state(
     owner: str,
     now_ns: u64,
     lease_ttl_ns: u64,
+    definition_version: u32,
 ) -> ActivityIntent fails { StoreError } {
     consume_fault(mut st, "claim_intent")?
     validate_lease_args(owner, lease_ttl_ns)?
@@ -833,23 +883,13 @@ priv fn claim_intent_in_state(
             status: cur.status
         }
     }
+    if !accepts_definition(st, cur.workflow_id, definition_version) {
+        fail StoreError.InvalidState { detail: "activity requires a different workflow definition" }
+    }
     if is_queue_paused_state(st, cur.queue) {
         fail StoreError.QueuePaused { queue: cur.queue.clone() }
     }
-    if cur.next_attempt_at_ns > now_ns {
-        fail StoreError.NotReady {
-            idempotency_key: idempotency_key.clone()
-            next_attempt_at_ns: cur.next_attempt_at_ns
-        }
-    }
-    let .Some(intent) = st.intents.remove(idempotency_key) else {
-        fail StoreError.NotFound { key: idempotency_key.clone() }
-    }
-    intent.status = ActivityStatus.InFlight
-    intent.attempt = std.u64.saturating_add(intent.attempt, 1)
-    intent.lease_owner = owner.clone()
-    intent.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
-    intent.updated_at_ns = now_ns
+    let intent = next_claim(cur, owner, now_ns, lease_ttl_ns)?
     let result = intent.clone()
     st.intents.insert(intent.idempotency_key.clone(), move intent)
     result
@@ -861,6 +901,7 @@ priv fn claim_next_due_in_state(
     owner: str,
     now_ns: u64,
     lease_ttl_ns: u64,
+    definition_version: u32,
 ) -> Option<ActivityIntent> fails { StoreError } {
     consume_fault(mut st, "claim_next_due")?
     validate_lease_args(owner, lease_ttl_ns)?
@@ -876,7 +917,10 @@ priv fn claim_next_due_in_state(
         if intent.queue != queue || intent.status != ActivityStatus.Pending {
             return
         }
-        if intent.next_attempt_at_ns > now_ns {
+        if intent.attempt == std.u64.MAX || intent.next_attempt_at_ns > now_ns {
+            return
+        }
+        if !accepts_definition(st, intent.workflow_id, definition_version) {
             return
         }
         let is_better = match best_key {
@@ -904,14 +948,10 @@ priv fn claim_next_due_in_state(
     let .Some(chosen_key) = best_key else {
         return .None
     }
-    let .Some(intent) = st.intents.remove(chosen_key) else {
+    let .Some(cur) = st.intents.get_view(chosen_key) else {
         return .None
     }
-    intent.status = ActivityStatus.InFlight
-    intent.attempt = std.u64.saturating_add(intent.attempt, 1)
-    intent.lease_owner = owner.clone()
-    intent.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
-    intent.updated_at_ns = now_ns
+    let intent = next_claim(cur, owner, now_ns, lease_ttl_ns)?
     let result = intent.clone()
     st.intents.insert(intent.idempotency_key.clone(), move intent)
     .Some(result)
@@ -931,22 +971,7 @@ priv fn heartbeat_intent_in_state(
     let .Some(cur) = st.intents.get_view(idempotency_key) else {
         fail StoreError.NotFound { key: idempotency_key.clone() }
     }
-    if cur.attempt != expected_attempt {
-        fail StoreError.StaleAttempt {
-            expected_attempt
-            actual_attempt: cur.attempt
-        }
-    }
-    if cur.status != ActivityStatus.InFlight {
-        fail StoreError.InvalidState { detail: "cannot heartbeat intent that is not in flight" }
-    }
-    if cur.lease_owner != owner {
-        fail StoreError.WrongLeaseOwner {
-            expected_owner: owner.clone()
-            actual_owner: cur.lease_owner.clone()
-        }
-    }
-
+    validate_active_lease(cur, expected_attempt, owner, now_ns)?
     let .Some(intent) = st.intents.remove(idempotency_key) else {
         fail StoreError.NotFound { key: idempotency_key.clone() }
     }
@@ -984,47 +1009,20 @@ priv fn update_intent_in_state(
     expected_owner: str,
     intent: ActivityIntent,
     audit: AuditEntry,
-) fails { StoreError } {
+) needs { std.sys.Clock } fails { StoreError } {
     consume_fault(mut st, "update_intent")?
-    validate_intent_fields(intent)?
     let .Some(cur) = st.intents.get_view(intent.idempotency_key) else {
         fail StoreError.NotFound { key: intent.idempotency_key.clone() }
     }
-    if cur.attempt != expected_attempt {
-        fail StoreError.StaleAttempt {
-            expected_attempt
-            actual_attempt: cur.attempt
-        }
-    }
-    if cur.status != ActivityStatus.InFlight {
-        fail StoreError.InvalidState { detail: "cannot update intent that is not in flight" }
-    }
-    if cur.lease_owner != expected_owner {
-        fail StoreError.WrongLeaseOwner {
-            expected_owner: expected_owner.clone()
-            actual_owner: cur.lease_owner.clone()
-        }
-    }
-    if intent.workflow_id != cur.workflow_id {
-        fail StoreError.InvalidState { detail: "cannot change intent workflow_id" }
-    }
-    if intent.attempt != cur.attempt {
-        fail StoreError.InvalidState { detail: "intent attempt must match active attempt" }
-    }
-    if intent.status == ActivityStatus.InFlight {
-        fail StoreError.InvalidState { detail: "update_intent must transition out of InFlight" }
-    }
-
-    let next = intent.clone()
-    next.lease_owner = ""
-    next.lease_expires_at_ns = 0
+    let next = prepare_intent_update(cur, expected_attempt, expected_owner, intent, lease_clock_ns()?)?
     let sig_ts = if next.updated_at_ns > 0 { next.updated_at_ns } else { audit.at_ns }
     let maybe_signal = intent_outbox_signal(next, sig_ts)?
+    if maybe_signal is .Some(candidate) { require_outbox_slot(st, candidate)? }
 
     let wf_id = next.workflow_id.clone()
     st.intents.insert(next.idempotency_key.clone(), move next)
     if maybe_signal is .Some(sig) {
-        let _ = enqueue_signal_state(mut st, move sig)
+        insert_signal_state(mut st, move sig)
     }
     push_audit(mut st, wf_id, audit.clone())
 }
@@ -1032,48 +1030,24 @@ priv fn update_intent_in_state(
 priv fn reconcile_intent_in_state(
     mut st: MemoryState,
     idempotency_key: str,
+    expected_attempt: u64,
     outcome: ReconciliationOutcome,
     now_ns: u64,
+    evidence: OperatorEvidence,
 ) -> ActivityIntent fails { StoreError } {
     consume_fault(mut st, "reconcile_intent_record")?
     let .Some(cur) = st.intents.get_view(idempotency_key) else {
         fail StoreError.NotFound { key: idempotency_key.clone() }
     }
-    if cur.status != ActivityStatus.UnknownOutcome {
-        fail StoreError.InvalidState { detail: "only UnknownOutcome intents can be reconciled" }
-    }
-
     let next = cur.to_owned()
-    next.lease_owner = ""
-    next.lease_expires_at_ns = 0
-    next.updated_at_ns = now_ns
-
-    let detail = match outcome {
-        .ConfirmedSucceeded { output_json } => {
-            next.status = ActivityStatus.Succeeded
-            next.output_json = output_json.clone()
-            next.error_detail = ""
-            "confirmed_succeeded"
-        }
-        .ConfirmedNotExecuted => {
-            next.status = ActivityStatus.Pending
-            next.next_attempt_at_ns = now_ns
-            next.error_detail = ""
-            "confirmed_not_executed"
-        }
-        .ConfirmedFailed { detail } => {
-            next.status = ActivityStatus.Failed
-            next.error_detail = detail.clone()
-            "confirmed_failed: $detail"
-        }
-    }
-
+    let detail = apply_reconciliation(mut next, expected_attempt, outcome, now_ns, evidence)?
     let maybe_signal = intent_outbox_signal(next, now_ns)?
+    if maybe_signal is .Some(candidate) { require_outbox_slot(st, candidate)? }
 
     let result = next.clone()
     st.intents.insert(next.idempotency_key.clone(), move next)
     if maybe_signal is .Some(sig) {
-        let _ = enqueue_signal_state(mut st, move sig)
+        insert_signal_state(mut st, move sig)
     }
     push_audit(
         mut st,
@@ -1094,26 +1068,17 @@ priv fn reconcile_intent_in_state(
 priv fn replay_dead_letter_in_state(
     mut st: MemoryState,
     idempotency_key: str,
+    expected_attempt: u64,
     now_ns: u64,
     reason: str,
+    evidence: OperatorEvidence,
 ) -> ActivityIntent fails { StoreError } {
     consume_fault(mut st, "replay_dead_letter")?
     let .Some(cur) = st.intents.get_view(idempotency_key) else {
         fail StoreError.NotFound { key: idempotency_key.clone() }
     }
-    if cur.status != ActivityStatus.DeadLetter {
-        fail StoreError.InvalidState { detail: "only DeadLetter intents can be replayed" }
-    }
-
     let next = cur.to_owned()
-    next.status = ActivityStatus.Pending
-    next.retry_attempt = 0
-    next.lease_owner = ""
-    next.lease_expires_at_ns = 0
-    next.next_attempt_at_ns = now_ns
-    next.error_detail = ""
-    next.updated_at_ns = now_ns
-
+    let detail = apply_dead_letter_replay(mut next, expected_attempt, now_ns, reason, evidence)?
     let result = next.clone()
     st.intents.insert(next.idempotency_key.clone(), move next)
     push_audit(
@@ -1125,7 +1090,7 @@ priv fn replay_dead_letter_in_state(
             revision: result.workflow_revision
             at_ns: now_ns
             kind: AuditKind.DeadLetterReplayed
-            detail: reason.clone()
+            detail
             idempotency_key: result.idempotency_key.clone()
         },
     )
@@ -1163,43 +1128,18 @@ priv fn recover_expired_in_state(
         expired.truncate(limit)
     }
 
-    let plans: Vec<PlannedRecovery> = Vec.with_capacity(expired.len())
+    let plans: Vec<(ActivityIntent, SignalRecord)> = Vec.with_capacity(expired.len())
     for item in expired {
-        let next = item.clone()
-        next.status = ActivityStatus.UnknownOutcome
-        next.lease_owner = ""
-        next.lease_expires_at_ns = 0
-        next.error_detail = "lease expired"
-        next.updated_at_ns = now_ns
-        let .Some(sig) = intent_outbox_signal(next, now_ns)? else {
-            fail StoreError.InvalidState { detail: "missing outbox signal for UnknownOutcome" }
-        }
-        plans.push(PlannedRecovery { intent: move next, signal: move sig })
+        let .Some((intent, signal)) = plan_recovery(item, now_ns)? else { continue }
+        require_outbox_slot(st, signal)?
+        plans.push((intent, signal))
     }
-
     let out: Vec<ActivityIntent> = Vec.with_capacity(plans.len())
-    for plan in move plans {
-        let PlannedRecovery { intent, signal } = move plan
-        let wf_id = intent.workflow_id.clone()
-        let wf_rev = intent.workflow_revision
-        let key = intent.idempotency_key.clone()
-        let out_intent = intent.clone()
-        st.intents.insert(key.clone(), move intent)
-        let _ = enqueue_signal_state(mut st, move signal)
-        push_audit(
-            mut st,
-            wf_id,
-            AuditEntry {
-                seq: 0
-                workflow_id: out_intent.workflow_id.clone()
-                revision: wf_rev
-                at_ns: now_ns
-                kind: AuditKind.LeaseRecovered
-                detail: "lease expired; transitioned to UnknownOutcome"
-                idempotency_key: key
-            },
-        )
-        out.push(move out_intent)
+    for (intent, signal) in move plans {
+        st.intents.insert(intent.idempotency_key.clone(), intent.clone())
+        insert_signal_state(mut st, move signal)
+        push_audit(mut st, intent.workflow_id, recovery_audit(intent))
+        out.push(move intent)
     }
     out
 }
@@ -1208,6 +1148,7 @@ priv fn claim_due_timers_in_state(
     mut st: MemoryState,
     now_ns: u64,
     limit: u64,
+    definition_version: u32,
 ) -> Vec<TimerRecord> fails { StoreError } {
     consume_fault(mut st, "claim_due_timers")?
     if limit == 0 {
@@ -1216,6 +1157,9 @@ priv fn claim_due_timers_in_state(
     let due: Vec<TimerRecord> = []
     st.timers.for_each { _k, timer =>
         if timer.status != TimerStatus.Scheduled || timer.fire_at_ns > now_ns {
+            return
+        }
+        if !accepts_definition(st, timer.workflow_id, definition_version) {
             return
         }
         due.push(timer.clone())
@@ -1265,6 +1209,7 @@ priv fn claim_due_timers_in_state(
                 }
             }
         }
+        require_outbox_slot(st, sig)?
         plans.push(PlannedTimerFire { updated: move updated, signal: move sig, fired_at_ns })
     }
 
@@ -1276,7 +1221,7 @@ priv fn claim_due_timers_in_state(
         let detail = "${updated.timer_id}@${fired_at_ns}"
         let out_timer = updated.clone()
         st.timers.insert(updated.timer_id.clone(), move updated)
-        let _ = enqueue_signal_state(mut st, move signal)
+        insert_signal_state(mut st, move signal)
         push_audit(
             mut st,
             wf_id,
@@ -1302,6 +1247,7 @@ priv fn claim_pending_signals_in_state(
     now_ns: u64,
     lease_ttl_ns: u64,
     limit: u64,
+    definition_version: u32,
 ) -> Vec<SignalRecord> fails { StoreError } {
     consume_fault(mut st, "claim_pending_signals")?
     validate_lease_args(owner, lease_ttl_ns)?
@@ -1313,14 +1259,27 @@ priv fn claim_pending_signals_in_state(
         if workflow_id is .Some(wf) && sig.workflow_id != wf {
             return
         }
+        if !accepts_definition(st, sig.workflow_id, definition_version) {
+            return
+        }
         let eligible = match sig.status {
             .Pending => true
             .InFlight => sig.lease_expires_at_ns <= now_ns
-            .Processed => false
+            .Processed | .Parked => false
         }
-        if eligible {
+        if eligible && sig.claim_generation != std.u64.MAX {
             claimable.push(sig.clone())
         }
+    }
+    if workflow_id.is_none() && claimable.len() > limit {
+        claimable.sort_by { a, b =>
+            let left = if a.status == .InFlight { a.lease_expires_at_ns } else { a.created_at_ns }
+            let right = if b.status == .InFlight { b.lease_expires_at_ns } else { b.created_at_ns }
+            cmp_u64(left, right)
+                .then(cmp_u64(a.created_at_ns, b.created_at_ns))
+                .then(std.text.cmp(a.signal_id, b.signal_id))
+        }
+        claimable.truncate(limit)
     }
     claimable.sort_by { a, b =>
         cmp_u64(a.created_at_ns, b.created_at_ns)
@@ -1334,6 +1293,8 @@ priv fn claim_pending_signals_in_state(
     let lease_exp = std.u64.saturating_add(now_ns, lease_ttl_ns)
     for sig in claimable {
         let updated = sig.clone()
+        updated.claim_generation += 1
+        updated.claimed_at_ns = now_ns
         updated.status = SignalStatus.InFlight
         updated.lease_owner = owner.clone()
         updated.lease_expires_at_ns = lease_exp
@@ -1359,89 +1320,38 @@ priv fn record_child_outcome_in_state(
     }
     let child_key = barrier_child_key(barrier_id, child_workflow_id)
     let next = cur_barrier.to_owned()
-    let was_completed = next.completed
-    let converged = false
-
-    match st.barrier_children.get_view(child_key) {
-        .Some(prev_view) => {
-            let prev = prev_view.to_owned()
-            if prev == outcome {
-                return next
-            }
-            match prev {
-                .Succeeded | .Failed => {
-                    fail StoreError.InvalidState {
-                        detail: "terminal child outcome is immutable"
-                    }
-                }
-                .DeadLettered => {
-                    if next.dead_lettered == 0 {
-                        fail StoreError.InvalidState {
-                            detail: "barrier dead_lettered counter underflow"
-                        }
-                    }
-                    next.dead_lettered -= 1
-                    match outcome {
-                        .Succeeded => next.succeeded = std.u64.saturating_add(next.succeeded, 1)
-                        .Failed => next.failed = std.u64.saturating_add(next.failed, 1)
-                        .DeadLettered => {}
-                    }
-                    converged = true
-                }
-            }
+    let closure = Closure.Open
+    let registered = false
+    let matched = false
+    st.workflows.for_each { id, child =>
+        let member = child.barrier_id == barrier_id && child.parent_workflow_id == next.parent_workflow_id
+        if member || id == child_workflow_id {
+            registered = true
         }
-        .None => {
-            let recorded = std.u64.saturating_add(
-                std.u64.saturating_add(next.succeeded, next.failed),
-                next.dead_lettered,
-            )
-            if recorded >= next.total {
-                fail StoreError.InvalidState {
-                    detail: "barrier already recorded all expected children"
-                }
-            }
-            match outcome {
-                .Succeeded => next.succeeded = std.u64.saturating_add(next.succeeded, 1)
-                .Failed => next.failed = std.u64.saturating_add(next.failed, 1)
-                .DeadLettered => next.dead_lettered = std.u64.saturating_add(next.dead_lettered, 1)
-            }
+        if member && id == child_workflow_id {
+            matched = true
+            closure = child.closure
         }
     }
-
-    next.updated_at_ns = now_ns
-    let total_recorded = std.u64.saturating_add(
-        std.u64.saturating_add(next.succeeded, next.failed),
-        next.dead_lettered,
-    )
-    let became_completed = !was_completed && total_recorded == next.total
-    if became_completed {
-        next.completed = true
+    validate_membership(ChildMembership {
+        required: registered || !next.required_children.is_empty(), matches: matched
+    })?
+    validate_reporter(next, child_workflow_id, outcome, closure)?
+    let previous: Option<ChildOutcome> = match st.barrier_children.get_view(child_key) {
+        .Some(value) => .Some(value.to_owned())
+        .None => .None
     }
-
-    let should_signal = became_completed || (was_completed && converged)
-    let maybe_signal: Option<SignalRecord> = if should_signal {
-        next.revision = std.u64.saturating_add(next.revision, 1)
-        let signal_id = new_barrier_signal_id(next.barrier_id, next.revision) catch {
-            err => fail StoreError.InvalidState { detail: std.text.show(err) }
-        }
-        .Some(SignalRecord {
-            signal_id
-            workflow_id: next.parent_workflow_id.clone()
-            signal_name: next.completion_event.clone()
-            payload_json: std.json.encode(next)
-            status: SignalStatus.Pending
-            created_at_ns: now_ns
-        })
-    } else {
-        .None
+    let .Some((planned, became_completed, maybe_signal)) = plan_child_report(next, previous, outcome, now_ns)? else {
+        return next
     }
-
+    next = move planned
+    if maybe_signal is .Some(candidate) { require_outbox_slot(st, candidate)? }
     let result = next.clone()
     st.barrier_children.insert(move child_key, outcome)
     st.barriers.insert(next.barrier_id.clone(), move next)
 
     if maybe_signal is .Some(sig) {
-        let _ = enqueue_signal_state(mut st, move sig)
+        insert_signal_state(mut st, move sig)
         let audit_kind = if became_completed {
             AuditKind.BarrierCompleted
         } else {
@@ -1467,14 +1377,20 @@ priv fn record_child_outcome_in_state(
 }
 
 /// Fault-injectable in-memory `Store` layer backed by `std.BTreeMap`.
-pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store {
+pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store needs { std.sys.Clock } {
+    fn start_workflow(req: StartWorkflowRequest) -> CreateWorkflowResult fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            start_workflow_in_state(mut st, req)?
+        }
+    }
+
     fn create_workflow(
         env: SnapshotEnvelope,
         dedupe_key: Option<str>,
         audit: AuditEntry,
     ) -> CreateWorkflowResult fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
-            create_workflow_in_state(mut st, env, dedupe_key, audit)?
+            create_workflow_in_state(mut st, env, dedupe_key, audit, creation_identity(env))?
         }
     }
 
@@ -1504,6 +1420,85 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
         }
     }
 
+    fn pending_delivery(now_ns: u64) -> Option<str> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            let pending: Option<str> = .None
+            st.signals.for_each { _key, sig =>
+                if pending is .None && sig.status != SignalStatus.Processed {
+                    pending = .Some(sig.workflow_id.clone())
+                }
+            }
+            st.timers.for_each { _key, timer =>
+                if pending is .None && timer.status == TimerStatus.Scheduled && timer.fire_at_ns <= now_ns {
+                    pending = .Some(timer.workflow_id.clone())
+                }
+            }
+            pending
+        }
+    }
+
+    fn migrate_definition(req: DefinitionMigration) fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "migrate_definition")?
+            let .Some(cur) = st.workflows.get_view(req.workflow_id) else {
+                fail StoreError.NotFound { key: req.workflow_id.clone() }
+            }
+            let now = lease_clock_ns()?
+            let busy = false
+            let resume: Vec<SignalRecord> = []
+            st.intents.for_each { _key, intent =>
+                if intent.workflow_id == req.workflow_id && intent.status == .InFlight {
+                    busy = true
+                }
+            }
+            st.signals.for_each { _key, signal =>
+                if signal.workflow_id == req.workflow_id {
+                    if signal.status == .InFlight && cur.definition_version != 0 {
+                        if signal.lease_expires_at_ns > now {
+                            busy = true
+                        } else {
+                            resume.push(signal.clone())
+                        }
+                    } else if signal.status == .Parked && !req.quarantine {
+                        resume.push(signal.clone())
+                    }
+                }
+            }
+            let (next, receipt) = plan_definition_migration(cur, req, busy, now)?
+            if !req.quarantine {
+                st.intents.for_each { _key, intent =>
+                    if intent.workflow_id == req.workflow_id && intent.status != .Succeeded && intent.status != .Failed {
+                        require_definition_binding(req, "activity", intent.activity_name)?
+                    }
+                }
+                st.signals.for_each { _key, signal =>
+                    if signal.workflow_id == req.workflow_id && signal.status != .Processed {
+                        require_definition_binding(req, "event", signal.signal_name)?
+                    }
+                }
+                st.timers.for_each { _key, timer =>
+                    if timer.workflow_id == req.workflow_id && timer.status == .Scheduled {
+                        require_definition_binding(req, "event", timer.event_name)?
+                    }
+                }
+                st.barriers.for_each { _key, barrier =>
+                    if barrier.parent_workflow_id == req.workflow_id && (!barrier.completed || barrier.dead_lettered > 0) {
+                        require_definition_binding(req, "event", barrier.completion_event)?
+                    }
+                }
+            }
+            // Publish only after every binding check. Keep the generation for redelivery.
+            for sig in move resume {
+                sig.status = .Pending
+                sig.lease_owner = ""
+                sig.lease_expires_at_ns = 0
+                st.signals.insert(sig.signal_id.clone(), move sig)
+            }
+            st.workflows.insert(req.workflow_id.clone(), move next)
+            push_audit(mut st, req.workflow_id, move receipt)
+        }
+    }
+
     fn commit_transition(req: CommitTransitionRequest) fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
             commit_transition_in_state(mut st, req)?
@@ -1513,7 +1508,7 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
     fn commit_noop_transition(
         workflow_id: str,
         expected_revision: u64,
-        ack_signal_id: Option<str>,
+        ack_signal: Option<SignalRecord>,
         audit: AuditEntry,
         now_ns: u64,
     ) fails { StoreError } {
@@ -1522,20 +1517,37 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
                 mut st,
                 workflow_id,
                 expected_revision,
-                ack_signal_id,
+                ack_signal,
                 audit,
                 now_ns,
             )?
         }
     }
 
-    fn append_audit(workflow_id: str, audit: AuditEntry) fails { StoreError } {
+    fn append_audit(workflow_id: str, audit: AuditEntry, once_for_definition: Option<u32>) fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
             consume_fault(mut st, "append_audit")?
-            if !st.workflows.contains(workflow_id) {
+            let .Some(current) = st.workflows.get_view(workflow_id) else {
                 fail StoreError.NotFound { key: workflow_id.clone() }
             }
-            push_audit(mut st, workflow_id, audit.clone())
+            let recorded = false
+            if once_for_definition is .Some(version) {
+                validate_audit_target(workflow_id, audit, version, current.definition_version, current.revision)?
+                if st.audits.get_view(workflow_id) is .Some(entries) {
+                    for prior in entries {
+                        if prior.revision == audit.revision && prior.kind == audit.kind
+                            && prior.event_name == audit.event_name && prior.detail == audit.detail
+                            && prior.idempotency_key == audit.idempotency_key
+                        {
+                            recorded = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !recorded {
+                push_audit(mut st, workflow_id, audit.clone())
+            }
         }
     }
 
@@ -1567,7 +1579,28 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
 
     fn list_dead_letters(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
-            list_dead_letters_in_state(mut st, queue, limit)?
+            consume_fault(mut st, "list_dead_letters")?
+            list_outcomes_in_state(st, .DeadLetter, .None, queue, .None, limit)
+        }
+    }
+
+    fn list_unknown_outcomes(queue: Option<str>, limit: u64) -> Vec<ActivityIntent> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "list_unknown_outcomes")?
+            list_outcomes_in_state(st, .UnknownOutcome, .None, queue, .None, limit)
+        }
+    }
+
+    fn review_page(
+        status: ActivityStatus,
+        workflow_id: Option<str>,
+        queue: Option<str>,
+        after: Option<ReviewCursor>,
+        limit: u64,
+    ) -> Vec<ActivityIntent> fails { StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            consume_fault(mut st, "review_page")?
+            list_outcomes_in_state(st, status, workflow_id, queue, after, limit)
         }
     }
 
@@ -1576,9 +1609,10 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
+        definition_version: u32,
     ) -> ActivityIntent fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
-            claim_intent_in_state(mut st, idempotency_key, owner, now_ns, lease_ttl_ns)?
+            claim_intent_in_state(mut st, idempotency_key, owner, lease_clock_ns()?, lease_ttl_ns, definition_version)?
         }
     }
 
@@ -1587,9 +1621,10 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
         owner: str,
         now_ns: u64,
         lease_ttl_ns: u64,
+        definition_version: u32,
     ) -> Option<ActivityIntent> fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
-            claim_next_due_in_state(mut st, queue, owner, now_ns, lease_ttl_ns)?
+            claim_next_due_in_state(mut st, queue, owner, lease_clock_ns()?, lease_ttl_ns, definition_version)?
         }
     }
 
@@ -1607,7 +1642,7 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
                 idempotency_key,
                 expected_attempt,
                 owner,
-                now_ns,
+                lease_clock_ns()?,
                 lease_ttl_ns,
                 progress_json,
             )?
@@ -1627,21 +1662,25 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
 
     fn reconcile_intent_record(
         idempotency_key: str,
+        expected_attempt: u64,
         outcome: ReconciliationOutcome,
         now_ns: u64,
+        evidence: OperatorEvidence,
     ) -> ActivityIntent fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
-            reconcile_intent_in_state(mut st, idempotency_key, outcome, now_ns)?
+            reconcile_intent_in_state(mut st, idempotency_key, expected_attempt, outcome, now_ns, evidence)?
         }
     }
 
     fn replay_dead_letter(
         idempotency_key: str,
+        expected_attempt: u64,
         now_ns: u64,
         reason: str,
+        evidence: OperatorEvidence,
     ) -> ActivityIntent fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
-            replay_dead_letter_in_state(mut st, idempotency_key, now_ns, reason)?
+            replay_dead_letter_in_state(mut st, idempotency_key, expected_attempt, now_ns, reason, evidence)?
         }
     }
 
@@ -1651,7 +1690,7 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
         limit: u64,
     ) -> Vec<ActivityIntent> fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
-            recover_expired_in_state(mut st, workflow_id, now_ns, limit)?
+            recover_expired_in_state(mut st, workflow_id, lease_clock_ns()?, limit)?
         }
     }
 
@@ -1681,6 +1720,7 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
         std.sync.Shared.with_mutex(handle) { mut st =>
             consume_fault(mut st, "schedule_timer")?
             validate_timer(timer)?
+            require_receiver(st, timer.workflow_id)?
             if st.timers.contains(timer.timer_id) {
                 fail StoreError.AlreadyExists { key: timer.timer_id.clone() }
             }
@@ -1725,9 +1765,9 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
         }
     }
 
-    fn claim_due_timers(now_ns: u64, limit: u64) -> Vec<TimerRecord> fails { StoreError } {
+    fn claim_due_timers(now_ns: u64, limit: u64, definition_version: u32) -> Vec<TimerRecord> fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
-            claim_due_timers_in_state(mut st, now_ns, limit)?
+            claim_due_timers_in_state(mut st, now_ns, limit, definition_version)?
         }
     }
 
@@ -1735,7 +1775,18 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
         std.sync.Shared.with_mutex(handle) { mut st =>
             consume_fault(mut st, "enqueue_signal")?
             validate_initial_signal(signal)?
-            enqueue_signal_state(mut st, signal.clone())
+            if st.signals.get_view(signal.signal_id) is .Some(existing) {
+                validate_signal_duplicate(existing, signal)?
+                false
+            } else {
+                require_receiver(st, signal.workflow_id)?
+                let pending = signal.clone()
+                if pending.created_at_ns == 0 {
+                    pending.created_at_ns = lease_clock_ns()?
+                }
+                insert_signal_state(mut st, move pending)
+                true
+            }
         }
     }
 
@@ -1745,30 +1796,17 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
         now_ns: u64,
         lease_ttl_ns: u64,
         limit: u64,
+        definition_version: u32,
     ) -> Vec<SignalRecord> fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
-            claim_pending_signals_in_state(mut st, workflow_id, owner, now_ns, lease_ttl_ns, limit)?
+            claim_pending_signals_in_state(mut st, workflow_id, owner, lease_clock_ns()?, lease_ttl_ns, limit, definition_version)?
         }
     }
 
-    fn ack_signal(signal_id: str, now_ns: u64) fails { StoreError } {
+    fn ack_signal(claim: SignalRecord, now_ns: u64, confirm_only: bool) fails { StoreError } {
         std.sync.Shared.with_mutex(handle) { mut st =>
             consume_fault(mut st, "ack_signal")?
-            let already_processed = match st.signals.get_view(signal_id) {
-                .Some(s) => s.status == SignalStatus.Processed
-                .None => fail StoreError.NotFound { key: signal_id.clone() }
-            }
-            if already_processed {
-                return
-            }
-            let .Some(sig) = st.signals.remove(signal_id) else {
-                fail StoreError.NotFound { key: signal_id.clone() }
-            }
-            sig.status = SignalStatus.Processed
-            sig.lease_owner = ""
-            sig.lease_expires_at_ns = 0
-            sig.processed_at_ns = now_ns
-            st.signals.insert(sig.signal_id.clone(), move sig)
+            acknowledge_in_state(mut st, claim.workflow_id, claim, true, confirm_only)?
         }
     }
 
@@ -1776,6 +1814,8 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
         std.sync.Shared.with_mutex(handle) { mut st =>
             consume_fault(mut st, "create_barrier")?
             validate_barrier(barrier)?
+            require_receiver(st, barrier.parent_workflow_id)?
+            check_children(st, barrier)?
             if st.barriers.contains(barrier.barrier_id) {
                 fail StoreError.AlreadyExists { key: barrier.barrier_id.clone() }
             }
@@ -1803,4 +1843,30 @@ pub layer Store.Memory(move handle: std.sync.Shared<std.sync.Mutex<MemoryState>>
             b.to_owned()
         }
     }
+}
+
+priv fn sort_outcomes(mut out: Vec<ActivityIntent>, limit: u64) {
+    out.sort_by { a, b =>
+        cmp_u64(a.updated_at_ns, b.updated_at_ns)
+            .then(std.text.cmp(a.idempotency_key, b.idempotency_key))
+    }
+    if out.len() > limit {
+        out.truncate(limit)
+    }
+}
+
+/// Look up parked work globally or within one workflow. Missing workflows are errors.
+pub fn query_unknown_outcomes(
+    workflow_id: Option<str>,
+    queue: Option<str>,
+    limit: u64,
+) -> Vec<ActivityIntent> needs { Store } fails { StoreError } {
+    let .Some(id) = workflow_id else {
+        return Store.list_unknown_outcomes(queue, limit)?
+    }
+    let _ = Store.load_workflow(id)?
+    if limit == 0 {
+        return []
+    }
+    Store.review_page(.UnknownOutcome, workflow_id, queue, .None, limit)?
 }

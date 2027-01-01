@@ -10,7 +10,7 @@ install_flatline() (
     set -eu
     umask 077
     origin=https://flatline-erp.up.railway.app
-    for tool in curl openssl tar python3; do
+    for tool in curl openssl tar bun; do
         command -v "$tool" >/dev/null 2>&1 || {
             printf 'Flatline needs %s on PATH.\n' "$tool" >&2
             exit 1

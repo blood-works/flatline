@@ -13,4 +13,4 @@ fi
 cp "$app/scripts/update.sh" "$out/"
 cp "$root/LICENSE-APACHE" "$root/LICENSE-MIT" "$out/"
 "$out/flatline" --version > "$out/version"
-python3 -I -B "$app/scripts/package.py" "$out"
+bun "$app/scripts/package.ts" "$out"

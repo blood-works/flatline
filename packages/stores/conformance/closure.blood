@@ -1,0 +1,144 @@
+namespace flatline.store.conformance
+
+pub fn open_receiver(id: str) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let _ = flatline.workflow.Store.create_workflow(flatline.workflow.SnapshotEnvelope {
+        workflow_id: id.clone()
+        schema_version: 1
+        revision: 0
+        state_json: "0"
+    }, .None, flatline.workflow.AuditEntry {
+        workflow_id: id.clone()
+        seq: 0
+        revision: 0
+        at_ns: 1
+        kind: .Initialized
+    })?
+}
+
+pub fn close_receiver(
+    id: str, closure: flatline.workflow.Closure,
+    signal: Option<flatline.workflow.SignalRecord>,
+) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let next = flatline.workflow.Store.load_workflow(id)?
+    next.closure = closure
+    next.revision = 1
+    next.state_json = "1"
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        next
+        expected_revision: 0
+        ack_signal: signal.clone()
+        audit: flatline.workflow.AuditEntry {
+            workflow_id: id.clone()
+            seq: 0
+            revision: 1
+            at_ns: 2
+            kind: .TransitionAccepted
+            event_name: "finish"
+        }
+    })?
+}
+
+priv fn message_for(id: str) -> flatline.workflow.SignalRecord {
+    flatline.workflow.SignalRecord {
+        workflow_id: id.clone()
+        signal_id: "received-$id"
+        signal_name: "notification"
+        created_at_ns: 20
+    }
+}
+
+priv fn deadline_for(id: str) -> flatline.workflow.TimerRecord {
+    flatline.workflow.TimerRecord {
+        workflow_id: id.clone()
+        timer_id: "deadline-$id"
+        event_name: "due"
+        kind: .OneShot
+        fire_at_ns: 20
+    }
+}
+
+pub fn prepare_closure() needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError } {
+    for id in ["cancel", "finish", "before", "after"] {
+        open_receiver(id)?
+        flatline.workflow.Store.schedule_timer(deadline_for(id))?
+    }
+    let msg = message_for("cancel")
+    assert flatline.workflow.Store.enqueue_signal(msg)?
+    assert (try close_receiver("cancel", .Cancelled, .None)) is .Err(.InvalidState { .. })
+    let pending = flatline.workflow.Store.claim_pending_signals(.Some("cancel"), "worker", 1, PROTO_LEASE_TTL_NS, 1)?
+    assert pending.len() == 1
+    assert (try close_receiver("cancel", .Cancelled, .None)) is .Err(.InvalidState { .. })
+    close_receiver("cancel", .Cancelled, .Some(pending[0].clone()))?
+    close_receiver("finish", .Completed, .None)?
+    assert flatline.workflow.Store.enqueue_signal(message_for("before"))?
+}
+
+pub fn inspect_closure(now: u64) needs { flatline.workflow.Store, std.test.Asserts } fails { flatline.workflow.StoreError } {
+    let msg = message_for("cancel")
+    assert !flatline.workflow.Store.enqueue_signal(msg)?
+    msg.payload_json = "different"
+    assert (try flatline.workflow.Store.enqueue_signal(msg)) is .Err(.AlreadyExists { .. })
+    for id in ["cancel", "finish"] {
+        let env = flatline.workflow.Store.load_workflow(id)?
+        assert env.revision == 1 && env.state_json == "1"
+        assert env.closure == (if id == "cancel" { flatline.workflow.Closure.Cancelled } else { flatline.workflow.Closure.Completed })
+        assert (try open_receiver(id)) is .Err(.AlreadyExists { .. })
+        let late = message_for(id)
+        late.signal_id = "late-$id"
+        assert (try flatline.workflow.Store.enqueue_signal(late)) is .Err(.InvalidState { .. })
+        let timer = deadline_for(id)
+        timer.timer_id = "second-$id"
+        timer.fire_at_ns = 40
+        assert (try flatline.workflow.Store.schedule_timer(timer)) is .Err(.InvalidState { .. })
+    }
+    let timers = flatline.workflow.Store.claim_due_timers(now, 10)?
+    if now == 20 {
+        assert timers.len() == 2
+        assert timers[0].workflow_id == "after" && timers[1].workflow_id == "before"
+        assert flatline.workflow.Store.enqueue_signal(message_for("after"))?
+        for id in ["before", "after"] {
+            let claims = flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "worker", now, PROTO_LEASE_TTL_NS, 3)?
+            assert claims.len() == 2
+            assert claims[0].signal_id == "received-$id" && claims[1].signal_name == "due"
+            for claim in claims { flatline.workflow.Store.ack_signal(claim, now)? }
+        }
+    } else {
+        assert timers.is_empty()
+    }
+    if now > 20 {
+        assert flatline.workflow.Store.claim_pending_signals(.None, "worker", now, PROTO_LEASE_TTL_NS, 10)?.is_empty()
+    }
+}
+
+test "memory closure drains accepted messages and retires deadlines" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Live, flatline.workflow.Store.Memory(store.handle()) } {
+        prepare_closure()?
+        for now in [10u64, 15u64, 19u64, 20u64, 41u64] { inspect_closure(now)? }
+    }
+}
+
+pub fn verify_claim_intent_refuses_quarantined() needs {
+    flatline.workflow.Store, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    seed_protocol_fixture(1)?
+    let before = flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)?
+    flatline.workflow.quarantine_workflow(
+        PROTO_WF_ID,
+        1,
+        flatline.workflow.OperatorEvidence { actor: "ops", reference: "quarantine-1" },
+    )?
+    assert (try flatline.workflow.Store.claim_intent(PROTO_INTENT_KEY, "worker", 10, PROTO_LEASE_TTL_NS))
+        is .Err(.InvalidState { .. })
+    assert flatline.workflow.Store.claim_next_due(PROTO_QUEUE, "worker", 10, PROTO_LEASE_TTL_NS)? == .None
+    assert flatline.workflow.Store.load_intent(PROTO_INTENT_KEY)? == before
+}
+
+test "memory claim_intent refuses quarantined workflow" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Live, flatline.workflow.Store.Memory(store.handle()) } {
+        verify_claim_intent_refuses_quarantined()?
+    }
+}

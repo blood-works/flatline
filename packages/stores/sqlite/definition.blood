@@ -1,0 +1,69 @@
+namespace flatline.store.sqlite
+
+priv fn migrate_definition_tx(
+    mut tx: bsqlite.Database,
+    req: flatline.workflow.DefinitionMigration,
+) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let locked = sql_query_params(
+        mut tx,
+        "SELECT $WORKFLOW_COLS FROM workflows WHERE workflow_id = ?",
+        [bsqlite.OwnedVal.text(req.workflow_id)],
+    )?
+    if locked.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: req.workflow_id.clone() }
+    }
+    let now = flatline.workflow.lease_clock_ns()?
+    // Revoke expired deliveries under the workflow lock. A refused migration
+    // rolls this back. Historical binding preserves the original leases.
+    if req.expected_definition != 0 {
+        sql_exec_params(mut tx,
+            "UPDATE signals SET status = 'Pending', lease_owner = '', lease_expires_at_ns = ? WHERE workflow_id = ? AND status = 'InFlight' AND lease_expires_at_ns <= ?",
+            [encode_u64(0), bsqlite.OwnedVal.text(req.workflow_id), encode_u64(now)],
+        )?
+    }
+    let active = sql_query_params(
+        mut tx,
+        "SELECT 1 FROM intents WHERE workflow_id = ? AND status = 'InFlight' UNION ALL SELECT 1 FROM signals WHERE workflow_id = ? AND status = 'InFlight' LIMIT 1",
+        [bsqlite.OwnedVal.text(req.workflow_id), bsqlite.OwnedVal.text(req.workflow_id)],
+    )?
+    let (next, receipt) = flatline.workflow.plan_definition_migration(
+        decode_workflow_row(locked, 0)?, req, !active.is_empty(), now,
+    )?
+    if !req.quarantine {
+        let bindings = sql_query_params(
+            mut tx,
+            """
+SELECT 'activity', activity_name FROM intents WHERE workflow_id = ? AND status NOT IN ('Succeeded', 'Failed')
+UNION ALL SELECT 'event', signal_name FROM signals WHERE workflow_id = ? AND status <> 'Processed'
+UNION ALL SELECT 'event', event_name FROM timers WHERE workflow_id = ? AND status = 'Scheduled'
+UNION ALL SELECT 'event', completion_event FROM barriers WHERE parent_workflow_id = ? AND (NOT completed OR dead_lettered <> -9223372036854775808)
+""",
+            [
+                bsqlite.OwnedVal.text(req.workflow_id), bsqlite.OwnedVal.text(req.workflow_id),
+                bsqlite.OwnedVal.text(req.workflow_id), bsqlite.OwnedVal.text(req.workflow_id),
+            ],
+        )?
+        for row in 0..bindings.len() {
+            flatline.workflow.require_definition_binding(
+                req, cell_str(bindings, row, 0, "kind")?, cell_str(bindings, row, 1, "name")?,
+            )?
+        }
+    }
+    sql_exec_params(
+        mut tx,
+        "UPDATE workflows SET definition_version = ?, revision = ?, updated_at_ns = ? WHERE workflow_id = ?",
+        [
+            bsqlite.OwnedVal.Int(next.definition_version.to_i64()),
+            encode_u64(next.revision),
+            encode_u64(next.updated_at_ns),
+            bsqlite.OwnedVal.text(next.workflow_id),
+        ],
+    )?
+    if !req.quarantine {
+        sql_exec_params(mut tx,
+            "UPDATE signals SET status = 'Pending' WHERE workflow_id = ? AND status = 'Parked'",
+            [bsqlite.OwnedVal.text(req.workflow_id)],
+        )?
+    }
+    push_audit_tx(mut tx, req.workflow_id, receipt)?
+}

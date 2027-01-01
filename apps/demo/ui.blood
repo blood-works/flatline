@@ -603,6 +603,8 @@ priv const CONTROL_ROOM_SCRIPT: str = r###"<script>
     mermaidOpen: false,
     workflows: [],
     unknowns: [],
+    moreUnknown: false,
+    moreDead: false,
     dlqs: [],
     queues: {},
     prevTransitions: null,
@@ -901,11 +903,11 @@ priv const CONTROL_ROOM_SCRIPT: str = r###"<script>
 
   function renderUnknownAndDlq() {
     var unkPill = document.getElementById("unknown-count-pill");
-    unkPill.textContent = "UNK: " + state.unknowns.length;
+    unkPill.textContent = "UNK: " + state.unknowns.length + (state.moreUnknown ? "+ (use CLI for more)" : "");
     unkPill.className = "pill " + (state.unknowns.length > 0 ? "warn" : "ok");
 
     var dlqPill = document.getElementById("dlq-count-pill");
-    dlqPill.textContent = "DLQ: " + state.dlqs.length;
+    dlqPill.textContent = "DLQ: " + state.dlqs.length + (state.moreDead ? "+ (use CLI for more)" : "");
     dlqPill.className = "pill " + (state.dlqs.length > 0 ? "err" : "ok");
 
     var unkBox = document.getElementById("unknown-list");
@@ -928,19 +930,19 @@ priv const CONTROL_ROOM_SCRIPT: str = r###"<script>
           var bOk = el("button", "btn btn-sm btn-emerald", "Confirm Succeeded");
           bOk.type = "button";
           bOk.addEventListener("click", function () {
-            reconcileIntent(intent.idempotency_key, {
+            reconcileIntent(intent.idempotency_key, intent.attempt, {
               ConfirmedSucceeded: { output_json: suggestedSucceededOutput(intent) }
             }, "ConfirmedSucceeded");
           });
           var bNot = el("button", "btn btn-sm btn-cyan", "Confirm Not Executed");
           bNot.type = "button";
           bNot.addEventListener("click", function () {
-            reconcileIntent(intent.idempotency_key, "ConfirmedNotExecuted", "ConfirmedNotExecuted");
+            reconcileIntent(intent.idempotency_key, intent.attempt, "ConfirmedNotExecuted", "ConfirmedNotExecuted");
           });
           var bFail = el("button", "btn btn-sm btn-rose", "Confirm Failed");
           bFail.type = "button";
           bFail.addEventListener("click", function () {
-            reconcileIntent(intent.idempotency_key, {
+            reconcileIntent(intent.idempotency_key, intent.attempt, {
               ConfirmedFailed: { detail: "confirmed failed via control room" }
             }, "ConfirmedFailed");
           });
@@ -964,7 +966,7 @@ priv const CONTROL_ROOM_SCRIPT: str = r###"<script>
           var card = el("div", "intent-card dlq");
           var head = el("div", "intent-head");
           head.appendChild(el("span", "", intent.workflow_id + " · " + intent.activity_name));
-          head.appendChild(el("span", "pill err", "q:" + intent.queue));
+          head.appendChild(el("span", "pill err", "q:" + intent.queue + " · attempt " + intent.attempt));
           card.appendChild(head);
           card.appendChild(el("div", "intent-meta", "key: " + intent.idempotency_key));
           if (intent.error_detail) {
@@ -974,7 +976,7 @@ priv const CONTROL_ROOM_SCRIPT: str = r###"<script>
           var bRep = el("button", "btn btn-sm btn-cyan", "Replay");
           bRep.type = "button";
           bRep.addEventListener("click", function () {
-            replayDeadLetter(intent.idempotency_key);
+            replayDeadLetter(intent.idempotency_key, intent.attempt);
           });
           btns.appendChild(bRep);
           card.appendChild(btns);
@@ -1188,12 +1190,27 @@ priv const CONTROL_ROOM_SCRIPT: str = r###"<script>
     }
   }
 
-  async function reconcileIntent(idempotencyKey, outcome, label) {
+  function reviewEvidence(nonExecution) {
+    var actor = window.prompt("Operator ID");
+    if (!actor) return null;
+    var reference = window.prompt("Redacted evidence reference. Do not paste the receipt.");
+    if (!reference) return null;
+    if (nonExecution && !window.confirm("Have you ruled out a delayed provider effect? A missing receipt alone is inconclusive.")) return null;
+    return { actor: actor, reference: reference, late_effect_excluded: nonExecution };
+  }
+
+  async function reconcileIntent(idempotencyKey, expectedAttempt, outcome, label) {
+    if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1) {
+      setToast("Cannot verify attempt number", "err");
+      return;
+    }
+    var evidence = reviewEvidence(label === "ConfirmedNotExecuted");
+    if (!evidence) return;
     try {
       var res = await fetch("/admin/v1/intents/reconcile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ idempotency_key: idempotencyKey, outcome: outcome })
+        body: JSON.stringify({ idempotency_key: idempotencyKey, expected_attempt: expectedAttempt, outcome: outcome, evidence: evidence })
       });
       var text = await res.text();
       if (!res.ok) {
@@ -1207,13 +1224,21 @@ priv const CONTROL_ROOM_SCRIPT: str = r###"<script>
     }
   }
 
-  async function replayDeadLetter(idempotencyKey) {
+  async function replayDeadLetter(idempotencyKey, expectedAttempt) {
+    if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1) {
+      setToast("Cannot verify attempt number", "err");
+      return;
+    }
+    var evidence = reviewEvidence(false);
+    if (!evidence) return;
     try {
       var res = await fetch("/admin/v1/intents/replay", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           idempotency_key: idempotencyKey,
+          expected_attempt: expectedAttempt,
+          evidence: evidence,
           reason: "replayed via Flatline Live Control Room"
         })
       });
@@ -1318,10 +1343,14 @@ priv const CONTROL_ROOM_SCRIPT: str = r###"<script>
         renderWorkflowsTable();
       }
       if (resps[3].ok) {
-        state.unknowns = await resps[3].json();
+        var parked = await resps[3].json();
+        state.unknowns = parked.items;
+        state.moreUnknown = parked.truncated;
       }
       if (resps[4].ok) {
-        state.dlqs = await resps[4].json();
+        var dead = await resps[4].json();
+        state.dlqs = dead.items;
+        state.moreDead = dead.truncated;
       }
       renderUnknownAndDlq();
 

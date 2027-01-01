@@ -1,0 +1,133 @@
+namespace flatline.store.conformance
+
+// An application can withdraw a submission before issuing an activity.
+// After dispatch, incident review takes precedence over cancellation.
+@derive(Copy)
+priv struct Submission {}
+
+impl flatline.state.Machine<u64, u64, u64> for Submission {
+    fn initial(_m: Submission) -> u64 { 0 }
+    fn step(_m: Submission, state: u64, amount: u64) -> flatline.state.Transition<u64, u64> {
+        if state == 0 && amount > 0 { return flatline.state.accept_quiet(amount) }
+        flatline.state.reject(state, "already submitted")
+    }
+    fn events(_m: Submission, _state: u64, mut out: Vec<u64>) { out.push(42) }
+    fn event_name(_m: Submission, _amount: u64) -> str { "submit" }
+}
+
+priv fn submit_wait(key: str, id: str, amount: u64) -> flatline.workflow.CreateWorkflowResult
+    needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.WorkflowError } {
+    let effects = flatline.workflow.ApplyEventOptions { status_tag: "Waiting" }
+    let inputs: Vec<flatline.workflow.SignalRequest> = []
+    if key == "queued" {
+        inputs.push(flatline.workflow.SignalRequest {
+            workflow_id: id.clone(), signal_id: "dispatch-$id", signal_name: "dispatch", payload_json: "42"
+        })
+    } else {
+        effects.timers.push(flatline.workflow.TimerRecord {
+            workflow_id: id.clone(), timer_id: "dispatch-$id", event_name: "dispatch",
+            fire_at_ns: 10_000_000_000, kind: .OneShot,
+        })
+    }
+    flatline.workflow.start_workflow<Submission, u64, u64, u64, u64>(
+        Submission {}, id, 1,
+        flatline.workflow.InitWorkflowOptions { workflow_type: "submission", dedupe_key: .Some(key.clone()) },
+        amount, { value => value }, effects, inputs,
+        { cmd => flatline.workflow.CommandSpec { activity_name: "dispatch", payload_json: std.json.encode(cmd) } },
+    )?
+}
+
+pub fn cancel_submissions() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError, flatline.workflow.KeyError } {
+    join_order_setup(2)?
+    join_order_reopen(2, 1)?
+    let at = wall_now_ns()
+    for key in ["queued", "delayed"] {
+        let id = "run-$key"
+        assert submit_wait(key, id, 42)? is .Created(_)
+        let next = flatline.workflow.Store.load_workflow(id)?
+        next.revision = 2
+        next.updated_at_ns = at
+        next.status_tag = "Withdrawn"
+        next.closure = .Cancelled
+        let req = flatline.workflow.CommitTransitionRequest {
+            expected_revision: 1, next, audit: flatline.workflow.AuditEntry {
+                workflow_id: id.clone(), revision: 2, seq: 0, kind: .TransitionAccepted, at_ns: at,
+                event_name: "withdraw", detail: "retain for journal lifetime"
+            }
+        }
+        if key == "queued" {
+            let held = flatline.workflow.Store.claim_pending_signals(.Some(id.clone()), "worker", at, 100, 1)?
+            assert held.len() == 1
+            assert (try flatline.workflow.Store.commit_transition(req)) is .Err(.InvalidState { .. })
+            req.ack_signal = .Some(held[0].clone())
+            flatline.workflow.Store.commit_transition(req)?
+            // A direct confirmation by the original holder is idempotent.
+            let history = flatline.workflow.Store.audit_log(id)?
+            flatline.workflow.Store.ack_signal(held[0], at, true)?
+            let changed = held[0].clone()
+            changed.lease_owner = "replacement"
+            assert (try flatline.workflow.Store.ack_signal(changed, at)) is .Err(.InvalidState { .. })
+            assert flatline.workflow.Store.audit_log(id)? == history
+        } else {
+            flatline.workflow.Store.commit_transition(req)?
+        }
+    }
+}
+
+pub fn verify_retained_submissions() needs { flatline.workflow.Store, std.sys.Clock, std.test.Asserts }
+    fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError } {
+    // The retained parent and child block replacement. A late resident
+    // worker may repeat the exact report but cannot publish another wake.
+    let barrier = flatline.workflow.Store.load_barrier("check")?
+    let saved = flatline.workflow.Store.audit_log("lot")?
+    assert (try open_receiver("lot")) is .Err(.AlreadyExists { .. })
+    assert (try open_receiver("inspection")) is .Err(.AlreadyExists { .. })
+    assert flatline.workflow.complete_child_workflow("check", "inspection", .Succeeded)? == barrier
+    assert flatline.workflow.Store.audit_log("lot")? == saved
+    assert flatline.workflow.Store.load_workflow("lot")?.closure == .Completed
+    let now = wall_now_ns()
+    for key in ["queued", "delayed"] {
+        let id = "run-$key"
+        let receipt = flatline.workflow.Store.load_workflow(id)?
+        let history = flatline.workflow.Store.audit_log(id)?
+        assert receipt.closure == .Cancelled && receipt.revision == 2 && receipt.state_json == "42"
+        assert receipt.updated_at_ns == 1_000_000_000 && receipt.status_tag == "Withdrawn"
+        assert history[2].event_name == "withdraw" && history[2].at_ns == receipt.updated_at_ns
+        assert history[2].detail == "retain for journal lifetime"
+        let duplicate = submit_wait(key, "replacement", 42)?
+        assert duplicate is .Deduplicated { existing_workflow_id, envelope } && existing_workflow_id == id && envelope == receipt
+        assert (try submit_wait(key, "replacement", 99)) is .Err(.Store(.AlreadyExists { .. }))
+        assert (try open_receiver(id)) is .Err(.AlreadyExists { .. })
+        let late = flatline.workflow.SignalRecord {
+            workflow_id: id.clone(), signal_name: "dispatch", signal_id: "dispatch-$id", payload_json: "42",
+            created_at_ns: now
+        }
+        if key == "queued" {
+            for _ in 0u64..8 { assert !flatline.workflow.Store.enqueue_signal(late)? }
+            late.payload_json = "99"
+            assert (try flatline.workflow.Store.enqueue_signal(late)) is .Err(.AlreadyExists { .. })
+        } else {
+            assert (try flatline.workflow.Store.enqueue_signal(late)) is .Err(.InvalidState { .. })
+        }
+        assert flatline.workflow.Store.audit_log(id)? == history
+        assert flatline.workflow.Store.load_workflow(id)? == receipt
+        assert flatline.workflow.Store.list_intents(id)?.is_empty()
+    }
+    assert (try flatline.workflow.Store.load_workflow("replacement")) is .Err(.NotFound { .. })
+    assert flatline.workflow.Store.claim_due_timers(now, 8)?.is_empty()
+    assert flatline.workflow.Store.claim_pending_signals(.None, "worker", now, 100, 8)?.is_empty()
+}
+
+test "memory cancelled submissions retain identity across the dispatch deadline" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        cancel_submissions()?
+        for delta in [8_999_999_999u64, 1u64, 1u64, 86_400_000_000_000u64] {
+            std.sys.Clock.Test.advance(std.time.nanos(delta))
+            verify_retained_submissions()?
+        }
+    }
+}

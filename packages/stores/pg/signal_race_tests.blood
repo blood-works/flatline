@@ -1,0 +1,64 @@
+namespace flatline.store.pg
+
+@tag("pg")
+test "pg signal arrival races workflow closure and competing public writers after reopen" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_signal_writers")?
+        let winners: Vec<(str, bool)> = []
+        {
+            let store = open_pg_pool(url, 4)?
+            defer Store.close(move store)
+            let peer = open_pg_pool(url, 3)?
+            defer Store.close(move peer)
+            provide { Store.Postgres(store) } {
+                flatline.store.conformance.open_receiver("other")?
+                for id in ["equal", "distinct", "name", "payload", "recipient", "complete", "cancel", "migrate"] {
+                    flatline.store.conformance.open_receiver(id)?
+                    let ready = std.tasks.CancelSource.new()
+                    defer std.tasks.CancelSource.close(move ready)
+                    let go = std.tasks.CancelSource.new()
+                    defer std.tasks.CancelSource.close(move go)
+                    scope {
+                        let task = fork {
+                            let started = ready.share()
+                            defer std.tasks.CancelSource.close(move started)
+                            let gate = go.share()
+                            defer std.tasks.CancelSource.close(move gate)
+                            let message = flatline.store.conformance.race_message(id, false)
+                            started.cancel()
+                            let racing = gate.token().wait_timeout(5000000000)
+                            let submitted = try flatline.workflow.Store.enqueue_signal(message)
+                            (racing, submitted)
+                        }
+                        let (started, other) = provide { Store.Postgres(peer) } {
+                            let available = ready.token().wait_timeout(5000000000)
+                            go.cancel()
+                            let result = try flatline.store.conformance.compete_with_arrival(id)
+                            (available, result)
+                        }
+                        let (racing, arrival) = std.tasks.Task.join_ok(move task)
+                        assert started && racing
+                        let first = flatline.store.conformance.record_arrival_winner(id, arrival, other)
+                        winners.push((id.clone(), first))
+                    }
+                }
+            }
+        }
+        let reopened = open_pg_pool(url, 2)?
+        defer Store.close(move reopened)
+        provide { Store.Postgres(reopened) } {
+            flatline.store.conformance.inspect_arrival_winners(winners)?
+        }
+    }
+}

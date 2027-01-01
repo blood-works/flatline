@@ -22,6 +22,7 @@ pub enum ActivityOutcome {
 /// Transitively linear via its shared progress mutex and cancellation source; construct with
 /// `make_activity_context` and release with `close_activity_context`.
 pub struct ActivityContext {
+    pub definition_version: u32
     pub idempotency_key: str
     pub workflow_id: str
     pub queue: str
@@ -61,6 +62,7 @@ pub fn ActivityContext.cancel_token(ctx: ActivityContext) -> std.tasks.CancelTok
 }
 
 priv struct ActivityContextInit {
+    definition_version: u32 = 1
     idempotency_key: str
     workflow_id: str
     queue: str
@@ -78,6 +80,7 @@ priv fn make_activity_context(
     move cancel: std.tasks.CancelSource,
 ) -> ActivityContext {
     ActivityContext {
+        definition_version: init.definition_version
         idempotency_key: init.idempotency_key
         workflow_id: init.workflow_id
         queue: init.queue
@@ -100,7 +103,19 @@ priv fn close_activity_context(move ctx: ActivityContext) {
 
 /// Host-provided activity execution hook invoked by runner workers.
 pub shareable service ActivityExecutor {
+    /// Return a diagnostic to park work before invoking the provider. Use the
+    /// decoder and invariants of the pinned definition for durable workflows.
+    fn dispatch_refusal(env: flatline.workflow.SnapshotEnvelope) -> Option<str>
     fn execute(ctx: ActivityContext) -> ActivityOutcome
+}
+
+/// Drivers must distinguish a committed transition from a recognised event
+/// with no state change. Unsupported messages remain available for redelivery.
+@derive(Copy, Eq, Show)
+pub enum SignalDisposition {
+    Committed
+    Handled
+    Unsupported
 }
 
 /// Host-provided workflow signal dispatch hook invoked by the runner signal pump.
@@ -109,7 +124,7 @@ pub shareable service WorkflowDriver {
         workflow_id: str,
         workflow_type: str,
         signal: flatline.workflow.SignalRecord,
-    ) fails { flatline.workflow.WorkflowError }
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError }
 }
 
 /// Configuration for a per-queue `schedule.RetryBudget`.
@@ -124,6 +139,8 @@ pub struct RetryBudgetConfig {
 /// Configuration for a single work queue hosted by the runner.
 @derive(Eq, Show)
 pub struct QueueConfig {
+    /// Worker bindings claim only activities for this workflow definition.
+    pub definition_version: u32 = 1
     pub queue: str
     pub max_concurrency: u64 = 4
     pub lease_ttl_ns: u64 = 30_000_000_000
@@ -139,9 +156,42 @@ pub struct QueueConfig {
     pub poll_interval_ns: u64 = 100_000_000
 }
 
+/// One handler in a worker's startup manifest. Use the immutable build or contract ID.
+@derive(Eq, Show)
+pub struct HandlerRegistration {
+    pub scope: str
+    pub workflow_type: str
+    pub definition_version: u32
+    pub handler_id: str
+}
+
+/// Validate the whole manifest before dispatch. No registration order can select a winner.
+pub fn validate_handlers(handlers: Vec<HandlerRegistration>) fails { RunnerError } {
+    let seen: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for binding in handlers {
+        if binding.scope.trim().is_empty() || binding.workflow_type.trim().is_empty()
+            || binding.definition_version == 0 || binding.handler_id.trim().is_empty()
+        {
+            fail RunnerError.InvalidConfig { detail: "incomplete handler registration" }
+        }
+        let parts: Vec<str> = [binding.scope.clone(), binding.workflow_type.clone(), "${binding.definition_version}"]
+        let key = std.json.encode(parts)
+        if seen.get_view(key) is .Some(id) {
+            if id != binding.handler_id {
+                fail RunnerError.InvalidConfig { detail: "conflicting workflow handlers for $key" }
+            }
+        } else {
+            seen.insert(key, binding.handler_id.clone())
+        }
+    }
+}
+
 /// Multi-queue worker runtime configuration.
 @derive(Eq, Show)
 pub struct Config {
+    pub handlers: Vec<HandlerRegistration> = []
+    /// Signal and timer handlers serve exactly this workflow definition.
+    pub definition_version: u32 = 1
     pub worker_id: str
     pub queues: Vec<QueueConfig>
     pub reaper_interval_ns: u64 = 5_000_000_000
@@ -169,10 +219,16 @@ pub struct Stats {
     pub timers_fired: u64 = 0
     pub signals_delivered: u64 = 0
     pub signal_errors: u64 = 0
+    /// Earliest failed signal in merge order. Later sweeps retain only their counts.
+    pub first_signal_failure: Option<SignalFailure> = .None
 }
 
 /// Validate a `Config` and all of its `QueueConfig` entries fail-fast.
 pub fn validate_runner_config(config: Config) fails { RunnerError } {
+    validate_handlers(config.handlers)?
+    if config.definition_version == 0 {
+        fail RunnerError.InvalidConfig { detail: "handler definition_version must be nonzero" }
+    }
     if config.worker_id.is_empty() {
         fail RunnerError.InvalidConfig { detail: "worker_id must not be empty" }
     }
@@ -203,6 +259,9 @@ pub fn validate_runner_config(config: Config) fails { RunnerError } {
 
     let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
     for q in config.queues {
+        if q.definition_version == 0 {
+            fail RunnerError.InvalidConfig { detail: "queue definition_version must be nonzero" }
+        }
         if q.queue.is_empty() {
             fail RunnerError.InvalidConfig { detail: "queue name must not be empty" }
         }
@@ -285,4 +344,7 @@ pub fn Stats.merge(mut dst: Stats, src: Stats) {
     dst.timers_fired = std.u64.saturating_add(dst.timers_fired, src.timers_fired)
     dst.signals_delivered = std.u64.saturating_add(dst.signals_delivered, src.signals_delivered)
     dst.signal_errors = std.u64.saturating_add(dst.signal_errors, src.signal_errors)
+    if dst.first_signal_failure.is_none() {
+        dst.first_signal_failure = src.first_signal_failure.clone()
+    }
 }

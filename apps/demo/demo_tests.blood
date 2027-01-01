@@ -38,8 +38,8 @@ priv fn wait_for_unknown_intent(
         let unknowns = admin_client.list_unknown_outcomes(flatline.admin.UnknownOutcomeQuery {
             workflow_id: .Some(workflow_id.clone())
         })?
-        if !unknowns.is_empty() {
-            return .Some(unknowns[0].clone())
+        if !unknowns.items.is_empty() {
+            return .Some(unknowns.items[0].clone())
         }
         let cancelled = tok.wait_timeout(15_000_000)
         if cancelled {
@@ -139,6 +139,21 @@ test "demo api serves health, prometheus metrics, deduped orders, and mounted ad
         assert second.deduplicated
         assert second.workflow_id == first.workflow_id
         assert second.status_tag == "Reserving"
+
+        let changed_amount = req.clone()
+        changed_amount.amount_cents = 500000
+        let changed_customer = req.clone()
+        changed_customer.customer_id = "cust-B"
+        for changed in [changed_amount, changed_customer] {
+            let conflict = http.call(
+                http.Method.Post,
+                "/orders",
+                "Content-Type: application/json",
+                std.json.encode(changed),
+            )
+            assert conflict.status == 409
+        }
+        assert flatline.workflow.Store.list_intents(first.workflow_id)?.len() == 1
 
         // Mounted admin routes under /admin/v1/...
         let admin_client = flatline.admin.Api.Http.Client { base: "http://local/admin" }
@@ -243,6 +258,7 @@ test "demo runner completes normal order and parks crashed charge as UnknownOutc
                             return
                         }
                         assert normal_done.envelope.status_tag == "Completed"
+                        assert normal_done.envelope.closure == .Completed
                         assert normal_done.intents.len() == 3
                         for intent in normal_done.intents {
                             assert intent.status == flatline.workflow.ActivityStatus.Succeeded
@@ -274,7 +290,9 @@ test "demo runner completes normal order and parks crashed charge as UnknownOutc
 
                         // 3. Reconcile via mounted POST /admin/v1/intents/reconcile (ConfirmedSucceeded).
                         let reconciled = admin_client.reconcile_intent(flatline.admin.ReconcileRequest {
+                            evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
                             idempotency_key: unknown_intent.idempotency_key.clone()
+                            expected_attempt: unknown_intent.attempt
                             outcome: .ConfirmedSucceeded {
                                 output_json: r#"{"payment_id":"pay-reconciled-ord-crash-1"}"#
                             }
@@ -292,6 +310,7 @@ test "demo runner completes normal order and parks crashed charge as UnknownOutc
                             return
                         }
                         assert crash_done.envelope.status_tag == "Completed"
+                        assert crash_done.envelope.closure == .Completed
                         assert crash_done.intents.len() == 3
                         for intent in crash_done.intents {
                             assert intent.status == flatline.workflow.ActivityStatus.Succeeded
@@ -414,12 +433,10 @@ test "demo driver parks compensation UnknownOutcome until admin reconcile resume
 
         // Mark refund_payment UnknownOutcome and deliver SIGNAL_ACTIVITY_UNKNOWN_OUTCOME through DemoDriver.
         let refund_ticket = flatline.workflow.begin_activity(refund_key, "worker-1", 5_000_000_000)?
-        let _ = flatline.workflow.mark_unknown_outcome(move refund_ticket, "timeout waiting on PSP refund")?
+        let refund = flatline.workflow.mark_unknown_outcome(move refund_ticket, "timeout waiting on PSP refund")?
 
-        let unk_sigs = flatline.workflow.claim_signals(.Some(wf_id.clone()), "pump-1", 5_000_000_000, 10)?
-        assert unk_sigs.len() == 1
-        assert unk_sigs[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
-        flatline.runner.WorkflowDriver.deliver_signal(wf_id, WORKFLOW_TYPE, unk_sigs[0])?
+        let pumped_unk_sigs = flatline.runner.run_signal_pump_once("pump-1", 5_000_000_000, 10)?
+        assert pumped_unk_sigs.claimed == 1 && pumped_unk_sigs.delivered == 1 && pumped_unk_sigs.failed == 0
 
         // Workflow must remain parked in Compensating (NOT prematurely Escalated) and signal must be acked.
         let (_, parked_state) = flatline.workflow.load_state<OrderState>(wf_id, ORDER_SCHEMA_VERSION, identity_upcast)?
@@ -431,7 +448,9 @@ test "demo driver parks compensation UnknownOutcome until admin reconcile resume
 
         // Operator confirms refund succeeded -> outbox emits SIGNAL_ACTIVITY_SUCCEEDED -> DemoDriver dispatches release_inventory.
         let reconciled_refund = admin_client.reconcile_intent(flatline.admin.ReconcileRequest {
+            evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
             idempotency_key: refund_key.clone()
+            expected_attempt: refund.attempt
             outcome: .ConfirmedSucceeded {
                 output_json: r#"{"refunded":"pay-ord-comp-unk","amount_cents":9900}"#
             }
@@ -459,19 +478,19 @@ test "demo driver parks compensation UnknownOutcome until admin reconcile resume
 
         // Mark release_inventory UnknownOutcome -> must also stay parked in Compensating until ConfirmedFailed escalates.
         let release_ticket = flatline.workflow.begin_activity(release_key, "worker-1", 5_000_000_000)?
-        let _ = flatline.workflow.mark_unknown_outcome(move release_ticket, "warehouse RPC dropped")?
+        let release = flatline.workflow.mark_unknown_outcome(move release_ticket, "warehouse RPC dropped")?
 
-        let rel_unk_sigs = flatline.workflow.claim_signals(.Some(wf_id.clone()), "pump-1", 5_000_000_000, 10)?
-        assert rel_unk_sigs.len() == 1
-        assert rel_unk_sigs[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
-        flatline.runner.WorkflowDriver.deliver_signal(wf_id, WORKFLOW_TYPE, rel_unk_sigs[0])?
+        let pumped_rel_unk_sigs = flatline.runner.run_signal_pump_once("pump-1", 5_000_000_000, 10)?
+        assert pumped_rel_unk_sigs.claimed == 1 && pumped_rel_unk_sigs.delivered == 1 && pumped_rel_unk_sigs.failed == 0
 
         let (_, still_comp) = flatline.workflow.load_state<OrderState>(wf_id, ORDER_SCHEMA_VERSION, identity_upcast)?
         assert still_comp.phase == OrderPhase.Compensating
         assert still_comp.saga.active_compensation == .Some(OrderStep.ReserveInventory)
 
         let failed_rel = admin_client.reconcile_intent(flatline.admin.ReconcileRequest {
+            evidence: flatline.workflow.OperatorEvidence { actor: "ops", reference: "case-7", late_effect_excluded: true }
             idempotency_key: release_key.clone()
+            expected_attempt: release.attempt
             outcome: .ConfirmedFailed { detail: "inventory hold permanently locked" }
         })?
         assert failed_rel.status == flatline.workflow.ActivityStatus.Failed
@@ -512,10 +531,11 @@ test "demo executor JSON-encodes compensation outputs safely with special charac
         let tricky_reservation_id = "res-\"y\",\"injected\":1\\line\n\tend"
         let wf_id = "order:$tricky_order_id"
 
-        let _ = flatline.workflow.init_workflow<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+        let _ = flatline.workflow.init_workflow_deduped<OrderMachine, OrderState, OrderEvent, OrderCmd>(
             OrderMachine {},
             wf_id,
             ORDER_SCHEMA_VERSION,
+            flatline.workflow.InitWorkflowOptions { workflow_type: WORKFLOW_TYPE },
         )?
         let _ = flatline.workflow.apply_event<OrderMachine, OrderState, OrderEvent, OrderCmd>(
             OrderMachine {},
@@ -611,7 +631,7 @@ test "demo executor JSON-encodes compensation outputs safely with special charac
     }
 }
 
-test "demo api recovers deduped order left in Pending after partial failure" {
+test "demo api rolls back deduped order after first decision failure" {
     let store = flatline.workflow.MemoryStore.new()
     defer flatline.workflow.MemoryStore.close(move store)
 
@@ -643,7 +663,6 @@ test "demo api recovers deduped order left in Pending after partial failure" {
             simulate_crash_on_charge: false
         }
 
-        // Inject a failure right after init_workflow_deduped commits Pending at revision 0.
         store.fail_next("commit_transition")
         let failed_resp = http.call(
             http.Method.Post,
@@ -652,13 +671,13 @@ test "demo api recovers deduped order left in Pending after partial failure" {
             std.json.encode(req),
         )
         assert failed_resp.status == 500
+        let key = "order:ord-pending-recover-1"
+        let absent = try flatline.workflow.Store.load_workflow(key)
+        assert absent is .Err(flatline.workflow.StoreError.NotFound { .. })
+        assert flatline.workflow.Store.find_by_dedupe_key(key)? is .None
+        assert flatline.workflow.Store.list_intents(key)?.is_empty()
+        assert flatline.workflow.Store.audit_log(key)?.is_empty()
 
-        let stranded = flatline.workflow.Store.load_workflow("order:ord-pending-recover-1")?
-        assert stranded.revision == 0
-        assert stranded.status_tag == "Pending"
-        assert flatline.workflow.Store.list_intents("order:ord-pending-recover-1")?.is_empty()
-
-        // Retry POST /orders with the same order_id -> recovers Pending workflow into Reserving with 1 intent.
         let retry_resp = http.call(
             http.Method.Post,
             "/orders",
@@ -668,7 +687,7 @@ test "demo api recovers deduped order left in Pending after partial failure" {
         assert retry_resp.status == 201
         let recovered = std.json.decode<CreateOrderResponse>(response_body_text(retry_resp))?
         assert recovered.workflow_id == "order:ord-pending-recover-1"
-        assert recovered.deduplicated
+        assert !recovered.deduplicated
         assert recovered.status_tag == "Reserving"
 
         let active = flatline.workflow.Store.load_workflow("order:ord-pending-recover-1")?
@@ -690,355 +709,31 @@ test "demo api recovers deduped order left in Pending after partial failure" {
     }
 }
 
-@derive(Copy, Eq, Show)
-priv enum CommitRaceMode {
-    PassThrough
-    AdvanceFirstThenConflict
-    FailConflictUnchanged
-}
-
-priv layer CommitRaceStore(
-    move mode: std.sync.Shared<std.sync.Mutex<CommitRaceMode>>,
-): flatline.workflow.Store needs { flatline.workflow.Store } {
-    fn create_workflow(
-        env: flatline.workflow.SnapshotEnvelope,
-        dedupe_key: Option<str>,
-        audit: flatline.workflow.AuditEntry,
-    ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.create_workflow(env, dedupe_key, audit)?
-    }
-
-    fn load_workflow(
-        workflow_id: str,
-    ) -> flatline.workflow.SnapshotEnvelope fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.load_workflow(workflow_id)?
-    }
-
-    fn find_by_dedupe_key(dedupe_key: str) -> Option<str> fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.find_by_dedupe_key(dedupe_key)?
-    }
-
-    fn list_workflows(
-        filter: flatline.workflow.Filter,
-    ) -> Vec<flatline.workflow.SnapshotEnvelope> fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.list_workflows(filter)?
-    }
-
-    fn commit_transition(
-        req: flatline.workflow.CommitTransitionRequest,
-    ) fails { flatline.workflow.StoreError } {
-        let active = std.sync.Shared.with_mutex(mode) { mut cur =>
-            let taken = cur
-            cur = CommitRaceMode.PassThrough
-            taken
-        }
-        match active {
-            .PassThrough => flatline.workflow.Store.commit_transition(req)?
-            .AdvanceFirstThenConflict => {
-                flatline.workflow.Store.commit_transition(req)?
-                flatline.workflow.Store.commit_transition(req)?
-            }
-            .FailConflictUnchanged => {
-                fail flatline.workflow.StoreError.Conflict {
-                    expected_revision: req.expected_revision
-                    actual_revision: req.expected_revision
-                }
-            }
-        }
-    }
-
-    fn commit_noop_transition(
-        workflow_id: str,
-        expected_revision: u64,
-        ack_signal_id: Option<str>,
-        audit: flatline.workflow.AuditEntry,
-        now_ns: u64,
-    ) fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.commit_noop_transition(
-            workflow_id,
-            expected_revision,
-            ack_signal_id,
-            audit,
-            now_ns,
-        )?
-    }
-
-    fn append_audit(
-        workflow_id: str,
-        audit: flatline.workflow.AuditEntry,
-    ) fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.append_audit(workflow_id, audit)?
-    }
-
-    fn audit_log(
-        workflow_id: str,
-    ) -> Vec<flatline.workflow.AuditEntry> fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.audit_log(workflow_id)?
-    }
-
-    fn load_intent(
-        idempotency_key: str,
-    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.load_intent(idempotency_key)?
-    }
-
-    fn list_intents(
-        workflow_id: str,
-    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.list_intents(workflow_id)?
-    }
-
-    fn list_dead_letters(
-        queue: Option<str>,
-        limit: u64,
-    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.list_dead_letters(queue, limit)?
-    }
-
-    fn claim_intent(
-        idempotency_key: str,
-        owner: str,
-        now_ns: u64,
-        lease_ttl_ns: u64,
-    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.claim_intent(idempotency_key, owner, now_ns, lease_ttl_ns)?
-    }
-
-    fn claim_next_due(
-        queue: str,
-        owner: str,
-        now_ns: u64,
-        lease_ttl_ns: u64,
-    ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.claim_next_due(queue, owner, now_ns, lease_ttl_ns)?
-    }
-
-    fn heartbeat_intent(
-        idempotency_key: str,
-        expected_attempt: u64,
-        owner: str,
-        now_ns: u64,
-        lease_ttl_ns: u64,
-        progress_json: Option<str>,
-    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.heartbeat_intent(
-            idempotency_key,
-            expected_attempt,
-            owner,
-            now_ns,
-            lease_ttl_ns,
-            progress_json,
-        )?
-    }
-
-    fn update_intent(
-        expected_attempt: u64,
-        expected_owner: str,
-        intent: flatline.workflow.ActivityIntent,
-        audit: flatline.workflow.AuditEntry,
-    ) fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.update_intent(expected_attempt, expected_owner, intent, audit)?
-    }
-
-    fn reconcile_intent_record(
-        idempotency_key: str,
-        outcome: flatline.workflow.ReconciliationOutcome,
-        now_ns: u64,
-    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.reconcile_intent_record(idempotency_key, outcome, now_ns)?
-    }
-
-    fn replay_dead_letter(
-        idempotency_key: str,
-        now_ns: u64,
-        reason: str,
-    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.replay_dead_letter(idempotency_key, now_ns, reason)?
-    }
-
-    fn recover_expired(
-        workflow_id: Option<str>,
-        now_ns: u64,
-        limit: u64,
-    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.recover_expired(workflow_id, now_ns, limit)?
-    }
-
-    fn set_queue_paused(
-        queue: str,
-        paused: bool,
-        now_ns: u64,
-    ) fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.set_queue_paused(queue, paused, now_ns)?
-    }
-
-    fn is_queue_paused(queue: str) -> bool fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.is_queue_paused(queue)?
-    }
-
-    fn schedule_timer(
-        timer: flatline.workflow.TimerRecord,
-    ) fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.schedule_timer(timer)?
-    }
-
-    fn cancel_timer(timer_id: str, now_ns: u64) -> bool fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.cancel_timer(timer_id, now_ns)?
-    }
-
-    fn claim_due_timers(
-        now_ns: u64,
-        limit: u64,
-    ) -> Vec<flatline.workflow.TimerRecord> fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.claim_due_timers(now_ns, limit)?
-    }
-
-    fn enqueue_signal(
-        signal: flatline.workflow.SignalRecord,
-    ) -> bool fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.enqueue_signal(signal)?
-    }
-
-    fn claim_pending_signals(
-        workflow_id: Option<str>,
-        owner: str,
-        now_ns: u64,
-        lease_ttl_ns: u64,
-        limit: u64,
-    ) -> Vec<flatline.workflow.SignalRecord> fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.claim_pending_signals(
-            workflow_id,
-            owner,
-            now_ns,
-            lease_ttl_ns,
-            limit,
-        )?
-    }
-
-    fn ack_signal(signal_id: str, now_ns: u64) fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.ack_signal(signal_id, now_ns)?
-    }
-
-    fn create_barrier(
-        barrier: flatline.workflow.BatchBarrier,
-    ) fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.create_barrier(barrier)?
-    }
-
-    fn record_child_outcome(
-        barrier_id: str,
-        child_workflow_id: str,
-        outcome: flatline.workflow.ChildOutcome,
-        now_ns: u64,
-    ) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.record_child_outcome(barrier_id, child_workflow_id, outcome, now_ns)?
-    }
-
-    fn load_barrier(
-        barrier_id: str,
-    ) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
-        flatline.workflow.Store.load_barrier(barrier_id)?
-    }
-}
-
-test "demo submit recovers Created OCC conflict when concurrent caller commits 0 to 1 first" {
+test "demo api refuses unbound legacy pending starts without mutating the journal" {
     let store = flatline.workflow.MemoryStore.new()
     defer flatline.workflow.MemoryStore.close(move store)
-
-    let race_mode = std.sync.Shared.new_mutex(CommitRaceMode.PassThrough)
-    defer std.sync.Shared.release_mutex(move race_mode)
-
-    let recorder = flatline.telemetry.Recorder.new_seeded(
-        flatline.telemetry.Config { service_name: "flatline-demo-occ-race" },
-        29,
-    )?
-    defer flatline.telemetry.Recorder.close(move recorder)
-
-    let charts = flatline.admin.StatechartRegistry.new()
-    defer flatline.admin.StatechartRegistry.close(move charts)
-    charts.register(WORKFLOW_TYPE, render_order_statechart())
-
-    provide {
-        std.sys.Clock.Test
-        std.Log.Null
-        flatline.workflow.Store.Memory(store.handle())
-    } {
-        std.sys.Clock.Test.advance(std.time.seconds(500))
-
-        provide {
-            CommitRaceStore(race_mode.share())
-            Api.Live(recorder, charts)
-            Api.Http.App
-            http.Call.Loopback
-        } {
-            // 1. Created path hits OCC Conflict after a concurrent caller already committed 0 -> 1.
-            std.sync.Shared.with_mutex(race_mode) { mut cur =>
-                cur = CommitRaceMode.AdvanceFirstThenConflict
-            }
-            let race_req = CreateOrderRequest {
-                order_id: "ord-created-race-1"
-                customer_id: "cust-race"
-                amount_cents: 6400
-                simulate_crash_on_charge: false
-            }
-            let ok_resp = http.call(
-                http.Method.Post,
-                "/orders",
-                "Content-Type: application/json",
-                std.json.encode(race_req),
-            )
-            assert ok_resp.status == 201
-            let created = std.json.decode<CreateOrderResponse>(response_body_text(ok_resp))?
-            assert created.workflow_id == "order:ord-created-race-1"
-            assert !created.deduplicated
-            assert created.status_tag == "Reserving"
-
-            let env = flatline.workflow.Store.load_workflow("order:ord-created-race-1")?
-            assert env.revision == 1
-            assert env.status_tag == "Reserving"
-            let intents = flatline.workflow.Store.list_intents("order:ord-created-race-1")?
-            assert intents.len() == 1
-            assert intents[0].activity_name == "reserve_inventory"
-
-            // 2. Created path propagates 409 Conflict if reload still shows Pending at revision 0.
-            std.sync.Shared.with_mutex(race_mode) { mut cur =>
-                cur = CommitRaceMode.FailConflictUnchanged
-            }
-            let stuck_req = CreateOrderRequest {
-                order_id: "ord-stuck-conflict-1"
-                customer_id: "cust-race"
-                amount_cents: 6400
-                simulate_crash_on_charge: false
-            }
-            let conflict_resp = http.call(
-                http.Method.Post,
-                "/orders",
-                "Content-Type: application/json",
-                std.json.encode(stuck_req),
-            )
-            assert conflict_resp.status == 409
-
-            let still_pending = flatline.workflow.Store.load_workflow("order:ord-stuck-conflict-1")?
-            assert still_pending.revision == 0
-            assert still_pending.status_tag == "Pending"
-            assert flatline.workflow.Store.list_intents("order:ord-stuck-conflict-1")?.is_empty()
-
-            // 3. Direct apply_order_submit also propagates Conflict when still Pending at revision 0,
-            //    and recovers cleanly when a concurrent caller advances 0 -> 1 first.
-            std.sync.Shared.with_mutex(race_mode) { mut cur =>
-                cur = CommitRaceMode.FailConflictUnchanged
-            }
-            let direct_conflict = try apply_order_submit("order:ord-stuck-conflict-1", stuck_req)
-            assert direct_conflict is .Err(flatline.admin.Error.Conflict { .. })
-
-            std.sync.Shared.with_mutex(race_mode) { mut cur =>
-                cur = CommitRaceMode.AdvanceFirstThenConflict
-            }
-            let recovered_tag = apply_order_submit("order:ord-stuck-conflict-1", stuck_req)?
-            assert recovered_tag == "Reserving"
-            assert flatline.workflow.Store.load_workflow("order:ord-stuck-conflict-1")?.revision == 1
-            assert flatline.workflow.Store.list_intents("order:ord-stuck-conflict-1")?.len() == 1
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        let id = "order:123"
+        let _ = flatline.workflow.init_workflow_deduped<OrderMachine, OrderState, OrderEvent, OrderCmd>(
+            OrderMachine {}, id, ORDER_SCHEMA_VERSION,
+            flatline.workflow.InitWorkflowOptions {
+                dedupe_key: .Some(id.clone())
+                workflow_type: WORKFLOW_TYPE
+                status_tag: "Pending"
+            },
+        )?
+        let before = flatline.workflow.Store.load_workflow(id)?
+        for amount in [10000u64, 500000u64] {
+            let result = try submit_order_workflow(CreateOrderRequest {
+                order_id: "123"
+                customer_id: "A"
+                amount_cents: amount
+            })
+            assert result is .Err(flatline.admin.Error.Conflict { .. })
         }
+        assert flatline.workflow.Store.load_workflow(id)? == before
+        assert flatline.workflow.Store.audit_log(id)?.len() == 1
+        assert flatline.workflow.Store.list_intents(id)?.is_empty()
     }
 }
 
@@ -1297,5 +992,26 @@ test "demo api serves dark-mode live web control room at GET / without route con
         let admin_sc = http.call(http.Method.Get, "/admin/v1/statecharts/order.fulfillment")
         assert admin_sc.status == 200
         assert response_body_text(admin_sc).contains("stateDiagram-v2")
+    }
+}
+
+test "historical binding never releases an operator quarantine" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        let order = submit_order_workflow(CreateOrderRequest {
+            order_id: "isolated", customer_id: "A", amount_cents: 10000
+        })?
+        let id = order.workflow_id.clone()
+        flatline.workflow.quarantine_workflow(id, 1, flatline.workflow.OperatorEvidence {
+            actor: "operator", reference: "case-17"
+        })?
+        let prior = flatline.workflow.Store.load_workflow(id)?
+        assert prior.definition_version == 0
+        let log = flatline.workflow.Store.audit_log(id)?
+        bind_historical_orders()?
+        bind_historical_orders()?
+        assert flatline.workflow.Store.load_workflow(id)? == prior
+        assert flatline.workflow.Store.audit_log(id)? == log
     }
 }

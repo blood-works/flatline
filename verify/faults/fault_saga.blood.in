@@ -1,0 +1,131 @@
+namespace flatline.example.demo
+
+// A storage error is deliberately absent from the business events.
+@derive(Eq, Show, std.Json)
+priv struct RecoveryOrder {
+    tracker: flatline.patterns.SagaTracker<str>
+    stage: str = "new"
+    policy: str = "reject-on-inspection-v1"
+}
+
+@derive(Copy)
+priv struct RecoveryMachine {}
+
+impl flatline.state.Machine<RecoveryOrder, str, str> for RecoveryMachine {
+    fn initial(_m: RecoveryMachine) -> RecoveryOrder {
+        RecoveryOrder { tracker: flatline.patterns.SagaTracker.new<str>() }
+    }
+
+    fn step(_m: RecoveryMachine, s: RecoveryOrder, event: str) -> flatline.state.Transition<RecoveryOrder, str> {
+        let next = s.clone()
+        match event {
+            "start" if s.stage == "new" => {
+                next.stage = "reserving"
+                flatline.state.accept(move next, ["reserve"])
+            }
+            "reserve" if s.stage == "reserving" => {
+                next.tracker.record_completed("reserve") catch { _ => return flatline.state.reject(s.clone(), "bad reservation") }
+                next.stage = "reserved"
+                flatline.state.accept_quiet(move next)
+            }
+            "advance" if s.stage == "reserved" => {
+                next.stage = "charging"
+                flatline.state.accept(move next, ["charge"])
+            }
+            "charge" if s.stage == "charging" => {
+                next.tracker.record_completed("charge") catch { _ => return flatline.state.reject(s.clone(), "bad charge") }
+                next.stage = "inspecting"
+                flatline.state.accept_quiet(move next)
+            }
+            "accept" if s.stage == "inspecting" => {
+                next.tracker.mark_completed() catch { _ => return flatline.state.reject(s.clone(), "bad completion") }
+                next.stage = "delivered"
+                flatline.state.accept_quiet(move next)
+            }
+            "reject" if s.stage == "reserved" && s.policy == "reject-on-inspection-v1" => {
+                let result = try next.tracker.begin_compensation("inspection failed")
+                if result is .Ok(.Compensate("reserve")) {
+                    next.stage = "releasing"
+                    return flatline.state.accept(move next, ["release"])
+                }
+                flatline.state.reject(s.clone(), "reservation not confirmed")
+            }
+            "reject" if s.stage == "inspecting" && s.policy == "reject-on-inspection-v1" => {
+                let result = try next.tracker.begin_compensation("inspection failed")
+                if result is .Ok(.Compensate("charge")) {
+                    next.stage = "refunding"
+                    return flatline.state.accept(move next, ["refund"])
+                }
+                flatline.state.reject(s.clone(), "charge not confirmed")
+            }
+            "refund" if s.stage == "refunding" => {
+                let result = try next.tracker.complete_compensation("charge")
+                if result is .Ok(.Compensate("reserve")) {
+                    next.stage = "releasing"
+                    return flatline.state.accept(move next, ["release"])
+                }
+                flatline.state.reject(s.clone(), "reservation not confirmed")
+            }
+            "release" if s.stage == "releasing" => {
+                let result = try next.tracker.complete_compensation("reserve")
+                if result is .Ok(.AllCompensated) {
+                    next.stage = "reversed"
+                    return flatline.state.accept_quiet(move next)
+                }
+                flatline.state.reject(s.clone(), "outstanding compensation")
+            }
+            "failed-refund" if s.stage == "refunding" => {
+                next.tracker.escalate_compensation("charge", "refund declined") catch {
+                    _ => return flatline.state.reject(s.clone(), "bad escalation")
+                }
+                next.stage = "review"
+                flatline.state.accept_quiet(move next)
+            }
+            _ => flatline.state.ignore(s.clone(), "duplicate or stale event")
+        }
+    }
+
+    fn events(_m: RecoveryMachine, _s: RecoveryOrder, mut _out: Vec<str>) {}
+    fn event_name(_m: RecoveryMachine, e: str) -> str { e.clone() }
+}
+
+priv fn recovery_command(cmd: str) -> flatline.workflow.CommandSpec {
+    let payload_json = match cmd {
+        "reserve" => r#"{"scope":"shop","operation":"reserve","amount":12}"#
+        "charge" => r#"{"scope":"shop","operation":"charge","amount":12}"#
+        "refund" => r#"{"scope":"shop","operation":"refund","amount":12,"reverses":"charge","receipt":43}"#
+        _ => r#"{"scope":"shop","operation":"release","amount":12,"reverses":"reserve","receipt":42}"#
+    }
+    flatline.workflow.CommandSpec { activity_name: cmd.clone(), payload_json }
+}
+
+priv fn recovery_event(step: str) needs { flatline.workflow.Store, std.sys.Env, std.sys.Clock } fails {
+    flatline.workflow.WorkflowError,
+} {
+    if step == "saga-new" {
+        let _ = flatline.workflow.init_workflow_deduped<RecoveryMachine, RecoveryOrder, str, str>(
+            RecoveryMachine {}, "batch", 1, flatline.workflow.InitWorkflowOptions { workflow_type: "fault" },
+        )?
+        return
+    }
+    let event = match step {
+        "saga-start" => "start"
+        "saga-advance" => "advance"
+        "saga-accept" => "accept"
+        "saga-reject" => "reject"
+        _ => {
+            let intent = flatline.workflow.Store.load_intent(std.sys.Env.var("FAULT_KEY") ?? "") catch { err => fail flatline.workflow.WorkflowError.Store(err) }
+            if intent.status == .Succeeded && !intent.output_json.is_empty() {
+                intent.activity_name.clone()
+            } else if intent.status == .Failed && intent.activity_name == "refund" && intent.error_detail == "refund declined" {
+                "failed-refund"
+            } else {
+                fail flatline.workflow.WorkflowError.Store(flatline.workflow.StoreError.InvalidState { detail: "no definitive disposition" })
+            }
+        }
+    }
+    let _ = flatline.workflow.apply_event<RecoveryMachine, RecoveryOrder, str, str>(
+        RecoveryMachine {}, "batch", 1, event, flatline.workflow.ApplyEventOptions {},
+        { _version, raw => raw.clone() }, recovery_command,
+    )?
+}

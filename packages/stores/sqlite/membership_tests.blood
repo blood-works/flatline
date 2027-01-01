@@ -1,0 +1,74 @@
+namespace flatline.store.sqlite
+
+test "sqlite named barrier cannot substitute an extra child for inspection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("flatline-signal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let reviews = [
+            flatline.store.conformance.Inspection.Pass,
+            flatline.store.conformance.Inspection.Reject,
+            flatline.store.conformance.Inspection.Cancel,
+        ]
+        for i in 0..reviews.len() {
+            let review = reviews[i]
+            let path = td.join("signal-$i.db")?
+            {
+                let store = Store.open(path)?
+                defer Store.close(move store)
+                let peer = Store.open(path)?
+                defer Store.close(move peer)
+                provide { Store.Sqlite(store.handle()) } {
+                    let manifest = flatline.store.conformance.prepare_inspection(review)?
+                    scope {
+                        let start = fork { try flatline.store.conformance.request_inspection("0", "batch") }
+                        let wait = fork { try flatline.workflow.Store.create_barrier(manifest) }
+                        let other = provide { Store.Sqlite(peer.handle()) } { try flatline.store.conformance.request_inspection("0", "batch") }
+                        let first = std.tasks.Task.join_ok(move start)
+                        let waiting = std.tasks.Task.join_ok(move wait)
+                        flatline.store.conformance.check_inspection_start(manifest, first, other, waiting)?
+                    }
+                    scope {
+                        let amount = fork { try flatline.store.conformance.request_inspection("1", "batch") }
+                        let batch = fork { try flatline.store.conformance.request_inspection("0", "earlier") }
+                        assert (provide { Store.Sqlite(peer.handle()) } { try flatline.store.conformance.request_inspection("0", "batch") }) is .Ok(.Deduplicated { .. })
+                        assert std.tasks.Task.join_ok(move amount) is .Err(.AlreadyExists { .. })
+                        assert std.tasks.Task.join_ok(move batch) is .Err(.AlreadyExists { .. })
+                    }
+                    flatline.store.conformance.start_inspection(review, manifest)?
+                }
+            }
+            let stale: Option<flatline.workflow.SignalRecord> = .None
+            for stage in 0..4 {
+                let store = Store.open(path)?
+                defer Store.close(move store)
+                provide { Store.Sqlite(store.handle()) } {
+                    if stage == 0 {
+                        let peer = Store.open(path)?
+                        defer Store.close(move peer)
+                        let outcome = flatline.store.conformance.inspection_result(review)
+                        scope {
+                            let report = fork { try flatline.workflow.Store.record_child_outcome("batch", "inspect", outcome, 6) }
+                            let foreign = fork { try flatline.workflow.Store.record_child_outcome("batch", "foreign", .Succeeded, 6) }
+                            let repeat = provide { Store.Sqlite(peer.handle()) } { try flatline.workflow.Store.record_child_outcome("batch", "inspect", outcome, 7) }
+                            let original = std.tasks.Task.join_ok(move report)
+                            let rejected = std.tasks.Task.join_ok(move foreign)
+                            assert original.is_ok() && original == repeat
+                            assert rejected is .Err(.InvalidState { .. })
+                        }
+                    }
+                    stale = flatline.store.conformance.finish_inspection(review, stage, stale)?
+                }
+            }
+        }
+    }
+}
+
+test "sqlite count-only barrier enforces registered child membership and cancellation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let store = Store.open_memory()?
+        defer Store.close(move store)
+        provide { Store.Sqlite(store.handle()) } {
+            flatline.store.conformance.verify_count_only_barrier_membership()?
+        }
+    }
+}

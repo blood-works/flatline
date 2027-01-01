@@ -1,0 +1,77 @@
+namespace flatline.store.pg
+
+@tag("pg")
+test "pg rejects unknown schema before DDL and stops an open worker" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_blocked_protocol")?
+        let store = open_pg_pool(url, 2)?
+        defer Store.close(move store)
+        provide { Store.Postgres(store) } {
+            flatline.store.conformance.seed_protocol_fixture(1)?
+            let before = flatline.workflow.Store.load_intent("8:wf-proto/1/0/6:charge")?
+            let audit = flatline.workflow.Store.audit_log("wf-proto")?
+            let _ = pg_store_exec_raw(store, "UPDATE schema_meta SET value = '901' WHERE key = 'schema_version'", [])?
+            flatline.store.conformance.verify_blocked_protocol()
+            let opened = try open_pg_pool(url, 2)
+            match move opened {
+                .Ok(unexpected) => {
+                    Store.close(move unexpected)
+                    assert false
+                }
+                .Err(.InvalidState { detail }) => assert detail.contains("901")
+                .Err(_) => assert false
+            }
+            let _ = pg_store_exec_raw(store, "UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'", [])?
+            for (damage, repair) in [
+                ("UPDATE schema_meta SET value='installing' WHERE key='migration_state'", "UPDATE schema_meta SET value='active' WHERE key='migration_state'"),
+                ("UPDATE schema_meta SET value='3' WHERE key='active_protocol'", "UPDATE schema_meta SET value='2' WHERE key='active_protocol'"),
+                ("UPDATE schema_meta SET value='02' WHERE key='writer_version'", "UPDATE schema_meta SET value='2' WHERE key='writer_version'"),
+                ("DELETE FROM schema_meta WHERE key='reader_version'", "INSERT INTO schema_meta (key,value) VALUES ('reader_version','2')"),
+                ("DELETE FROM schema_meta WHERE key='schema_version'", "INSERT INTO schema_meta (key,value) VALUES ('schema_version','2')"),
+            ] {
+                let _ = pg_store_exec_raw(store, damage, [])?
+                flatline.store.conformance.verify_blocked_protocol()
+                assert (try pg_store_init_schema(store)) is .Err(.InvalidState { .. })
+                let _ = pg_store_exec_raw(store, repair, [])?
+            }
+            assert flatline.workflow.Store.load_intent("8:wf-proto/1/0/6:charge")? == before
+            assert flatline.workflow.Store.audit_log("wf-proto")? == audit
+            assert !flatline.workflow.Store.is_queue_paused("proto-q")?
+            let .Some(live) = flatline.workflow.Store.claim_next_due("proto-q", "existing", 2, 30_000_000_000)? else {
+                assert false
+                return
+            }
+            let log = flatline.workflow.Store.audit_log("wf-proto")?
+            let _ = pg_store_exec_raw(store, "UPDATE schema_meta SET value='3' WHERE key='active_protocol'", [])?
+            let settlement = live.clone()
+            settlement.status = .UnknownOutcome
+            let blocked = try flatline.workflow.Store.update_intent(1, "existing", settlement, flatline.workflow.AuditEntry {
+                workflow_id: "wf-proto", seq: 0, revision: 1, at_ns: 12, kind: .ActivityUnknownOutcome
+            })
+            assert blocked is .Err(.InvalidState { detail }) && detail.contains("blocked journal")
+            let _ = pg_store_exec_raw(store, "UPDATE schema_meta SET value='2' WHERE key='active_protocol'", [])?
+            assert flatline.workflow.Store.load_intent(live.idempotency_key)? == live
+            assert flatline.workflow.Store.audit_log("wf-proto")? == log
+            let _ = pg_store_exec_raw(store, "ALTER TABLE signals RENAME COLUMN claim_generation TO incomplete_generation", [])?
+            assert (try pg_store_init_schema(store)) is .Err(_)
+            let _ = pg_store_exec_raw(store, "ALTER TABLE signals RENAME COLUMN incomplete_generation TO claim_generation", [])?
+            let _ = pg_store_exec_raw(store, "DROP INDEX idx_timers_due", [])?
+            let _ = pg_store_exec_raw(store, "CREATE INDEX idx_timers_due ON timers (status)", [])?
+            assert (try pg_store_init_schema(store)) is .Err(.InvalidState { detail }) && detail.contains("idx_timers_due")
+            let _ = pg_store_exec_raw(store, "DROP INDEX idx_timers_due", [])?
+            let _ = pg_store_exec_raw(store, "CREATE INDEX idx_timers_due ON timers (status, fire_at_ns, timer_id)", [])?
+            pg_store_init_schema(store)?
+        }
+    }
+}

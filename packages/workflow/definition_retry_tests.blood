@@ -1,0 +1,48 @@
+namespace flatline.workflow
+
+test "stored retry ceiling overrides both unlimited and disabled worker defaults" {
+    let work = make_test_intent("invoice", 1, 0, "mail", 0, "send", 1, 1)?
+    let profile = RetryProfile {
+        version: 1, base_ns: 5, max_ns: 10, max_retries: 3, jitter: .Fixed,
+        on_exhausted: .SendToDeadLetter, retry_before_ns: .Some(100)
+    }
+    work.retry_profile = .Some(profile)
+    validate_initial_intent(work)?
+    for defaults in [RetryPolicy.from_schedule(schedule.forever()), RetryPolicy.from_schedule(schedule.never())] {
+        let (chosen, action) = resolve_retry_profile(work, defaults, .MarkFailed, true)?
+        assert action == .SendToDeadLetter
+        assert chosen.next_delay(2, 89, 1, .None) == RetryDecision.RetryAt {
+            delay_ns: 10, next_at_ns: 99, next_retry_attempt: 3
+        }
+        // A reconstructed policy still expires at the original absolute deadline.
+        for now in [90u64, 100u64, 101u64] {
+            let restored = decode_retry_profile(encode_retry_profile(work.retry_profile))?
+            assert restored == work.retry_profile
+            let .Some(saved) = restored else {
+                assert false
+                return
+            }
+            assert saved.policy()?.next_delay(2, now, 5, .None) is .Exhausted { reason: .ScheduleDone }
+        }
+        assert chosen.next_delay(3, 1, 1, .None) is .Exhausted { reason: .ScheduleDone }
+        let (_, terminal) = resolve_retry_profile(work, defaults, .MarkFailed, false)?
+        assert terminal == .MarkFailed
+    }
+    let budget = schedule.RetryBudget.new(1, 0)
+    defer schedule.RetryBudget.close(move budget)
+    let pinned = profile.policy()?
+    assert pinned.next_delay_with_budget(budget, 1, 2, 90, 0, .None) is .Exhausted { reason: .ScheduleDone }
+    assert budget.available() == 1
+}
+
+test "unsupported or malformed retry profiles never fall back to worker defaults" {
+    let work = make_test_intent("invoice", 1, 0, "mail", 0, "send", 1, 1)?
+    assert decode_retry_profile("")? == .None
+    assert (try decode_retry_profile("{}")) is .Err(.InvalidState { .. })
+    work.retry_profile = .Some(RetryProfile {
+        version: 87, base_ns: 1, max_ns: 2, max_retries: 1, jitter: .Full,
+        on_exhausted: .MarkFailed
+    })
+    assert (try validate_initial_intent(work)) is .Err(.InvalidState { .. })
+    assert (try decode_retry_profile(encode_retry_profile(work.retry_profile))) is .Err(.InvalidState { .. })
+}

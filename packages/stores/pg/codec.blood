@@ -1,19 +1,19 @@
 namespace flatline.store.pg
 
 priv const WORKFLOW_COLS: str =
-    "workflow_id, workflow_type, parent_workflow_id, barrier_id, dedupe_key, status_tag, schema_version, revision, state_json, created_at_ns, updated_at_ns"
+    "workflow_id, workflow_type, parent_workflow_id, barrier_id, dedupe_key, status_tag, schema_version, revision, state_json, created_at_ns, updated_at_ns, definition_version, closure"
 
 priv const INTENT_COLS: str =
-    "idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns"
+    "idempotency_key, workflow_id, workflow_revision, cmd_index, queue, priority, activity_name, payload_json, status, attempt, retry_attempt, lease_owner, lease_expires_at_ns, next_attempt_at_ns, progress_json, output_json, error_detail, created_at_ns, updated_at_ns, retry_profile_json"
 
 priv const TIMER_COLS: str =
     "timer_id, workflow_id, event_name, payload_json, kind, cron_expr, cron_missed_policy, fire_at_ns, status, created_at_ns, updated_at_ns"
 
 priv const SIGNAL_COLS: str =
-    "signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns"
+    "signal_id, workflow_id, signal_name, payload_json, status, lease_owner, lease_expires_at_ns, created_at_ns, processed_at_ns, claim_generation, claimed_at_ns, processed_by"
 
 priv const BARRIER_COLS: str =
-    "barrier_id, parent_workflow_id, completion_event, total, succeeded, failed, dead_lettered, revision, completed, created_at_ns, updated_at_ns"
+    "barrier_id, parent_workflow_id, completion_event, total, succeeded, failed, dead_lettered, revision, completed, created_at_ns, updated_at_ns, required_children_json"
 
 priv fn format_server_err(se: pg.ServerError) -> str {
     let out = "pg server error [${se.code}] ${se.message}"
@@ -299,6 +299,7 @@ priv fn signal_status_to_str(status: flatline.workflow.SignalStatus) -> str {
         .Pending => "Pending"
         .InFlight => "InFlight"
         .Processed => "Processed"
+        .Parked => "Parked"
     }
 }
 
@@ -309,6 +310,7 @@ priv fn signal_status_from_str(
         "Pending" => flatline.workflow.SignalStatus.Pending
         "InFlight" => flatline.workflow.SignalStatus.InFlight
         "Processed" => flatline.workflow.SignalStatus.Processed
+        "Parked" => flatline.workflow.SignalStatus.Parked
         _ => fail flatline.workflow.StoreError.Backend { detail: "unknown signal status: $s" }
     }
 }
@@ -335,10 +337,12 @@ priv fn audit_kind_to_str(kind: flatline.workflow.AuditKind) -> str {
         .TimerCancelled => "TimerCancelled"
         .SignalEnqueued => "SignalEnqueued"
         .SignalProcessed => "SignalProcessed"
+        .SignalParked => "SignalParked"
         .BarrierCreated => "BarrierCreated"
         .BarrierUpdated => "BarrierUpdated"
         .BarrierCompleted => "BarrierCompleted"
         .QueuePaused => "QueuePaused"
+        .DefinitionMigrated => "DefinitionMigrated"
         .QueueResumed => "QueueResumed"
     }
 }
@@ -367,10 +371,12 @@ priv fn audit_kind_from_str(
         "TimerCancelled" => flatline.workflow.AuditKind.TimerCancelled
         "SignalEnqueued" => flatline.workflow.AuditKind.SignalEnqueued
         "SignalProcessed" => flatline.workflow.AuditKind.SignalProcessed
+        "SignalParked" => flatline.workflow.AuditKind.SignalParked
         "BarrierCreated" => flatline.workflow.AuditKind.BarrierCreated
         "BarrierUpdated" => flatline.workflow.AuditKind.BarrierUpdated
         "BarrierCompleted" => flatline.workflow.AuditKind.BarrierCompleted
         "QueuePaused" => flatline.workflow.AuditKind.QueuePaused
+        "DefinitionMigrated" => flatline.workflow.AuditKind.DefinitionMigrated
         "QueueResumed" => flatline.workflow.AuditKind.QueueResumed
         _ => fail flatline.workflow.StoreError.Backend { detail: "unknown audit kind: $s" }
     }
@@ -388,6 +394,8 @@ priv fn decode_workflow_row(
         dedupe_key: cell_nullable_str(rs, row, 4, "dedupe_key")?
         status_tag: cell_str(rs, row, 5, "status_tag")?
         schema_version: cell_u32(rs, row, 6, "schema_version")?
+        definition_version: cell_u32(rs, row, 11, "definition_version")?
+        closure: flatline.workflow.parse_closure(cell_str(rs, row, 12, "closure")?)?
         revision: cell_u64(rs, row, 7, "revision")?
         state_json: cell_str(rs, row, 8, "state_json")?
         created_at_ns: cell_u64(rs, row, 9, "created_at_ns")?
@@ -420,6 +428,7 @@ priv fn decode_intent_row(
         error_detail: cell_str(rs, row, 16, "error_detail")?
         created_at_ns: cell_u64(rs, row, 17, "created_at_ns")?
         updated_at_ns: cell_u64(rs, row, 18, "updated_at_ns")?
+        retry_profile: flatline.workflow.decode_retry_profile(cell_str(rs, row, 19, "retry_profile_json")?)?
     }
 }
 
@@ -482,6 +491,9 @@ priv fn decode_signal_row(
         lease_expires_at_ns: cell_u64(rs, row, 6, "lease_expires_at_ns")?
         created_at_ns: cell_u64(rs, row, 7, "created_at_ns")?
         processed_at_ns: cell_u64(rs, row, 8, "processed_at_ns")?
+        claim_generation: cell_u64(rs, row, 9, "claim_generation")?
+        claimed_at_ns: cell_u64(rs, row, 10, "claimed_at_ns")?
+        processed_by: cell_str(rs, row, 11, "processed_by")?
     }
 }
 
@@ -501,161 +513,6 @@ priv fn decode_barrier_row(
         completed: cell_bool(rs, row, 8, "completed")?
         created_at_ns: cell_u64(rs, row, 9, "created_at_ns")?
         updated_at_ns: cell_u64(rs, row, 10, "updated_at_ns")?
-    }
-}
-
-priv fn validate_lease_args(owner: str, lease_ttl_ns: u64) fails { flatline.workflow.StoreError } {
-    if owner.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "lease owner must not be empty" }
-    }
-    if lease_ttl_ns == 0 {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "lease_ttl_ns must be greater than 0"
-        }
-    }
-}
-
-priv fn validate_intent_fields(
-    intent: flatline.workflow.ActivityIntent,
-) fails { flatline.workflow.StoreError } {
-    if intent.idempotency_key.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "idempotency_key must not be empty"
-        }
-    }
-    if intent.workflow_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "intent workflow_id must not be empty"
-        }
-    }
-    if intent.queue.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "intent queue must not be empty" }
-    }
-    if intent.activity_name.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "intent activity_name must not be empty"
-        }
-    }
-}
-
-priv fn validate_initial_intent(
-    intent: flatline.workflow.ActivityIntent,
-) fails { flatline.workflow.StoreError } {
-    validate_intent_fields(intent)?
-    if intent.status != flatline.workflow.ActivityStatus.Pending {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new intent must start in Pending status"
-        }
-    }
-    if intent.attempt != 0 || intent.retry_attempt != 0 {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new intent must start with attempt 0 and retry_attempt 0"
-        }
-    }
-    if !intent.lease_owner.is_empty() || intent.lease_expires_at_ns != 0 {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new intent must not carry an active lease"
-        }
-    }
-}
-
-priv fn validate_timer(timer: flatline.workflow.TimerRecord) fails { flatline.workflow.StoreError } {
-    if timer.timer_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "timer_id must not be empty" }
-    }
-    if timer.workflow_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "timer workflow_id must not be empty"
-        }
-    }
-    if timer.event_name.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "timer event_name must not be empty" }
-    }
-    if timer.status != flatline.workflow.TimerStatus.Scheduled {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new timer must start in Scheduled status"
-        }
-    }
-    match timer.kind {
-        .OneShot => {}
-        .Cron { expr, .. } => {
-            if timer.fire_at_ns > std.i64.MAX.to_u64() {
-                fail flatline.workflow.StoreError.InvalidState {
-                    detail: "cron timer fire_at_ns must not exceed i64 max"
-                }
-            }
-            let _ = flatline.workflow.compute_next_cron_ns(expr, 0) catch {
-                err => fail flatline.workflow.StoreError.InvalidState {
-                    detail: "invalid cron expression: ${std.text.show(err)}"
-                }
-            }
-        }
-    }
-}
-
-priv fn validate_initial_signal(
-    signal: flatline.workflow.SignalRecord,
-) fails { flatline.workflow.StoreError } {
-    if signal.signal_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "signal_id must not be empty" }
-    }
-    if signal.workflow_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "signal workflow_id must not be empty"
-        }
-    }
-    if signal.signal_name.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "signal_name must not be empty" }
-    }
-    if signal.status != flatline.workflow.SignalStatus.Pending
-        || !signal.lease_owner.is_empty()
-        || signal.lease_expires_at_ns != 0
-        || signal.processed_at_ns != 0
-    {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new signal must start in Pending status with empty lease and zero processed_at_ns"
-        }
-    }
-}
-
-priv fn validate_barrier(
-    barrier: flatline.workflow.BatchBarrier,
-) fails { flatline.workflow.StoreError } {
-    if barrier.barrier_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState { detail: "barrier_id must not be empty" }
-    }
-    if barrier.parent_workflow_id.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "parent_workflow_id must not be empty"
-        }
-    }
-    if barrier.completion_event.is_empty() {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "completion_event must not be empty"
-        }
-    }
-    if barrier.total == 0 {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "barrier total must be greater than 0"
-        }
-    }
-    if barrier.succeeded != 0
-        || barrier.failed != 0
-        || barrier.dead_lettered != 0
-        || barrier.revision != 0
-        || barrier.completed
-    {
-        fail flatline.workflow.StoreError.InvalidState {
-            detail: "new barrier must start with zero counters, revision 0, and completed false"
-        }
-    }
-}
-
-priv fn intent_outbox_signal(
-    intent: flatline.workflow.ActivityIntent,
-    created_at_ns: u64,
-) -> Option<flatline.workflow.SignalRecord> fails { flatline.workflow.StoreError } {
-    flatline.workflow.new_intent_outbox_signal(intent, created_at_ns) catch {
-        err => fail flatline.workflow.StoreError.InvalidState { detail: std.text.show(err) }
+        required_children: flatline.workflow.decode_members(cell_str(rs, row, 11, "required_children_json")?)?
     }
 }

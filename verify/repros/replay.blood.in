@@ -1,0 +1,107 @@
+// Real demo driver, engine-generated signals only. A synthetic provider
+// records accepted operations before the worker settles the corresponding ticket.
+priv fn advance_order(mode: str, mut receipts: Vec<str>) needs {
+    flatline.workflow.Store, flatline.runner.WorkflowDriver, std.sys.Clock,
+} fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError, flatline.admin.Error } {
+    let ttl: u64 = 120_000_000_000
+    let order = submit_order_workflow(CreateOrderRequest {
+        order_id: mode.clone(), customer_id: "buyer", amount_cents: 1200
+    })?
+    assert !order.deduplicated
+    let id = order.workflow_id.clone()
+    let initial = flatline.workflow.Store.list_intents(id)?
+    assert initial.len() == 1 && initial[0].activity_name == "reserve_inventory"
+    let reserve = flatline.workflow.begin_activity(initial[0].idempotency_key, "stock", ttl)?
+    receipts.push("reserve:R")
+    let _ = flatline.workflow.complete_activity(move reserve, r#"{"reservation_id":"R"}"#)?
+    let first = flatline.workflow.claim_signals(.Some(id.clone()), "driver", ttl, 1)?
+    assert first.len() == 1
+    let _ = flatline.runner.WorkflowDriver.deliver_signal(id, WORKFLOW_TYPE, first[0])?
+    let key = ""
+    for item in flatline.workflow.Store.list_intents(id)? {
+        if item.activity_name == "charge_payment" { key = item.idempotency_key.clone() }
+    }
+    assert !key.is_empty()
+    let rejected = flatline.workflow.begin_activity(key, "payment", ttl)?
+    let dead = flatline.workflow.dead_letter_activity(move rejected, "declined before capture")?
+    assert dead.attempt == 1
+    let old = flatline.workflow.claim_signals(.Some(id.clone()), "a", ttl, 1)?
+    assert old.len() == 1 && old[0].signal_name == flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER
+    let proof = flatline.workflow.OperatorEvidence { actor: "reviewer", reference: "declined-1" }
+    let before = flatline.workflow.Store.audit_log(id)?
+    assert (try flatline.workflow.replay_dead_letter(key, 2, "wrong", proof)) is .Err(.Store(.StaleAttempt { .. }))
+    assert flatline.workflow.Store.load_intent(key)? == dead
+    assert flatline.workflow.Store.audit_log(id)? == before
+    if mode == "decline" || mode == "undo-first" {
+        let _ = flatline.runner.WorkflowDriver.deliver_signal(id, WORKFLOW_TYPE, old[0])?
+    }
+    if mode != "decline" && mode != "undo-first" {
+        let pending = flatline.workflow.replay_dead_letter(key, 1, "retry authorised", proof)?
+        assert pending.status == .Pending
+        let retry = flatline.workflow.begin_activity(key, "replacement", ttl)?
+        if mode == "uncertain" {
+            let parked = flatline.workflow.mark_unknown_outcome(move retry, "lost reply")?
+            assert parked.attempt == 2 && parked.status == .UnknownOutcome
+            assert (try flatline.workflow.reconcile_intent(key, 1, .ConfirmedFailed { error_detail: "old" }, proof)) is .Err(.Store(.StaleAttempt { .. }))
+        } else {
+            receipts.push("capture:P")
+            let paid = flatline.workflow.complete_activity(move retry, r#"{"payment_id":"P"}"#)?
+            assert paid.status == .Succeeded && paid.attempt == 2
+        }
+        let fresh = flatline.workflow.claim_signals(.Some(id.clone()), "b", ttl, 1)?
+        assert fresh.len() == 1
+        if mode == "new-first" {
+            let _ = flatline.runner.WorkflowDriver.deliver_signal(id, WORKFLOW_TYPE, fresh[0])?
+            let _ = flatline.runner.WorkflowDriver.deliver_signal(id, WORKFLOW_TYPE, old[0])?
+        } else {
+            let _ = flatline.runner.WorkflowDriver.deliver_signal(id, WORKFLOW_TYPE, old[0])?
+            let _ = flatline.runner.WorkflowDriver.deliver_signal(id, WORKFLOW_TYPE, fresh[0])?
+        }
+    }
+    for item in flatline.workflow.Store.list_intents(id)? {
+        if item.activity_name == "release_inventory" {
+            assert item.payload_json.contains(r#""reservation_id":"R""#)
+            let release = flatline.workflow.begin_activity(item.idempotency_key, "warehouse", ttl)?
+            receipts.push("release:R")
+            let _ = flatline.workflow.complete_activity(move release, r#"{"released":"R"}"#)?
+            let ack = flatline.workflow.claim_signals(.Some(id.clone()), "warehouse-driver", ttl, 1)?
+            assert ack.len() == 1
+            let _ = flatline.runner.WorkflowDriver.deliver_signal(id, WORKFLOW_TYPE, ack[0])?
+        }
+    }
+    if mode == "undo-first" {
+        let replay = try flatline.workflow.replay_dead_letter(key, 1, "retry after release", proof)
+        if replay is .Ok(_) {
+            let retry = flatline.workflow.begin_activity(key, "late", ttl)?
+            receipts.push("capture:P")
+            let _ = flatline.workflow.complete_activity(move retry, r#"{"payment_id":"P"}"#)?
+            let late = flatline.workflow.claim_signals(.Some(id.clone()), "late-driver", ttl, 1)?
+            assert late.len() == 1
+            let _ = flatline.runner.WorkflowDriver.deliver_signal(id, WORKFLOW_TYPE, late[0])?
+        } else {
+            assert replay is .Err(.Store(.InvalidState { .. }))
+        }
+    }
+}
+
+priv fn inspect_order(mode: str, receipts: Vec<str>) -> str needs {
+    flatline.workflow.Store, std.sys.Clock,
+} fails { flatline.workflow.WorkflowError, flatline.workflow.StoreError } {
+    let id = "order:$mode"
+    let (env, state) = flatline.workflow.load_state<OrderState>(id, ORDER_SCHEMA_VERSION, identity_upcast)?
+    let items = flatline.workflow.Store.list_intents(id)?
+    let log = flatline.workflow.Store.audit_log(id)?
+    let claims = flatline.workflow.claim_signals(.Some(id.clone()), "inspector", 1_000_000_000, 10)?
+    assert claims.is_empty()
+    let summary = "${state.phase}/${env.revision}/${state.payment_id}"
+    for item in items {
+        summary.push(" ${item.activity_name}:${item.status}@${item.attempt}")
+    }
+    for event in log {
+        if event.kind == .TransitionAccepted || event.kind == .TransitionIgnored {
+            summary.push(" ${event.kind}:${event.event_name}")
+        }
+    }
+    summary.push(" ledger=${std.text.join(receipts, ",")}")
+    summary
+}

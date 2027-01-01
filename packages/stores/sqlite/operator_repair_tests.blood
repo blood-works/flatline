@@ -1,0 +1,64 @@
+namespace flatline.store.sqlite
+
+test "sqlite operator repair and quarantine preserve evidence after two reopens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("flatline-repair")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("start.db")?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        {
+            let store = Store.open(path)?
+            defer Store.close(move store)
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            provide { Store.Sqlite(store.handle()) } {
+                flatline.store.conformance.seed_operator_repair()?
+                let _ = db.exec(
+                    "CREATE TRIGGER stop_correction AFTER INSERT ON audit_log WHEN NEW.kind = 'ActivityReconciled' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+                )?
+                let row = flatline.workflow.Store.list_intents("release")?[0].clone()
+                scope {
+                    let worker = fork {
+                        try flatline.workflow.Store.claim_intent(row.idempotency_key, "racing", 0, 1000000000)
+                    }
+                    let verification = try flatline.store.conformance.verify_rollback_release()
+                    let attempted = std.tasks.Task.join_ok(move worker)
+                    assert attempted is .Err(.NotClaimable { .. })
+                    assert verification.is_ok()
+                }
+                let _ = db.exec("DROP TRIGGER stop_correction")?
+                let _ = flatline.workflow.reconcile_intent(
+                    row.idempotency_key, 1, .ConfirmedNotExecuted,
+                    flatline.workflow.OperatorEvidence {
+                        actor: "reviewer", reference: "case-17", late_effect_excluded: true
+                    },
+                )?
+                let next = flatline.workflow.Store.claim_intent(row.idempotency_key, "current", 0, 1000000000)?
+                assert next.attempt == 2 && next.payload_json == row.payload_json
+            }
+        }
+        // Both database handles are closed before copying this test journal.
+        let restored = td.join("restored.db")?
+        let _ = std.sys.Fs.copy_file(path, restored)?
+        {
+            let store = Store.open(restored)?
+            defer Store.close(move store)
+            provide { Store.Sqlite(store.handle()) } {
+                flatline.store.conformance.restore_operator_copy()?
+            }
+        }
+        for second in [false, true] {
+            let store = Store.open(restored)?
+            defer Store.close(move store)
+            provide { Store.Sqlite(store.handle()) } {
+                flatline.store.conformance.verify_operator_repair(second)?
+            }
+        }
+        let store = Store.open(path)?
+        defer Store.close(move store)
+        provide { Store.Sqlite(store.handle()) } {
+            assert flatline.workflow.Store.load_workflow("copy")?.definition_version == 0
+            assert flatline.workflow.Store.list_intents("copy")?[0].attempt == 0
+        }
+    }
+}

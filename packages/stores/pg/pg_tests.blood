@@ -103,7 +103,7 @@ test "u64_to_sql_i64 preserves unsigned order across fuzzed pairs" (seed: u64, m
 }
 
 test "pg schema ddl defines all 8 domain tables, COLLATE C keys, and composite indexes" {
-    assert SCHEMA_VERSION == 1
+    assert SCHEMA_VERSION == 2
     assert SCHEMA_LOCK_KEY != 0
 
     let required_tokens: Vec<str> = [
@@ -184,6 +184,7 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
         .Pending,
         .InFlight,
         .Processed,
+        .Parked,
     ]
     for s in signal_statuses {
         assert signal_status_from_str(signal_status_to_str(s))? == s
@@ -211,6 +212,8 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
         .TimerCancelled,
         .SignalEnqueued,
         .SignalProcessed,
+        .SignalParked,
+        .DefinitionMigrated,
         .BarrierCreated,
         .BarrierUpdated,
         .BarrierCompleted,
@@ -291,6 +294,8 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
             text_cell(r#"{"ok":true}"#),
             u64_cell(0),
             u64_cell(std.u64.MAX),
+            text_cell("1"),
+            text_cell("Open"),
         ],
         [
             text_cell("wf-2"),
@@ -304,6 +309,8 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
             text_cell("{}"),
             u64_cell(10),
             u64_cell(20),
+            text_cell("8"),
+            text_cell("Completed"),
         ],
     ])
     let wf = decode_workflow_row(wf_rs, 0)?
@@ -323,6 +330,10 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
     let wf2 = decode_workflow_row(wf_rs, 1)?
     assert wf2.dedupe_key == "dk-unique"
     assert wf2.schema_version == std.u32.MAX
+    assert wf2.definition_version == 8 && wf2.closure == .Completed
+    let incomplete = wf_rs.rows[0].clone()
+    incomplete.truncate(11)
+    assert_backend_err(try decode_workflow_row(make_query_result([incomplete]), 0))
 
     let intent_rs = make_query_result([
         [
@@ -345,6 +356,7 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
             text_cell("transient"),
             u64_cell(100),
             u64_cell(200),
+            text_cell(""),
         ],
     ])
     let intent = decode_intent_row(intent_rs, 0)?
@@ -451,6 +463,9 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
             u64_cell(900),
             u64_cell(100),
             u64_cell(std.u64.MAX),
+            u64_cell(2),
+            u64_cell(125),
+            text_cell("w-1"),
         ],
     ])
     let sig = decode_signal_row(sig_rs, 0)?
@@ -464,6 +479,9 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
         lease_expires_at_ns: 900
         created_at_ns: 100
         processed_at_ns: std.u64.MAX
+        claim_generation: 2
+        claimed_at_ns: 125
+        processed_by: "w-1"
     }
 
     let bar_rs = make_query_result([
@@ -479,6 +497,7 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
             text_cell("t"),
             u64_cell(10),
             u64_cell(std.u64.MAX),
+            text_cell("[]"),
         ],
         [
             text_cell("b-2"),
@@ -492,6 +511,7 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
             text_cell("f"),
             u64_cell(10),
             u64_cell(10),
+            text_cell(r#"["a","b","c","d","e"]"#),
         ],
     ])
     let bar = decode_barrier_row(bar_rs, 0)?
@@ -509,7 +529,7 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
         updated_at_ns: std.u64.MAX
     }
     let bar2 = decode_barrier_row(bar_rs, 1)?
-    assert !bar2.completed
+    assert !bar2.completed && bar2.required_children == ["a", "b", "c", "d", "e"]
 
     let audit_rs = make_query_result([
         [
@@ -595,9 +615,9 @@ test "pg codecs round-trip enums, params, row decoders, and reject malformed SQL
 
 test "pg validators reject invalid lease, intent, timer, signal, and barrier inputs" {
     // Lease args.
-    validate_lease_args("worker-1", 1000)?
-    assert_invalid_state_err(try validate_lease_args("", 1000))
-    assert_invalid_state_err(try validate_lease_args("worker-1", 0))
+    flatline.workflow.validate_lease_args("worker-1", 1000)?
+    assert_invalid_state_err(try flatline.workflow.validate_lease_args("", 1000))
+    assert_invalid_state_err(try flatline.workflow.validate_lease_args("worker-1", 0))
 
     // Initial intent.
     let valid_intent = flatline.workflow.ActivityIntent {
@@ -610,8 +630,8 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         payload_json: "{}"
         status: .Pending
     }
-    validate_initial_intent(valid_intent)?
-    assert intent_outbox_signal(valid_intent, 10)? == .None
+    flatline.workflow.validate_initial_intent(valid_intent)?
+    assert flatline.workflow.intent_outbox_signal(valid_intent, 10)? == .None
 
     let succeeded_intent = flatline.workflow.ActivityIntent {
         idempotency_key: "k-1"
@@ -625,7 +645,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         attempt: 1
         output_json: r#"{"done":true}"#
     }
-    let outbox = intent_outbox_signal(succeeded_intent, 50)?
+    let outbox = flatline.workflow.intent_outbox_signal(succeeded_intent, 50)?
     assert outbox is .Some(sig) && sig.signal_name == flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED
 
     let non_pending_intent = flatline.workflow.ActivityIntent {
@@ -638,7 +658,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         payload_json: "{}"
         status: .InFlight
     }
-    assert_invalid_state_err(try validate_initial_intent(non_pending_intent))
+    assert_invalid_state_err(try flatline.workflow.validate_initial_intent(non_pending_intent))
 
     let nonzero_attempt_intent = flatline.workflow.ActivityIntent {
         idempotency_key: "k-1"
@@ -651,7 +671,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         status: .Pending
         attempt: 1
     }
-    assert_invalid_state_err(try validate_initial_intent(nonzero_attempt_intent))
+    assert_invalid_state_err(try flatline.workflow.validate_initial_intent(nonzero_attempt_intent))
 
     let leased_intent = flatline.workflow.ActivityIntent {
         idempotency_key: "k-1"
@@ -664,7 +684,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         status: .Pending
         lease_owner: "w-1"
     }
-    assert_invalid_state_err(try validate_initial_intent(leased_intent))
+    assert_invalid_state_err(try flatline.workflow.validate_initial_intent(leased_intent))
 
     let empty_queue_intent = flatline.workflow.ActivityIntent {
         idempotency_key: "k-1"
@@ -676,7 +696,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         payload_json: "{}"
         status: .Pending
     }
-    assert_invalid_state_err(try validate_intent_fields(empty_queue_intent))
+    assert_invalid_state_err(try flatline.workflow.validate_intent_fields(empty_queue_intent))
 
     // Timer.
     let valid_oneshot_max = flatline.workflow.TimerRecord {
@@ -687,7 +707,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         fire_at_ns: std.u64.MAX
         status: .Scheduled
     }
-    validate_timer(valid_oneshot_max)?
+    flatline.workflow.validate_timer(valid_oneshot_max)?
 
     let valid_timer = flatline.workflow.TimerRecord {
         timer_id: "t-1"
@@ -697,7 +717,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         fire_at_ns: 60_000_000_000
         status: .Scheduled
     }
-    validate_timer(valid_timer)?
+    flatline.workflow.validate_timer(valid_timer)?
 
     let fired_timer = flatline.workflow.TimerRecord {
         timer_id: "t-fired"
@@ -707,7 +727,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         fire_at_ns: 100
         status: .Fired
     }
-    assert_invalid_state_err(try validate_timer(fired_timer))
+    assert_invalid_state_err(try flatline.workflow.validate_timer(fired_timer))
 
     let overflow_cron_timer = flatline.workflow.TimerRecord {
         timer_id: "t-2"
@@ -717,7 +737,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         fire_at_ns: std.i64.MAX.to_u64() + 1
         status: .Scheduled
     }
-    assert_invalid_state_err(try validate_timer(overflow_cron_timer))
+    assert_invalid_state_err(try flatline.workflow.validate_timer(overflow_cron_timer))
 
     let bad_cron_timer = flatline.workflow.TimerRecord {
         timer_id: "t-3"
@@ -727,7 +747,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         fire_at_ns: 60_000_000_000
         status: .Scheduled
     }
-    assert_invalid_state_err(try validate_timer(bad_cron_timer))
+    assert_invalid_state_err(try flatline.workflow.validate_timer(bad_cron_timer))
 
     // Signal.
     let valid_signal = flatline.workflow.SignalRecord {
@@ -736,7 +756,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         signal_name: "wake"
         status: .Pending
     }
-    validate_initial_signal(valid_signal)?
+    flatline.workflow.validate_initial_signal(valid_signal)?
 
     let non_pending_signal = flatline.workflow.SignalRecord {
         signal_id: "s-2"
@@ -744,7 +764,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         signal_name: "wake"
         status: .InFlight
     }
-    assert_invalid_state_err(try validate_initial_signal(non_pending_signal))
+    assert_invalid_state_err(try flatline.workflow.validate_initial_signal(non_pending_signal))
 
     let leased_signal = flatline.workflow.SignalRecord {
         signal_id: "s-3"
@@ -753,7 +773,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         status: .Pending
         lease_owner: "w-1"
     }
-    assert_invalid_state_err(try validate_initial_signal(leased_signal))
+    assert_invalid_state_err(try flatline.workflow.validate_initial_signal(leased_signal))
 
     // Barrier.
     let valid_barrier = flatline.workflow.BatchBarrier {
@@ -762,7 +782,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         completion_event: "batch.done"
         total: 3
     }
-    validate_barrier(valid_barrier)?
+    flatline.workflow.validate_barrier(valid_barrier)?
 
     let zero_total_barrier = flatline.workflow.BatchBarrier {
         barrier_id: "b-2"
@@ -770,7 +790,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         completion_event: "batch.done"
         total: 0
     }
-    assert_invalid_state_err(try validate_barrier(zero_total_barrier))
+    assert_invalid_state_err(try flatline.workflow.validate_barrier(zero_total_barrier))
 
     let nonzero_counter_barrier = flatline.workflow.BatchBarrier {
         barrier_id: "b-3"
@@ -779,7 +799,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         total: 3
         succeeded: 1
     }
-    assert_invalid_state_err(try validate_barrier(nonzero_counter_barrier))
+    assert_invalid_state_err(try flatline.workflow.validate_barrier(nonzero_counter_barrier))
 
     let completed_barrier = flatline.workflow.BatchBarrier {
         barrier_id: "b-4"
@@ -788,7 +808,7 @@ test "pg validators reject invalid lease, intent, timer, signal, and barrier inp
         total: 3
         completed: true
     }
-    assert_invalid_state_err(try validate_barrier(completed_barrier))
+    assert_invalid_state_err(try flatline.workflow.validate_barrier(completed_barrier))
 }
 
 priv fn require_pg_url() -> str needs { std.sys.Env, std.test.Asserts } {
@@ -892,7 +912,7 @@ test "pg init_schema is idempotent and enforces u64.MAX ordering and COLLATE C" 
         pg_store_init_schema(store)?
         store.clear()?
 
-        // Verify schema_meta records SCHEMA_VERSION == "1".
+        // Verify schema_meta records SCHEMA_VERSION == "2".
         let meta = pg_store_query_raw(
             store,
             "SELECT value FROM schema_meta WHERE key = 'schema_version'",
@@ -1129,6 +1149,7 @@ test "pg store passes full flatline.store.conformance suite" {
     } {
         let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_conformance")?
         let store = Store.open_url(url)?
+        store.injected_clock = true
         defer Store.close(move store)
         store.clear()?
         provide { Store.Postgres(store) } {
@@ -1234,7 +1255,9 @@ test "pg store rolls back failed transactions cleanly and works under PgBouncer 
                 payload_json: "{}"
                 created_at_ns: t0
             })?
-            flatline.workflow.Store.ack_signal("sig-done", t0)?
+            let leases = flatline.workflow.Store.claim_pending_signals(.Some("wf-rb"), "w1", t0, 60_000_000_000, 2)?
+            assert leases.len() == 2
+            flatline.workflow.Store.ack_signal(leases[0], t0)?
             assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
                 signal_id: "sig-other"
                 workflow_id: "wf-other"
@@ -1301,7 +1324,7 @@ test "pg store rolls back failed transactions cleanly and works under PgBouncer 
                     timers: [timer1.clone()]
                     cancel_timer_ids: ["tmr-keep"]
                     barrier: .Some(barrier1.clone())
-                    ack_signal_id: .Some("sig-keep")
+                    ack_signal: .Some(leases[1].clone())
                     audit: audit1.clone()
                 },
             )) == .Err(flatline.workflow.StoreError.Conflict {
@@ -1331,7 +1354,7 @@ test "pg store rolls back failed transactions cleanly and works under PgBouncer 
                     timers: [timer1.clone()]
                     cancel_timer_ids: ["tmr-keep"]
                     barrier: .Some(barrier1.clone())
-                    ack_signal_id: .Some("sig-keep")
+                    ack_signal: .Some(leases[1].clone())
                     audit: audit1.clone()
                 },
             )) == .Err(flatline.workflow.StoreError.AlreadyExists { key: "5:wf-rb/1/0/3:job" })
@@ -1356,7 +1379,7 @@ test "pg store rolls back failed transactions cleanly and works under PgBouncer 
                     timers: [timer1.clone(), colliding_timer]
                     cancel_timer_ids: ["tmr-keep"]
                     barrier: .Some(barrier1.clone())
-                    ack_signal_id: .Some("sig-keep")
+                    ack_signal: .Some(leases[1].clone())
                     audit: audit1.clone()
                 },
             )) == .Err(flatline.workflow.StoreError.AlreadyExists { key: "tmr-keep" })
@@ -1370,12 +1393,12 @@ test "pg store rolls back failed transactions cleanly and works under PgBouncer 
                     timers: [timer1.clone()]
                     cancel_timer_ids: ["tmr-keep"]
                     barrier: .Some(barrier1.clone())
-                    ack_signal_id: .Some("sig-done")
+                    ack_signal: .Some(leases[0].clone())
                     audit: audit1.clone()
                 },
             )) == .Err(flatline.workflow.StoreError.AlreadyProcessed { key: "sig-done" })
 
-            // 4. InvalidState (diverging dedupe_key and cross-workflow ack_signal_id)
+            // 4. InvalidState (diverging dedupe_key and cross-workflow ack_signal)
             let wf_hijack = wf1.clone()
             wf_hijack.dedupe_key = "dk-hijack"
             assert (try flatline.workflow.Store.commit_transition(
@@ -1386,7 +1409,7 @@ test "pg store rolls back failed transactions cleanly and works under PgBouncer 
                     timers: [timer1.clone()]
                     cancel_timer_ids: ["tmr-keep"]
                     barrier: .Some(barrier1.clone())
-                    ack_signal_id: .Some("sig-keep")
+                    ack_signal: .Some(leases[1].clone())
                     audit: audit1.clone()
                 },
             )) is .Err(.InvalidState { .. })
@@ -1398,7 +1421,7 @@ test "pg store rolls back failed transactions cleanly and works under PgBouncer 
                     timers: [timer1.clone()]
                     cancel_timer_ids: ["tmr-keep"]
                     barrier: .Some(barrier1.clone())
-                    ack_signal_id: .Some("sig-other")
+                    ack_signal: .Some(flatline.workflow.SignalRecord { signal_id: "sig-other", workflow_id: "wf-other", signal_name: "other" })
                     audit: audit1.clone()
                 },
             )) is .Err(.InvalidState { .. })
@@ -1413,7 +1436,7 @@ test "pg store rolls back failed transactions cleanly and works under PgBouncer 
                     audit: audit1.clone()
                 },
             )) == .Err(flatline.workflow.StoreError.NotFound { key: "wf-missing" })
-            assert (try flatline.workflow.Store.ack_signal("sig-missing", t0))
+            assert (try flatline.workflow.Store.ack_signal(flatline.workflow.SignalRecord { signal_id: "sig-missing", workflow_id: "wf-other", signal_name: "other" }, t0))
                 == .Err(flatline.workflow.StoreError.NotFound { key: "sig-missing" })
             assert (try flatline.workflow.Store.load_workflow("wf-missing"))
                 == .Err(flatline.workflow.StoreError.NotFound { key: "wf-missing" })
@@ -1446,7 +1469,7 @@ test "pg store rolls back failed transactions cleanly and works under PgBouncer 
                 [param_text("sig-keep")],
             )?
             assert sig_keep_rs.rows.len() == 1
-            assert cell_str(sig_keep_rs, 0, 0, "status")? == "Pending"
+            assert cell_str(sig_keep_rs, 0, 0, "status")? == "InFlight"
 
             // Subsequent valid commit succeeds on the reused connection and preserves immutable dedupe_key.
             flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
@@ -1456,7 +1479,7 @@ test "pg store rolls back failed transactions cleanly and works under PgBouncer 
                 timers: [timer1]
                 cancel_timer_ids: ["tmr-keep"]
                 barrier: .Some(barrier1)
-                ack_signal_id: .Some("sig-keep")
+                ack_signal: .Some(leases[1].clone())
                 audit: audit1
             })?
             let committed = flatline.workflow.Store.load_workflow("wf-rb")?
@@ -1484,7 +1507,7 @@ test "pg store persists full durable state across close and reopen" {
         std.sys.Net.Live
         std.sys.Dns.Live
         std.sys.Poll.Live
-        std.sys.Clock.Live
+        std.sys.Clock.Test
         std.sys.Random.Live
         std.sys.TlsRoots.Live
         crypto.Unaudited
@@ -1502,6 +1525,8 @@ test "pg store persists full durable state across close and reopen" {
         // Phase 1: open Store, populate all durable entities, then close completely.
         {
             let store = Store.open_url(url)?
+            store.injected_clock = true
+            std.sys.Clock.Test.advance(std.time.nanos(t0))
             defer Store.close(move store)
             store.clear()?
             provide { Store.Postgres(store) } {
@@ -1600,12 +1625,12 @@ test "pg store persists full durable state across close and reopen" {
                 )?
                 assert hb.progress_json == r#"{"page":42}"#
 
-                // Claim intent 2 with short 5s lease and leave InFlight past expiry.
+                // Leave a short lease for the simulated restart interval.
                 let c_exp = flatline.workflow.Store.claim_intent(
                     key_expire,
                     "worker-2",
                     t0,
-                    5_000_000_000,
+                    1,
                 )?
                 assert c_exp.attempt == 1
 
@@ -1690,6 +1715,8 @@ test "pg store persists full durable state across close and reopen" {
 
         // Phase 2: reopen a fresh Store against the same URL and verify every durable artifact.
         let store2 = Store.open_url(url)?
+        store2.injected_clock = true
+        std.sys.Clock.Test.advance(std.time.nanos(t_restart - t0))
         defer Store.close(move store2)
         provide { Store.Postgres(store2) } {
             // 1. Workflow snapshot & immutable dedupe_key survived restart.
@@ -1787,7 +1814,7 @@ test "pg store persists full durable state across close and reopen" {
                 } else {
                     assert false
                 }
-                flatline.workflow.Store.ack_signal(s.signal_id, t_restart)?
+                flatline.workflow.Store.ack_signal(s, t_restart)?
             }
             assert sig_ids.contains("sig-ext-restart")
             assert sig_ids.contains(expected_unk_sig)
@@ -1844,8 +1871,8 @@ test "pg store persists full durable state across close and reopen" {
             assert bar_sigs[1].signal_id == expected_bar2
             let decoded_bar2 = std.json.decode<flatline.workflow.BatchBarrier>(bar_sigs[1].payload_json)?
             assert decoded_bar2 == b_conv
-            flatline.workflow.Store.ack_signal(expected_bar1, t_restart + 2)?
-            flatline.workflow.Store.ack_signal(expected_bar2, t_restart + 2)?
+            flatline.workflow.Store.ack_signal(bar_sigs[0], t_restart + 2)?
+            flatline.workflow.Store.ack_signal(bar_sigs[1], t_restart + 2)?
 
             // 8. Persisted InFlight signal stays leased until t_sig_lease_exp, then reclaims cleanly.
             assert flatline.workflow.Store.claim_pending_signals(
@@ -1855,6 +1882,7 @@ test "pg store persists full durable state across close and reopen" {
                 10_000_000_000,
                 10,
             )? == []
+            std.sys.Clock.Test.advance(std.time.nanos(t_sig_lease_exp - t_restart))
             let reclaimed_sigs = flatline.workflow.Store.claim_pending_signals(
                 .Some("wf-restart"),
                 "post-restart-owner",
@@ -1869,7 +1897,7 @@ test "pg store persists full durable state across close and reopen" {
             assert reclaimed_sigs[0].status == flatline.workflow.SignalStatus.InFlight
             assert reclaimed_sigs[0].lease_owner == "post-restart-owner"
             assert reclaimed_sigs[0].lease_expires_at_ns == t_sig_lease_exp + 10_000_000_000
-            flatline.workflow.Store.ack_signal("sig-inflight-restart", t_sig_lease_exp)?
+            flatline.workflow.Store.ack_signal(reclaimed_sigs[0], t_sig_lease_exp)?
             assert flatline.workflow.Store.claim_pending_signals(
                 .Some("wf-restart"),
                 "post-restart-owner-2",
@@ -2350,14 +2378,13 @@ test "pg store concurrent SKIP LOCKED claiming never double-claims intents, sign
                 })?
             }
 
-            // Pre-claim the 16 intents with a 1s lease so all 16 are expired at t_now (10s).
-            // Interleave lease_expires_at_ns across workflows to exercise sorted multi-workflow audit locking.
+            // Use server-time leases shorter than one server clock tick.
             for idx in 0u64..expired_keys.len() {
                 let claimed = flatline.workflow.Store.claim_intent(
                     expired_keys[idx],
                     "crashed-worker",
                     t0 + (idx % 4),
-                    1_000_000_000,
+                    1,
                 )?
                 assert claimed.status == flatline.workflow.ActivityStatus.InFlight
             }
@@ -2465,9 +2492,10 @@ priv fn dedupe_race_worker(
     go: std.tasks.CancelSource,
     worker_idx: u64,
     t0: u64,
+    conflict: bool,
 ) -> flatline.workflow.CreateWorkflowResult needs { flatline.workflow.Store, std.tasks.Tasks } fails { flatline.workflow.StoreError } {
     wait_start_barrier(ready, go, 4)
-    let wf_id = "wf-dedupe-$worker_idx"
+    let wf_id = "wf-dedupe-$conflict-$worker_idx"
     flatline.workflow.Store.create_workflow(
         flatline.workflow.SnapshotEnvelope {
             workflow_id: wf_id.clone()
@@ -2475,11 +2503,11 @@ priv fn dedupe_race_worker(
             status_tag: "Init"
             schema_version: 1
             revision: 0
-            state_json: "{\"worker\":$worker_idx}"
+            state_json: if conflict { "{\"worker\":$worker_idx}" } else { "1" }
             created_at_ns: t0
             updated_at_ns: t0
         },
-        .Some("dk-race-1"),
+        .Some(if conflict { "dk-race-2" } else { "dk-race-1" }),
         flatline.workflow.AuditEntry {
             seq: 0
             workflow_id: wf_id
@@ -2567,7 +2595,7 @@ priv fn barrier_race_worker(
 }
 
 priv fn run_dedupe_race(
-    t0: u64,
+    t0: u64, conflict: bool,
 ) -> Vec<Result<flatline.workflow.CreateWorkflowResult, flatline.workflow.StoreError>> needs {
     flatline.workflow.Store,
     std.tasks.Tasks,
@@ -2583,28 +2611,28 @@ priv fn run_dedupe_race(
             defer std.sync.Shared.release_mutex(move r)
             let g = go.share()
             defer std.tasks.CancelSource.close(move g)
-            dedupe_race_worker(r, g, 0, t0)?
+            dedupe_race_worker(r, g, 0, t0, conflict)?
         }
         let t1_task = fork {
             let r = ready.share()
             defer std.sync.Shared.release_mutex(move r)
             let g = go.share()
             defer std.tasks.CancelSource.close(move g)
-            dedupe_race_worker(r, g, 1, t0)?
+            dedupe_race_worker(r, g, 1, t0, conflict)?
         }
         let t2_task = fork {
             let r = ready.share()
             defer std.sync.Shared.release_mutex(move r)
             let g = go.share()
             defer std.tasks.CancelSource.close(move g)
-            dedupe_race_worker(r, g, 2, t0)?
+            dedupe_race_worker(r, g, 2, t0, conflict)?
         }
         let t3_task = fork {
             let r = ready.share()
             defer std.sync.Shared.release_mutex(move r)
             let g = go.share()
             defer std.tasks.CancelSource.close(move g)
-            dedupe_race_worker(r, g, 3, t0)?
+            dedupe_race_worker(r, g, 3, t0, conflict)?
         }
         out.push(std.tasks.Task.join(move t0_task))
         out.push(std.tasks.Task.join(move t1_task))
@@ -2781,7 +2809,7 @@ test "pg store serializes concurrent dedupe, OCC commit conflicts, same-workflow
 
         provide { Store.Postgres(store) } {
             // 1. Dedupe race: 4 workers create distinct workflow_ids with identical dedupe_key.
-            let dedupe_results = run_dedupe_race(t0)
+            let dedupe_results = run_dedupe_race(t0, false)
             let created_count: u64 = 0
             let deduped_count: u64 = 0
             let winner_id = ""
@@ -2810,6 +2838,21 @@ test "pg store serializes concurrent dedupe, OCC commit conflicts, same-workflow
                 assert target == winner_id
             }
             assert flatline.workflow.Store.find_by_dedupe_key("dk-race-1")? == .Some(winner_id)
+
+            // With distinct immutable inputs the other three writers must see a conflict.
+            let conflicts: u64 = 0
+            let different = run_dedupe_race(t0, true)
+            for res in move different {
+                match move res {
+                    .Ok(.Created(_)) => {}
+                    .Err(.AlreadyExists { key }) => {
+                        assert key == "dk-race-2"
+                        conflicts += 1
+                    }
+                    _ => assert false
+                }
+            }
+            assert conflicts == 3
 
             // 2. OCC race: 4 workers race commit_transition 0 -> 1 on wf-occ.
             let occ_init = flatline.workflow.Store.create_workflow(
@@ -3065,6 +3108,10 @@ priv struct PgE2eState {
 }
 
 priv layer PgE2eExecutor: flatline.runner.ActivityExecutor {
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
     fn execute(ctx: flatline.runner.ActivityContext) -> flatline.runner.ActivityOutcome {
         if ctx.is_cancelled() {
             return flatline.runner.ActivityOutcome.UnknownOutcome { reason: "cancelled" }
@@ -3095,12 +3142,12 @@ priv layer PgE2eDriver(
         workflow_id: str,
         workflow_type: str,
         signal: flatline.workflow.SignalRecord,
-    ) fails { flatline.workflow.WorkflowError } {
+    ) -> flatline.runner.SignalDisposition fails { flatline.workflow.WorkflowError } {
         if workflow_type != "pg.e2e" {
-            return
+            return .Unsupported
         }
         if signal.signal_name != flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED {
-            return
+            return .Unsupported
         }
         let intent = std.json.decode<flatline.workflow.ActivityIntent>(signal.payload_json) catch {
             err => fail flatline.workflow.WorkflowError.Envelope(
@@ -3162,7 +3209,7 @@ priv layer PgE2eDriver(
                 expected_revision: env.revision
                 next: next_env
                 intents: [intent2]
-                ack_signal_id: .Some(signal.signal_id.clone())
+                ack_signal: .Some(signal.clone())
                 audit: flatline.workflow.AuditEntry {
                     seq: 0
                     workflow_id: workflow_id.clone()
@@ -3196,7 +3243,7 @@ priv layer PgE2eDriver(
             flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
                 expected_revision: env.revision
                 next: next_env
-                ack_signal_id: .Some(signal.signal_id.clone())
+                ack_signal: .Some(signal.clone())
                 audit: flatline.workflow.AuditEntry {
                     seq: 0
                     workflow_id: workflow_id.clone()
@@ -3210,6 +3257,7 @@ priv layer PgE2eDriver(
             }
             done.cancel()
         }
+        .Committed
     }
 }
 

@@ -311,17 +311,21 @@ test "instrumented store emits all 5 prometheus metrics, otel spans, and structu
         // Reconcile unknown outcome and replay dead letter
         let reconciled = flatline.workflow.Store.reconcile_intent_record(
             claimed_3.idempotency_key,
+            claimed_3.attempt,
             flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
                 output_json: r#"{"reconciled":true}"#
             },
             t2,
+            flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
         )?
         assert reconciled.status == flatline.workflow.ActivityStatus.Succeeded
 
         let replayed = flatline.workflow.Store.replay_dead_letter(
             claimed_2.idempotency_key,
+            claimed_2.attempt,
             t2,
             "operator retry",
+            flatline.workflow.OperatorEvidence { actor: "fixture", reference: "test-review" },
         )?
         assert replayed.status == flatline.workflow.ActivityStatus.Pending
     }
@@ -775,4 +779,131 @@ test "telemetry recorder new, span_processor, observe_activity_duration, and coo
         }
         assert saw_claim_timers
     }
+}
+
+test "instrumented store logs and records metrics and spans for start_workflow and migrate_definition" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let recorder = Recorder.new_seeded(Config {}, 101)?
+    defer Recorder.close(move recorder)
+
+    let ring_buf = log.Ring.Buffer.new(256)
+    defer log.Ring.Buffer.close(move ring_buf)
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        log.Ring(ring_buf)
+        flatline.workflow.Store.Memory(store.handle())
+        Store.Instrumented(recorder)
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(20))
+
+        // 1. Created
+        assert flatline.store.conformance.submit_purchase("order-1", "wf-start-1", 10_000, "sig-start-1")? is .Created(_)
+        // 2. Deduplicated retry
+        assert flatline.store.conformance.submit_purchase("order-1", "wf-start-dup", 10_000, "sig-start-dup")? is .Deduplicated { .. }
+        // 3. Mismatched input on same dedupe_key -> AlreadyExists error
+        assert (try flatline.store.conformance.submit_purchase("order-1", "wf-start-bad", 50_000, "sig-start-bad"))
+            is .Err(.Store(.AlreadyExists { .. }))
+
+        // 4. Migrate definition 1 -> 2, then stale retry -> Conflict, then quarantine 2 -> 0
+        let mig = flatline.workflow.DefinitionMigration {
+            workflow_id: "wf-start-1"
+            workflow_type: "purchase"
+            expected_revision: 1
+            expected_definition: 1
+            target_definition: 2
+            operator: "ops-1"
+            evidence_ref: "chg-101"
+            accepted_activities: ["reserve"]
+            accepted_events: [
+                "submitted",
+                "expiry",
+                flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED,
+                flatline.workflow.SIGNAL_ACTIVITY_FAILED,
+                flatline.workflow.SIGNAL_ACTIVITY_DEAD_LETTER,
+                flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME,
+            ]
+        }
+        flatline.workflow.Store.migrate_definition(mig)?
+        assert (try flatline.workflow.Store.migrate_definition(mig)) is .Err(.Conflict { .. })
+        flatline.workflow.quarantine_workflow(
+            "wf-start-1",
+            2,
+            flatline.workflow.OperatorEvidence { actor: "ops-1", reference: "inc-202" },
+        )?
+    }
+
+    let prom = recorder.export_prometheus()
+    assert find_prom_sample_value(prom, r#"flatline_transitions_total{outcome="accepted"} "#) == .Some("1")
+    assert find_prom_sample_value(prom, r#"flatline_transitions_total{outcome="error"} "#) == .Some("1")
+
+    let spans = recorder.drain_spans()
+    assert has_span_with_status_and_attr(
+        spans.view_of(),
+        "flatline.store.start_workflow",
+        ExpectedSpanStatus.Ok,
+        "result",
+        "created",
+    )
+    assert has_span_with_status_and_attr(
+        spans.view_of(),
+        "flatline.store.start_workflow",
+        ExpectedSpanStatus.Ok,
+        "result",
+        "deduplicated",
+    )
+    assert has_span_with_status_and_attr(
+        spans.view_of(),
+        "flatline.store.start_workflow",
+        ExpectedSpanStatus.Error,
+        "outcome",
+        "error",
+    )
+    assert has_span_with_status_and_attr(
+        spans.view_of(),
+        "flatline.store.migrate_definition",
+        ExpectedSpanStatus.Ok,
+        "workflow_id",
+        "wf-start-1",
+    )
+    assert has_span_with_status_and_attr(
+        spans.view_of(),
+        "flatline.store.migrate_definition",
+        ExpectedSpanStatus.Error,
+        "workflow_id",
+        "wf-start-1",
+    )
+
+    let logs = ring_buf.drain()
+    let saw_start_created = false
+    let saw_start_dedup = false
+    let saw_start_err = false
+    let saw_mig_ok = false
+    let saw_mig_quarantine = false
+    let saw_mig_err = false
+    for rec in logs {
+        if rec.level == std.log.Level.Info && rec.msg == "workflow started" && log_has_str_field(rec, "workflow_id", "wf-start-1") {
+            saw_start_created = true
+        }
+        if rec.level == std.log.Level.Info && rec.msg == "workflow start deduplicated" && log_has_str_field(rec, "existing_workflow_id", "wf-start-1") {
+            saw_start_dedup = true
+        }
+        if rec.level == std.log.Level.Warn && rec.msg == "start_workflow failed" && log_has_str_field(rec, "outcome", "error") {
+            saw_start_err = true
+        }
+        if rec.level == std.log.Level.Info && rec.msg == "workflow definition migrated" && log_has_str_field(rec, "operator", "ops-1") {
+            saw_mig_ok = true
+        }
+        if rec.level == std.log.Level.Warn && rec.msg == "workflow definition quarantined" && log_has_str_field(rec, "evidence_ref", "inc-202") {
+            saw_mig_quarantine = true
+        }
+        if rec.level == std.log.Level.Warn && rec.msg == "migrate_definition failed" && log_has_str_field(rec, "workflow_id", "wf-start-1") {
+            saw_mig_err = true
+        }
+    }
+    assert saw_start_created && saw_start_dedup && saw_start_err
+    assert saw_mig_ok && saw_mig_quarantine && saw_mig_err
 }

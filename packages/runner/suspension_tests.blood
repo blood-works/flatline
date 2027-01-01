@@ -1,0 +1,84 @@
+namespace flatline.runner
+
+@derive(Copy)
+priv struct Resources {
+    held: u64 = 0
+    acquired: u64 = 0
+    released: u64 = 0
+    last_generation: u64 = 0
+}
+
+priv fn release_slot(counter: std.sync.Shared<std.sync.Mutex<Resources>>) {
+    std.sync.Shared.with_mutex(counter) { mut pool =>
+        pool.held -= 1
+        pool.released += 1
+    }
+}
+
+priv layer SuspendedDriver(move counter: std.sync.Shared<std.sync.Mutex<Resources>>): WorkflowDriver {
+    fn deliver_signal(
+        _id: str,
+        _kind: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        let free = std.sync.Shared.with_mutex(counter) { mut pool =>
+            if pool.held == 0 && signal.claim_generation == pool.last_generation + 1 {
+                pool.held += 1
+                pool.acquired += 1
+                pool.last_generation = signal.claim_generation
+                true
+            } else { false }
+        }
+        if !free {
+            fail flatline.workflow.WorkflowError.Store(flatline.workflow.StoreError.InvalidState { detail: "slot unavailable" })
+        }
+        return finish_suspension(counter, signal)
+    }
+}
+
+priv fn finish_suspension(
+    counter: std.sync.Shared<std.sync.Mutex<Resources>>,
+    signal: flatline.workflow.SignalRecord,
+) -> SignalDisposition {
+    defer release_slot(counter)
+    if signal.signal_id != "wake" || signal.payload_json != "42" { return .Unsupported }
+    if signal.claim_generation <= 64 { return .Unsupported }
+    .Handled
+}
+
+test "suspended delivery releases its only handler slot through repeated reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-suspend")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("suspend.db")?
+        let counter = std.sync.Shared.new_mutex(Resources {})
+        defer std.sync.Shared.release_mutex(move counter)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        for generation in 1u64..66 {
+            let store = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()), SuspendedDriver(counter.share()) } {
+                if generation == 1 {
+                    let _ = seed_workflow_with_intents("waiting", "docs", [])?
+                    assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+                        workflow_id: "waiting", signal_id: "wake", signal_name: "approve", payload_json: "42"
+                    })?
+                }
+                let result = run_signal_pump_once("worker", 100, 1)?
+                assert result.claimed == 1 && result.delivered == (if generation == 65 { 1u64 } else { 0u64 })
+                assert run_signal_pump_once("worker", 100, 1)?.claimed == 0
+                assert flatline.workflow.Store.audit_log("waiting")?.len() == 2 + result.delivered
+            }
+            assert std.sync.Shared.with_mutex(counter) { mut pool =>
+                pool.held == 0 && pool.released == generation && pool.acquired == generation
+            }
+            std.sys.Clock.Test.advance(std.time.nanos(100))
+        }
+        let last = flatline.store.sqlite.Store.open(path)?
+        defer flatline.store.sqlite.Store.close(move last)
+        provide { flatline.store.sqlite.Store.Sqlite(last.handle()), SuspendedDriver(counter.share()) } {
+            assert run_signal_pump_once("worker", 100, 1)?.claimed == 0
+            assert flatline.workflow.Store.audit_log("waiting")?.len() == 3
+        }
+    }
+}

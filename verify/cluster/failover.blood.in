@@ -1,0 +1,184 @@
+namespace flatline.example.demo
+
+// FL-37. Installed only in a disposable demo package. The supervisor owns the
+// provider and decides when to release each process or drop its reply.
+priv const KEY: str = "5:batch/1/0/6:charge"
+priv const TICK: u64 = 60_000_000_000
+
+priv fn note(revision: u64, kind: flatline.workflow.AuditKind) -> flatline.workflow.AuditEntry {
+    flatline.workflow.AuditEntry { workflow_id: "batch", revision, kind, seq: 0, at_ns: 1 }
+}
+
+priv fn wait_for_supervisor(message: str) needs { std.sys.Stdio } fails {
+    std.sys.IoError, flatline.workflow.StoreError,
+} {
+    std.sys.Stdio.write_out(std.bytes.of_str("$message\n"))?
+    let gate = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in_max(mut gate, 1)? != 1 {
+        fail flatline.workflow.StoreError.InvalidState { detail: "missing supervisor" }
+    }
+}
+
+priv fn step(name: str) -> str needs { flatline.workflow.Store, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails {
+    std.sys.IoError, flatline.workflow.StoreError, std.json.Bad,
+} {
+    let now = std.sys.Clock.wall().ns.to_u64()
+    let owner = std.sys.Env.var("FAULT_OWNER") ?? "old"
+    match name {
+        "create" => {
+            let _ = flatline.workflow.Store.create_workflow(flatline.workflow.SnapshotEnvelope {
+                workflow_id: "batch", workflow_type: "fault", schema_version: 1, revision: 0, state_json: "0"
+            }, .Some("order-1"), note(0, .Initialized))?
+        }
+        "read" => {
+            let env = flatline.workflow.Store.load_workflow("batch")?
+            let rows = flatline.workflow.Store.list_intents("batch")?
+            let log = flatline.workflow.Store.audit_log("batch")?
+            return "READ ${std.json.encode(env)} ${std.json.encode(rows)} ${std.json.encode(log)}"
+        }
+        "start" => {
+            let next = flatline.workflow.Store.load_workflow("batch")?
+            next.revision = 1
+            next.state_json = "1"
+            let intent = flatline.workflow.ActivityIntent {
+                workflow_id: "batch", workflow_revision: 1, cmd_index: 0, idempotency_key: KEY,
+                activity_name: "charge", status: .Pending,
+                payload_json: r#"{"scope":"shop","operation":"order-1","amount":12}"#
+            }
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0, next, intents: [intent], audit: note(1, .TransitionAccepted)
+            })?
+        }
+        "lookup" => {
+            let row = flatline.workflow.Store.load_intent(KEY)?
+            if row.status != .Succeeded { return "UNRESOLVED" }
+            return "FOUND ${row.idempotency_key} ${row.attempt} ${row.output_json}"
+        }
+        "claim" => {
+            let _ = flatline.workflow.Store.claim_intent(KEY, owner, now, 100)?
+        }
+        "send" | "heartbeat" => {
+            let row = flatline.workflow.Store.load_intent(KEY)?
+            let checked = flatline.workflow.Store.heartbeat_intent(KEY, row.attempt, owner, now, 100, .None)?
+            if name == "send" {
+                wait_for_supervisor("READY")?
+                wait_for_supervisor("REQUEST ${std.json.encode(checked)}")?
+                let audit = note(1, .ActivityCompleted)
+                audit.idempotency_key = KEY
+                checked.status = .Succeeded
+                checked.output_json = "42"
+                flatline.workflow.Store.update_intent(checked.attempt, owner, checked, audit)?
+            }
+        }
+        "cached" | "finish" => {
+            let next = flatline.workflow.Store.load_workflow("batch")?
+            let row = flatline.workflow.Store.load_intent(KEY)?
+            if name == "cached" {
+                wait_for_supervisor("CACHED ${next.revision} ${row.attempt} ${row.lease_owner}")?
+                let fresh = flatline.workflow.Store.load_workflow("batch")?
+                let current = flatline.workflow.Store.load_intent(KEY)?
+                if fresh.revision == next.revision || current.attempt == row.attempt {
+                    return "UNCHANGED"
+                }
+                let audit = note(1, .ActivityCompleted)
+                audit.idempotency_key = KEY
+                row.status = .Succeeded
+                row.output_json = "99"
+                let write = try flatline.workflow.Store.update_intent(row.attempt, owner, row, audit)
+                match write {
+                    .Err(flatline.workflow.StoreError.StaleAttempt { expected_attempt: 1, actual_attempt: 2 }) =>
+                        std.sys.Stdio.write_out(std.bytes.of_str("STALE 1 2\n"))?
+                    _ => return "MISSING-STALE-ATTEMPT"
+                }
+            } else if row.status != .Succeeded || row.output_json != "42" {
+                return "NO-RECEIPT"
+            }
+            let rev = next.revision
+            next.revision = rev + 1
+            next.state_json = if name == "cached" { "99" } else { "42" }
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: rev, next, audit: note(rev + 1, .TransitionAccepted)
+            })?
+        }
+        "recover" => {
+            let _ = flatline.workflow.Store.recover_expired(.None, now, 10)?
+        }
+        "negative" | "review" => {
+            let retired = name == "negative"
+            let outcome = if retired { flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted }
+                else { flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded { output_json: "42" } }
+            let _ = flatline.workflow.Store.reconcile_intent_record(KEY, 1, outcome, now,
+                flatline.workflow.OperatorEvidence {
+                    actor: "fixture-reviewer", late_effect_excluded: retired,
+                    reference: if retired { "sender-retired" } else { "shop/order-1/42" }
+                })?
+        }
+        "schedule" => flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+            workflow_id: "batch", timer_id: "cron", event_name: "wake", fire_at_ns: TICK,
+            kind: .Cron { expr: "* * * * *", missed: .CatchUp }
+        })?
+        "fire" => {
+            let rows = flatline.workflow.Store.claim_due_timers(TICK, 1)?
+            return "FIRED ${rows.len()}"
+        }
+        "receive" => {
+            let rows = flatline.workflow.Store.claim_pending_signals(.Some("batch"), owner, now, 100, 1)?
+            return "CLAIMED ${rows.len()}"
+        }
+        "ack" => {
+            let claim = std.json.decode<flatline.workflow.SignalRecord>(std.sys.Env.var("FAULT_APPROVAL") ?? "")?
+            flatline.workflow.Store.ack_signal(claim, now)?
+        }
+        _ => return "BAD-STEP"
+    }
+    "COMMIT"
+}
+
+priv fn run() needs { flatline.workflow.Store, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, flatline.workflow.StoreError, std.json.Bad } {
+    let name = std.sys.Env.var("FAULT_STEP") ?? ""
+    let result = step(name) catch {
+        flatline.workflow.StoreError.Conflict { .. } => "CONFLICT"
+        flatline.workflow.StoreError.NotClaimable { .. } => "NOT-CLAIMABLE"
+        flatline.workflow.StoreError.InvalidState { detail } => "INVALID $detail"
+        flatline.workflow.StoreError.Backend { detail } => "BACKEND $detail"
+        err => fail err
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("$result\n"))?
+    if name != "read" {
+        let _ = std.sys.Stdio.read_all_bytes(1)?
+    }
+}
+
+pub fn main() fails { std.sys.IoError, flatline.workflow.StoreError, std.json.Bad } {
+    provide {
+        std.sys.SystemFs
+        std.sys.Clock.Test
+        std.sys.SystemEnv
+        std.sys.SystemStdio
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.awslc.Sys
+        crypto.awslc.Live
+        tls.awslc.Sys
+        tls.awslc.Live
+    } {
+        let tick = std.json.decode<u64>(std.sys.Env.var("FAULT_NOW") ?? "100") ?? 0
+        std.sys.Clock.Test.advance(std.time.nanos(tick))
+        if std.sys.Env.var("FLATLINE_PG_URL") is .Some(url) {
+            let store = flatline.store.pg.Store.open_url(url)?
+            defer flatline.store.pg.Store.close(move store)
+            provide { flatline.store.pg.Store.Postgres(store) } {
+                run()?
+            }
+        } else {
+            let store = flatline.store.sqlite.Store.open("journal.db")?
+            defer flatline.store.sqlite.Store.close(move store)
+            provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                run()?
+            }
+        }
+    }
+}

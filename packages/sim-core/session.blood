@@ -548,11 +548,12 @@ priv fn simulate_hard_sigkill_crash_with_ttl(
                 s.hard_crashes_injected = std.u64.saturating_add(s.hard_crashes_injected, 1)
                 let after_effect = s.rng.chance_pct(50)
                 if after_effect {
-                    let _ = execute_world_intent(
+                    let _ = execute_world_intent_attempt(
                         s.world,
                         intent.idempotency_key,
                         intent.activity_name,
                         intent.payload_json,
+                        intent.attempt,
                     )
                     record_chaos_event(
                         mut s,
@@ -754,7 +755,7 @@ priv fn send_clearing_webhook_tolerant(
     signal_id: str,
     settled: bool,
     reason: str,
-) -> Option<bool> needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+) -> Option<bool> needs { flatline.workflow.Store } fails { Error } {
     let res = try send_clearing_webhook(workflow_id, signal_id, settled, reason)
     match res {
         .Ok(inserted) => .Some(inserted)
@@ -774,7 +775,7 @@ priv fn send_doc_webhook_tolerant(
     approved: bool,
     reviewer: str,
     text_or_reason: str,
-) -> Option<bool> needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+) -> Option<bool> needs { flatline.workflow.Store } fails { Error } {
     let res = try send_doc_review_webhook(workflow_id, signal_id, approved, reviewer, text_or_reason)
     match res {
         .Ok(inserted) => .Some(inserted)
@@ -790,7 +791,7 @@ priv fn send_doc_webhook_tolerant(
 
 priv fn drive_external_webhooks(
     mut s: Session,
-) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+) -> u64 needs { flatline.workflow.Store } fails { Error } {
     let enqueued: u64 = 0
     let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
         limit: SIM_LIST_LIMIT
@@ -1025,7 +1026,7 @@ priv fn reconcile_and_replay_once(
             if intent.status != flatline.workflow.ActivityStatus.UnknownOutcome {
                 continue
             }
-            let outcome = match s.world.check_execution(intent.idempotency_key) {
+            let outcome = match world_exclude_attempt(s.world, intent.idempotency_key, intent.attempt) {
                 .Some(exec) => match exec.truth {
                     .Succeeded => flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
                         output_json: exec.output_json
@@ -1037,7 +1038,7 @@ priv fn reconcile_and_replay_once(
                 }
                 .None => flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted
             }
-            let rec_res = try flatline.workflow.reconcile_intent(intent.idempotency_key, outcome)
+            let rec_res = try flatline.workflow.reconcile_intent(intent.idempotency_key, intent.attempt, outcome, flatline.workflow.OperatorEvidence { actor: "simulation", reference: "external-world", late_effect_excluded: true })
             match rec_res {
                 .Ok(_) => {
                     s.reconciliations = std.u64.saturating_add(s.reconciliations, 1)
@@ -1074,7 +1075,9 @@ priv fn reconcile_and_replay_once(
     for dlq in dlqs {
         let rep_res = try flatline.workflow.replay_dead_letter(
             dlq.idempotency_key,
+            dlq.attempt,
             "sim_operator_replay",
+            flatline.workflow.OperatorEvidence { actor: "simulation", reference: "replay-policy" },
         )
         match rep_res {
             .Ok(_) => {
@@ -1763,14 +1766,17 @@ pub fn Session.prepare_soak_drain(
 }
 
 /// Execute one webhook/reconcile/counter poll round while live runner pools drain.
-/// Returns `(all_terminal && active_intents == 0, webhook_actions, rec_actions)`.
+/// Returns `(all_terminal && active_intents == 0 && no_pending_delivery, webhook_actions, rec_actions)`.
 pub fn Session.step_soak_drain_round(
     mut s: Session,
 ) -> (bool, u64, u64) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
     let webhook_actions = drive_external_webhooks(mut s)?
     let rec_actions = reconcile_and_replay_once(mut s)?
     let (all_terminal, active_intents) = refresh_cached_counters(mut s)?
-    (all_terminal && active_intents == 0, webhook_actions, rec_actions)
+    let pending = flatline.workflow.Store.pending_delivery(wall_now_ns()) catch {
+        err => fail Error.Store(err)
+    }
+    (all_terminal && active_intents == 0 && pending.is_none(), webhook_actions, rec_actions)
 }
 
 /// Verify all 6 global invariants with `require_drained: true` and build the final soak `Report`.
@@ -2767,7 +2773,7 @@ priv fn run_interactive_reconcile_and_replay(
                     "confirmed_not_executed",
                 )
             }
-            let _ = flatline.workflow.reconcile_intent(intent.idempotency_key, outcome) catch {
+            let _ = flatline.workflow.reconcile_intent(intent.idempotency_key, intent.attempt, outcome, flatline.workflow.OperatorEvidence { actor: "simulation", reference: "external-world", late_effect_excluded: true }) catch {
                 err => fail Error.Workflow(err)
             }
             s.session.reconciliations = std.u64.saturating_add(s.session.reconciliations, 1)
@@ -2800,7 +2806,9 @@ priv fn run_interactive_reconcile_and_replay(
     for dlq in dlqs {
         let _ = flatline.workflow.replay_dead_letter(
             dlq.idempotency_key,
+            dlq.attempt,
             "interactive_operator_replay",
+            flatline.workflow.OperatorEvidence { actor: "simulation", reference: "replay-policy" },
         ) catch {
             err => fail Error.Workflow(err)
         }
@@ -2829,7 +2837,7 @@ priv fn run_interactive_reconcile_and_replay(
 priv fn drive_interactive_webhooks(
     mut s: InteractiveSession,
     mut events: Vec<VisualEvent>,
-) needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+) needs { flatline.workflow.Store } fails { Error } {
     let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
         limit: SIM_LIST_LIMIT
     }) catch {
@@ -3271,7 +3279,7 @@ pub fn InteractiveSession.inject_vault_power_cut(
 /// `inserted: bool` dedupe result (degrading cleanly when no matching workflow exists yet).
 pub fn InteractiveSession.inject_duplicate_webhook(
     mut s: InteractiveSession,
-) -> FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { Error } {
+) -> FramePacket needs { flatline.workflow.Store } fails { Error } {
     let events: Vec<VisualEvent> = []
     let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter {
         limit: SIM_LIST_LIMIT

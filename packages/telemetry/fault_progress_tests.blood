@@ -1,0 +1,58 @@
+namespace flatline.telemetry
+
+// Telemetry deliberately has no live scheduler capability. Replay the two
+// endpoints of the concurrent progress test on either side of the commit.
+priv fn observed_receipt(inspect: bool) -> (
+    flatline.workflow.ActivityIntent,
+    Vec<flatline.workflow.AuditEntry>,
+    Vec<flatline.workflow.SignalRecord>,
+) needs {
+    flatline.workflow.Store, std.test.Asserts,
+} fails { flatline.workflow.StoreError } {
+    let key = "8:wf-proto/1/0/6:charge"
+    let at = 1_000_000_000u64
+    flatline.store.conformance.seed_protocol_fixture(at)?
+    let _ = flatline.workflow.Store.claim_intent(key, "sender", at, 10_000_000_000)?
+    let active = flatline.workflow.Store.heartbeat_intent(key, 1, "sender", at, 10_000_000_000, .Some("50"))?
+    if inspect { assert flatline.workflow.Store.load_intent(key)? == active }
+    let result = active.clone()
+    result.status = .Succeeded
+    result.output_json = "42"
+    result.lease_owner = ""
+    result.lease_expires_at_ns = 0
+    flatline.workflow.Store.update_intent(1, "sender", result, flatline.workflow.AuditEntry {
+        seq: 0, workflow_id: "wf-proto", revision: 1, at_ns: at, kind: .ActivityCompleted, idempotency_key: key.clone(),
+    })?
+    if inspect { assert flatline.workflow.Store.load_intent(key)? == result }
+    assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+        signal_id: "next", workflow_id: "wf-proto", signal_name: "receipt", payload_json: "43", created_at_ns: at + 1,
+    })?
+    let history = flatline.workflow.Store.audit_log("wf-proto")?
+    let signals = flatline.workflow.Store.claim_pending_signals(.None, "consumer", at + 1, 10_000_000_000, 10)?
+    assert history.len() == 4 && history[3].kind == .ActivityCompleted
+    assert signals.len() == 2 && signals[0].signal_name == "activity.succeeded" && signals[1].signal_id == "next"
+    assert signals[0].claim_generation == 1 && signals[1].claim_generation == 1
+    (flatline.workflow.Store.load_intent(key)?, history, signals)
+}
+
+test "instrumented memory inspection leaves completion and the next signal unchanged" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    let recorder = Recorder.new_seeded(Config {}, 99)?
+    defer Recorder.close(move recorder)
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        flatline.workflow.Store.Memory(store.handle())
+        Store.Instrumented(recorder)
+    } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let control = observed_receipt(false)?
+        store.clear()
+        assert observed_receipt(true)? == control
+        store.clear()
+        flatline.store.conformance.repeated_owner()?
+    }
+    assert recorder.export_prometheus().contains("flatline_transitions_total")
+}

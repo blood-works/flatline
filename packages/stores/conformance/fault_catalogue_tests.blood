@@ -1,0 +1,183 @@
+namespace flatline.store.conformance
+
+@derive(Eq, Show)
+priv struct FirstDifference {
+    prefix: Vec<OrderInput>
+    source: OrderPhase
+    input: OrderInput
+    expected: flatline.state.Transition<OrderPhase, OrderAction>
+    actual: flatline.state.Transition<OrderPhase, OrderAction>
+    enabled: bool
+    command: Option<u64> = .None
+}
+
+priv fn first_difference(m: CoverageMachine, bound: u64) -> Option<FirstDifference> needs { std.test.Asserts } {
+    let model = flatline.state.MachineModel<CoverageMachine, OrderPhase, OrderAction> { machine: m }
+    let visited = 0u64
+    let rows = order_sources()
+    assert rows.len() == 4
+    for row in rows {
+        let source = row.source
+        let enabled = Vec.new<OrderInput>()
+        model.actions(source, mut enabled)
+        for action in enabled {
+            assert order_inputs().contains(action)
+        }
+        for input in order_inputs() {
+            let expected = order_contract(source, input)
+            let trace = flatline.state.run_events(m, source, [input])
+            assert trace.steps.len() == 1
+            let actual = trace.steps[0].transition.clone()
+            let offered = enabled.contains(input)
+            if bound == visited || actual != expected || expected.is_accepted() != offered || actual.is_accepted() != offered {
+                let diff = FirstDifference { prefix: row.prefix.clone(), source, input, expected, actual, enabled: offered }
+                if diff.expected is .Accepted(a) {
+                    if diff.actual is .Accepted(b) {
+                        for i in 0..b.commands.len() {
+                            if i >= a.commands.len() || a.commands[i] != b.commands[i] {
+                                diff.command = .Some(i)
+                                break
+                            }
+                        }
+                        if diff.command.is_none() && b.commands.len() < a.commands.len() {
+                            diff.command = .Some(b.commands.len())
+                        }
+                    }
+                } else if diff.actual is .Accepted(b) {
+                    if !b.commands.is_empty() { diff.command = .Some(0) }
+                }
+                return .Some(move diff)
+            }
+            let successor = model.step(source, input)
+            if expected.is_rejected() {
+                assert successor == .None
+            } else {
+                assert successor == .Some(expected.state_cloned())
+            }
+            assert trace.final_state == expected.state_cloned()
+            match expected {
+                .Accepted(decision) => assert trace.commands == decision.commands
+                _ => assert trace.commands.is_empty()
+            }
+            visited += 1
+        }
+    }
+    assert visited == 48
+    .None
+}
+
+test "independent order catalogue checks all enabled actions and 48 pure decisions" {
+    let inputs = order_inputs()
+    assert inputs.len() == 12
+    for i in 0..inputs.len() {
+        for j in 0..i { assert inputs[i] != inputs[j] }
+    }
+    let rows = order_sources()
+    assert rows[1].prefix == [OrderInput.Pay(10)] && rows[1].source == .Paid
+    assert rows[2].prefix == [OrderInput.Cancel] && rows[2].source == .Cancelled
+    assert rows[3].prefix == [OrderInput.Pay(10), OrderInput.Ship] && rows[3].source == .Shipped
+    let machine = CoverageMachine {}
+    let spec = flatline.state.verify_spec<CoverageMachine, OrderPhase, OrderInput, OrderAction>(machine)
+    let graph = spec.explore(.{ name: "catalogue", deadlock: false })
+    assert graph.is_exhausted() && graph.states_len() == 4
+    assert first_difference(machine, 48) == .None
+    assert first_difference(machine, 47).is_some()
+}
+
+test "independent order catalogue detects omitted payment unmodelled shipment and altered commands" {
+    for mutation in [OrderMutation.NoPayment, OrderMutation.EarlyShip, OrderMutation.ChangedAmount, OrderMutation.Swapped, OrderMutation.ExtraAction] {
+        let machine = CoverageMachine { mutation }
+        let spec = flatline.state.verify_spec<CoverageMachine, OrderPhase, OrderInput, OrderAction>(machine)
+        let graph = spec.explore(.{ name: "control", deadlock: false })
+        assert graph.is_exhausted()
+        let .Some(diff) = first_difference(machine, 48) else {
+            assert false
+            return
+        }
+        assert diff.prefix.is_empty() && diff.source == .Unpaid
+        assert diff.expected == order_contract(diff.source, diff.input)
+        match mutation {
+            .NoPayment => {
+                assert diff.input == .Pay(10) && !diff.enabled && diff.command == .None
+                assert diff.expected.is_accepted() && diff.actual == diff.expected
+            }
+            .EarlyShip => {
+                assert diff.input == .Ship && !diff.enabled && diff.command == .Some(0)
+                assert diff.expected.is_rejected() && diff.actual.is_accepted()
+            }
+            .ChangedAmount => {
+                assert diff.input == .Pay(10) && diff.enabled && diff.command == .Some(1)
+                assert diff.actual == flatline.state.accept(OrderPhase.Paid, [OrderAction.Exit, OrderAction.Book(12), OrderAction.Enter])
+            }
+            .Swapped => assert diff.input == .Pay(10) && diff.command == .Some(0)
+            .ExtraAction => {
+                assert diff.input == .Refresh && diff.command == .Some(0)
+                assert diff.expected.state_cloned() == diff.actual.state_cloned()
+            }
+            .Clean => assert false
+        }
+    }
+}
+
+test "memory independent order catalogue persists every decision" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        check_order_catalogue(false)?
+    }
+}
+
+test "failed prerequisite read and commit cannot consume a payment signal or report success" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(store.handle()) } {
+        let id = "order"
+        let old = flatline.workflow.init_workflow<CoverageMachine, OrderPhase, OrderInput, OrderAction>(
+            CoverageMachine {}, id, 1,
+        )?
+        assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+            workflow_id: "order", signal_id: "receipt", signal_name: "pay",
+        })?
+        let claims = flatline.workflow.claim_signals(.Some("order"), "worker", 1000, 1)?
+        assert claims.len() == 1
+        let options = flatline.workflow.ApplyEventOptions { ack_signal: .Some(claims[0].clone()) }
+        for op in ["load_workflow", "commit_transition"] {
+            store.fail_next(op)
+            let result = try order_apply(id, .Pay(10), options)
+            assert result is .Err(.Store(.FaultInjected { .. }))
+            assert flatline.workflow.Store.load_workflow(id)? == old
+            assert flatline.workflow.Store.list_intents(id)? == []
+            assert flatline.workflow.Store.audit_log(id)?.len() == 1
+        }
+        let result = order_apply(id, .Pay(10), options)?
+        assert result.revision == 1 && result.scheduled_keys == ["5:order/1/0/4:exit", "5:order/1/1/4:book", "5:order/1/2/5:enter"]
+        let stale = try flatline.workflow.Store.commit_noop_transition(id, 0, .None, flatline.workflow.AuditEntry {
+            seq: 0, workflow_id: "order", revision: 0, at_ns: 1, kind: .TransitionRejected,
+        }, 1)
+        assert stale is .Err(.Conflict { .. })
+        assert flatline.workflow.Store.audit_log(id)?.len() == 2
+    }
+}
+
+// The four-state table samples nine amounts. This independent check
+// exercises every integer around and between both guards, plus the u64 limit.
+test "unpaid payment bands match the reference at 0 through 21 and u64 maximum" {
+    let machine = CoverageMachine {}
+    let checked = 0u64
+    for i in 0u64..23 {
+        let n = if i == 22 { std.u64.MAX } else { i }
+        let input = OrderInput.Pay(n)
+        let expected: flatline.state.Transition<OrderPhase, OrderAction> = match n {
+            0 => flatline.state.reject(OrderPhase.Unpaid, "zero amount")
+            1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => flatline.state.ignore(OrderPhase.Unpaid, "below minimum")
+            10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 => {
+                flatline.state.accept(OrderPhase.Paid, [OrderAction.Exit, OrderAction.Book(n), OrderAction.Enter])
+            }
+            _ => flatline.state.accept(OrderPhase.Paid, [OrderAction.Exit, OrderAction.Review(n), OrderAction.Enter])
+        }
+        assert machine.step(OrderPhase.Unpaid, input) == expected
+        assert order_contract(OrderPhase.Unpaid, input) == expected
+        checked += 1
+    }
+    assert checked == 23
+}

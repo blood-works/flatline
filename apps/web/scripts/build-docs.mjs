@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { compatibility } from "../src/content/model.ts";
+import { compatibility, repo } from "../src/content/model.ts";
+import { workflowIssues } from "../src/content/workflowIssues.ts";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const read = (file) => readFileSync(root + file, "utf8");
@@ -92,5 +93,20 @@ if (process.argv.includes("--check")) {
   assert.ok(content === read(file), "Handbook drift. Run node apps/web/scripts/build-docs.mjs and review the diff.");
 } else {
   writeFileSync(root + file, content);
+}
+// Keep the offline register readable without a running portal or a published branch.
+const register = "docs/workflow-engine-issues.md";
+const issueText = [
+  "# " + workflowIssues.title,
+  "<!-- Generated from apps/web/src/content/workflowIssues.ts by npm run docs:generate in apps/web. -->",
+  workflowIssues.summary,
+  ...workflowIssues.sections.flatMap(({ heading, paragraphs, bullets }) => [
+    "## " + heading, ...paragraphs, ...(bullets ? [bullets.map(item => "- " + item).join("\n")] : []),
+  ]),
+].join("\n\n").replaceAll(repo + "/blob/main/", "../") + "\n";
+if (process.argv.includes("--check")) {
+  assert.equal(read(register), issueText, "Workflow issue register drift. Run npm run docs:generate in apps/web.");
+} else {
+  writeFileSync(root + register, issueText);
 }
 console.log("Verified", api.length, "packages and", api.flatMap((item) => item.entries).length, "public declarations.");

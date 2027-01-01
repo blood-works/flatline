@@ -247,6 +247,12 @@ export interface LiveFrameResponse {
   frame: FramePacket;
 }
 
+export interface OperatorEvidence {
+  actor: string;
+  reference: string;
+  late_effect_excluded: boolean;
+}
+
 export type SimAction =
   | { kind: "crash_pod"; podIdx: number; workerTarget?: string }
   | { kind: "power_cut" }
@@ -256,12 +262,14 @@ export type SimAction =
   | { kind: "spawn_mission"; familyIdx: number }
   | {
       kind: "reconcile_intent";
+      evidence: OperatorEvidence;
+      expectedAttempt: number;
       idempotencyKey: string;
       outcome: "ConfirmedSucceeded" | "ConfirmedNotExecuted" | "ConfirmedFailed";
       outputJson?: string;
       detail?: string;
     }
-  | { kind: "replay_dlq"; idempotencyKey: string; reason?: string };
+  | { kind: "replay_dlq"; expectedAttempt: number; evidence: OperatorEvidence; idempotencyKey: string; reason?: string };
 
 export interface ChallengeState {
   spawned: boolean;

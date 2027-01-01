@@ -1,0 +1,67 @@
+namespace flatline.runner
+
+test "interleaved commands keep independent retry counters through reopen and share only queue tokens" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.SystemFs, std.sys.SystemEnv, OutcomeRouterExecutor } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-retries")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for tokens in [6u64, 3u64] {
+            let path = dir.join("retries-$tokens.db")?
+            let budget = schedule.RetryBudget.with_initial(tokens, tokens, 1)
+            defer schedule.RetryBudget.close(move budget)
+            let cfg = test_queue_config("queue", test_retry_policy()?)
+            cfg.failure_action = .SendToDeadLetter
+            cfg.retry_budget = .Some(RetryBudgetConfig { capacity: tokens, initial: tokens, reward: 1, cost: 1 })
+            let keys: Vec<str> = []
+            {
+                let store = flatline.store.sqlite.Store.open(path)?
+                defer flatline.store.sqlite.Store.close(move store)
+                provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                    keys = seed_workflow_with_intents("both", "queue", ["retry_plain", "retry_plain"])?
+                }
+            }
+            let limits = if tokens == 6 { [3u64, 3u64] } else { [2u64, 1u64] }
+            let spent = 0u64
+            for round in 0u64..4 {
+                for i in 0u64..2 {
+                    if round > limits[i] { continue }
+                    std.sys.Clock.Test.advance(std.time.seconds(2))
+                    let store = flatline.store.sqlite.Store.open(path)?
+                    defer flatline.store.sqlite.Store.close(move store)
+                    provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+                        let current = flatline.workflow.Store.load_intent(keys[i])?
+                        assert current.attempt == round && current.retry_attempt == round
+                        let other = flatline.workflow.Store.load_intent(keys[1-i])?
+                        let ticket = flatline.workflow.begin_activity(keys[i], "worker", cfg.lease_ttl_ns)?
+                        let outcome = execute_claimed_ticket(move ticket, cfg, .Some(budget), round)?
+                        assert outcome.retried == (round < limits[i])
+                        if outcome.retried { spent += 1 }
+                        assert budget.available() == tokens - spent
+                        assert flatline.workflow.Store.load_intent(keys[1-i])? == other
+                    }
+                }
+            }
+            let reopened = flatline.store.sqlite.Store.open(path)?
+            defer flatline.store.sqlite.Store.close(move reopened)
+            provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+                let audit = flatline.workflow.Store.audit_log("both")?
+                for i in 0u64..2 {
+                    let intent = flatline.workflow.Store.load_intent(keys[i])?
+                    assert intent.status == .DeadLetter
+                    assert intent.attempt == limits[i]+1 && intent.retry_attempt == limits[i]
+                    let retries = 0u64
+                    let stopped = 0u64
+                    for row in audit {
+                        if row.idempotency_key == keys[i] {
+                            if row.kind == .ActivityRetryScheduled { retries += 1 }
+                            if row.kind == .ActivityDeadLettered {
+                                stopped += 1
+                                assert row.detail.contains("BudgetEmpty") == (tokens == 3)
+                            }
+                        }
+                    }
+                    assert retries == limits[i] && stopped == 1
+                }
+            }
+        }
+    }
+}

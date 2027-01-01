@@ -1,0 +1,153 @@
+namespace flatline.store.pg
+
+@tag("pg")
+test "pg payment completion survives a public signal collision" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_payment_signal")?
+        let store = open_pg_pool(url, 4)?
+        let result = provide { Store.Postgres(store) } {
+            let sent: Option<bool> = try flatline.store.conformance.occupy_payment_signal()
+            sent
+        }
+        Store.close(move store)
+        let .Some(occupied) = result else {
+            assert false
+            return
+        }
+        let again = open_pg_pool(url, 4)?
+        defer Store.close(move again)
+        provide { Store.Postgres(again) } {
+            flatline.store.conformance.inspect_payment_signal(occupied)?
+            flatline.store.conformance.verify_public_signal_identity()?
+        }
+    }
+}
+
+@tag("pg")
+test "pg legacy signal conflicts roll back payment timer and barrier" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_legacy_signal")?
+        let store = open_pg_pool(url, 4)?
+        defer Store.close(move store)
+        let _ = pg_store_exec_raw(store, "INSERT INTO signals (signal_id,workflow_id,signal_name,payload_json,status,lease_expires_at_ns,created_at_ns,processed_at_ns) VALUES ('intent:23:8:wf-proto/1/0/6:charge/1/9:succeeded','legacy','earlier','original','Processed',0,0,0),('timer:4:wake/10','legacy','earlier','original','Pending',0,0,0),('barrier:4:jobs/rev/1','legacy','earlier','original','Pending',0,0,0)", [])?
+        provide { Store.Postgres(store) } {
+            flatline.store.conformance.verify_legacy_signal_rollback()?
+        }
+    }
+}
+
+@tag("pg")
+test "pg stale signal claim cannot acknowledge redelivery" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Test
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_signal_lease")?
+        let store = open_pg_pool(url, 4)?
+        defer Store.close(move store)
+        store.injected_clock = true
+        provide { Store.Postgres(store) } {
+            flatline.store.conformance.verify_signal_delivery_claim()?
+        }
+    }
+}
+
+@tag("pg")
+test "pg lock delay cannot acknowledge an expired signal" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+        std.tasks.PoolTasks
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_signal_delay")?
+        let store = open_pg_pool(url, 4)?
+        defer Store.close(move store)
+        provide { Store.Postgres(store) } {
+            flatline.store.conformance.seed_protocol_fixture(1)?
+            assert flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+                signal_id: "receipt", workflow_id: "wf-proto", signal_name: "received"
+            })?
+            let before = flatline.workflow.Store.audit_log("wf-proto")?
+            let sampled = std.sys.Clock.wall().ns.to_u64()
+            let claims = flatline.workflow.Store.claim_pending_signals(.None, "reader", sampled, 600_000_000, 1)?
+            assert claims.len() == 1
+            let active = claims[0].clone()
+            let finished = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move finished)
+            let ready = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move ready)
+            with_conn(store.pool) { mut blocker =>
+                let _ = blocker.simple_query("BEGIN; SELECT * FROM signals FOR UPDATE")?
+                scope {
+                    let worker = fork {
+                        let done = finished.share()
+                        defer std.tasks.CancelSource.close(move done)
+                        let started = ready.share()
+                        defer std.tasks.CancelSource.close(move started)
+                        let early = std.sys.Clock.wall().ns.to_u64()
+                        started.cancel()
+                        let result = try flatline.workflow.Store.ack_signal(active, early)
+                        done.cancel()
+                        (early, result)
+                    }
+                    let began = ready.token().wait_timeout(2_000_000_000)
+                    // An early completion means the worker escaped the write lock.
+                    let escaped = finished.token().wait_timeout(600_000_000)
+                    assert (try blocker.simple_query("COMMIT")).is_ok()
+                    assert began && !escaped
+                    match std.tasks.Task.join(move worker) {
+                        .Ok((early, res)) => {
+                            assert early < active.lease_expires_at_ns
+                            assert res is .Err(.InvalidState { .. })
+                        }
+                        .Err(_) => assert false
+                    }
+                }
+            }?
+            assert flatline.workflow.Store.audit_log("wf-proto")? == before
+            let now = std.sys.Clock.wall().ns.to_u64()
+            let fresh = flatline.workflow.Store.claim_pending_signals(.None, "reader", now, 5_000_000_000, 2)?
+            assert fresh.len() == 1 && fresh[0].signal_id == active.signal_id
+            assert fresh[0].claim_generation == active.claim_generation + 1
+            flatline.workflow.Store.ack_signal(fresh[0], now)?
+            assert flatline.workflow.Store.claim_pending_signals(.None, "other", now, 1000, 1)? == []
+        }
+    }
+}

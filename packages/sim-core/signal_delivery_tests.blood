@@ -1,0 +1,133 @@
+namespace flatline.sim.core
+
+test "simulation leaves unsupported deliveries leased and audits only recognized no-op notifications" {
+    let memory = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move memory)
+    let world = ExternalWorld.new(19)
+    defer ExternalWorld.close(move world)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(memory.handle()), Driver(world.share()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        let order = submit_order_fulfillment(OrderFulfillmentSubmit {
+            order_id: "delivery", sku_id: 0, quantity: 1, amount_cents: 1200
+        })?
+        let id = order.workflow_id.clone()
+        let command = flatline.workflow.Store.list_intents(id)?[0].clone()
+        let ticket = flatline.workflow.begin_activity(command.idempotency_key, "worker", 1000000000)?
+        let parked = flatline.workflow.mark_unknown_outcome(move ticket, "lost reply")?
+        let original = flatline.workflow.Store.load_workflow(id)?
+        let history = flatline.workflow.Store.audit_log(id)?
+        for name in ["future.event", flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME, flatline.workflow.SIGNAL_ACTIVITY_FAILED] {
+            assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+                workflow_id: id.clone(), signal_id: "external-$name", signal_name: name.clone(),
+                payload_json: std.json.encode(parked)
+            })?
+        }
+        assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+            workflow_id: id.clone(), signal_id: "broken", signal_name: flatline.workflow.SIGNAL_ACTIVITY_SUCCEEDED,
+            payload_json: "{"
+        })?
+        let first = flatline.runner.run_signal_pump_once("driver", 1000000000, 10)?
+        assert first.claimed == 5 && first.failed == 4 && first.delivered == 1
+        assert flatline.workflow.Store.load_workflow(id)? == original
+        assert flatline.workflow.Store.load_intent(command.idempotency_key)? == parked
+        let audit = flatline.workflow.Store.audit_log(id)?
+        assert audit.len() == history.len() + 1
+        let receipt = audit[history.len()].clone()
+        assert receipt.kind == .SignalProcessed
+        assert receipt.event_name == flatline.workflow.SIGNAL_ACTIVITY_UNKNOWN_OUTCOME
+        let expected = flatline.workflow.new_intent_signal_id(command.idempotency_key, 1, "unknown_outcome")?
+        assert receipt.detail == expected
+        assert flatline.runner.run_signal_pump_once("driver", 1000000000, 10)?.claimed == 0
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let retries = flatline.workflow.claim_signals(.Some(id), "replacement", 1000000000, 10)?
+        assert retries.len() == 4
+        for row in retries {
+            assert row.claim_generation == 2 && row.signal_id != expected
+        }
+    }
+}
+
+test "simulation rejects unknown activities across every flow including child failures" {
+    let memory = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move memory)
+    let world = ExternalWorld.new(29)
+    defer ExternalWorld.close(move world)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(memory.handle()), Driver(world.share()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        for family in [WF_PAYMENT_SAGA, WF_ORDER_FULFILLMENT, WF_DOC_PIPELINE, WF_BATCH_PARENT, WF_BATCH_CHILD] {
+            let _ = flatline.workflow.Store.create_workflow(flatline.workflow.SnapshotEnvelope {
+                workflow_id: family.clone(), workflow_type: family.clone(), revision: 0, schema_version: 1,
+                state_json: "{}"
+            }, .None, flatline.workflow.AuditEntry {
+                workflow_id: family.clone(), seq: 0, revision: 0, at_ns: 1, kind: .Initialized
+            })?
+            let env = flatline.workflow.Store.load_workflow(family)?
+            env.revision = 1
+            let key = flatline.workflow.new_idempotency_key(family, 1, 0, "future_activity")?
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0, next: env.clone(),
+                intents: [flatline.workflow.ActivityIntent {
+                    workflow_id: family.clone(), workflow_revision: 1, cmd_index: 0,
+                    idempotency_key: key.clone(), activity_name: "future_activity",
+                    payload_json: "{}", status: .Pending
+                }]
+                audit: flatline.workflow.AuditEntry {
+                    workflow_id: family.clone(), seq: 0, revision: 1, at_ns: 2, kind: .TransitionAccepted
+                }
+            })?
+            let ticket = flatline.workflow.begin_activity(key, "worker", 1000000000)?
+            let failed = flatline.workflow.dead_letter_activity(move ticket, "unknown activity")?
+            let log = flatline.workflow.Store.audit_log(family)?
+            let claims = flatline.workflow.claim_signals(.Some(family.clone()), "driver", 1000000000, 3)?
+            assert claims.len() == 1
+            assert flatline.runner.WorkflowDriver.deliver_signal(family, family, claims[0])? == .Unsupported
+            assert flatline.workflow.Store.load_workflow(family)? == env
+            assert flatline.workflow.Store.load_intent(key)? == failed
+            assert flatline.workflow.Store.audit_log(family)? == log
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let retried = flatline.workflow.claim_signals(.None, "new", 1000000000, 10)?
+        assert retried.len() == 5
+    }
+}
+
+test "simulation rejects noncanonical timer and barrier messages" {
+    let memory = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move memory)
+    let world = ExternalWorld.new(39)
+    defer ExternalWorld.close(move world)
+    provide { std.sys.Clock.Test, flatline.workflow.Store.Memory(memory.handle()), Driver(world.share()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        let payment = submit_payment_saga(PaymentSagaSubmit {
+            transfer_id: "sla", from_account: 0, to_account: 1, amount: 2000
+        })?
+        let doc = submit_doc_pipeline(DocPipelineSubmit {
+            doc_id: "sla", fast_confidence_bps: 6000, fallback_confidence_bps: 7200
+        })?
+        let batch = submit_batch_etl(BatchEtlSubmit { batch_id: "report", expected_children: 2 })?
+        let (_, parent) = load_batch_parent_state(batch.workflow_id)?
+        let report = flatline.workflow.BatchBarrier {
+            barrier_id: parent.barrier_id.clone(), parent_workflow_id: batch.workflow_id.clone(),
+            completion_event: SIGNAL_BATCH_BARRIER_REPORT, total: 2, revision: 1, created_at_ns: 1, updated_at_ns: 1
+        }
+        for (id, event, payload) in [
+            (payment.workflow_id.clone(), SIGNAL_CLEARING_SLA_EXPIRED, "{}"),
+            (doc.workflow_id.clone(), SIGNAL_DOC_REVIEW_SLA_EXPIRED, "{}"),
+            (batch.workflow_id.clone(), SIGNAL_BATCH_BARRIER_REPORT, std.json.encode(report)),
+        ] {
+            let before = flatline.workflow.Store.load_workflow(id)?
+            let history = flatline.workflow.Store.audit_log(id)?
+            assert flatline.workflow.send_signal(flatline.workflow.SignalRequest {
+                workflow_id: id.clone(), signal_id: "external-$event", signal_name: event.clone(),
+                payload_json: payload.clone()
+            })?
+            let claims = flatline.workflow.claim_signals(.Some(id.clone()), "driver", 1000000000, 2)?
+            assert claims.len() == 1
+            assert flatline.runner.WorkflowDriver.deliver_signal(id, before.workflow_type, claims[0])? == .Unsupported
+            assert flatline.workflow.Store.load_workflow(id)? == before
+            assert flatline.workflow.Store.audit_log(id)? == history
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert flatline.workflow.claim_signals(.None, "new", 1000000000, 10)?.len() == 3
+    }
+}
