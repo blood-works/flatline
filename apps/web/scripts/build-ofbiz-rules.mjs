@@ -1,7 +1,7 @@
 import { readFileSync,writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import {ofbizServices} from "../src/catalogue/ofbizServices.ts";
-import {ofbizEntities} from "../src/catalogue/ofbizEntities.ts";
+import {ofbizServices} from "../src/catalogue/generated/ofbizServices.ts";
+import {ofbizEntities} from "../src/catalogue/generated/ofbizEntities.ts";
 
 // A test fixture opts into ordinary plugin components. Example data and
 // disabled components stay inactive. Deployment bindings must be supplied

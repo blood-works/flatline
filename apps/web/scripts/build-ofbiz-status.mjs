@@ -2,7 +2,7 @@
 // from the selected multi-step, purpose-specific ERP lifecycle examples.
 import { readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { ofbizModel as model } from "../src/catalogue/ofbizTables.ts";
+import { ofbizModel as model } from "../src/catalogue/generated/ofbizTables.ts";
 
 const target = new URL("../../../apps/demo/tests/lifecycles/ofbiz_status_tests.blood",import.meta.url);
 const statuses = Object.keys(model.items);

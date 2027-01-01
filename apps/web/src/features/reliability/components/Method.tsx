@@ -1,7 +1,7 @@
 import { FittedCount } from "../../../components/AnimatedNumber";
 import { service } from "../metrics";
 import { stages } from "../types";
-import type { Feed } from "../useFeed";
+import type { Feed } from "../state/useFeed";
 
 export function Method({ feed }: { feed: Feed }) {
   const f = feed.frame;

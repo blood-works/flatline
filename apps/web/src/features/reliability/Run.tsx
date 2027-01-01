@@ -4,10 +4,10 @@ import { Method } from "./components/Method";
 import { Stock } from "./components/Stock";
 import { Topology } from "./components/Topology";
 import { DeploymentPanel } from "./components/DeploymentPanel";
-import { SimulationViews, SoakIntro } from "./Soak";
+import { SimulationViews, SoakIntro } from "./components/Soak";
 import { DeploymentProvider } from "./state/deployment";
-import { useFeed } from "./useFeed";
-import "./run.css";
+import { useFeed } from "./state/useFeed";
+import "./styles/run.css";
 
 export function Run() {
   const feed = useFeed();

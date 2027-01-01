@@ -1,4 +1,4 @@
-import { operations, publications } from "./operations.ts";
+import { operations, publications } from "./generated/operations.ts";
 import { chart, example } from "./protocols.ts";
 import type { Edge, Workflow } from "./types.ts";
 

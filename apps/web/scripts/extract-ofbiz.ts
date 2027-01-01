@@ -16,7 +16,7 @@ const SOURCES: [string, string, string, string][] = [
   ["framework", "model.tgz", SHA, "8953b9b13e4d2dd8ce77a1c9ce1f0b62d0ad9026413a6f7653dec1cc79c2bc59"],
   ["plugins", "plugins.tgz", PLUGIN_SHA, "5568b9e08a0f2ca5667b77a59d3bb4e869853a3af09c7ca710741ca994835247"],
 ];
-const TARGET = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src/catalogue/ofbizTables.ts");
+const TARGET = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src/catalogue/generated/ofbizTables.ts");
 
 export interface XmlNode {
   tag: string;

@@ -3,9 +3,9 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { operations, publications } from "../src/catalogue/operations.ts";
-import { waiters } from "../src/catalogue/waiters.ts";
-import { pagination } from "../src/catalogue/pagination.ts";
+import { operations, publications } from "../src/catalogue/generated/operations.ts";
+import { waiters } from "../src/catalogue/generated/waiters.ts";
+import { pagination } from "../src/catalogue/generated/pagination.ts";
 const inputs = operations.map(([operation,pub,,,,required,token,success,receipts,errors,tracking,status,values]) =>
   ({operation,publication:publications[pub][2],required,token,success,receipts,errors,tracking,status,values}));
 for (const [family, records] of [["operation",inputs],["waiter",waiters],["page",pagination.map(row=>row[4])]]) {

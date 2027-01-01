@@ -1,10 +1,10 @@
 import { checkpoint, validStep } from "../features/replay/trace.ts";
 import { agentBrief, briefPath, guidesFor, labPath, replayPath, trace } from "../catalogue/brief.ts";
-import { financeIndex } from "../catalogue/finance.ts";
-import { databaseIndex } from "../catalogue/dbCatalogue.ts";
+import { financeIndex } from "../catalogue/domains/finance.ts";
+import { databaseIndex } from "../catalogue/databases/dbCatalogue.ts";
 import { bundle, counts, entry, index, markdown, publications, totalScenarios, version } from "../catalogue/library.ts";
-import { ofbizReference } from "../catalogue/ofbizReference.ts";
-import { lifecycleIndex } from "../catalogue/lifecycleStack.ts";
+import { ofbizReference } from "../catalogue/domains/ofbizReference.ts";
+import { lifecycleIndex } from "../catalogue/stacks/lifecycleStack.ts";
 import { evidence, industries, levels, patterns, search } from "../catalogue/search.ts";
 import { syncGuide, syncMarkdown } from "../catalogue/syncGuide.ts";
 

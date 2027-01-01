@@ -1,14 +1,14 @@
 import { useContext, useEffect, useMemo, useRef, type CSSProperties } from "react";
 import { MotionState, useAnimation } from "../../../global/useAnimation";
 import { Icon } from "../../../components/Icon";
-import { StoryCaption } from "../StoryCaption";
+import { StoryCaption } from "./StoryCaption";
 import { network, phoneMap, queueX } from "../network";
 import { digits } from "../metrics";
 import { queueHistory, queueSeconds } from "../strip";
 import { stages, type Frame, type Partner } from "../types";
-import { useChartMotion, useSweep } from "../useSweep";
+import { useChartMotion, useSweep } from "../state/useSweep";
 import { Figure } from "./Figure";
-import type { Feed } from "../useFeed";
+import type { Feed } from "../state/useFeed";
 
 function QueueChart({ stage, history, moving }: {
   stage: Partner;

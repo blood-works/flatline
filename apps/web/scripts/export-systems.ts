@@ -6,9 +6,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFi
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateRawSync, inflateRawSync } from "node:zlib";
-import { databaseIndex } from "../src/catalogue/dbCatalogue.ts";
-import { financeIndex } from "../src/catalogue/finance.ts";
-import { lifecycleIndex } from "../src/catalogue/lifecycleStack.ts";
+import { databaseIndex } from "../src/catalogue/databases/dbCatalogue.ts";
+import { financeIndex } from "../src/catalogue/domains/finance.ts";
+import { lifecycleIndex } from "../src/catalogue/stacks/lifecycleStack.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
@@ -229,7 +229,7 @@ export function exportPack(binary: string, destination: string): void {
   contents.set("ofbiz.json", Buffer.from(JSON.stringify(status.ofbiz, null, 2), "utf8"));
   contents.set("lifecycles.json", Buffer.from(JSON.stringify(lifecycleIndex, null, 2), "utf8"));
   files.add("apps/web/scripts/extract-lifecycles.ts");
-  files.add("apps/web/src/catalogue/lifecycleTables.ts");
+  files.add("apps/web/src/catalogue/generated/lifecycleTables.ts");
 
   files.add("apps/web/scripts/test-tigerbeetle.ts");
   contents.set("finance.json", Buffer.from(JSON.stringify(financeIndex, null, 2), "utf8"));
@@ -238,9 +238,9 @@ export function exportPack(binary: string, destination: string): void {
   for (const probe of databaseIndex.probes) {
     files.add(resolveMigratedFile(probe.file));
   }
-  for (const entry of readdirSync(join(root, "apps/web/src/catalogue"))) {
+  for (const entry of readdirSync(join(root, "apps/web/src/catalogue/databases"))) {
     if (entry.startsWith("db") && entry.endsWith(".ts")) {
-      files.add(`apps/web/src/catalogue/${entry}`);
+      files.add(`apps/web/src/catalogue/databases/${entry}`);
     }
   }
   files.add("apps/web/scripts/build-database-tests.mjs");

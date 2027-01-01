@@ -2,8 +2,8 @@
 // from the pinned projections, including restrictions on named actions.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import { releases } from "../src/catalogue/lifecycleTables.ts";
-import { lifecycleMachines, lifecycleStack, lifecycleBindings } from "../src/catalogue/lifecycleStack.ts";
+import { releases } from "../src/catalogue/generated/lifecycleTables.ts";
+import { lifecycleMachines, lifecycleStack, lifecycleBindings } from "../src/catalogue/stacks/lifecycleStack.ts";
 import { compileJoin } from "./compile-join.mjs";
 
 const parts = new Map([...lifecycleMachines,...lifecycleStack].map(row=>[row.id,row]));

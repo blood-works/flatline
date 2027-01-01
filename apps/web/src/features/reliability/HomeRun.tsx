@@ -4,9 +4,9 @@ import { failedAuditChecks } from "./history";
 import { utc } from "./metrics";
 import { DeploymentProvider, Observed } from "./state/deployment";
 import { useHistory } from "./state/useHistory";
-import { RailwayBadge } from "./RailwayBadge";
+import { RailwayBadge } from "./components/RailwayBadge";
 import { useNearbyModule } from "../../global/useDeferredModule";
-import { useFeed, type Feed } from "./useFeed";
+import { useFeed, type Feed } from "./state/useFeed";
 
 const HomeFeed = createContext<Feed | null>(null);
 
@@ -116,7 +116,7 @@ function HomeHeadline({ feed }: { feed: Feed }) {
   );
 }
 
-const loadChart = () => import("./Throughput");
+const loadChart = () => import("./components/Throughput");
 
 export function HomeRun() {
   const plot = useRef<HTMLDivElement>(null);

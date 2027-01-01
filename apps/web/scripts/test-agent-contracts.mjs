@@ -30,7 +30,8 @@ assert.equal(read(".agents/skills/blood/.version").trim(), version.blood);
 const kit = JSON.parse(read("apps/web/public/flatline.json"));
 assert.equal(kit.version, version.flatline);
 assert.equal(kit.blood, version.blood);
-assert.ok(read("apps/web/src/content/docs.ts").includes("](/flatline.json)"));
+assert.ok(read("apps/web/src/content/chapters/agents.ts").includes("](/flatline.json)"));
+assert.ok(read("apps/web/src/content/llms.ts").includes("](/flatline.json)"));
 for (const name of [...kit.discoverySkills, "flatline-patterns", "flatline-review"]) {
   const skill = read(".agents/skills/" + name + "/SKILL.md");
   assert.ok(skill.includes("name: " + name + "\n") && read("docs/agents.md").includes(name));

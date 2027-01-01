@@ -58,7 +58,7 @@ for (const page of [home, statecharts, explain("/sponsor"), live]) {
   assert.ok(!page.serverOnly.includes("src/server/hub.server.ts"));
   for (const { file } of page.browser.contributors) {
     assert.doesNotMatch(file, /^(?:three$|src\/(?:server|engine)\/)/, page.route);
-    assert.doesNotMatch(file, /reliability\/(?:AuditHistory|Throughput|ServiceMap|DeploymentBadge)\.tsx$/, page.route);
+    assert.doesNotMatch(file, /reliability\/(?:components\/)?(?:AuditHistory|Throughput|ServiceMap|DeploymentBadge)\.tsx$/, page.route);
   }
 }
 // A route can stay under its size budget while accidentally importing a

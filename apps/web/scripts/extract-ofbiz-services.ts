@@ -28,7 +28,7 @@ const TEST_RESOURCES = new Set([
   "framework/common/servicedef/secas_test.xml",
   "framework/service/servicedef/secas_test_se.xml",
 ]);
-const TARGET = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src/catalogue");
+const TARGET = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src/catalogue/generated");
 const EXPORTS = { service: "ofbizServices", entity: "ofbizEntities" } as const;
 type ExportKind = keyof typeof EXPORTS;
 const STEPS = new Set(["condition", "condition-field", "condition-service", "action", "set"]);

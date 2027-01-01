@@ -1,6 +1,6 @@
 import { useDeferredModule } from "../../../global/useDeferredModule";
 
-const loadPanel = () => import("../DeploymentBadge");
+const loadPanel = () => import("./DeploymentBadge");
 
 export function DeploymentPanel({ active, live, durable }: { active: boolean; live: boolean; durable: boolean }) {
   const { module, failed } = useDeferredModule(active, loadPanel);

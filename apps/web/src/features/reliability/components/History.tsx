@@ -3,11 +3,11 @@ import { AnimatedNumber } from "../../../components/AnimatedNumber";
 import { useNearbyModule } from "../../../global/useDeferredModule";
 import { utc } from "../metrics";
 import { Figure } from "./Figure";
-import type { Feed } from "../useFeed";
-import "../history.css";
+import type { Feed } from "../state/useFeed";
+import "../styles/history.css";
 
-const loadChart = () => import("../Throughput");
-const loadAudit = () => import("../AuditHistory");
+const loadChart = () => import("./Throughput");
+const loadAudit = () => import("./AuditHistory");
 
 // Keep the fragment and a working evidence link available before the
 // release table is loaded. Only the table subscribes to the auditor.

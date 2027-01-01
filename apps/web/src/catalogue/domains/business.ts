@@ -1,0 +1,53 @@
+import { sector } from "./sector.ts";
+import { approve, batch, dispatch, handoff, matchPair, reserve, stream, version } from "../protocols.ts";
+
+export const business = [
+  ...sector("payments", "Payments", {
+    "card-capture": dispatch("Card capture", "the acquirer", "authorisation and capture sequence", "the final capture reference and amount"),
+    "merchant-disbursement": dispatch("Merchant disbursement", "the payout processor", "merchant and disbursement ID", "the beneficiary, currency and final settlement reference"),
+    "payout-destination-change": approve("Payout destination change", "beneficiary instruction", "treasury reviewer", "account ownership and the new routing details"),
+    "card-authorisation-hold": reserve("Card authorisation hold", "account and currency", "minor units", "the instrument remains eligible"),
+    "interchange-fee-audit": matchPair("Interchange fee audit", "network clearing line", "acquirer fee posting", "transaction reference, fee currency and assessed amount"),
+    "dispute-credit-posting": matchPair("Dispute credit posting", "dispute award", "merchant credit", "case version, payee and awarded minor units"),
+    "terminal-journal-import": stream("Terminal journal import", "the payment terminal", "the merchant journal", "offline sale records"),
+    "settlement-file-close": batch("Settlement file close", "merchant settlement subtotals", "the daily settlement file", "net credits and debits balance per currency"),
+    "payment-switch-failover": handoff("Payment switch failover", "the authorisation journal", "the active switch", "the recovery switch"),
+    "recurring-mandate-withdrawal": version("Recurring mandate withdrawal", "mandate", "the billing scheduler", "a revoked collection instruction"),
+  }),
+  ...sector("retail", "Retail", {
+    "voucher-redemption": reserve("Voucher redemption", "campaign allocation", "voucher uses", "the basket meets the promotion conditions"),
+    "collection-appointment": reserve("Collection appointment", "store pickup window", "collection slots", "the order is ready at this store"),
+    "click-and-collect-audit": matchPair("Click and collect audit", "counter handover", "pickup confirmation", "order, store and parcel ID"),
+    "price-override": approve("Price override", "basket adjustment", "store manager", "discount amount and margin exception"),
+    "gift-card-activation": dispatch("Gift card activation", "the card issuer", "card serial and activation request", "the activation receipt and loaded balance"),
+    "point-of-sale-replication": stream("Point of sale replication", "the till", "the store ledger", "sales and voids"),
+    "stocktake-close": batch("Stocktake close", "aisle count sheets", "the stocktake report", "every bin belongs to one counted zone and variances have owners"),
+    "product-recall-delisting": version("Product recall delisting", "listing", "the storefront", "a recalled product"),
+  }),
+  ...sector("documents", "Documents", {
+    "redaction-sign-off": approve("Redaction sign-off", "redacted bundle", "disclosure reviewer", "page coverage and removal of hidden text"),
+    "translation-acceptance": approve("Translation acceptance", "translated edition", "language reviewer", "source edition, clause mapping and missing pages"),
+    "evidence-bundle-assembly": batch("Evidence bundle assembly", "numbered exhibits", "the indexed bundle", "page ranges are contiguous and each exhibit digest matches its source"),
+    "pdf-text-extraction": batch("PDF text extraction", "page OCR results", "the searchable transcript", "page order and source page count match"),
+    "archive-change-feed": stream("Archive change feed", "the document repository", "the retention index", "file revisions and deletions"),
+    "signature-packet-return": matchPair("Signature packet return", "issued packet", "completed envelope", "packet ID, document digest and expected signatories"),
+    "certified-document-delivery": dispatch("Certified document delivery", "the delivery provider", "recipient and notice edition", "the signed delivery record and packet digest"),
+    "shared-link-revocation": version("Shared link revocation", "access grant", "the download gateway", "an expired share link"),
+    "archive-writer-migration": handoff("Archive writer migration", "an archive partition", "the previous custodian", "the new custodian"),
+    "scanning-queue-admission": reserve("Scanning queue admission", "scanner work window", "page slots", "the device supports the requested format"),
+  }),
+  ...sector("erp", "Enterprise software", {
+    "goods-receipt-matching": matchPair("Goods receipt matching", "purchase line", "goods receipt", "supplier, purchase revision, unit and received quantity"),
+    "supplier-bank-amendment": approve("Supplier bank amendment", "supplier payment profile", "finance controller", "payee verification and changed bank details"),
+    "purchase-requisition": approve("Purchase requisition", "purchase request", "budget holder", "cost centre, funding period and requested spend"),
+    "project-budget-commitment": reserve("Project budget commitment", "project and accounting period", "budget units", "the funding period remains open"),
+    "general-ledger-import": stream("General ledger import", "the accounting connector", "the general ledger", "balanced journal batches"),
+    "supplier-purchase-order": dispatch("Supplier purchase order", "the supplier order gateway", "buyer, order number and issue revision", "the accepted purchase number and agreed lines"),
+    "month-end-consolidation": batch("Month end consolidation", "subsidiary trial balances", "the group ledger", "intercompany entries eliminate and the period totals balance"),
+    "payroll-journal-posting": batch("Payroll journal posting", "department journal segments", "the payroll posting batch", "debits and credits balance by legal entity"),
+    "erp-tenant-migration": handoff("ERP tenant migration", "the tenant journal", "the legacy ERP", "the replacement ERP"),
+    "supplier-catalogue-removal": version("Supplier catalogue removal", "supplier item", "the purchasing portal", "a withdrawn offer"),
+    "expense-reimbursement-audit": matchPair("Expense reimbursement audit", "expense claim", "reimbursement entry", "employee, claim number, currency and authorised total"),
+    "warehouse-balance-projection": stream("Warehouse balance projection", "the bin ledger", "the availability projection", "inventory movements and adjustments"),
+  }),
+];

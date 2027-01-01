@@ -1,5 +1,5 @@
 import { drill, orderCapacity } from "./metrics.ts";
-import type { Feed } from "./useFeed";
+import type { Feed } from "./state/useFeed";
 
 function explanation(feed: Feed) {
   const { frame: f, live, status, accounted, fault, unbalanced, recentlyUp, rate } = feed;

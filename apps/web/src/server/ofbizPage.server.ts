@@ -1,6 +1,6 @@
-import { ofbizModel as model } from "../catalogue/ofbizTables.ts";
-import { ofbizServices } from "../catalogue/ofbizServices.ts";
-import { ofbizEntities } from "../catalogue/ofbizEntities.ts";
+import { ofbizModel as model } from "../catalogue/generated/ofbizTables.ts";
+import { ofbizServices } from "../catalogue/generated/ofbizServices.ts";
+import { ofbizEntities } from "../catalogue/generated/ofbizEntities.ts";
 
 const route = "/statecharts/catalogue/ofbiz";
 const limit = 25;

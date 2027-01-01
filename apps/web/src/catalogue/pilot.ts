@@ -1,6 +1,6 @@
-import { stockHold } from "./stockHold.ts";
-import { parcelLabel } from "./parcelLabel.ts";
-import { returnsInspection } from "./returnsInspection.ts";
+import { stockHold } from "./domains/stockHold.ts";
+import { parcelLabel } from "./domains/parcelLabel.ts";
+import { returnsInspection } from "./domains/returnsInspection.ts";
 import type { Workflow } from "./types.ts";
 
 function machine(symbol: string, scope: string): Workflow["reference"] {
