@@ -11,7 +11,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { machine, tmpdir, type as osType } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -162,7 +162,10 @@ try {
     return Number.parseInt(readFileSync(join(current, "sequence"), "utf8").trim(), 10);
   }
 
-  const target = join(feed, `${osType()}-${machine()}`);
+  const target = join(
+    feed,
+    `${(await run(["uname", "-s"])).trim()}-${(await run(["uname", "-m"])).trim()}`,
+  );
   assert(sequence() === 1);
   assert((JSON.parse(await run([cli, "update", "--check"])) as { update: string }).update === "current");
 
