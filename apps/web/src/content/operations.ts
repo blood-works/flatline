@@ -74,7 +74,7 @@ curl -fsS "$base/admin/v1/intents/dead-letters?queue=payments"`),
         ["Receipt matches", "Verify amount and key", "Reconcile once"],
         ["Receipt unavailable", "Keep effect parked", "Review again"],
       ] },
-      examples: [source.lostResponse, test("Restart both simulated endpoints", "apps/sim/rail_delivery_tests.blood", "rail bank commit")],
+      examples: [source.lostResponse, test("Restart both simulated endpoints", "apps/sim/tests/rail/delivery_tests.blood", "rail bank commit")],
     },
     {
       id: "rollout", heading: "Plan a rolling update",

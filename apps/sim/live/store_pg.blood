@@ -1,0 +1,381 @@
+namespace flatline.sim
+
+// =============================================================================
+// PostgreSQL 16 LiveStore Backend (advisory-locked DDL + transaction pruning)
+// =============================================================================
+
+/// Pooled PostgreSQL handle managing auxiliary `flatline_live_*` tables and terminal pruning.
+pub struct LivePostgres {
+    priv pool: sql.pg.Pool
+}
+
+/// Open a dedicated `sql.pg.Pool` on `url` and idempotently initialize the `flatline_live_*` tables.
+pub fn LivePostgres.open_url(
+    url: str,
+) -> LivePostgres needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { flatline.workflow.StoreError } {
+    let cfg = pg.Config.from_url(url) catch { err => fail live_map_pg_err(err) }
+    pg.validate_config(cfg) catch { err => fail live_map_pg_err(err) }
+    let pool = sql.pg.Pool.open(sql.pg.PoolConfig.from_pg(cfg)) catch {
+        err => fail live_map_sql_err(err)
+    }
+    let init_res = try live_pg_with_tx(pool) { mut tx =>
+        try {
+            let _ = live_pg_query(
+                mut tx,
+                "SELECT pg_advisory_xact_lock($1)",
+                [live_pg_i64(LIVE_SCHEMA_LOCK_KEY)],
+            )?
+            live_pg_simple_query(mut tx, LIVE_PG_DDL)?
+        }
+    }
+    match init_res {
+        .Ok(()) => LivePostgres { pool }
+        .Err(err) => {
+            sql.pg.Pool.close(move pool)
+            fail err
+        }
+    }
+}
+
+/// Close the PostgreSQL pool backing `LivePostgres`.
+pub fn LivePostgres.close(move s: LivePostgres) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let LivePostgres { pool } = move s
+    sql.pg.Pool.close(move pool)
+}
+
+/// PostgreSQL-backed `LiveStore` layer using `FOR UPDATE SKIP LOCKED` for multi-worker chaos claiming.
+pub layer LiveStore.Postgres(
+    pg_live: LivePostgres,
+): LiveStore needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} {
+    fn ensure_initialized(now_ns: u64) fails { flatline.workflow.StoreError } {
+        live_pg_with_tx(pg_live.pool) { mut tx =>
+            try pg_ensure_rollup_tx(mut tx, now_ns)
+        }?
+    }
+
+    fn load_rollup() -> LiveRollup fails { flatline.workflow.StoreError } {
+        live_pg_with_conn(pg_live.pool) { mut conn =>
+            pg_load_rollup_conn(mut conn, false)?
+        }?
+    }
+
+    fn record_rollup_delta(delta: RollupDelta, now_ns: u64) fails { flatline.workflow.StoreError } {
+        live_pg_with_tx(pg_live.pool) { mut tx =>
+            try {
+                pg_ensure_rollup_tx(mut tx, now_ns)?
+                let cur = pg_load_rollup_conn(mut tx, true)?
+                apply_rollup_delta(mut cur, delta, now_ns)
+                pg_save_rollup_tx(mut tx, cur)?
+            }
+        }?
+    }
+
+    fn append_event(now_ns: u64, event: flatline.sim.core.VisualEvent) -> u64 fails { flatline.workflow.StoreError } {
+        live_pg_with_tx(pg_live.pool) { mut tx =>
+            try {
+                pg_ensure_rollup_tx(mut tx, now_ns)?
+                let cur = pg_load_rollup_conn(mut tx, true)?
+                let seq = if cur.next_event_seq == 0 { 1 } else { cur.next_event_seq }
+                cur.next_event_seq = std.u64.saturating_add(seq, 1)
+                if now_ns > cur.updated_at_ns {
+                    cur.updated_at_ns = now_ns
+                }
+                pg_save_rollup_tx(mut tx, cur)?
+                let encoded = std.json.encode(stamp_visual_event_seq(event, seq))
+                let _ = live_pg_exec(
+                    mut tx,
+                    "INSERT INTO flatline_live_events (seq, at_ns, event_json) VALUES ($1, $2, $3)",
+                    [live_pg_u64(seq), live_pg_u64(now_ns), live_pg_text(encoded)],
+                )?
+                if seq > MAX_LIVE_EVENTS {
+                    let cutoff = seq - MAX_LIVE_EVENTS
+                    let _ = live_pg_exec(
+                        mut tx,
+                        "DELETE FROM flatline_live_events WHERE seq <= $1",
+                        [live_pg_u64(cutoff)],
+                    )?
+                }
+                seq
+            }
+        }?
+    }
+
+    fn event_count() -> u64 fails { flatline.workflow.StoreError } {
+        live_pg_with_conn(pg_live.pool) { mut conn =>
+            let rs = live_pg_query(mut conn, "SELECT COUNT(*) FROM flatline_live_events", [])?
+            if rs.rows.is_empty() {
+                return 0
+            }
+            let c = live_pg_cell_i64(rs, 0, 0, "count")?
+            if c < 0 { 0 } else { c.to_u64() }
+        }?
+    }
+
+    fn load_recent_events(limit: u64) -> (u64, Vec<(u64, flatline.sim.core.VisualEvent)>) fails { flatline.workflow.StoreError } {
+        live_pg_with_conn(pg_live.pool) { mut conn =>
+            let r = pg_load_rollup_conn(mut conn, false)?
+            let latest = rollup_latest_seq(r)
+            let cap = std.num.min(limit, MAX_LIVE_EVENTS)
+            let rs = live_pg_query(
+                mut conn,
+                "SELECT seq, event_json FROM (SELECT seq, event_json FROM flatline_live_events ORDER BY seq DESC LIMIT $1) sub ORDER BY seq ASC",
+                [live_pg_i64(live_clamp_i64(cap))],
+            )?
+            let out: Vec<(u64, flatline.sim.core.VisualEvent)> = Vec.with_capacity(rs.rows.len())
+            for row in 0u64..rs.rows.len() {
+                let seq = live_pg_cell_u64(rs, row, 0, "seq")?
+                let raw = live_pg_cell_str(rs, row, 1, "event_json")?
+                let ev = std.json.decode<flatline.sim.core.VisualEvent>(raw) catch {
+                    err => fail flatline.workflow.StoreError.Backend {
+                        detail: "decode live event $seq failed: ${err.format()}"
+                    }
+                }
+                out.push((seq, ev))
+            }
+            (latest, out)
+        }?
+    }
+
+    fn upsert_node(node: ClusterNodeStatus) fails { flatline.workflow.StoreError } {
+        live_pg_with_conn(pg_live.pool) { mut conn =>
+            let _ = live_pg_exec(
+                mut conn,
+                """
+INSERT INTO flatline_live_nodes (node_id, role, status, active_workflow_id, last_heartbeat_ns, handled_count)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (node_id) DO UPDATE SET
+    role = EXCLUDED.role,
+    status = EXCLUDED.status,
+    active_workflow_id = EXCLUDED.active_workflow_id,
+    last_heartbeat_ns = EXCLUDED.last_heartbeat_ns,
+    handled_count = EXCLUDED.handled_count
+""",
+                [
+                    live_pg_text(node.node_id)
+                    live_pg_text(node.role)
+                    live_pg_text(node.status)
+                    live_pg_text(node.active_workflow_id)
+                    live_pg_u64(node.last_heartbeat_ns)
+                    live_pg_u64(node.handled_count)
+                ],
+            )?
+        }?
+    }
+
+    fn list_nodes() -> Vec<ClusterNodeStatus> fails { flatline.workflow.StoreError } {
+        live_pg_with_conn(pg_live.pool) { mut conn =>
+            let rs = live_pg_query(
+                mut conn,
+                "SELECT node_id, role, status, active_workflow_id, last_heartbeat_ns, handled_count FROM flatline_live_nodes ORDER BY node_id ASC",
+                [],
+            )?
+            let out: Vec<ClusterNodeStatus> = Vec.with_capacity(rs.rows.len())
+            for row in 0u64..rs.rows.len() {
+                out.push(ClusterNodeStatus {
+                    node_id: live_pg_cell_str(rs, row, 0, "node_id")?
+                    role: live_pg_cell_str(rs, row, 1, "role")?
+                    status: live_pg_cell_str(rs, row, 2, "status")?
+                    active_workflow_id: live_pg_cell_str(rs, row, 3, "active_workflow_id")?
+                    last_heartbeat_ns: live_pg_cell_u64(rs, row, 4, "last_heartbeat_ns")?
+                    handled_count: live_pg_cell_u64(rs, row, 5, "handled_count")?
+                })
+            }
+            out
+        }?
+    }
+
+    fn enqueue_chaos(kind: str, target: str, now_ns: u64, expires_at_ns: u64) -> u64 fails { flatline.workflow.StoreError } {
+        live_pg_with_tx(pg_live.pool) { mut tx =>
+            try {
+                let _ = live_pg_query(
+                    mut tx,
+                    "SELECT pg_advisory_xact_lock($1)",
+                    [live_pg_i64(LIVE_SCHEMA_LOCK_KEY + 1)],
+                )?
+                let rs = live_pg_query(
+                    mut tx,
+                    "SELECT cmd_id FROM flatline_live_chaos_cmd ORDER BY cmd_id DESC LIMIT 1",
+                    [],
+                )?
+                let next_id: u64 = if rs.rows.is_empty() {
+                    1
+                } else {
+                    std.u64.saturating_add(live_pg_cell_u64(rs, 0, 0, "cmd_id")?, 1)
+                }
+                let _ = live_pg_exec(
+                    mut tx,
+                    "INSERT INTO flatline_live_chaos_cmd (cmd_id, kind, target, issued_at_ns, expires_at_ns, consumed_at_ns, consumed_by) VALUES ($1, $2, $3, $4, $5, $6, '')",
+                    [
+                        live_pg_u64(next_id)
+                        live_pg_text(kind)
+                        live_pg_text(target)
+                        live_pg_u64(now_ns)
+                        live_pg_u64(expires_at_ns)
+                        live_pg_u64(0)
+                    ],
+                )?
+                next_id
+            }
+        }?
+    }
+
+    fn claim_crash_cmd(worker_id: str, now_ns: u64) -> Option<ChaosCommand> fails { flatline.workflow.StoreError } {
+        live_pg_with_tx(pg_live.pool) { mut tx =>
+            try {
+                let rs = live_pg_query(
+                    mut tx,
+                    "SELECT cmd_id, kind, target, issued_at_ns, expires_at_ns FROM flatline_live_chaos_cmd WHERE consumed_at_ns = $1 AND kind = 'crash_worker' ORDER BY cmd_id ASC LIMIT 32 FOR UPDATE SKIP LOCKED",
+                    [live_pg_u64(0)],
+                )?
+                for row in 0u64..rs.rows.len() {
+                    let cmd_id = live_pg_cell_u64(rs, row, 0, "cmd_id")?
+                    let kind = live_pg_cell_str(rs, row, 1, "kind")?
+                    let target = live_pg_cell_str(rs, row, 2, "target")?
+                    let issued_at_ns = live_pg_cell_u64(rs, row, 3, "issued_at_ns")?
+                    let expires_at_ns = live_pg_cell_u64(rs, row, 4, "expires_at_ns")?
+                    if expires_at_ns > 0 && now_ns >= expires_at_ns {
+                        let _ = live_pg_exec(
+                            mut tx,
+                            "UPDATE flatline_live_chaos_cmd SET consumed_at_ns = $1, consumed_by = 'expired' WHERE cmd_id = $2",
+                            [live_pg_u64(now_ns), live_pg_u64(cmd_id)],
+                        )?
+                        continue
+                    }
+                    if target.is_empty() || target == worker_id {
+                        let _ = live_pg_exec(
+                            mut tx,
+                            "UPDATE flatline_live_chaos_cmd SET consumed_at_ns = $1, consumed_by = $2 WHERE cmd_id = $3",
+                            [live_pg_u64(now_ns), live_pg_text(worker_id), live_pg_u64(cmd_id)],
+                        )?
+                        return .Ok(.Some(ChaosCommand {
+                            cmd_id
+                            kind
+                            target
+                            issued_at_ns
+                            expires_at_ns
+                            consumed_at_ns: now_ns
+                            consumed_by: worker_id.clone()
+                        }))
+                    }
+                }
+                .None
+            }
+        }?
+    }
+
+    fn list_active_chaos(now_ns: u64) -> Vec<ChaosCommand> fails { flatline.workflow.StoreError } {
+        live_pg_with_conn(pg_live.pool) { mut conn =>
+            let rs = live_pg_query(
+                mut conn,
+                "SELECT cmd_id, kind, target, issued_at_ns, expires_at_ns FROM flatline_live_chaos_cmd WHERE consumed_at_ns = $1 ORDER BY cmd_id ASC",
+                [live_pg_u64(0)],
+            )?
+            let out: Vec<ChaosCommand> = []
+            for row in 0u64..rs.rows.len() {
+                let expires_at_ns = live_pg_cell_u64(rs, row, 4, "expires_at_ns")?
+                if expires_at_ns == 0 || now_ns < expires_at_ns {
+                    out.push(ChaosCommand {
+                        cmd_id: live_pg_cell_u64(rs, row, 0, "cmd_id")?
+                        kind: live_pg_cell_str(rs, row, 1, "kind")?
+                        target: live_pg_cell_str(rs, row, 2, "target")?
+                        issued_at_ns: live_pg_cell_u64(rs, row, 3, "issued_at_ns")?
+                        expires_at_ns
+                        consumed_at_ns: 0
+                        consumed_by: ""
+                    })
+                }
+            }
+            out
+        }?
+    }
+
+    fn consume_expired_interference(now_ns: u64) -> Vec<ChaosCommand> fails { flatline.workflow.StoreError } {
+        live_pg_with_tx(pg_live.pool) { mut tx =>
+            try {
+                let rs = live_pg_query(
+                    mut tx,
+                    "SELECT cmd_id, kind, target, issued_at_ns, expires_at_ns FROM flatline_live_chaos_cmd WHERE consumed_at_ns = $1 AND kind IN ('queue_outage', 'comms_jam') AND expires_at_ns > $1 AND expires_at_ns <= $2 ORDER BY cmd_id ASC FOR UPDATE SKIP LOCKED",
+                    [live_pg_u64(0), live_pg_u64(now_ns)],
+                )?
+                let out: Vec<ChaosCommand> = Vec.with_capacity(rs.rows.len())
+                for row in 0u64..rs.rows.len() {
+                    let cmd_id = live_pg_cell_u64(rs, row, 0, "cmd_id")?
+                    let _ = live_pg_exec(
+                        mut tx,
+                        "UPDATE flatline_live_chaos_cmd SET consumed_at_ns = $1, consumed_by = 'auto_recover' WHERE cmd_id = $2",
+                        [live_pg_u64(now_ns), live_pg_u64(cmd_id)],
+                    )?
+                    out.push(ChaosCommand {
+                        cmd_id
+                        kind: live_pg_cell_str(rs, row, 1, "kind")?
+                        target: live_pg_cell_str(rs, row, 2, "target")?
+                        issued_at_ns: live_pg_cell_u64(rs, row, 3, "issued_at_ns")?
+                        expires_at_ns: live_pg_cell_u64(rs, row, 4, "expires_at_ns")?
+                        consumed_at_ns: now_ns
+                        consumed_by: "auto_recover"
+                    })
+                }
+                out
+            }
+        }?
+    }
+
+    fn prune_terminal_workflows(max_retained: u64) -> u64 fails { flatline.workflow.StoreError } {
+        live_pg_with_tx(pg_live.pool) { mut tx =>
+            try {
+                let count_rs = live_pg_query(
+                    mut tx,
+                    "SELECT COUNT(*) FROM workflows WHERE $TERMINAL_WORKFLOW_PRED",
+                    [],
+                )?
+                let total_raw = if count_rs.rows.is_empty() {
+                    0i64
+                } else {
+                    live_pg_cell_i64(count_rs, 0, 0, "count")?
+                }
+                let total_term = if total_raw < 0 { 0u64 } else { total_raw.to_u64() }
+                if total_term <= max_retained {
+                    return .Ok(0u64)
+                }
+                let excess = total_term - max_retained
+                let ids_rs = live_pg_query(
+                    mut tx,
+                    "SELECT workflow_id FROM workflows WHERE $TERMINAL_WORKFLOW_PRED ORDER BY updated_at_ns ASC, workflow_id ASC LIMIT $1 FOR UPDATE SKIP LOCKED",
+                    [live_pg_i64(live_clamp_i64(excess))],
+                )?
+                let pruned: u64 = 0
+                for row in 0u64..ids_rs.rows.len() {
+                    let wf_id = live_pg_cell_str(ids_rs, row, 0, "workflow_id")?
+                    let p = [live_pg_text(wf_id)]
+                    let _ = live_pg_exec(mut tx, "DELETE FROM barrier_children WHERE barrier_id IN (SELECT barrier_id FROM barriers WHERE parent_workflow_id = $1)", p)?
+                    let _ = live_pg_exec(mut tx, "DELETE FROM barriers WHERE parent_workflow_id = $1", p)?
+                    let _ = live_pg_exec(mut tx, "DELETE FROM intents WHERE workflow_id = $1", p)?
+                    let _ = live_pg_exec(mut tx, "DELETE FROM timers WHERE workflow_id = $1", p)?
+                    let _ = live_pg_exec(mut tx, "DELETE FROM signals WHERE workflow_id = $1", p)?
+                    let _ = live_pg_exec(mut tx, "DELETE FROM audit_log WHERE workflow_id = $1", p)?
+                    let _ = live_pg_exec(mut tx, "DELETE FROM workflows WHERE workflow_id = $1", p)?
+                    pruned = std.u64.saturating_add(pruned, 1)
+                }
+                pruned
+            }
+        }?
+    }
+}

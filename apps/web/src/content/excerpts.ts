@@ -311,7 +311,7 @@ let upgraded = decode_snapshot_with_upcast<StateV2>(env, 2, { ver, raw =>
 })?
 assert upgraded == StateV2 { step: "queued", attempt: 1 }`);
 
-export const lostResponse = excerpt("apps/sim/rail_delivery_tests.blood", "Compare the receiver ledger before and after a duplicate",
+export const lostResponse = excerpt("apps/sim/tests/rail/delivery_tests.blood", "Compare the receiver ledger before and after a duplicate",
 `assert ingest(mut bank, charge, 5001, true) == "committed"
 assert record_delivery(mut payments, charge, "unknown", 5002)
 let sender_state = std.json.decode<Ledger>(std.json.encode(payments))?

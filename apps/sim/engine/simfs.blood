@@ -1,0 +1,339 @@
+namespace flatline.sim
+
+priv const SIMFS_DB_PATH: str = "/flatline-sim.db"
+
+priv fn attach_prometheus_check(
+    mut report: flatline.sim.core.Report,
+    recorder: flatline.telemetry.Recorder,
+) {
+    let prom = recorder.export_prometheus()
+    if prom.is_empty()
+        || !prom.contains("flatline_transitions_total")
+        || !prom.contains("flatline_intents_claimed_total")
+    {
+        report.violations.push(flatline.sim.core.InvariantViolation {
+            invariant_name: "telemetry_prometheus_non_empty"
+            workflow_id: ""
+            tick: report.ticks_executed
+            detail: "Store.Instrumented Prometheus export was empty or missing Flatline metrics"
+        })
+        report.drained = false
+    }
+    report.prometheus_bytes = prom.len()
+}
+
+priv fn run_memory_instrumented(
+    mut session: flatline.sim.core.Session,
+    mem: flatline.workflow.MemoryStore,
+    recorder: flatline.telemetry.Recorder,
+) -> flatline.sim.core.Report needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { flatline.sim.core.Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        provide {
+            flatline.sim.core.Executor(session.world_handle(), session.faults_handle()),
+            flatline.sim.core.Driver(session.world_handle()),
+        } {
+            std.sim.ClockCtrl.set_wall_base(flatline.sim.core.SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+
+            while session.step_tick(true, .Some(mem))? {}
+
+            let report = session.drain_and_verify()?
+            attach_prometheus_check(mut report, recorder)
+            report
+        }
+    }
+}
+
+/// Run a self-contained deterministic VOPR simulation over `Store.Memory` wrapped in
+/// `flatline.telemetry.Store.Instrumented`, verifying Prometheus export and all 6 invariants.
+pub fn run_memory(
+    config: flatline.sim.core.Config,
+) -> flatline.sim.core.Report needs { std.tasks.Tasks } fails { flatline.sim.core.Error } {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        clocked_run_memory(config)?
+    }
+}
+
+priv fn clocked_run_memory(
+    config: flatline.sim.core.Config,
+) -> flatline.sim.core.Report needs { std.sys.Clock, std.sim.ClockCtrl, std.tasks.Tasks } fails { flatline.sim.core.Error } {
+    let cfg = config.clone()
+    cfg.backend = flatline.sim.core.BackendKind.Memory
+
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim" },
+        cfg.seed,
+    ) catch {
+        err => fail flatline.sim.core.Error.InvalidConfig {
+            detail: "telemetry recorder init failed: ${std.text.show(err)}"
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = flatline.sim.core.Session.new(cfg)?
+    defer flatline.sim.core.Session.close(move session)
+
+    provide { std.Log.Null } {
+        provide { flatline.workflow.Store.Memory(mem.handle()) } {
+            run_memory_instrumented(mut session, mem, recorder)?
+        }
+    }
+}
+
+priv fn run_simfs_phase_instrumented(
+    mut session: flatline.sim.core.Session,
+    recorder: flatline.telemetry.Recorder,
+    crash_interval: u64,
+) -> (bool, bool) needs {
+    flatline.workflow.Store,
+    std.sim.Disk,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { flatline.sim.core.Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        provide {
+            flatline.sim.core.Executor(session.world_handle(), session.faults_handle()),
+            flatline.sim.core.Driver(session.world_handle()),
+        } {
+            let more = true
+            for _ in 0u64..crash_interval {
+                more = session.step_tick(false, .None)?
+                if !more {
+                    break
+                }
+            }
+            if session.has_violations() {
+                return (false, false)
+            }
+            session.trigger_hard_sigkill_crash(flatline.sim.core.SIM_HARD_CRASH_LEASE_NS, true)?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 1, before: true }) catch {
+                err => fail flatline.sim.core.Error.Io {
+                    detail: "SimDisk Cut arm failed: ${std.text.show(err)}"
+                }
+            }
+            (more, true)
+        }
+    }
+}
+
+priv fn run_simfs_drain_instrumented(
+    mut session: flatline.sim.core.Session,
+    recorder: flatline.telemetry.Recorder,
+) -> flatline.sim.core.Report needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { flatline.sim.core.Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        provide {
+            flatline.sim.core.Executor(session.world_handle(), session.faults_handle()),
+            flatline.sim.core.Driver(session.world_handle()),
+        } {
+            let report = session.drain_and_verify()?
+            attach_prometheus_check(mut report, recorder)
+            report
+        }
+    }
+}
+
+priv fn run_simfs_phase_on_fs(
+    mut session: flatline.sim.core.Session,
+    recorder: flatline.telemetry.Recorder,
+    crash_interval: u64,
+) -> (bool, bool) needs {
+    std.sys.Fs,
+    std.sim.Disk,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { flatline.sim.core.Error } {
+    let store = flatline.store.sqlite.Store.open(SIMFS_DB_PATH) catch {
+        err => fail flatline.sim.core.Error.Store(err)
+    }
+    defer flatline.store.sqlite.Store.close(move store)
+    provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+        run_simfs_phase_instrumented(mut session, recorder, crash_interval)?
+    }
+}
+
+priv fn run_simfs_drain_on_fs(
+    mut session: flatline.sim.core.Session,
+    recorder: flatline.telemetry.Recorder,
+) -> flatline.sim.core.Report needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { flatline.sim.core.Error } {
+    let reopened = flatline.store.sqlite.Store.open(SIMFS_DB_PATH) catch {
+        err => fail flatline.sim.core.Error.Store(err)
+    }
+    defer flatline.store.sqlite.Store.close(move reopened)
+    provide { flatline.store.sqlite.Store.Sqlite(reopened.handle()) } {
+        run_simfs_drain_instrumented(mut session, recorder)?
+    }
+}
+
+/// Run a deterministic TigerBeetle-style `std.sim.SimDisk` + `std.sys.SimFs` SQLite WAL+FULL
+/// power-cut crash simulation, reopening the exact same `"/flatline-sim.db"` image across
+/// repeated sudden crashes, recovering `InFlight` leases via reaper + `ExternalWorld`
+/// reconciliation, draining 100%, and verifying all 6 invariants + Prometheus export.
+pub fn run_simfs_crash(
+    config: flatline.sim.core.Config,
+) -> flatline.sim.core.Report needs { std.tasks.Tasks } fails { flatline.sim.core.Error } {
+    let cfg = config.clone()
+    cfg.backend = flatline.sim.core.BackendKind.SimFs
+    let crash_interval = if cfg.fault_config.disk_crash_interval > 0 {
+        cfg.fault_config.disk_crash_interval
+    } else {
+        25
+    }
+    let crash_rng = flatline.sim.core.Rng.new(std.u64.wrapping_add(cfg.seed, 0xD15C_C4A5_0000_0001))
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim" },
+        cfg.seed,
+    ) catch {
+        err => fail flatline.sim.core.Error.InvalidConfig {
+            detail: "telemetry recorder init failed: ${std.text.show(err)}"
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = flatline.sim.core.Session.new(cfg)?
+    defer flatline.sim.core.Session.close(move session)
+
+    provide { std.sim.SimDisk(), std.sim.SimClockStore(), std.Log.Null } {
+        provide { std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(flatline.sim.core.SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+
+            let keep_running = true
+            while keep_running {
+                let (more, should_crash) = provide { std.sys.SimFs } {
+                    run_simfs_phase_on_fs(mut session, recorder, crash_interval)?
+                }
+                keep_running = more
+                if should_crash {
+                    let cut_state = std.sim.Disk.run(std.sim.SimOp.CutState) catch {
+                        err => fail flatline.sim.core.Error.Io {
+                            detail: "SimDisk CutState failed: ${std.text.show(err)}"
+                        }
+                    }
+                    match cut_state {
+                        .Cut { hit, edges } => {
+                            if !hit {
+                                fail flatline.sim.core.Error.Io {
+                                    detail: "SimDisk Cut was not hit during bsqlite close (edges=$edges)"
+                                }
+                            }
+                        }
+                        _ => fail flatline.sim.core.Error.Io {
+                            detail: "SimDisk CutState returned unexpected output"
+                        }
+                    }
+                    let crash_seed = crash_rng.next_u64()
+                    let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: crash_seed }) catch {
+                        err => fail flatline.sim.core.Error.Io {
+                            detail: "SimDisk CutCrash failed: ${std.text.show(err)}"
+                        }
+                    }
+                    session.record_disk_crash()
+                }
+            }
+
+            provide { std.sys.SimFs } {
+                run_simfs_drain_on_fs(mut session, recorder)?
+            }
+        }
+    }
+}
+
+priv fn run_sqlite_instrumented(
+    mut session: flatline.sim.core.Session,
+    recorder: flatline.telemetry.Recorder,
+) -> flatline.sim.core.Report needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+} fails { flatline.sim.core.Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        provide {
+            flatline.sim.core.Executor(session.world_handle(), session.faults_handle()),
+            flatline.sim.core.Driver(session.world_handle()),
+        } {
+            std.sim.ClockCtrl.set_wall_base(flatline.sim.core.SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+
+            while session.step_tick(false, .None)? {}
+
+            let report = session.drain_and_verify()?
+            attach_prometheus_check(mut report, recorder)
+            report
+        }
+    }
+}
+
+/// Run a deterministic virtual-clock simulation against a real file-backed SQLite database
+/// at `path` wrapped in `flatline.telemetry.Store.Instrumented`, verifying Prometheus export
+/// and all 6 invariants.
+pub fn run_sqlite(
+    path: str,
+    config: flatline.sim.core.Config,
+) -> flatline.sim.core.Report needs { std.sys.Fs, std.tasks.Tasks } fails { flatline.sim.core.Error } {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        clocked_run_sqlite(path, config)?
+    }
+}
+
+priv fn clocked_run_sqlite(
+    path: str,
+    config: flatline.sim.core.Config,
+) -> flatline.sim.core.Report needs { std.sys.Clock, std.sim.ClockCtrl, std.sys.Fs, std.tasks.Tasks } fails { flatline.sim.core.Error } {
+    if path.is_empty() {
+        fail flatline.sim.core.Error.InvalidConfig { detail: "sqlite database path must not be empty" }
+    }
+    let cfg = config.clone()
+    cfg.backend = flatline.sim.core.BackendKind.Sqlite
+
+    let store = flatline.store.sqlite.Store.open(path) catch {
+        err => fail flatline.sim.core.Error.Store(err)
+    }
+    defer flatline.store.sqlite.Store.close(move store)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim" },
+        cfg.seed,
+    ) catch {
+        err => fail flatline.sim.core.Error.InvalidConfig {
+            detail: "telemetry recorder init failed: ${std.text.show(err)}"
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = flatline.sim.core.Session.new(cfg)?
+    defer flatline.sim.core.Session.close(move session)
+
+    provide { std.Log.Null } {
+        provide { flatline.store.sqlite.Store.Sqlite(store.handle()) } {
+            run_sqlite_instrumented(mut session, recorder)?
+        }
+    }
+}

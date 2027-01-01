@@ -1,0 +1,383 @@
+namespace flatline.bench
+
+priv const PROFILE_WORKFLOW_TYPE: str = "profile.pipeline"
+priv const PROFILE_SCHEMA_VERSION: u32 = 1
+priv const PROFILE_BATCH_SIZE: u64 = 8
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+priv enum ProfilePhase {
+    Queued
+    Extracting
+    Finalizing
+    Completed
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ProfileState {
+    phase: ProfilePhase = .Queued
+    doc_id: str = ""
+    extracted_tokens: u64 = 0
+    final_checksum: u64 = 0
+    timer_fired: bool = false
+}
+
+@derive(Eq, Show)
+priv enum ProfileEvent {
+    Start { doc_id: str }
+    Extracted { tokens: u64 }
+    Finalized { checksum: u64 }
+    TimerTick
+}
+
+@derive(Eq, Show)
+priv enum ProfileCmd {
+    Extract { doc_id: str }
+    Finalize { doc_id: str, tokens: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ExtractPayload {
+    doc_id: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct ExtractOutput {
+    tokens: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct FinalizePayload {
+    doc_id: str
+    tokens: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct FinalizeOutput {
+    checksum: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ProfileMachine {}
+
+impl flatline.state.Machine<ProfileState, ProfileEvent, ProfileCmd> for ProfileMachine {
+    fn initial(_m: ProfileMachine) -> ProfileState {
+        ProfileState {}
+    }
+
+    fn step(
+        _m: ProfileMachine,
+        s: ProfileState,
+        e: ProfileEvent,
+    ) -> flatline.state.Transition<ProfileState, ProfileCmd> {
+        match e {
+            .Start { doc_id } => {
+                if s.phase != ProfilePhase.Queued {
+                    return flatline.state.ignore(s.clone(), "already started")
+                }
+                let next = ProfileState {
+                    phase: ProfilePhase.Extracting
+                    doc_id: doc_id.clone()
+                    extracted_tokens: 0
+                    final_checksum: 0
+                    timer_fired: s.timer_fired
+                }
+                flatline.state.accept(move next, [ProfileCmd.Extract { doc_id: doc_id.clone() }])
+            }
+            .Extracted { tokens } => {
+                if s.phase != ProfilePhase.Extracting {
+                    return flatline.state.ignore(s.clone(), "unexpected Extracted")
+                }
+                let next = s.clone()
+                next.phase = ProfilePhase.Finalizing
+                next.extracted_tokens = tokens
+                flatline.state.accept(
+                    move next,
+                    [ProfileCmd.Finalize { doc_id: s.doc_id.clone(), tokens }],
+                )
+            }
+            .Finalized { checksum } => {
+                if s.phase != ProfilePhase.Finalizing {
+                    return flatline.state.ignore(s.clone(), "unexpected Finalized")
+                }
+                let next = s.clone()
+                next.phase = ProfilePhase.Completed
+                next.final_checksum = checksum
+                flatline.state.accept_quiet(move next)
+            }
+            .TimerTick => {
+                let next = s.clone()
+                next.timer_fired = true
+                flatline.state.accept_quiet(move next)
+            }
+        }
+    }
+
+    fn events(_m: ProfileMachine, s: ProfileState, mut out: Vec<ProfileEvent>) {
+        match s.phase {
+            .Queued => out.push(ProfileEvent.Start { doc_id: "doc-0" })
+            .Extracting => out.push(ProfileEvent.Extracted { tokens: 128 })
+            .Finalizing => out.push(ProfileEvent.Finalized { checksum: 256 })
+            .Completed => {}
+        }
+    }
+
+    fn event_name(_m: ProfileMachine, e: ProfileEvent) -> str {
+        match e {
+            .Start { .. } => "Start"
+            .Extracted { .. } => "Extracted"
+            .Finalized { .. } => "Finalized"
+            .TimerTick => "TimerTick"
+        }
+    }
+}
+
+priv fn profile_upcast(_ver: u32, raw: str) -> str {
+    raw.clone()
+}
+
+priv fn profile_phase_tag(phase: ProfilePhase) -> str {
+    match phase {
+        .Queued => "Queued"
+        .Extracting => "Extracting"
+        .Finalizing => "Finalizing"
+        .Completed => "Completed"
+    }
+}
+
+priv fn encode_profile_cmd(cmd: ProfileCmd) -> flatline.workflow.CommandSpec {
+    match cmd {
+        .Extract { doc_id } => flatline.workflow.CommandSpec {
+            queue: "extract"
+            priority: 10
+            activity_name: "extract"
+            payload_json: std.json.encode(ExtractPayload { doc_id: doc_id.clone() })
+        }
+        .Finalize { doc_id, tokens } => flatline.workflow.CommandSpec {
+            queue: "finalize"
+            priority: 5
+            activity_name: "finalize"
+            payload_json: std.json.encode(FinalizePayload { doc_id: doc_id.clone(), tokens })
+        }
+    }
+}
+
+priv fn decode_profile_json<T: std.Json>(raw: str) -> T fails { flatline.workflow.WorkflowError } {
+    std.json.decode<T>(raw) catch {
+        err => fail flatline.workflow.WorkflowError.Envelope(
+            flatline.workflow.EnvelopeError.DecodeFailed { detail: err.format() }
+        )
+    }
+}
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+priv fn drive_profile_stage(
+    prefix: str,
+    batch_size: u64,
+    policy: flatline.workflow.RetryPolicy,
+) -> u64 needs {
+    flatline.workflow.Store,
+    flatline.runner.ActivityExecutor,
+    flatline.runner.WorkflowDriver,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let now_ns = wall_now_ns()
+    let m = ProfileMachine {}
+
+    let extract_q = flatline.runner.QueueConfig {
+        queue: "extract"
+        max_concurrency: 1
+        lease_ttl_ns: 30_000_000_000
+        heartbeat_interval_ns: 10_000_000_000
+        retry_policy: policy.clone()
+    }
+    let finalize_q = flatline.runner.QueueConfig {
+        queue: "finalize"
+        max_concurrency: 1
+        lease_ttl_ns: 30_000_000_000
+        heartbeat_interval_ns: 10_000_000_000
+        retry_policy: policy.clone()
+    }
+
+    let budget = schedule.RetryBudget.with_initial(32, 16, 1)
+    defer schedule.RetryBudget.close(move budget)
+
+    let barrier_id = "$prefix-barrier"
+    let parent_wf = "$prefix-parent"
+    let _ = flatline.workflow.init_workflow_deduped<ProfileMachine, ProfileState, ProfileEvent, ProfileCmd>(
+        m,
+        parent_wf,
+        PROFILE_SCHEMA_VERSION,
+        flatline.workflow.InitWorkflowOptions {
+            workflow_type: PROFILE_WORKFLOW_TYPE
+            dedupe_key: .Some("dk-$parent_wf")
+            status_tag: profile_phase_tag(ProfilePhase.Queued)
+        },
+    ) catch {
+        err => fail Error.Workflow(err)
+    }
+
+    flatline.workflow.create_batch_barrier(flatline.workflow.BatchBarrier {
+        barrier_id: barrier_id.clone()
+        parent_workflow_id: parent_wf.clone()
+        completion_event: "profile.batch.done"
+        total: batch_size
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }) catch {
+        err => fail Error.Workflow(err)
+    }
+
+    for i in 0u64..batch_size {
+        let wf_id = "$prefix-wf-$i"
+        let doc_id = "doc-$prefix-$i"
+        let _ = flatline.workflow.init_workflow_deduped<ProfileMachine, ProfileState, ProfileEvent, ProfileCmd>(
+            m,
+            wf_id,
+            PROFILE_SCHEMA_VERSION,
+            flatline.workflow.InitWorkflowOptions {
+                workflow_type: PROFILE_WORKFLOW_TYPE
+                parent_workflow_id: parent_wf.clone()
+                barrier_id: barrier_id.clone()
+                dedupe_key: .Some("dk-$wf_id")
+                status_tag: profile_phase_tag(ProfilePhase.Queued)
+            },
+        ) catch {
+            err => fail Error.Workflow(err)
+        }
+
+        let _ = flatline.workflow.apply_event<ProfileMachine, ProfileState, ProfileEvent, ProfileCmd>(
+            m,
+            wf_id,
+            PROFILE_SCHEMA_VERSION,
+            ProfileEvent.Start { doc_id },
+            flatline.workflow.ApplyEventOptions {
+                status_tag: profile_phase_tag(ProfilePhase.Extracting)
+                timers: [
+                    flatline.workflow.TimerRecord {
+                        timer_id: "tmr-$wf_id"
+                        workflow_id: wf_id.clone()
+                        event_name: "profile.timer"
+                        kind: .OneShot
+                        fire_at_ns: now_ns
+                        created_at_ns: now_ns
+                        updated_at_ns: now_ns
+                    },
+                ]
+            },
+            profile_upcast,
+            encode_profile_cmd,
+        ) catch {
+            err => fail Error.Workflow(err)
+        }
+    }
+
+    let timers_fired = flatline.runner.run_timer_sweep_once(64) catch {
+        err => fail Error.Runner(err)
+    }
+    let reaped = flatline.runner.run_reaper_once(64) catch {
+        err => fail Error.Runner(err)
+    }
+
+    let activities_done: u64 = 0
+    let signals_done: u64 = 0
+
+    // Drain extract queue -> pump signals -> drain finalize queue -> pump signals.
+    for round in 0u64..4 {
+        loop {
+            let st = flatline.runner.poll_queue_once(
+                extract_q,
+                "$prefix-w-extract",
+                .None,
+                .Some(budget),
+                round + 1,
+            ) catch {
+                err => fail Error.Runner(err)
+            }
+            activities_done += st.succeeded
+            if st.claimed == 0 {
+                break
+            }
+        }
+
+        loop {
+            let st = flatline.runner.poll_queue_once(
+                finalize_q,
+                "$prefix-w-finalize",
+                .None,
+                .Some(budget),
+                round + 101,
+            ) catch {
+                err => fail Error.Runner(err)
+            }
+            activities_done += st.succeeded
+            if st.claimed == 0 {
+                break
+            }
+        }
+
+        loop {
+            let pump = flatline.runner.run_signal_pump_once(
+                "$prefix-signals",
+                30_000_000_000,
+                64,
+            ) catch {
+                err => fail Error.Runner(err)
+            }
+            if pump.failed > 0 {
+                fail Error.UnexpectedState {
+                    detail: "signal pump reported ${pump.failed} failures in $prefix"
+                }
+            }
+            signals_done += pump.delivered
+            if pump.claimed == 0 {
+                break
+            }
+        }
+    }
+
+    let completed_wfs: u64 = 0
+    for i in 0u64..batch_size {
+        let wf_id = "$prefix-wf-$i"
+        let (_, state) = flatline.workflow.load_state<ProfileState>(
+            wf_id,
+            PROFILE_SCHEMA_VERSION,
+            profile_upcast,
+        ) catch {
+            err => fail Error.Workflow(err)
+        }
+        if state.phase != ProfilePhase.Completed || !state.timer_fired {
+            fail Error.UnexpectedState {
+                detail: "workflow $wf_id did not complete cleanly (phase=${std.text.show(state.phase)}, timer_fired=${state.timer_fired})"
+            }
+        }
+        let _ = flatline.workflow.complete_child_workflow(
+            barrier_id,
+            wf_id,
+            .Succeeded,
+        ) catch {
+            err => fail Error.Workflow(err)
+        }
+        completed_wfs += 1
+    }
+
+    let final_pump = flatline.runner.run_signal_pump_once(
+        "$prefix-signals",
+        30_000_000_000,
+        64,
+    ) catch {
+        err => fail Error.Runner(err)
+    }
+    if final_pump.failed > 0 {
+        fail Error.UnexpectedState {
+            detail: "final signal pump reported ${final_pump.failed} failures in $prefix"
+        }
+    }
+    signals_done += final_pump.delivered
+
+    completed_wfs + activities_done + signals_done + timers_fired + reaped
+}

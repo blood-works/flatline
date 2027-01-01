@@ -1,0 +1,113 @@
+namespace flatline.cli
+
+priv fn require_pg_url() -> str needs { std.sys.Env, std.test.Asserts } {
+    let .Some(url) = std.sys.Env.var("FLATLINE_PG_URL") else {
+        assert false
+        return ""
+    }
+    assert !url.is_empty()
+    url
+}
+
+priv fn prepare_isolated_pg_url(
+    base_url: str,
+    schema_name: str,
+) -> str needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { flatline.workflow.StoreError } {
+    let cfg = pg.Config.from_url(base_url) catch {
+        err => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+    }
+    let pool = sql.pg.Pool.open(sql.pg.PoolConfig { pg: cfg, max_size: 1 }) catch {
+        err => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+    }
+    let lease_res = try pool.acquire()
+    match move lease_res {
+        .Ok(lease) => {
+            let qres = try lease.conn.simple_query(
+                "DROP SCHEMA IF EXISTS \"$schema_name\" CASCADE; CREATE SCHEMA \"$schema_name\";",
+            )
+            sql.pg.Pool.release(pool, move lease)
+            sql.pg.Pool.close(move pool)
+            match qres {
+                .Ok(_) => {
+                    if base_url.contains("?") {
+                        "${base_url}&options=-c%20search_path%3D${schema_name}"
+                    } else {
+                        "${base_url}?options=-c%20search_path%3D${schema_name}"
+                    }
+                }
+                .Err(err) => fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+            }
+        }
+        .Err(err) => {
+            sql.pg.Pool.close(move pool)
+            fail flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+        }
+    }
+}
+
+@tag("pg")
+test "cli commands execute cleanly against live Store.Postgres" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.awslc.Sys
+        crypto.awslc.Live
+        tls.Disabled
+        std.sys.Stdio.Capture
+    } {
+        let base_url = require_pg_url()
+        let url = prepare_isolated_pg_url(base_url, "flatline_t_cli")?
+        let store = flatline.store.pg.Store.open_url(url)?
+        defer flatline.store.pg.Store.close(move store)
+
+        provide { flatline.store.pg.Store.Postgres(store) } {
+            let now_ns = test_now_ns()
+            seed_cli_store_fixture(now_ns)?
+            let dlq_key = flatline.workflow.new_idempotency_key("wf-cli-1", 2, 0, "extract_text")?
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_wf = execute_command(Subcommand.Workflows { limit: 50 }, true)
+            assert rc_wf == 0
+            let wfs = std.json.decode<Vec<flatline.workflow.SnapshotEnvelope>>(
+                std.sys.Stdio.Capture.stdout_text()?,
+            )?
+            assert wfs.len() == 1
+            assert wfs[0].workflow_id == "wf-cli-1"
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_replay = execute_command(
+                Subcommand.ReplayDlq {
+                    queue: .Some("ocr")
+                    limit: 50
+                    actor: "ops"
+                    evidence: "case-7"
+                    reviewed: std.json.encode(flatline.workflow.reviewed_attempts(flatline.workflow.Store.list_dead_letters(.Some("ocr"), 50)?))
+                    reason: "pg-cli-replay"
+                    dry_run: false
+                },
+                true,
+            )
+            assert rc_replay == 0
+            let replay_out = std.sys.Stdio.Capture.stdout_text()?
+            assert replay_out.contains(dlq_key)
+            assert flatline.workflow.Store.load_intent(dlq_key)?.status == flatline.workflow.ActivityStatus.Pending
+            assert flatline.workflow.Store.load_intent(dlq_key)?.retry_attempt == 0
+        }
+    }
+}

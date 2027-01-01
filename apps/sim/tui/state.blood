@@ -1,0 +1,275 @@
+namespace flatline.sim
+
+/// Minimum allowed live TUI tick interval in milliseconds.
+pub const MIN_TICK_MS: u64 = 10
+/// Maximum allowed live TUI tick interval in milliseconds.
+pub const MAX_TICK_MS: u64 = 2_000
+/// Default live TUI tick interval in milliseconds.
+pub const DEFAULT_TICK_MS: u64 = 120
+
+/// Commands sent from the pure Elm-style TUI reducer to the background `Session` worker fiber.
+@derive(Copy, Eq, Show)
+pub enum UiCommand {
+    SetPaused(bool)
+    InjectSpike
+    InjectCrashWave
+    RunReconcileAndReplay
+    ToggleQueuePauseStorm
+    InjectDiskCrash
+    SetTickMs(u64)
+    Stop
+}
+
+/// Interactive keyboard, button, and background-worker messages handled by `update_ui`.
+@derive(Eq, Show)
+pub enum UiMsg {
+    TogglePause
+    InjectSpike
+    InjectCrashWave
+    RunReconcileAndReplay
+    ToggleQueuePauseStorm
+    InjectDiskCrash
+    SpeedUp
+    SlowDown
+    Snapshot(flatline.sim.core.LiveSnapshot)
+    Completed { message: str, snapshot: flatline.sim.core.LiveSnapshot }
+    Failed { message: str }
+    Quit
+}
+
+/// Pure retained UI state for the TigerBeetle-style live VOPR terminal visualizer.
+@derive(Eq, Show)
+pub struct UiState {
+    pub snapshot: flatline.sim.core.LiveSnapshot
+    pub paused: bool = false
+    pub tick_ms: u64 = DEFAULT_TICK_MS
+    pub finished: bool = false
+    pub failed: bool = false
+    pub status_banner: str = ""
+    pub pending_commands: Vec<UiCommand> = []
+}
+
+@derive(Copy)
+priv struct WorkerLoopState {
+    paused: bool
+    tick_ms: u64
+    finished: bool
+    stopped: bool
+}
+
+priv fn clamp_tick_ms(ms: u64) -> u64 {
+    std.num.clamp(ms, MIN_TICK_MS, MAX_TICK_MS)
+}
+
+priv fn default_initial_accounts() -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(flatline.sim.core.BANK_ACCOUNT_COUNT)
+    for _ in 0u64..flatline.sim.core.BANK_ACCOUNT_COUNT {
+        out.push(flatline.sim.core.INITIAL_ACCOUNT_BALANCE)
+    }
+    out
+}
+
+priv fn default_initial_sku_avail() -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(flatline.sim.core.SKU_COUNT)
+    for _ in 0u64..flatline.sim.core.SKU_COUNT {
+        out.push(flatline.sim.core.INITIAL_SKU_STOCK)
+    }
+    out
+}
+
+priv fn default_initial_sku_zeros() -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(flatline.sim.core.SKU_COUNT)
+    for _ in 0u64..flatline.sim.core.SKU_COUNT {
+        out.push(0)
+    }
+    out
+}
+
+/// Construct initial `UiState` from `config` and `tick_ms`.
+pub fn UiState.new(config: flatline.sim.core.Config, tick_ms: u64) -> UiState {
+    UiState {
+        snapshot: flatline.sim.core.LiveSnapshot {
+            seed: config.seed
+            profile: config.profile
+            backend: config.backend
+            tick: 0
+            total_ticks: config.total_ticks
+            virtual_now_ns: if flatline.sim.core.SIM_WALL_BASE_NS < 0 { 0 } else { flatline.sim.core.SIM_WALL_BASE_NS.to_u64() }
+            total_workflows: 0
+            target_workflows: config.target_workflows
+            bank_accounts: default_initial_accounts()
+            sku_available: default_initial_sku_avail()
+            sku_reserved: default_initial_sku_zeros()
+            sku_shipped: default_initial_sku_zeros()
+            last_event: "[INIT] booting VOPR simulation kernel..."
+            recent_events: ["[INIT] booting VOPR simulation kernel..."]
+        }
+        paused: false
+        tick_ms: clamp_tick_ms(tick_ms)
+        finished: false
+        failed: false
+        status_banner: ""
+        pending_commands: []
+    }
+}
+
+/// Drain queued `UiCommand`s emitted by `update_ui`.
+pub fn UiState.take_commands(mut state: UiState) -> Vec<UiCommand> {
+    std.mem.take(mut state.pending_commands)
+}
+
+/// Map a terminal keyboard event to an interactive `UiMsg`, if bound.
+pub fn map_key_event(ev: terminal.Event) -> Option<UiMsg> {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev)
+        || tui.matches_chord(tui.chord('q', 0u8), ev)
+        || tui.matches_chord(tui.chord('Q', 0u8), ev)
+    {
+        return .Some(UiMsg.Quit)
+    }
+    if tui.matches_chord(tui.chord(' ', 0u8), ev) {
+        return .Some(UiMsg.TogglePause)
+    }
+    if tui.matches_chord(tui.chord('s', 0u8), ev) || tui.matches_chord(tui.chord('S', 0u8), ev) {
+        return .Some(UiMsg.InjectSpike)
+    }
+    if tui.matches_chord(tui.chord('c', 0u8), ev) || tui.matches_chord(tui.chord('C', 0u8), ev) {
+        return .Some(UiMsg.InjectCrashWave)
+    }
+    if tui.matches_chord(tui.chord('r', 0u8), ev) || tui.matches_chord(tui.chord('R', 0u8), ev) {
+        return .Some(UiMsg.RunReconcileAndReplay)
+    }
+    if tui.matches_chord(tui.chord('p', 0u8), ev) || tui.matches_chord(tui.chord('P', 0u8), ev) {
+        return .Some(UiMsg.ToggleQueuePauseStorm)
+    }
+    if tui.matches_chord(tui.chord('d', 0u8), ev) || tui.matches_chord(tui.chord('D', 0u8), ev) {
+        return .Some(UiMsg.InjectDiskCrash)
+    }
+    if tui.matches_chord(tui.chord('+', 0u8), ev)
+        || tui.matches_chord(tui.chord('+', terminal.MOD_SHIFT), ev)
+        || tui.matches_chord(tui.chord('=', 0u8), ev)
+    {
+        return .Some(UiMsg.SpeedUp)
+    }
+    if tui.matches_chord(tui.chord('-', 0u8), ev)
+        || tui.matches_chord(tui.chord('_', 0u8), ev)
+        || tui.matches_chord(tui.chord('_', terminal.MOD_SHIFT), ev)
+    {
+        return .Some(UiMsg.SlowDown)
+    }
+    .None
+}
+
+/// Pure Elm-style state reducer updating `UiState` and queueing `UiCommand`s for the worker fiber.
+pub fn update_ui(mut state: UiState, move msg: UiMsg) -> tui.Action {
+    match move msg {
+        .TogglePause => {
+            if state.finished {
+                return tui.Action.None
+            }
+            state.paused = !state.paused
+            state.status_banner = if state.paused {
+                "Simulation paused (Space to resume)"
+            } else {
+                "Simulation resumed"
+            }
+            state.pending_commands.push(UiCommand.SetPaused(state.paused))
+            tui.Action.Redraw
+        }
+        .InjectSpike => {
+            if state.finished {
+                return tui.Action.None
+            }
+            state.status_banner = "Injecting 10x traffic spike burst..."
+            state.pending_commands.push(UiCommand.InjectSpike)
+            tui.Action.Redraw
+        }
+        .InjectCrashWave => {
+            if state.finished {
+                return tui.Action.None
+            }
+            state.status_banner = "Injecting worker crash wave..."
+            state.pending_commands.push(UiCommand.InjectCrashWave)
+            tui.Action.Redraw
+        }
+        .RunReconcileAndReplay => {
+            if state.finished {
+                return tui.Action.None
+            }
+            state.status_banner = "Running UnknownOutcome reconciliation + DLQ replay wave..."
+            state.pending_commands.push(UiCommand.RunReconcileAndReplay)
+            tui.Action.Redraw
+        }
+        .ToggleQueuePauseStorm => {
+            if state.finished {
+                return tui.Action.None
+            }
+            state.status_banner = if state.snapshot.queue_pause_storm_active {
+                "Clearing queue pause storm..."
+            } else {
+                "Triggering queue pause storm..."
+            }
+            state.pending_commands.push(UiCommand.ToggleQueuePauseStorm)
+            tui.Action.Redraw
+        }
+        .InjectDiskCrash => {
+            if state.finished {
+                return tui.Action.None
+            }
+            if state.snapshot.backend == flatline.sim.core.BackendKind.SimFs {
+                state.status_banner = "Injecting SimFs power-cut crash & WAL recovery..."
+                state.pending_commands.push(UiCommand.InjectDiskCrash)
+            } else {
+                state.status_banner = "Disk power-cut requires --store simfs"
+            }
+            tui.Action.Redraw
+        }
+        .SpeedUp => {
+            if state.finished {
+                return tui.Action.None
+            }
+            let next = if state.tick_ms <= MIN_TICK_MS {
+                MIN_TICK_MS
+            } else {
+                std.num.max(MIN_TICK_MS, state.tick_ms / 2)
+            }
+            state.tick_ms = next
+            state.status_banner = "Tick interval: ${state.tick_ms}ms"
+            state.pending_commands.push(UiCommand.SetTickMs(state.tick_ms))
+            tui.Action.Redraw
+        }
+        .SlowDown => {
+            if state.finished {
+                return tui.Action.None
+            }
+            let doubled = std.u64.saturating_mul(state.tick_ms, 2)
+            let next = std.num.min(
+                MAX_TICK_MS,
+                std.num.max(doubled, std.u64.saturating_add(state.tick_ms, 10)),
+            )
+            state.tick_ms = next
+            state.status_banner = "Tick interval: ${state.tick_ms}ms"
+            state.pending_commands.push(UiCommand.SetTickMs(state.tick_ms))
+            tui.Action.Redraw
+        }
+        .Snapshot(snap) => {
+            state.snapshot = snap
+            tui.Action.Redraw
+        }
+        .Completed { message, snapshot } => {
+            state.snapshot = snapshot
+            state.finished = true
+            state.status_banner = message
+            tui.Action.Redraw
+        }
+        .Failed { message } => {
+            state.finished = true
+            state.failed = true
+            state.status_banner = message
+            tui.Action.Redraw
+        }
+        .Quit => {
+            state.pending_commands.push(UiCommand.Stop)
+            tui.Action.Quit
+        }
+    }
+}

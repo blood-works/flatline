@@ -1,0 +1,392 @@
+namespace flatline.sim
+
+priv fn hub_maintenance_tick(
+    node_id: str,
+    max_retained: u64,
+    tick_counter: u64,
+    cache: LiveFrameCache,
+) needs { flatline.workflow.Store, LiveStore, std.sys.Clock, std.Log } {
+    let now_ns = live_wall_now_ns()
+    log_live_err("hub recover_expired_interference", try recover_expired_interference(now_ns))
+    log_live_err("hub run_reaper_once", try flatline.runner.run_reaper_once(64))
+    log_live_err("hub run_timer_sweep_once", try flatline.runner.run_timer_sweep_once(64))
+    log_live_err(
+        "hub heartbeat",
+        try LiveStore.upsert_node(ClusterNodeStatus {
+            node_id: node_id.clone()
+            role: "hub"
+            status: "online"
+            active_workflow_id: ""
+            last_heartbeat_ns: now_ns
+            handled_count: tick_counter
+        }),
+    )
+    if tick_counter % LIVE_PRUNE_EVERY_TICKS == 0 {
+        log_live_err(
+            "hub prune_terminal_workflows",
+            try LiveStore.prune_terminal_workflows(max_retained),
+        )
+    }
+    cache.invalidate()
+}
+
+priv fn serve_hub_inner(
+    host: str,
+    port: u16,
+    node_id: str,
+    store_backend: str,
+    max_retained: u64,
+    with_local_mesh: bool,
+    producer_interval_ms: u64,
+) -> u8 needs {
+    flatline.workflow.Store,
+    LiveStore,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.Log,
+    std.tasks.Tasks,
+} {
+    let bind_addr = parse_ipv4_host(host) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+
+    let recorder = flatline.telemetry.Recorder.new(flatline.telemetry.Config {
+        service_name: "flatline-hub"
+        batch_config: otel.BatchConfig.default()
+    }) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: failed to initialize telemetry recorder: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let charts = flatline.admin.StatechartRegistry.new()
+    defer flatline.admin.StatechartRegistry.close(move charts)
+    register_sim_statecharts(charts)
+
+    let cache = LiveFrameCache.new()
+    defer LiveFrameCache.close(move cache)
+
+    let world = flatline.sim.core.ExternalWorld.new(1)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+
+    let faults = flatline.sim.core.FaultInjector.new(1, flatline.sim.core.FaultConfig {})
+    defer flatline.sim.core.FaultInjector.close(move faults)
+
+    let world_cursor = new_world_delta_cursor()
+    defer close_world_delta_cursor(move world_cursor)
+
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: failed to install signal watcher: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    defer live_close_signal_watcher(move signals)
+
+    let listener = http.listen_on(bind_addr, port) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: failed to bind $host:$port: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        err => {
+            std.sys.Stdio.eprintln("warning: failed to read bound port: ${std.text.show(err)}")
+            port
+        }
+    }
+
+    let shutdown = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move shutdown)
+
+    log_live_err("hub ensure_initialized", try LiveStore.ensure_initialized(live_wall_now_ns()))
+
+    live_log_stdout("flatline-sim ${if with_local_mesh { "serve" } else { "hub" }} listening on http://$host:$bound_port (store=$store_backend)")
+    live_log_stdout("  GET  /health")
+    live_log_stdout("  GET  /metrics")
+    live_log_stdout("  GET  /live/stats")
+    live_log_stdout("  GET  /live/frame?since_seq=0")
+    live_log_stdout("  POST /live/events")
+    live_log_stdout("  POST /live/chaos")
+    live_log_stdout("  POST /live/callbacks")
+    live_log_stdout("  GET  /admin/v1/workflows")
+
+    let serve_err: Option<str> = .None
+    let tick_count: u64 = 0
+
+    provide {
+        flatline.telemetry.Store.Instrumented(recorder)
+        LiveApi.Live(cache.share(), world.share(), recorder, charts, store_backend)
+        LiveApi.Http.App
+    } {
+        scope {
+            let worker_tasks = Vec.new_linear()
+            if with_local_mesh {
+                let ta = fork {
+                    let s = shutdown.share()
+                    defer std.tasks.CancelSource.close(move s)
+                    let w = world.share()
+                    defer flatline.sim.core.ExternalWorld.close(move w)
+                    let wc = share_world_delta_cursor(world_cursor)
+                    defer close_world_delta_cursor(move wc)
+                    let f = faults.share()
+                    defer flatline.sim.core.FaultInjector.close(move f)
+                    log_live_err(
+                        "worker-alpha stopped with error",
+                        try run_worker_loop("worker-alpha", LIVE_WORKER_POLL_MS, w, wc, f, s, 0),
+                    )
+                }
+                let tb = fork {
+                    let s = shutdown.share()
+                    defer std.tasks.CancelSource.close(move s)
+                    let w = world.share()
+                    defer flatline.sim.core.ExternalWorld.close(move w)
+                    let wc = share_world_delta_cursor(world_cursor)
+                    defer close_world_delta_cursor(move wc)
+                    let f = faults.share()
+                    defer flatline.sim.core.FaultInjector.close(move f)
+                    log_live_err(
+                        "worker-beta stopped with error",
+                        try run_worker_loop("worker-beta", LIVE_WORKER_POLL_MS, w, wc, f, s, 0),
+                    )
+                }
+                let tp = fork {
+                    let s = shutdown.share()
+                    defer std.tasks.CancelSource.close(move s)
+                    run_local_producer_loop("producer-local", producer_interval_ms, s)
+                }
+                worker_tasks.push_linear(move ta)
+                worker_tasks.push_linear(move tb)
+                worker_tasks.push_linear(move tp)
+            }
+
+            http.serve_on_signals(
+                listener,
+                signals,
+                http.ServeOptions {
+                    tick_ms: .Some(250)
+                    drain_ms: 5000
+                },
+            ) { _ms =>
+                tick_count += 1
+                hub_maintenance_tick(node_id, max_retained, tick_count, cache)
+                if shutdown.is_cancelled() {
+                    http.TickAction.Stop
+                } else {
+                    http.TickAction.Continue
+                }
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    serve_err = .Some("I/O error (${std.text.show(kind)}) on $path")
+                }
+                rc => {
+                    serve_err = .Some("route conflict: ${std.text.show(rc)}")
+                }
+            }
+
+            shutdown.cancel()
+            Vec.drain_with(move worker_tasks) { move t =>
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+    }
+
+    let (cache_builds, cache_hits) = cache.stats()
+    live_log_stdout("flatline-sim stopped (frame_cache_builds=$cache_builds, frame_cache_hits=$cache_hits)")
+    if serve_err is .Some(msg) {
+        std.sys.Stdio.eprintln("error: HTTP server failed: $msg")
+        return 1u8
+    }
+    0u8
+}
+
+/// Run the standalone `flatline-sim hub` HTTP API service over SQLite or PostgreSQL 16.
+pub fn run_hub(config: HubConfig) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+    std.tasks.Tasks,
+} {
+    let target = match resolve_live_target(config.sqlite_path, config.pg_url) {
+        .Ok(t) => t
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    provide { std.Log.Null } {
+        match target {
+            .MemorySqlite => {
+                let store = flatline.store.sqlite.Store.open_memory() catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: failed to open in-memory SQLite store: ${std.text.show(err)}")
+                        return 1u8
+                    }
+                }
+                defer flatline.store.sqlite.Store.close(move store)
+                let live = LiveMemory.new()
+                defer LiveMemory.close(move live)
+                provide {
+                    flatline.store.sqlite.Store.Sqlite(store.handle())
+                    LiveStore.Memory(live.handle())
+                } {
+                    serve_hub_inner(config.host, config.port, config.node_id, "sqlite-memory", config.max_retained, false, 0)
+                }
+            }
+            .FileSqlite(path) => {
+                let store = flatline.store.sqlite.Store.open(path) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: failed to open SQLite store at $path: ${std.text.show(err)}")
+                        return 1u8
+                    }
+                }
+                defer flatline.store.sqlite.Store.close(move store)
+                let live = LiveSqlite.open(path) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: failed to open SQLite live tables at $path: ${std.text.show(err)}")
+                        return 1u8
+                    }
+                }
+                defer LiveSqlite.close(move live)
+                provide {
+                    flatline.store.sqlite.Store.Sqlite(store.handle())
+                    LiveStore.Sqlite(live.handle())
+                } {
+                    serve_hub_inner(config.host, config.port, config.node_id, "sqlite", config.max_retained, false, 0)
+                }
+            }
+            .Postgres(url) => {
+                let store = flatline.store.pg.Store.open_url(url) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: failed to open PostgreSQL store: ${std.text.show(err)}")
+                        return 1u8
+                    }
+                }
+                defer flatline.store.pg.Store.close(move store)
+                let live = LivePostgres.open_url(url) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: failed to open PostgreSQL live tables: ${std.text.show(err)}")
+                        return 1u8
+                    }
+                }
+                defer LivePostgres.close(move live)
+                provide {
+                    flatline.store.pg.Store.Postgres(store)
+                    LiveStore.Postgres(live)
+                } {
+                    serve_hub_inner(config.host, config.port, config.node_id, "postgres", config.max_retained, false, 0)
+                }
+            }
+        }
+    }
+}
+
+/// Run the all-in-one local `flatline-sim serve` process (hub + `worker-alpha` + `worker-beta` + local producer).
+pub fn run_serve(config: ServeConfig) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+    std.tasks.Tasks,
+} {
+    let target = match resolve_live_target(config.sqlite_path, config.pg_url) {
+        .Ok(t) => t
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    provide { std.Log.Null } {
+        match target {
+            .MemorySqlite => {
+                let store = flatline.store.sqlite.Store.open_memory() catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: failed to open in-memory SQLite store: ${std.text.show(err)}")
+                        return 1u8
+                    }
+                }
+                defer flatline.store.sqlite.Store.close(move store)
+                let live = LiveMemory.new()
+                defer LiveMemory.close(move live)
+                provide {
+                    flatline.store.sqlite.Store.Sqlite(store.handle())
+                    LiveStore.Memory(live.handle())
+                } {
+                    serve_hub_inner(config.host, config.port, "hub-local", "sqlite-memory", config.max_retained, true, config.producer_interval_ms)
+                }
+            }
+            .FileSqlite(path) => {
+                let store = flatline.store.sqlite.Store.open(path) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: failed to open SQLite store at $path: ${std.text.show(err)}")
+                        return 1u8
+                    }
+                }
+                defer flatline.store.sqlite.Store.close(move store)
+                let live = LiveSqlite.open(path) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: failed to open SQLite live tables at $path: ${std.text.show(err)}")
+                        return 1u8
+                    }
+                }
+                defer LiveSqlite.close(move live)
+                provide {
+                    flatline.store.sqlite.Store.Sqlite(store.handle())
+                    LiveStore.Sqlite(live.handle())
+                } {
+                    serve_hub_inner(config.host, config.port, "hub-local", "sqlite", config.max_retained, true, config.producer_interval_ms)
+                }
+            }
+            .Postgres(url) => {
+                let store = flatline.store.pg.Store.open_url(url) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: failed to open PostgreSQL store: ${std.text.show(err)}")
+                        return 1u8
+                    }
+                }
+                defer flatline.store.pg.Store.close(move store)
+                let live = LivePostgres.open_url(url) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: failed to open PostgreSQL live tables: ${std.text.show(err)}")
+                        return 1u8
+                    }
+                }
+                defer LivePostgres.close(move live)
+                provide {
+                    flatline.store.pg.Store.Postgres(store)
+                    LiveStore.Postgres(live)
+                } {
+                    serve_hub_inner(config.host, config.port, "hub-local", "postgres", config.max_retained, true, config.producer_interval_ms)
+                }
+            }
+        }
+    }
+}

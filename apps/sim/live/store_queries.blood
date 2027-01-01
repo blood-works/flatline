@@ -1,0 +1,418 @@
+namespace flatline.sim
+
+// =============================================================================
+// 200 ms In-Memory Frame Cache
+// =============================================================================
+
+priv struct LiveFrameCacheState {
+    has_value: bool = false
+    cached_at_ns: u64 = 0
+    builds: u64 = 0
+    hits: u64 = 0
+    submit_seq: u64 = 0
+    latest_seq: u64 = 0
+    stats: LiveClusterStats
+    base_frame: flatline.sim.core.FramePacket
+    recent_events: Vec<(u64, flatline.sim.core.VisualEvent)>
+}
+
+/// Thread-safe 200 ms in-memory cache backing `GET /live/frame?since_seq=N`.
+pub struct LiveFrameCache {
+    priv state: std.sync.Shared<std.sync.Mutex<LiveFrameCacheState>>
+}
+
+/// Create an empty `LiveFrameCache`.
+pub fn LiveFrameCache.new() -> LiveFrameCache {
+    LiveFrameCache {
+        state: std.sync.Shared.new_mutex(LiveFrameCacheState {
+            stats: LiveClusterStats {}
+            base_frame: flatline.sim.core.FramePacket {
+                source: "live"
+                snapshot: flatline.sim.core.LiveSnapshot {}
+            }
+            recent_events: []
+        })
+    }
+}
+
+/// Share a handle referencing the same underlying cache state.
+pub fn LiveFrameCache.share(c: LiveFrameCache) -> LiveFrameCache {
+    LiveFrameCache {
+        state: c.state.share()
+    }
+}
+
+/// Invalidate the cached snapshot so the next `/live/frame` request rebuilds immediately.
+pub fn LiveFrameCache.invalidate(c: LiveFrameCache) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.has_value = false
+    }
+}
+
+/// Return `(builds, hits)` counters for cache observability and tests.
+pub fn LiveFrameCache.stats(c: LiveFrameCache) -> (u64, u64) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        (st.builds, st.hits)
+    }
+}
+
+/// Allocate a process-wide monotonic submission sequence seeded from `seed_ns`.
+pub fn LiveFrameCache.next_submit_seq(c: LiveFrameCache, seed_ns: u64) -> u64 {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.submit_seq == 0 {
+            st.submit_seq = std.num.max(seed_ns, 1)
+        } else {
+            let next = std.u64.wrapping_add(st.submit_seq, 1)
+            st.submit_seq = if next == 0 { 1 } else { next }
+        }
+        st.submit_seq
+    }
+}
+
+/// Release this handle to the underlying frame cache.
+pub fn LiveFrameCache.close(move c: LiveFrameCache) {
+    let LiveFrameCache { state } = move c
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Build a cached `LiveFrameResponse` delta for `since_seq` using the `LiveStore` and `Store` in scope.
+pub fn build_live_frame_response(
+    cache: LiveFrameCache,
+    world: flatline.sim.core.ExternalWorld,
+    store_backend: str,
+    since_seq: u64,
+) -> LiveFrameResponse needs { flatline.workflow.Store, LiveStore, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let now_ns = live_wall_now_ns()
+
+    // Fast path: serve directly from memory within the 200 ms TTL window.
+    let cached_hit: Option<(u64, LiveClusterStats, flatline.sim.core.FramePacket, Vec<(u64, flatline.sim.core.VisualEvent)>)> =
+        std.sync.Shared.with_mutex(cache.state) { mut st =>
+            if st.has_value && now_ns >= st.cached_at_ns && (now_ns - st.cached_at_ns) < FRAME_CACHE_TTL_NS {
+                st.hits = std.u64.saturating_add(st.hits, 1)
+                .Some((st.latest_seq, st.stats.clone(), st.base_frame.clone(), st.recent_events.clone()))
+            } else {
+                .None
+            }
+        }
+
+    if cached_hit is .Some((latest_seq, stats, base_frame, recent_events)) {
+        let delta = slice_events_for_cursor(recent_events, latest_seq, since_seq)
+        let frame = base_frame
+        frame.cursor_seq = delta.cursor_seq
+        frame.cursor_reset = delta.cursor_reset
+        frame.events = delta.events
+        return LiveFrameResponse {
+            seq: delta.cursor_seq
+            cursor_reset: delta.cursor_reset
+            stats
+            frame
+        }
+    }
+
+    // Slow path: auto-recover expired interference, read live tables + hot Store view.
+    let _ = recover_expired_interference(now_ns)?
+    let stats = compute_live_cluster_stats(store_backend, now_ns)?
+    let (latest_seq, recent_events) = LiveStore.load_recent_events(MAX_LIVE_EVENTS)?
+    let base_frame = build_base_frame_packet(world, stats, latest_seq)?
+
+    std.sync.Shared.with_mutex(cache.state) { mut st =>
+        st.has_value = true
+        st.cached_at_ns = now_ns
+        st.builds = std.u64.saturating_add(st.builds, 1)
+        st.latest_seq = latest_seq
+        st.stats = stats.clone()
+        st.base_frame = base_frame.clone()
+        st.recent_events = recent_events.clone()
+    }
+
+    let delta = slice_events_for_cursor(recent_events, latest_seq, since_seq)
+    base_frame.cursor_seq = delta.cursor_seq
+    base_frame.cursor_reset = delta.cursor_reset
+    base_frame.events = delta.events
+    LiveFrameResponse {
+        seq: delta.cursor_seq
+        cursor_reset: delta.cursor_reset
+        stats
+        frame: base_frame
+    }
+}
+
+priv fn is_known_sim_queue(queue: str) -> bool {
+    for q in flatline.sim.core.all_sim_queues() {
+        if q == queue {
+            return true
+        }
+    }
+    false
+}
+
+priv fn chaos_cmd_covers_queue(cmd: ChaosCommand, queue: str) -> bool {
+    if cmd.kind != "queue_outage" && cmd.kind != "comms_jam" {
+        return false
+    }
+    cmd.target == "*" || cmd.target == "all" || cmd.target == queue
+}
+
+/// Auto-resume ONLY queues targeted by expired `queue_outage` or `comms_jam` chaos commands
+/// when no remaining active chaos command still covers that queue. Unrelated manual pauses are preserved.
+pub fn recover_expired_interference(
+    now_ns: u64,
+) -> u64 needs { flatline.workflow.Store, LiveStore } fails { flatline.workflow.StoreError } {
+    let expired = LiveStore.consume_expired_interference(now_ns)?
+    if expired.is_empty() {
+        return 0
+    }
+    let active_after = LiveStore.list_active_chaos(now_ns)?
+    for q in flatline.sim.core.all_sim_queues() {
+        let targeted_by_expired = for exp in expired {
+            if chaos_cmd_covers_queue(exp, q) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !targeted_by_expired {
+            continue
+        }
+        let still_covered = for act in active_after {
+            if chaos_cmd_covers_queue(act, q) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still_covered {
+            flatline.workflow.Store.set_queue_paused(q, false, now_ns)?
+        }
+    }
+    expired.len()
+}
+
+/// Compute `LiveClusterStats` from `flatline_live_rollup`, `flatline_live_nodes`, and active chaos.
+pub fn compute_live_cluster_stats(
+    store_backend: str,
+    now_ns: u64,
+) -> LiveClusterStats needs { flatline.workflow.Store, LiveStore } fails { flatline.workflow.StoreError } {
+    let _ = recover_expired_interference(now_ns)?
+    let r = LiveStore.load_rollup()?
+    let nodes = LiveStore.list_nodes()?
+    let active_chaos = LiveStore.list_active_chaos(now_ns)?
+
+    let started = if r.started_at_ns == 0 { now_ns } else { r.started_at_ns }
+    let uptime_sec = if now_ns > started {
+        (now_ns - started) / 1_000_000_000
+    } else {
+        0
+    }
+    let denom = if uptime_sec == 0 { 1 } else { uptime_sec }
+    let active_interference: Option<str> = if active_chaos.is_empty() {
+        .None
+    } else {
+        let pick = active_chaos[active_chaos.len() - 1].kind.clone()
+        .Some(pick)
+    }
+
+    LiveClusterStats {
+        started_at_ns: started
+        uptime_sec
+        store_backend: store_backend.clone()
+        events_ingested: r.events_ingested
+        workflows_completed: r.workflows_completed
+        transitions_processed: r.transitions_processed
+        consumer_deliveries: r.consumer_deliveries
+        return_acks_delivered: r.return_acks_delivered
+        crashes_survived: r.crashes_survived
+        unknown_reconciled: r.unknown_reconciled
+        dlq_replayed: r.dlq_replayed
+        double_executions: r.double_executions
+        invariant_violations: r.invariant_violations
+        events_per_sec: r.events_ingested / denom
+        workflows_per_sec: r.workflows_completed / denom
+        nodes
+        active_interference
+    }
+}
+
+priv fn build_base_frame_packet(
+    world: flatline.sim.core.ExternalWorld,
+    stats: LiveClusterStats,
+    latest_seq: u64,
+) -> flatline.sim.core.FramePacket needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let now_ns = live_wall_now_ns()
+    let paused_queues: Vec<str> = []
+    for q in flatline.sim.core.all_sim_queues() {
+        if flatline.workflow.Store.is_queue_paused(q)? {
+            paused_queues.push(q.clone())
+        }
+    }
+
+    let workflows = flatline.workflow.Store.list_workflows(flatline.workflow.Filter { limit: LIVE_FRAME_SCAN_LIMIT })?
+    let all_missions: Vec<flatline.sim.core.MissionBrief> = Vec.with_capacity(workflows.len())
+    let unknown_pending: u64 = 0
+    let dlq_pending: u64 = 0
+    let payments = flatline.sim.core.FlowCounters {}
+    let orders = flatline.sim.core.FlowCounters {}
+    let docs = flatline.sim.core.FlowCounters {}
+    let batches = flatline.sim.core.FlowCounters {}
+
+    for wf in workflows {
+        let intents = flatline.workflow.Store.list_intents(wf.workflow_id)?
+        let p_cnt: u64 = 0
+        let u_cnt: u64 = 0
+        let d_cnt: u64 = 0
+        for intent in intents {
+            match intent.status {
+                .Pending | .InFlight => { p_cnt += 1 }
+                .UnknownOutcome => {
+                    u_cnt += 1
+                    unknown_pending += 1
+                }
+                .DeadLetter => {
+                    d_cnt += 1
+                    dlq_pending += 1
+                }
+                .Succeeded | .Failed => {}
+            }
+        }
+        let is_term = flatline.sim.core.is_terminal_status(wf.workflow_type, wf.status_tag)
+        match wf.workflow_type {
+            "sim.payment.saga" => {
+                payments.submitted += 1
+                if is_term { payments.completed += 1 } else { payments.active += 1 }
+            }
+            "sim.order.fulfillment" => {
+                orders.submitted += 1
+                if is_term { orders.completed += 1 } else { orders.active += 1 }
+            }
+            "sim.doc.pipeline" => {
+                docs.submitted += 1
+                if is_term { docs.completed += 1 } else { docs.active += 1 }
+            }
+            "sim.batch.etl" => {
+                batches.submitted += 1
+                if is_term { batches.completed += 1 } else { batches.active += 1 }
+            }
+            _ => {}
+        }
+        all_missions.push(flatline.sim.core.MissionBrief {
+            workflow_id: wf.workflow_id.clone()
+            workflow_type: wf.workflow_type.clone()
+            status_tag: wf.status_tag.clone()
+            revision: wf.revision
+            pending_intents: p_cnt
+            unknown_intents: u_cnt
+            dlq_intents: d_cnt
+            updated_at_ns: wf.updated_at_ns
+        })
+    }
+
+    // Prioritize unknown/DLQ and active (non-terminal) missions, then newest updated_at_ns,
+    // so >64 retained terminal rows never hide actionable or active workflows from `/live/frame`.
+    all_missions.sort_by { a, b =>
+        let a_alert = a.unknown_intents > 0 || a.dlq_intents > 0
+        let b_alert = b.unknown_intents > 0 || b.dlq_intents > 0
+        if a_alert != b_alert {
+            return if a_alert { Ordering.Less } else { Ordering.Greater }
+        }
+        let a_active = !flatline.sim.core.is_terminal_status(a.workflow_type, a.status_tag)
+        let b_active = !flatline.sim.core.is_terminal_status(b.workflow_type, b.status_tag)
+        if a_active != b_active {
+            return if a_active { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.updated_at_ns > b.updated_at_ns {
+            Ordering.Less
+        } else if a.updated_at_ns < b.updated_at_ns {
+            Ordering.Greater
+        } else {
+            std.text.cmp(a.workflow_id, b.workflow_id)
+        }
+    }
+    let missions: Vec<flatline.sim.core.MissionBrief> = if all_missions.len() > LIVE_FRAME_MAX_MISSIONS {
+        all_missions.slice(0, LIVE_FRAME_MAX_MISSIONS)
+    } else {
+        all_missions
+    }
+
+    let pods: Vec<flatline.sim.core.PodSlotView> = []
+    let pod_idx: u64 = 0
+    for n in stats.nodes {
+        if n.role != "worker" {
+            continue
+        }
+        let is_active = n.status == "busy" || !n.active_workflow_id.is_empty()
+        let is_crashing = n.status == "crashing"
+        pods.push(flatline.sim.core.PodSlotView {
+            pod_idx
+            queue: "multi"
+            node_name: n.node_id.clone()
+            active: is_active
+            workflow_id: n.active_workflow_id.clone()
+            activity: if is_crashing { "crashing" } else if is_active { "executing" } else { "" }
+            attempt: if is_active { 1 } else { 0 }
+            lease_remaining_pct: if is_active { 80 } else { 0 }
+            crashed_cooldown: if is_crashing { 2 } else { 0 }
+        })
+        pod_idx += 1
+    }
+
+    let ws = world.snapshot()
+    let sku_available: Vec<u64> = Vec.with_capacity(ws.skus.len())
+    let sku_reserved: Vec<u64> = Vec.with_capacity(ws.skus.len())
+    let sku_shipped: Vec<u64> = Vec.with_capacity(ws.skus.len())
+    for sk in ws.skus {
+        sku_available.push(sk.available)
+        sku_reserved.push(sk.reserved)
+        sku_shipped.push(sk.shipped)
+    }
+    let double_executions = std.num.max(stats.double_executions, ws.double_executions)
+    let snapshot = flatline.sim.core.LiveSnapshot {
+        profile: flatline.sim.core.TrafficProfile.Combined
+        backend: backend_kind_from_label(stats.store_backend)
+        tick: latest_seq
+        total_ticks: 0
+        virtual_now_ns: now_ns
+        total_workflows: stats.events_ingested
+        target_workflows: 0
+        total_transitions: stats.transitions_processed
+        payments
+        orders
+        docs
+        batches
+        bank_total: ws.bank_total
+        bank_pending_clearing: ws.pending_clearing
+        bank_accounts: ws.accounts
+        stock_available: ws.stock_available
+        stock_reserved: ws.stock_reserved
+        stock_shipped: ws.stock_shipped
+        sku_available
+        sku_reserved
+        sku_shipped
+        double_executions
+        unknown_outcomes_pending: unknown_pending
+        unknown_outcomes_reconciled: stats.unknown_reconciled
+        dlq_pending
+        dlq_replayed: stats.dlq_replayed
+        disk_crashes_survived: stats.crashes_survived
+        queue_pause_storm_active: !paused_queues.is_empty()
+        last_event: match stats.active_interference {
+            .Some(kind) => "interference:$kind"
+            .None => "live"
+        }
+    }
+
+    flatline.sim.core.FramePacket {
+        schema_version: 1
+        source: "live"
+        cursor_seq: latest_seq
+        cursor_reset: false
+        scenario: flatline.sim.core.ScenarioId.Sandbox
+        snapshot
+        pods
+        paused_queues
+        missions
+        events: []
+        consumer_deliveries: stats.consumer_deliveries
+        return_acks: stats.return_acks_delivered
+        dlq_parked_total: dlq_pending
+    }
+}

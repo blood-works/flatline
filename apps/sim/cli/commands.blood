@@ -1,0 +1,412 @@
+namespace flatline.sim
+
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } fails { flatline.sim.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_str(text)
+    if !text.ends_with("\n") {
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of()) catch {
+        err => fail flatline.sim.core.Error.Io { detail: std.text.show(err) }
+    }
+}
+
+priv fn summary_from_report(move r: flatline.sim.core.Report) -> SeedSummary {
+    SeedSummary {
+        seed: r.seed
+        ticks_executed: r.ticks_executed
+        total_workflows: r.total_workflows
+        total_transitions: r.total_transitions
+        payments_completed: r.payments.completed
+        orders_completed: r.orders.completed
+        docs_completed: r.docs.completed
+        batches_completed: r.batches.completed
+        worker_crashes_injected: r.worker_crashes_injected
+        unknown_outcomes_reconciled: r.unknown_outcomes_reconciled
+        dlq_replays: r.dlq_replays
+        disk_crashes_survived: r.disk_crashes_survived
+        double_executions: r.double_executions
+        bank_total: r.bank_total
+        total_stock: r.total_stock
+        drained: r.drained
+        prometheus_bytes: r.prometheus_bytes
+        violations: r.violations
+    }
+}
+
+priv fn aggregate_run_output(
+    profile: flatline.sim.core.TrafficProfile,
+    backend: flatline.sim.core.BackendKind,
+    seed_start: u64,
+    seed_end: u64,
+    move reports: Vec<flatline.sim.core.Report>,
+) -> RunOutput {
+    let results: Vec<SeedSummary> = Vec.with_capacity(reports.len())
+    let all_drained = !reports.is_empty()
+    let total_workflows: u64 = 0
+    let total_transitions: u64 = 0
+    let total_worker_crashes: u64 = 0
+    let total_unknown_reconciled: u64 = 0
+    let total_dlq_replays: u64 = 0
+    let disk_crashes_survived: u64 = 0
+    let total_double_executions: u64 = 0
+    let total_violations: u64 = 0
+    let first_failed_seed: Option<u64> = .None
+
+    for r in move reports {
+        if !r.drained || !r.violations.is_empty() {
+            all_drained = false
+            if first_failed_seed.is_none() {
+                first_failed_seed = .Some(r.seed)
+            }
+        }
+        total_workflows = std.u64.saturating_add(total_workflows, r.total_workflows)
+        total_transitions = std.u64.saturating_add(total_transitions, r.total_transitions)
+        total_worker_crashes = std.u64.saturating_add(total_worker_crashes, r.worker_crashes_injected)
+        total_unknown_reconciled = std.u64.saturating_add(
+            total_unknown_reconciled,
+            r.unknown_outcomes_reconciled,
+        )
+        total_dlq_replays = std.u64.saturating_add(total_dlq_replays, r.dlq_replays)
+        disk_crashes_survived = std.u64.saturating_add(
+            disk_crashes_survived,
+            r.disk_crashes_survived,
+        )
+        total_double_executions = std.u64.saturating_add(
+            total_double_executions,
+            r.double_executions,
+        )
+        total_violations = std.u64.saturating_add(total_violations, r.violations.len())
+        results.push(summary_from_report(move r))
+    }
+
+    let replay_command: Option<str> = match first_failed_seed {
+        .Some(bad_seed) => .Some(format_replay_command(bad_seed, profile, backend))
+        .None => .None
+    }
+
+    RunOutput {
+        profile: format_profile_flag(profile)
+        store: format_backend_flag(backend)
+        seed_start
+        seed_end
+        seeds_run: results.len()
+        all_drained
+        total_workflows
+        total_transitions
+        total_worker_crashes
+        total_unknown_reconciled
+        total_dlq_replays
+        disk_crashes_survived
+        total_double_executions
+        total_violations
+        replay_command
+        results
+    }
+}
+
+priv fn format_run_output_text(out: RunOutput) -> str {
+    let status = if out.total_violations == 0 && out.all_drained { "PASS" } else { "FAIL" }
+    let text = "flatline-sim $status | profile=${out.profile} store=${out.store} seeds=${out.seed_start}:${out.seed_end} (${out.seeds_run} run)\n"
+    text.push("  workflows=${out.total_workflows} transitions=${out.total_transitions} crashes=${out.total_worker_crashes} reconciled=${out.total_unknown_reconciled} dlq_replayed=${out.total_dlq_replays} disk_crashes=${out.disk_crashes_survived} double_exec=${out.total_double_executions} violations=${out.total_violations}\n")
+    for item in out.results {
+        text.push("  seed=${item.seed} ticks=${item.ticks_executed} wf=${item.total_workflows} bank=${item.bank_total}/${flatline.sim.core.INITIAL_BANK_TOTAL} stock=${item.total_stock}/${flatline.sim.core.INITIAL_TOTAL_STOCK} disk_crashes=${item.disk_crashes_survived} drained=${item.drained} violations=${item.violations.len()}\n")
+        for v in item.violations {
+            let inv = sanitize_inline(v.invariant_name)
+            let wf = sanitize_inline(v.workflow_id)
+            let det = sanitize_inline(v.detail)
+            text.push("    VIOLATION [$inv] wf=$wf tick=${v.tick}: $det\n")
+        }
+    }
+    text
+}
+
+priv fn clear_sqlite_store(path: str) needs { std.sys.Fs } fails { flatline.sim.core.Error } {
+    let store = flatline.store.sqlite.Store.open(path) catch {
+        err => fail flatline.sim.core.Error.Store(err)
+    }
+    defer flatline.store.sqlite.Store.close(move store)
+    store.clear() catch {
+        err => fail flatline.sim.core.Error.Store(err)
+    }
+}
+
+priv fn run_pg_soak_instrumented(
+    recorder: flatline.telemetry.Recorder,
+    cfg: flatline.sim.core.Config,
+) -> flatline.sim.core.Report needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.Log,
+} fails { flatline.sim.core.Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        let report = run_concurrent_soak(cfg, 2)?
+        attach_prometheus_check(mut report, recorder)
+        report
+    }
+}
+
+priv fn run_pg_soak_seed(
+    store: flatline.store.pg.Store,
+    cfg: flatline.sim.core.Config,
+) -> flatline.sim.core.Report needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+    std.tasks.Tasks,
+} fails { flatline.sim.core.Error } {
+    store.clear() catch {
+        err => fail flatline.sim.core.Error.Store(err)
+    }
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim.pg" },
+        cfg.seed,
+    ) catch {
+        err => fail flatline.sim.core.Error.InvalidConfig {
+            detail: "telemetry recorder init failed: ${std.text.show(err)}"
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    provide { std.Log.Null, flatline.store.pg.Store.Postgres(store) } {
+        run_pg_soak_instrumented(recorder, cfg)?
+    }
+}
+
+priv fn emit_error_and_replay(
+    detail: str,
+    replay_opt: Option<str>,
+) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${sanitize_inline(detail)}")
+    if replay_opt is .Some(cmd) {
+        std.sys.Stdio.eprintln("replay: ${sanitize_inline(cmd)}")
+    }
+    1u8
+}
+
+/// Export all 4 simulated workflow Mermaid statecharts to stdout as text or JSON.
+pub fn execute_statecharts_command(as_json: bool) -> u8 needs { std.sys.Stdio } {
+    let charts = StatechartsOutput {
+        payment_saga: flatline.sim.core.render_payment_saga_statechart()
+        order_fulfillment: flatline.sim.core.render_order_fulfillment_statechart()
+        doc_pipeline: flatline.sim.core.render_doc_pipeline_statechart()
+        batch_etl: flatline.sim.core.render_batch_parent_statechart()
+    }
+    let body = if as_json {
+        std.json.encode(charts)
+    } else {
+        "=== Payment Saga ===\n${charts.payment_saga}\n=== Order Fulfillment ===\n${charts.order_fulfillment}\n=== Doc Pipeline ===\n${charts.doc_pipeline}\n=== Batch ETL ===\n${charts.batch_etl}"
+    }
+    write_stdout_line(body) catch {
+        err => return emit_error_and_replay(std.text.show(err), .None)
+    }
+    0u8
+}
+
+priv fn emit_run_output(
+    profile: flatline.sim.core.TrafficProfile,
+    backend: flatline.sim.core.BackendKind,
+    seed_start: u64,
+    seed_end: u64,
+    move reports: Vec<flatline.sim.core.Report>,
+    as_json: bool,
+) -> u8 needs { std.sys.Stdio } {
+    let output = aggregate_run_output(profile, backend, seed_start, seed_end, move reports)
+    let body = if as_json {
+        std.json.encode(output)
+    } else {
+        format_run_output_text(output)
+    }
+    write_stdout_line(body) catch {
+        err => return emit_error_and_replay(std.text.show(err), output.replay_command)
+    }
+
+    if output.total_violations > 0 || !output.all_drained {
+        let replay = match output.replay_command {
+            .Some(cmd) => cmd
+            .None => format_replay_command(seed_start, profile, backend)
+        }
+        std.sys.Stdio.eprintln("replay: ${sanitize_inline(replay)}")
+        return 1u8
+    }
+
+    0u8
+}
+
+priv fn execute_campaign_seeds(
+    profile: flatline.sim.core.TrafficProfile,
+    backend: flatline.sim.core.BackendKind,
+    base_cfg: flatline.sim.core.Config,
+    seed_start: u64,
+    seed_end: u64,
+    as_json: bool,
+    run_one: (flatline.sim.core.Config, u64, u64) -> Result<Vec<flatline.sim.core.Report>, flatline.sim.core.Error>,
+) -> u8 needs { std.sys.Stdio } {
+    let reports: Vec<flatline.sim.core.Report> = []
+    for cur_seed in seed_start..seed_end {
+        let cfg = base_cfg.clone()
+        cfg.seed = cur_seed
+        let camp_res = run_one(cfg, cur_seed, cur_seed + 1)
+        match move camp_res {
+            .Ok(rs) => {
+                for r in move rs {
+                    reports.push(move r)
+                }
+            }
+            .Err(flatline.sim.core.Error.InvariantFailed {
+                seed: bad_seed,
+                profile: p,
+                backend: b,
+                violations,
+                report,
+            }) => {
+                let failed_report = match move report {
+                    .Some(r) => r
+                    .None => flatline.sim.core.Report {
+                        seed: bad_seed
+                        profile: p
+                        backend: b
+                        bank_total: 0
+                        total_stock: 0
+                        stock_available: 0
+                        drained: false
+                        violations
+                    }
+                }
+                reports.push(move failed_report)
+                break
+            }
+            .Err(err) => {
+                return emit_error_and_replay(
+                    std.text.show(err),
+                    .Some(format_replay_command(cur_seed, profile, backend)),
+                )
+            }
+        }
+    }
+    emit_run_output(profile, backend, seed_start, seed_end, move reports, as_json)
+}
+
+/// Execute the `flatline-sim run` subcommand, emitting text or JSON to stdout and
+/// returning `0u8` ONLY when `total_violations == 0 && all_drained`.
+pub fn execute_run_command(
+    profile_raw: str,
+    seed: u64,
+    seeds: Option<str>,
+    ticks_override: Option<u64>,
+    workflows_override: Option<u64>,
+    store_raw: str,
+    sqlite_path: Option<str>,
+    pg_url: Option<str>,
+    as_json: bool,
+) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+    std.tasks.Tasks,
+} {
+    let profile = parse_profile(profile_raw) catch {
+        err => return emit_error_and_replay(std.text.show(err), .None)
+    }
+    let backend = parse_backend(store_raw) catch {
+        err => return emit_error_and_replay(std.text.show(err), .None)
+    }
+    let (seed_start, seed_end) = parse_seed_range(seed, seeds) catch {
+        err => return emit_error_and_replay(std.text.show(err), .None)
+    }
+    let base_cfg = build_config_with_overrides(
+        seed_start,
+        profile,
+        backend,
+        ticks_override,
+        workflows_override,
+    ) catch {
+        err => return emit_error_and_replay(std.text.show(err), .None)
+    }
+
+    let reports: Vec<flatline.sim.core.Report> = []
+    match backend {
+        .Memory | .SimFs => {
+            return execute_campaign_seeds(
+                profile,
+                backend,
+                base_cfg,
+                seed_start,
+                seed_end,
+                as_json,
+            ) { cfg, s, e => try run_campaign(cfg, s, e) }
+        }
+        .Sqlite => {
+            let path = match sqlite_path {
+                .Some(p) if !p.is_empty() => p
+                _ => return emit_error_and_replay(
+                    "--store sqlite requires --sqlite <PATH> (or FLATLINE_SQLITE_PATH)",
+                    .None,
+                )
+            }
+            for cur_seed in seed_start..seed_end {
+                let cfg = base_cfg.clone()
+                cfg.seed = cur_seed
+                let clr_res = try clear_sqlite_store(path)
+                if clr_res is .Err(err) {
+                    return emit_error_and_replay(
+                        std.text.show(err),
+                        .Some(format_replay_command(cur_seed, profile, backend)),
+                    )
+                }
+                let run_res = try run_sqlite(path, cfg)
+                match move run_res {
+                    .Ok(r) => reports.push(move r)
+                    .Err(err) => return emit_error_and_replay(
+                        std.text.show(err),
+                        .Some(format_replay_command(cur_seed, profile, backend)),
+                    )
+                }
+            }
+        }
+        .Postgres => {
+            let url = match pg_url {
+                .Some(u) if !u.is_empty() => u
+                _ => return emit_error_and_replay(
+                    "--store pg requires --pg <URL> (or FLATLINE_PG_URL)",
+                    .None,
+                )
+            }
+            let store = flatline.store.pg.Store.open_url(url) catch {
+                err => return emit_error_and_replay(
+                    "failed to open PostgreSQL store: ${std.text.show(err)}",
+                    .None,
+                )
+            }
+            defer flatline.store.pg.Store.close(move store)
+
+            for cur_seed in seed_start..seed_end {
+                let cfg = base_cfg.clone()
+                cfg.seed = cur_seed
+                let run_res = try run_pg_soak_seed(store, cfg)
+                match move run_res {
+                    .Ok(r) => reports.push(move r)
+                    .Err(err) => return emit_error_and_replay(
+                        std.text.show(err),
+                        .Some(format_replay_command(cur_seed, profile, backend)),
+                    )
+                }
+            }
+        }
+    }
+
+    emit_run_output(profile, backend, seed_start, seed_end, move reports, as_json)
+}

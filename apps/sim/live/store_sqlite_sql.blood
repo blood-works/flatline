@@ -1,0 +1,216 @@
+namespace flatline.sim
+
+priv const LIVE_SQLITE_DDL: str = """
+CREATE TABLE IF NOT EXISTS flatline_live_rollup (
+    id INTEGER PRIMARY KEY NOT NULL,
+    events_ingested INTEGER NOT NULL,
+    workflows_completed INTEGER NOT NULL,
+    transitions_processed INTEGER NOT NULL,
+    consumer_deliveries INTEGER NOT NULL,
+    return_acks_delivered INTEGER NOT NULL,
+    crashes_survived INTEGER NOT NULL,
+    unknown_reconciled INTEGER NOT NULL,
+    dlq_replayed INTEGER NOT NULL,
+    double_executions INTEGER NOT NULL,
+    invariant_violations INTEGER NOT NULL,
+    started_at_ns INTEGER NOT NULL,
+    next_event_seq INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flatline_live_nodes (
+    node_id TEXT PRIMARY KEY NOT NULL,
+    role TEXT NOT NULL,
+    status TEXT NOT NULL,
+    active_workflow_id TEXT NOT NULL DEFAULT '',
+    last_heartbeat_ns INTEGER NOT NULL,
+    handled_count INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flatline_live_events (
+    seq INTEGER PRIMARY KEY NOT NULL,
+    at_ns INTEGER NOT NULL,
+    event_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flatline_live_chaos_cmd (
+    cmd_id INTEGER PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    issued_at_ns INTEGER NOT NULL,
+    expires_at_ns INTEGER NOT NULL,
+    consumed_at_ns INTEGER NOT NULL,
+    consumed_by TEXT NOT NULL DEFAULT ''
+);
+"""
+
+priv fn live_map_bsqlite(err: bsqlite.Error) -> flatline.workflow.StoreError {
+    flatline.workflow.StoreError.Backend { detail: std.text.show(err) }
+}
+
+priv fn live_release_sqlite(
+    move h: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>,
+) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move h) { move db =>
+        bsqlite.Database.close(move db)
+    }
+}
+
+priv fn live_u64_param(v: u64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(flatline.store.sqlite.u64_to_sql_i64(v))
+}
+
+priv fn live_cell_str(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> str fails { flatline.workflow.StoreError } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail flatline.workflow.StoreError.Backend { detail: "missing sqlite live col: $field" }
+    }
+    let .Some(s) = cell.as_str() else {
+        fail flatline.workflow.StoreError.Backend { detail: "expected TEXT for live col: $field" }
+    }
+    s
+}
+
+priv fn live_cell_u64(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> u64 fails { flatline.workflow.StoreError } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail flatline.workflow.StoreError.Backend { detail: "missing sqlite live col: $field" }
+    }
+    let .Some(raw) = cell.as_i64() else {
+        fail flatline.workflow.StoreError.Backend { detail: "expected INTEGER for live col: $field" }
+    }
+    flatline.store.sqlite.sql_i64_to_u64(raw)
+}
+
+priv fn live_cell_i64(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> i64 fails { flatline.workflow.StoreError } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail flatline.workflow.StoreError.Backend { detail: "missing sqlite live col: $field" }
+    }
+    let .Some(raw) = cell.as_i64() else {
+        fail flatline.workflow.StoreError.Backend { detail: "expected INTEGER for live col: $field" }
+    }
+    raw
+}
+
+priv fn live_sql_exec(
+    mut db: bsqlite.Database,
+    sql: str,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let _ = db.exec(sql) catch { err => fail live_map_bsqlite(err) }
+}
+
+priv fn live_sql_exec_params(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let _ = db.exec_params(sql, params) catch { err => fail live_map_bsqlite(err) }
+}
+
+priv fn live_sql_query_params(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    db.query_params(sql, params) catch { err => fail live_map_bsqlite(err) }
+}
+
+priv fn init_live_sqlite_schema(
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let _ = db.query("PRAGMA journal_mode = WAL") catch { err => fail live_map_bsqlite(err) }
+    live_sql_exec(mut db, "PRAGMA synchronous = FULL;")?
+    live_sql_exec(mut db, LIVE_SQLITE_DDL)?
+}
+
+priv fn sqlite_ensure_rollup_tx(
+    mut tx: bsqlite.Database,
+    now_ns: u64,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let z = live_u64_param(0)
+    live_sql_exec_params(
+        mut tx,
+        """
+INSERT OR IGNORE INTO flatline_live_rollup (
+    id, events_ingested, workflows_completed, transitions_processed,
+    consumer_deliveries, return_acks_delivered, crashes_survived,
+    unknown_reconciled, dlq_replayed, double_executions,
+    invariant_violations, started_at_ns, next_event_seq, updated_at_ns
+) VALUES (1, ?1, ?1, ?1, ?1, ?1, ?1, ?1, ?1, ?1, ?1, ?2, ?3, ?2)
+""",
+        [z, live_u64_param(now_ns), live_u64_param(1)],
+    )?
+}
+
+priv fn sqlite_load_rollup_conn(
+    mut db: bsqlite.Database,
+) -> LiveRollup needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let rs = live_sql_query_params(
+        mut db,
+        """
+SELECT events_ingested, workflows_completed, transitions_processed,
+       consumer_deliveries, return_acks_delivered, crashes_survived,
+       unknown_reconciled, dlq_replayed, double_executions,
+       invariant_violations, started_at_ns, next_event_seq, updated_at_ns
+FROM flatline_live_rollup WHERE id = 1
+""",
+        [],
+    )?
+    if rs.is_empty() {
+        return LiveRollup {}
+    }
+    LiveRollup {
+        events_ingested: live_cell_u64(rs, 0, 0, "events_ingested")?
+        workflows_completed: live_cell_u64(rs, 0, 1, "workflows_completed")?
+        transitions_processed: live_cell_u64(rs, 0, 2, "transitions_processed")?
+        consumer_deliveries: live_cell_u64(rs, 0, 3, "consumer_deliveries")?
+        return_acks_delivered: live_cell_u64(rs, 0, 4, "return_acks_delivered")?
+        crashes_survived: live_cell_u64(rs, 0, 5, "crashes_survived")?
+        unknown_reconciled: live_cell_u64(rs, 0, 6, "unknown_reconciled")?
+        dlq_replayed: live_cell_u64(rs, 0, 7, "dlq_replayed")?
+        double_executions: live_cell_u64(rs, 0, 8, "double_executions")?
+        invariant_violations: live_cell_u64(rs, 0, 9, "invariant_violations")?
+        started_at_ns: live_cell_u64(rs, 0, 10, "started_at_ns")?
+        next_event_seq: live_cell_u64(rs, 0, 11, "next_event_seq")?
+        updated_at_ns: live_cell_u64(rs, 0, 12, "updated_at_ns")?
+    }
+}
+
+priv fn sqlite_save_rollup_tx(
+    mut tx: bsqlite.Database,
+    r: LiveRollup,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    live_sql_exec_params(
+        mut tx,
+        """
+UPDATE flatline_live_rollup SET
+    events_ingested = ?1,
+    workflows_completed = ?2,
+    transitions_processed = ?3,
+    consumer_deliveries = ?4,
+    return_acks_delivered = ?5,
+    crashes_survived = ?6,
+    unknown_reconciled = ?7,
+    dlq_replayed = ?8,
+    double_executions = ?9,
+    invariant_violations = ?10,
+    started_at_ns = ?11,
+    next_event_seq = ?12,
+    updated_at_ns = ?13
+WHERE id = 1
+""",
+        [
+            live_u64_param(r.events_ingested)
+            live_u64_param(r.workflows_completed)
+            live_u64_param(r.transitions_processed)
+            live_u64_param(r.consumer_deliveries)
+            live_u64_param(r.return_acks_delivered)
+            live_u64_param(r.crashes_survived)
+            live_u64_param(r.unknown_reconciled)
+            live_u64_param(r.dlq_replayed)
+            live_u64_param(r.double_executions)
+            live_u64_param(r.invariant_violations)
+            live_u64_param(r.started_at_ns)
+            live_u64_param(r.next_event_seq)
+            live_u64_param(r.updated_at_ns)
+        ],
+    )?
+}

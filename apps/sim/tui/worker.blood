@@ -1,0 +1,391 @@
+namespace flatline.sim
+
+priv fn emit_msg(
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+    move msg: UiMsg,
+) needs { terminal.TermWakeSys } {
+    let _ = msg_sink.try_send(move msg)
+    let _ = waker.wake()
+}
+
+priv fn refresh_live_counters_tolerant(
+    mut session: flatline.sim.core.Session,
+) needs { flatline.workflow.Store } fails { flatline.sim.core.Error } {
+    let res = try session.refresh_counters()
+    match res {
+        .Ok(_) => ()
+        .Err(flatline.sim.core.Error.Store(se)) if se is .FaultInjected { .. } => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn apply_worker_command(
+    mut session: flatline.sim.core.Session,
+    mut loop_state: WorkerLoopState,
+    cmd: UiCommand,
+    allow_disk_crash: bool,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) -> bool needs { flatline.workflow.Store, std.sys.Clock, terminal.TermWakeSys } fails { flatline.sim.core.Error } {
+    if cmd == UiCommand.Stop {
+        loop_state.stopped = true
+        return false
+    }
+    if loop_state.finished {
+        return false
+    }
+    match cmd {
+        .SetPaused(p) => {
+            loop_state.paused = p
+            false
+        }
+        .InjectSpike => {
+            session.inject_traffic_spike()
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            false
+        }
+        .InjectCrashWave => {
+            session.inject_crash_wave()
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            false
+        }
+        .RunReconcileAndReplay => {
+            session.run_reconcile_and_replay_wave()?
+            refresh_live_counters_tolerant(mut session)?
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            false
+        }
+        .ToggleQueuePauseStorm => {
+            session.toggle_queue_pause_storm()?
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            false
+        }
+        .InjectDiskCrash => allow_disk_crash
+        .SetTickMs(ms) => {
+            loop_state.tick_ms = clamp_tick_ms(ms)
+            false
+        }
+        .Stop => {
+            loop_state.stopped = true
+            false
+        }
+    }
+}
+
+priv fn drive_tui_phase(
+    mut session: flatline.sim.core.Session,
+    mut loop_state: WorkerLoopState,
+    allow_store_faults: bool,
+    mem_store: Option<view flatline.workflow.MemoryStore>,
+    allow_disk_crash: bool,
+    disk_crash_interval: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) -> bool needs {
+    flatline.workflow.Store,
+    flatline.runner.ActivityExecutor,
+    flatline.runner.WorkflowDriver,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} fails { flatline.sim.core.Error } {
+    let ticks_in_phase: u64 = 0
+
+    while !loop_state.stopped {
+        // 1. Drain all pending interactive commands immediately.
+        loop {
+            match cmd_ch.try_recv() {
+                .Ok(cmd) => {
+                    let trigger_crash = apply_worker_command(
+                        mut session,
+                        mut loop_state,
+                        cmd,
+                        allow_disk_crash,
+                        msg_sink,
+                        waker,
+                    )?
+                    if trigger_crash {
+                        return true
+                    }
+                    if loop_state.stopped {
+                        return false
+                    }
+                }
+                .Err(.Empty) => break
+                .Err(.Closed) => {
+                    loop_state.stopped = true
+                    return false
+                }
+            }
+        }
+
+        // 2. While paused or finished, block cleanly until a command arrives or channel closes.
+        if loop_state.paused || loop_state.finished {
+            let next = try cmd_ch.recv()
+            match next {
+                .Ok(cmd) => {
+                    let trigger_crash = apply_worker_command(
+                        mut session,
+                        mut loop_state,
+                        cmd,
+                        allow_disk_crash,
+                        msg_sink,
+                        waker,
+                    )?
+                    if trigger_crash {
+                        return true
+                    }
+                }
+                .Err(_) => {
+                    loop_state.stopped = true
+                    return false
+                }
+            }
+            continue
+        }
+
+        // 3. Advance one real deterministic simulation tick.
+        let keep_stepping = session.step_tick(allow_store_faults, mem_store)?
+        ticks_in_phase = std.u64.saturating_add(ticks_in_phase, 1)
+        refresh_live_counters_tolerant(mut session)?
+        let snap = session.live_snapshot()
+        emit_msg(msg_sink, waker, UiMsg.Snapshot(snap.clone()))
+
+        if !keep_stepping {
+            if snap.violations.is_empty() {
+                let report = session.drain_and_verify()?
+                let final_snap = session.live_snapshot()
+                let done_msg = if report.violations.is_empty() && report.drained {
+                    "Drained & verified: ${report.total_workflows} workflows, 0 violations"
+                } else {
+                    "Verification failed: ${report.violations.len()} invariant violation(s)"
+                }
+                loop_state.finished = true
+                emit_msg(msg_sink, waker, UiMsg.Completed {
+                    message: done_msg
+                    snapshot: final_snap
+                })
+            } else {
+                loop_state.finished = true
+                emit_msg(msg_sink, waker, UiMsg.Completed {
+                    message: "Halted on invariant violation at tick ${snap.tick}"
+                    snapshot: snap
+                })
+            }
+            continue
+        }
+
+        // 4. Periodic SimFs power-cut crash cadence when enabled.
+        if allow_disk_crash && disk_crash_interval > 0 && ticks_in_phase >= disk_crash_interval {
+            return true
+        }
+
+        // 5. Wait tick_ms for the next tick while staying instantaneously responsive to hotkeys.
+        let wait_ns = std.u64.saturating_mul(clamp_tick_ms(loop_state.tick_ms), 1_000_000)
+        match cmd_ch.recv_timeout(wait_ns) {
+            .Ok(cmd) => {
+                let trigger_crash = apply_worker_command(
+                    mut session,
+                    mut loop_state,
+                    cmd,
+                    allow_disk_crash,
+                    msg_sink,
+                    waker,
+                )?
+                if trigger_crash {
+                    return true
+                }
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => {
+                loop_state.stopped = true
+                return false
+            }
+        }
+    }
+
+    false
+}
+
+priv fn drive_tui_instrumented(
+    mut session: flatline.sim.core.Session,
+    recorder: flatline.telemetry.Recorder,
+    mut loop_state: WorkerLoopState,
+    allow_store_faults: bool,
+    mem_store: Option<view flatline.workflow.MemoryStore>,
+    allow_disk_crash: bool,
+    disk_crash_interval: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) -> bool needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+    std.sim.ClockCtrl,
+    std.tasks.Tasks,
+    std.Log,
+    terminal.TermWakeSys,
+} fails { flatline.sim.core.Error } {
+    provide { flatline.telemetry.Store.Instrumented(recorder) } {
+        provide {
+            flatline.sim.core.Executor(session.world_handle(), session.faults_handle()),
+            flatline.sim.core.Driver(session.world_handle()),
+        } {
+            drive_tui_phase(
+                mut session,
+                mut loop_state,
+                allow_store_faults,
+                mem_store,
+                allow_disk_crash,
+                disk_crash_interval,
+                cmd_ch,
+                msg_sink,
+                waker,
+            )?
+        }
+    }
+}
+
+priv fn run_memory_tui_worker(
+    config: flatline.sim.core.Config,
+    init_tick_ms: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        clocked_run_memory_tui_worker(config, init_tick_ms, cmd_ch, msg_sink, waker)
+    }
+}
+
+priv fn clocked_run_memory_tui_worker(
+    config: flatline.sim.core.Config,
+    init_tick_ms: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) needs { std.sys.Clock, std.sim.ClockCtrl, std.tasks.Tasks, terminal.TermWakeSys } {
+    let mem = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move mem)
+
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim.tui" },
+        config.seed,
+    ) catch {
+        err => {
+            emit_msg(msg_sink, waker, UiMsg.Failed {
+                message: "Telemetry init failed: ${sanitize_inline(std.text.show(err))}"
+            })
+            return
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = flatline.sim.core.Session.new(config) catch {
+        err => {
+            emit_msg(msg_sink, waker, UiMsg.Failed {
+                message: "Session init failed: ${sanitize_inline(std.text.show(err))}"
+            })
+            return
+        }
+    }
+    defer flatline.sim.core.Session.close(move session)
+
+    let loop_state = WorkerLoopState {
+        paused: false
+        tick_ms: clamp_tick_ms(init_tick_ms)
+        finished: false
+        stopped: false
+    }
+
+    provide { std.Log.Null } {
+        provide { flatline.workflow.Store.Memory(mem.handle()) } {
+            std.sim.ClockCtrl.set_wall_base(flatline.sim.core.SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            let res = try drive_tui_instrumented(
+                mut session,
+                recorder,
+                mut loop_state,
+                true,
+                .Some(mem),
+                false,
+                0,
+                cmd_ch,
+                msg_sink,
+                waker,
+            )
+            if res is .Err(err) {
+                emit_msg(msg_sink, waker, UiMsg.Failed {
+                    message: "Simulation error: ${sanitize_inline(std.text.show(err))}"
+                })
+            }
+        }
+    }
+}
+
+priv fn run_store_tui_worker(
+    config: flatline.sim.core.Config,
+    init_tick_ms: u64,
+    cmd_ch: std.sync.Channel<UiCommand>,
+    msg_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) needs { flatline.workflow.Store, std.tasks.Tasks, terminal.TermWakeSys } {
+    let recorder = flatline.telemetry.Recorder.new_seeded(
+        flatline.telemetry.Config { service_name: "flatline.sim.tui" },
+        config.seed,
+    ) catch {
+        err => {
+            emit_msg(msg_sink, waker, UiMsg.Failed {
+                message: "Telemetry init failed: ${sanitize_inline(std.text.show(err))}"
+            })
+            return
+        }
+    }
+    defer flatline.telemetry.Recorder.close(move recorder)
+
+    let session = flatline.sim.core.Session.new(config) catch {
+        err => {
+            emit_msg(msg_sink, waker, UiMsg.Failed {
+                message: "Session init failed: ${sanitize_inline(std.text.show(err))}"
+            })
+            return
+        }
+    }
+    defer flatline.sim.core.Session.close(move session)
+
+    let loop_state = WorkerLoopState {
+        paused: false
+        tick_ms: clamp_tick_ms(init_tick_ms)
+        finished: false
+        stopped: false
+    }
+
+    provide { std.sim.SimClockStore(), std.Log.Null } {
+        provide { std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(flatline.sim.core.SIM_WALL_BASE_NS)
+            std.sim.ClockCtrl.set_step(0)
+            emit_msg(msg_sink, waker, UiMsg.Snapshot(session.live_snapshot()))
+            let res = try drive_tui_instrumented(
+                mut session,
+                recorder,
+                mut loop_state,
+                false,
+                .None,
+                false,
+                0,
+                cmd_ch,
+                msg_sink,
+                waker,
+            )
+            if res is .Err(err) {
+                emit_msg(msg_sink, waker, UiMsg.Failed {
+                    message: "Simulation error: ${sanitize_inline(std.text.show(err))}"
+                })
+            }
+        }
+    }
+}

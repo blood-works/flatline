@@ -1,0 +1,422 @@
+namespace flatline.sim
+
+priv fn seed_terminal_workflow(
+    workflow_id: str,
+    workflow_type: str,
+    status_tag: str,
+    now_ns: u64,
+) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let env = flatline.workflow.SnapshotEnvelope {
+        workflow_id: workflow_id.clone()
+        workflow_type: workflow_type.clone()
+        status_tag: status_tag.clone()
+        schema_version: 1
+        revision: 2
+        state_json: r#"{"done":true}"#
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let _ = flatline.workflow.Store.create_workflow(
+        env,
+        .None,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: workflow_id.clone()
+            revision: 2
+            at_ns: now_ns
+            kind: flatline.workflow.AuditKind.TransitionAccepted
+            event_name: "complete"
+            detail: "seeded terminal"
+        },
+    )?
+}
+
+test "live rollup persists lifetime totals across store close/reopen while terminal workflow pruning bounds hot rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-live-prune-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("live.db")?
+
+        {
+            let store1 = flatline.store.sqlite.Store.open(db_path)?
+            defer flatline.store.sqlite.Store.close(move store1)
+            let live1 = LiveSqlite.open(db_path)?
+            defer LiveSqlite.close(move live1)
+
+            provide {
+                std.sys.Clock.Test
+                flatline.store.sqlite.Store.Sqlite(store1.handle())
+                LiveStore.Sqlite(live1.handle())
+            } {
+                std.sys.Clock.Test.advance(std.time.seconds(100))
+                LiveStore.ensure_initialized(live_wall_now_ns())?
+
+                let max_retained: u64 = 5
+                let inserted: u64 = 18
+                for i in 0u64..inserted {
+                    let ts = live_wall_now_ns() + i * 1_000_000
+                    let wf_type = match i % 4 {
+                        0 => flatline.sim.core.WF_PAYMENT_SAGA
+                        1 => flatline.sim.core.WF_ORDER_FULFILLMENT
+                        2 => flatline.sim.core.WF_DOC_PIPELINE
+                        _ => flatline.sim.core.WF_BATCH_PARENT
+                    }
+                    let status_tag = match i % 4 {
+                        0 => "Settled"
+                        1 => "Completed"
+                        2 => "Indexed"
+                        _ => "Converged"
+                    }
+                    seed_terminal_workflow("term-$i", wf_type, status_tag, ts)?
+                    LiveStore.record_rollup_delta(RollupDelta {
+                        events_ingested: 1
+                        workflows_completed: 1
+                        transitions_processed: 3
+                        consumer_deliveries: 2
+                        return_acks_delivered: if i % 2 == 0 { 1 } else { 0 }
+                    }, ts)?
+                }
+
+                // Also seed 1 non-terminal workflow that pruning must preserve.
+                seed_terminal_workflow("active-keep-1", flatline.sim.core.WF_PAYMENT_SAGA, "Debiting", live_wall_now_ns() + 99_000_000)?
+
+                let pruned = LiveStore.prune_terminal_workflows(max_retained)?
+                assert pruned == inserted - max_retained
+
+                let hot_before = flatline.workflow.Store.list_workflows(flatline.workflow.Filter { limit: 100 })?
+                assert hot_before.len() == max_retained + 1
+            }
+        }
+
+        // Reopen both handles on the exact same SQLite database file.
+        let store2 = flatline.store.sqlite.Store.open(db_path)?
+        defer flatline.store.sqlite.Store.close(move store2)
+        let live2 = LiveSqlite.open(db_path)?
+        defer LiveSqlite.close(move live2)
+
+        provide { std.sys.Clock.Test,
+            flatline.store.sqlite.Store.Sqlite(store2.handle())
+            LiveStore.Sqlite(live2.handle())
+        } {
+            let hot_after = flatline.workflow.Store.list_workflows(flatline.workflow.Filter { limit: 100 })?
+            let terminal_count: u64 = 0
+            let kept_active = false
+            for wf in hot_after {
+                if wf.workflow_id == "active-keep-1" {
+                    kept_active = true
+                }
+                if flatline.sim.core.is_terminal_status(wf.workflow_type, wf.status_tag) {
+                    terminal_count += 1
+                }
+            }
+            assert kept_active
+            assert terminal_count <= 5
+
+            let rollup = LiveStore.load_rollup()?
+            assert rollup.events_ingested == 18
+            assert rollup.workflows_completed == 18
+            assert rollup.transitions_processed == 54
+            assert rollup.consumer_deliveries == 36
+            assert rollup.return_acks_delivered == 9
+        }
+    }
+}
+
+test "live frame cursor handles normal delta, stale pruned since_seq, and future since_seq with cursor_reset" {
+    provide { std.sys.SystemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        let live = LiveMemory.new()
+        defer LiveMemory.close(move live)
+        let cache = LiveFrameCache.new()
+        defer LiveFrameCache.close(move cache)
+        let world = flatline.sim.core.ExternalWorld.new(42)
+        defer flatline.sim.core.ExternalWorld.close(move world)
+
+        provide {
+            std.sys.Clock.Test
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+            LiveStore.Memory(live.handle())
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(500))
+            LiveStore.ensure_initialized(live_wall_now_ns())?
+
+            // Append > MAX_LIVE_EVENTS (2000) so early rows 1..=5 are pruned away.
+            for i in 1u64..=2005u64 {
+                let _ = LiveStore.append_event(
+                    live_wall_now_ns(),
+                    flatline.sim.core.VisualEvent.MissionSpawned {
+                        seq: 0
+                        tick: i
+                        workflow_id: "wf-$i"
+                        family: "payment"
+                        label: "tx-$i"
+                    },
+                )?
+            }
+            assert LiveStore.event_count()? <= MAX_LIVE_EVENTS
+
+            // 1) Initial connect (since_seq == 0)
+            let r0 = build_live_frame_response(cache, world, "sqlite", 0)?
+            assert r0.seq == 2005
+            assert !r0.cursor_reset
+            assert r0.frame.cursor_seq == 2005
+            assert !r0.frame.cursor_reset
+            assert !r0.frame.events.is_empty()
+
+            let (builds_after_0, hits_after_0) = cache.stats()
+            assert builds_after_0 == 1
+            assert hits_after_0 == 0
+
+            // 2) Mid-stream delta within 200ms cache TTL -> cache hit & exact delta
+            std.sys.Clock.Test.advance(std.time.millis(50))
+            let r_mid = build_live_frame_response(cache, world, "sqlite", 2003)?
+            assert r_mid.seq == 2005
+            assert !r_mid.cursor_reset
+            assert r_mid.frame.events.len() == 2
+            let (builds_after_mid, hits_after_mid) = cache.stats()
+            assert builds_after_mid == 1
+            assert hits_after_mid == 1
+
+            // 3) Exact boundary (oldest kept row is 6; since_seq == 5 misses nothing)
+            let r_edge = build_live_frame_response(cache, world, "sqlite", 5)?
+            assert !r_edge.cursor_reset
+            assert r_edge.seq > 5 && r_edge.seq <= 2005
+            assert !r_edge.frame.events.is_empty()
+
+            // 4) Stale pruned cursor (since_seq == 2 < oldest_seq - 1) -> cursor_reset: true
+            let r_stale = build_live_frame_response(cache, world, "sqlite", 2)?
+            assert r_stale.seq == 2005
+            assert r_stale.cursor_reset
+            assert r_stale.frame.cursor_reset
+            assert r_stale.frame.cursor_seq == 2005
+
+            // 5) Future cursor (since_seq > latest_seq after restart) -> cursor_reset: true
+            let r_future = build_live_frame_response(cache, world, "sqlite", 99_999)?
+            assert r_future.seq == 2005
+            assert r_future.cursor_reset
+            assert r_future.frame.cursor_reset
+            assert r_future.frame.cursor_seq == 2005
+
+            // 6) Advance past 200ms cache TTL -> cache rebuilds
+            std.sys.Clock.Test.advance(std.time.millis(250))
+            let r_rebuilt = build_live_frame_response(cache, world, "sqlite", 2005)?
+            assert r_rebuilt.seq == 2005
+            assert !r_rebuilt.cursor_reset
+            assert r_rebuilt.frame.events.is_empty()
+            let (builds_after_ttl, _) = cache.stats()
+            assert builds_after_ttl == 2
+        }
+    }
+}
+
+test "local serve multi-fiber loop processes workflows across 2 worker IDs (worker-alpha, worker-beta) with zero double executions" {
+    provide { std.sys.SystemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        let live = LiveMemory.new()
+        defer LiveMemory.close(move live)
+        let world = flatline.sim.core.ExternalWorld.new(11)
+        defer flatline.sim.core.ExternalWorld.close(move world)
+        let faults = flatline.sim.core.FaultInjector.new(11, flatline.sim.core.FaultConfig {})
+        defer flatline.sim.core.FaultInjector.close(move faults)
+
+        provide {
+            std.sys.Clock.Live
+            std.Log.Null
+            std.tasks.PoolTasks
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+            LiveStore.Memory(live.handle())
+        } {
+            let stats = run_local_serve_smoke(world, faults, "sqlite", 12, 200)?
+            assert stats.double_executions == 0
+            assert stats.workflows_completed >= 4
+
+            let alpha_ok = false
+            let beta_ok = false
+            for n in stats.nodes {
+                if n.node_id == "worker-alpha" && n.last_heartbeat_ns > 0 && n.handled_count > 0 {
+                    alpha_ok = true
+                }
+                if n.node_id == "worker-beta" && n.last_heartbeat_ns > 0 && n.handled_count > 0 {
+                    beta_ok = true
+                }
+            }
+            assert alpha_ok
+            assert beta_ok
+        }
+    }
+}
+
+test "retained workflows beyond 64 still auto-complete Clearing and HumanReview webhooks and appear in /live/frame" {
+    provide { std.sys.SystemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+        let live = LiveMemory.new()
+        defer LiveMemory.close(move live)
+        let cache = LiveFrameCache.new()
+        defer LiveFrameCache.close(move cache)
+        let world = flatline.sim.core.ExternalWorld.new(19)
+        defer flatline.sim.core.ExternalWorld.close(move world)
+
+        provide {
+            std.sys.Clock.Test
+            std.Log.Null
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+            LiveStore.Memory(live.handle())
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(200))
+            let base_ns = live_wall_now_ns()
+            LiveStore.ensure_initialized(base_ns)?
+
+            // Seed 72 terminal workflows that sort strictly before "zzz-*" in workflow_id ASC order.
+            for i in 0u64..72u64 {
+                let pad = if i < 10 { "00$i" } else { "0$i" }
+                seed_terminal_workflow(
+                    "$pad-term",
+                    flatline.sim.core.WF_ORDER_FULFILLMENT,
+                    "Completed",
+                    base_ns + i * 1_000,
+                )?
+            }
+
+            // Seed active PaymentSaga (Clearing) and DocPipeline (HumanReview) sorting past index 64.
+            seed_terminal_workflow("zzz-pay", flatline.sim.core.WF_PAYMENT_SAGA, "Clearing", base_ns + 500_000)?
+            seed_terminal_workflow("zzz-doc", flatline.sim.core.WF_DOC_PIPELINE, "HumanReview", base_ns + 500_001)?
+
+            auto_complete_external_webhooks()
+
+            let pay_sigs = flatline.workflow.Store.claim_pending_signals(.Some("zzz-pay"), "test-sub", base_ns, 5_000_000_000, 8)?
+            let doc_sigs = flatline.workflow.Store.claim_pending_signals(.Some("zzz-doc"), "test-sub", base_ns, 5_000_000_000, 8)?
+            assert pay_sigs.len() == 1
+            assert pay_sigs[0].signal_name == flatline.sim.core.SIGNAL_CLEARING_WEBHOOK
+            assert doc_sigs.len() == 1
+            assert doc_sigs[0].signal_name == flatline.sim.core.SIGNAL_DOC_REVIEW_WEBHOOK
+
+            let resp = build_live_frame_response(cache, world, "sqlite", 0)?
+            let saw_pay = false
+            let saw_doc = false
+            for m in resp.frame.missions {
+                if m.workflow_id == "zzz-pay" { saw_pay = true }
+                if m.workflow_id == "zzz-doc" { saw_doc = true }
+            }
+            assert saw_pay
+            assert saw_doc
+            assert resp.frame.snapshot.payments.active == 1
+            assert resp.frame.snapshot.docs.active == 1
+        }
+    }
+}
+
+test "submit_live_family_workflow handles epoch-ns and u64.MAX-1 seq values without overflow" {
+    provide { std.sys.SystemFs } {
+        let store = flatline.store.sqlite.Store.open_memory()?
+        defer flatline.store.sqlite.Store.close(move store)
+
+        provide {
+            std.sys.Clock.Test
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+        } {
+            std.sys.Clock.Test.advance(std.time.seconds(100))
+            let seqs: Vec<u64> = [1_800_000_000_000_000_000u64, std.u64.MAX - 1]
+            let families: Vec<str> = ["payment", "order", "doc", "batch"]
+            for s in seqs {
+                for fam in families {
+                    let res = submit_live_family_workflow(fam, s, .Some("dk:ovf:$fam:$s"))?
+                    assert !res.workflow_id.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "two workers sharing an ExternalWorld persist double_executions delta exactly once" {
+    let live = LiveMemory.new()
+    defer LiveMemory.close(move live)
+    let world = flatline.sim.core.ExternalWorld.new(31)
+    defer flatline.sim.core.ExternalWorld.close(move world)
+    let world_cursor = new_world_delta_cursor()
+    defer close_world_delta_cursor(move world_cursor)
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        LiveStore.Memory(live.handle())
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let now_ns = live_wall_now_ns()
+        LiveStore.ensure_initialized(now_ns)?
+
+        // Trigger exactly 1 real duplicate execution on the shared ExternalWorld.
+        let _ = world.execute_debit("dup-shared-key-1", "tx-shared-1", 0, 100)
+        let _ = world.execute_debit("dup-shared-key-1", "tx-shared-1", 0, 100)
+        assert world.snapshot().double_executions == 1
+
+        // Both worker-alpha and worker-beta observe the same shared ExternalWorld via the shared cursor.
+        let alpha_cursor = share_world_delta_cursor(world_cursor)
+        defer close_world_delta_cursor(move alpha_cursor)
+        let beta_cursor = share_world_delta_cursor(world_cursor)
+        defer close_world_delta_cursor(move beta_cursor)
+
+        sync_worker_world_deltas(world, alpha_cursor, now_ns)
+        sync_worker_world_deltas(world, beta_cursor, now_ns)
+
+        let rollup = LiveStore.load_rollup()?
+        assert rollup.double_executions == 1
+        assert rollup.invariant_violations == 1
+    }
+}
+
+test "run_local_serve_smoke emits real PodClaimed and ExternalEffectApplied events into flatline_live_events" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("flatline-live-events-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("live.db")?
+
+        let store = flatline.store.sqlite.Store.open(db_path)?
+        defer flatline.store.sqlite.Store.close(move store)
+        let live = LiveSqlite.open(db_path)?
+        defer LiveSqlite.close(move live)
+        let world = flatline.sim.core.ExternalWorld.new(47)
+        defer flatline.sim.core.ExternalWorld.close(move world)
+        let faults = flatline.sim.core.FaultInjector.new(47, flatline.sim.core.FaultConfig {})
+        defer flatline.sim.core.FaultInjector.close(move faults)
+
+        provide {
+            std.sys.Clock.Live
+            std.Log.Null
+            std.tasks.PoolTasks
+            flatline.store.sqlite.Store.Sqlite(store.handle())
+            LiveStore.Sqlite(live.handle())
+        } {
+            let stats = run_local_serve_smoke(world, faults, "sqlite", 8, 200)?
+            assert stats.double_executions == 0
+            assert stats.workflows_completed >= 4
+
+            let (latest_seq, events) = LiveStore.load_recent_events(500)?
+            assert latest_seq > 0
+            let pod_claimed: u64 = 0
+            let effect_applied: u64 = 0
+            for (_seq, ev) in events {
+                match ev {
+                    .PodClaimed { pod_idx, workflow_id, activity, attempt, .. } => {
+                        assert pod_idx < 4
+                        assert !workflow_id.is_empty()
+                        assert !activity.is_empty()
+                        assert attempt >= 1
+                        pod_claimed += 1
+                    }
+                    .ExternalEffectApplied { workflow_id, activity, target_label, .. } => {
+                        assert !workflow_id.is_empty()
+                        assert !activity.is_empty()
+                        assert !target_label.is_empty()
+                        effect_applied += 1
+                    }
+                    _ => {}
+                }
+            }
+            assert pod_claimed >= 4
+            assert effect_applied >= 4
+        }
+    }
+}

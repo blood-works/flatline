@@ -21,7 +21,7 @@ For UI design/polish, also read [`flatline-frontend-design`](../../.agents/skill
 1. Build the browser WASM module **before** portal checks/builds that serve `/flatline_sim.wasm` (requires `wasm32`-capable Clang and `wasm-ld`):
    - `bash apps/web/scripts/build-wasm.sh`
    - `bun apps/web/scripts/test-wasm-abi.mjs`
-2. When modifying simulation frames, align `apps/web/src/engine/contracts.ts`, `apps/web/src/engine/wasmBridge.ts`, `apps/web/src/server/liveProxy.server.ts`, and `apps/sim/live_http.blood`. See [packages/sim-core/AGENTS.md](../../packages/sim-core/AGENTS.md) and [apps/sim/AGENTS.md](../sim/AGENTS.md).
+2. When modifying simulation frames, align `apps/web/src/engine/contracts.ts`, `apps/web/src/engine/wasmBridge.ts`, `apps/web/src/server/liveProxy.server.ts`, and `apps/sim/live/http_routes.blood`. See [packages/sim-core/AGENTS.md](../../packages/sim-core/AGENTS.md) and [apps/sim/AGENTS.md](../sim/AGENTS.md).
 
 ## Commands
 

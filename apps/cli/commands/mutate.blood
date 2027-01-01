@@ -1,0 +1,208 @@
+namespace flatline.cli
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 { 0 } else { ts.ns.to_u64() }
+}
+
+/// Resolve the exclusive SQLite or PostgreSQL backend target, rejecting neither, both, or empty values.
+pub fn resolve_backend(sqlite: Option<str>, pg: Option<str>) -> BackendTarget fails { Error } {
+    match (sqlite, pg) {
+        (.Some(_), .Some(_)) => fail Error.Usage(
+            "ambiguous store backend: specify only one of --sqlite / FLATLINE_SQLITE_PATH or --pg / FLATLINE_PG_URL",
+        )
+        (.None, .None) => fail Error.Usage(
+            "missing store backend: specify --sqlite / FLATLINE_SQLITE_PATH or --pg / FLATLINE_PG_URL",
+        )
+        (.Some(path), .None) => {
+            if path.is_empty() {
+                fail Error.Usage("--sqlite path must not be empty")
+            }
+            BackendTarget.Sqlite(path.clone())
+        }
+        (.None, .Some(url)) => {
+            if url.is_empty() {
+                fail Error.Usage("--pg URL must not be empty")
+            }
+            BackendTarget.Postgres(url.clone())
+        }
+    }
+}
+
+/// Parse CLI reconciliation flags into a `ReconciliationOutcome`, validating JSON syntax for `"succeeded"`.
+pub fn parse_reconciliation_outcome(
+    outcome: str,
+    output_json: str,
+    detail: str,
+) -> flatline.workflow.ReconciliationOutcome fails { Error } {
+    if outcome == "succeeded" {
+        let bytes = std.bytes.of_str(output_json)
+        let cursor = std.json.Cursor.new(bytes)
+        cursor.skip_value() catch {
+            b => fail Error.Usage("invalid JSON for --output-json: ${b.format()}")
+        }
+        if !cursor.at_end() {
+            fail Error.Usage("invalid JSON for --output-json: trailing content after JSON value")
+        }
+        return flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded {
+            output_json: output_json.clone()
+        }
+    }
+    if outcome == "not-executed" {
+        return flatline.workflow.ReconciliationOutcome.ConfirmedNotExecuted
+    }
+    if outcome == "failed" {
+        return flatline.workflow.ReconciliationOutcome.ConfirmedFailed {
+            detail: detail.clone()
+        }
+    }
+    fail Error.Usage("invalid --outcome '$outcome' (expected 'succeeded', 'not-executed', or 'failed')")
+}
+
+priv fn execute_command_inner(
+    cmd: Subcommand,
+    as_json: bool,
+) needs { flatline.workflow.Store, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    match cmd {
+        .Init { .. } | .Recommend { .. } => fail Error.Usage("development commands run outside the store")
+        .Catalogue { .. } => write_stdout_line(catalogue_output(cmd, as_json)?)?
+        .Workflows { workflow_type, definition_version, status_tag, parent_workflow_id, limit } => {
+            execute_workflows(workflow_type, definition_version, status_tag, parent_workflow_id, limit, as_json)?
+        }
+        .Inspect { workflow_id } => {
+            execute_inspect(workflow_id, as_json)?
+        }
+        .Barrier { barrier_id } => {
+            execute_barrier(barrier_id, as_json)?
+        }
+        .Dlq { queue, cursor, limit } => {
+            print_review_page(.DeadLetter, .None, queue, cursor, limit, as_json)?
+        }
+        .Unknown { workflow_id, queue, cursor, limit } => {
+            print_review_page(.UnknownOutcome, workflow_id, queue, cursor, limit, as_json)?
+        }
+        .Reconcile { idempotency_key, expected_attempt, outcome, output_json, detail, actor, evidence, late_effect_excluded } => {
+            require_non_empty_arg("idempotency_key", idempotency_key)?
+            let parsed = parse_reconciliation_outcome(outcome, output_json, detail)?
+            let updated = flatline.workflow.Store.reconcile_intent_record(
+                idempotency_key,
+                expected_attempt,
+                parsed,
+                wall_now_ns(),
+                flatline.workflow.OperatorEvidence { actor: actor.clone(), reference: evidence.clone(), late_effect_excluded },
+            ) catch {
+                err => fail map_store_error(err)
+            }
+            let out = if as_json {
+                std.json.encode(updated)
+            } else {
+                format_intent_single_text("Reconciled", updated)
+            }
+            write_stdout_line(out)?
+        }
+        .Replay { idempotency_key, expected_attempt, reason, actor, evidence } => {
+            require_non_empty_arg("idempotency_key", idempotency_key)?
+            let updated = flatline.workflow.Store.replay_dead_letter(
+                idempotency_key,
+                expected_attempt,
+                wall_now_ns(),
+                reason,
+                flatline.workflow.OperatorEvidence { actor: actor.clone(), reference: evidence.clone() },
+            ) catch {
+                err => fail map_store_error(err)
+            }
+            let out = if as_json {
+                std.json.encode(updated)
+            } else {
+                format_intent_single_text("Replayed", updated)
+            }
+            write_stdout_line(out)?
+        }
+        .ReplayDlq { queue, limit, reason, dry_run, actor, evidence, reviewed, cursor } => {
+            if queue is .Some(q) {
+                require_non_empty_arg("queue", q)?
+            }
+            let report = if dry_run {
+                let page = flatline.workflow.review_page(.DeadLetter, .None, queue, cursor, limit) catch {
+                    err => fail map_store_error(err)
+                }
+                BulkReplayOutput {
+                    reviewed: flatline.workflow.reviewed_attempts(page.items)
+                    next_cursor: page.next_cursor
+                    replayed: page.items
+                    skipped: []
+                    dry_run: true
+                }
+            } else {
+                if cursor.is_some() {
+                    fail Error.Usage("use --cursor only with --dry-run")
+                }
+                let selection = std.json.decode<Vec<flatline.workflow.ReviewedAttempt>>(reviewed) catch {
+                    _ => fail Error.Usage("pass --reviewed with the reviewed JSON array from the dry run")
+                }
+                let proof = flatline.workflow.OperatorEvidence { actor: actor.clone(), reference: evidence.clone() }
+                flatline.workflow.validate_replay_selection(selection, limit, proof) catch {
+                    err => fail map_store_error(err)
+                }
+                let now_ns = wall_now_ns()
+                let replayed: Vec<flatline.workflow.ActivityIntent> = []
+                let skipped: Vec<BulkReplaySkippedOutput> = []
+                for item in selection {
+                    let res = try flatline.workflow.replay_reviewed(item, queue, reason, proof, now_ns)
+                    match res {
+                        .Ok(updated) => replayed.push(updated)
+                        .Err(err) => skipped.push(BulkReplaySkippedOutput {
+                            idempotency_key: item.idempotency_key.clone()
+                            error: std.text.show(err)
+                        })
+                    }
+                }
+                BulkReplayOutput {
+                    reviewed: selection
+                    next_cursor: .None
+                    replayed
+                    skipped
+                    dry_run: false
+                }
+            }
+            let out = if as_json { std.json.encode(report) } else { format_bulk_replay_text(report) }
+            write_stdout_line(out)?
+        }
+        .QueuePause { queue } => {
+            require_non_empty_arg("queue", queue)?
+            flatline.workflow.Store.set_queue_paused(queue, true, wall_now_ns()) catch {
+                err => fail map_store_error(err)
+            }
+            let qs = QueueStatusOutput { queue: queue.clone(), paused: true }
+            let out = if as_json { std.json.encode(qs) } else { format_queue_status_text(qs) }
+            write_stdout_line(out)?
+        }
+        .QueueResume { queue } => {
+            require_non_empty_arg("queue", queue)?
+            flatline.workflow.Store.set_queue_paused(queue, false, wall_now_ns()) catch {
+                err => fail map_store_error(err)
+            }
+            let qs = QueueStatusOutput { queue: queue.clone(), paused: false }
+            let out = if as_json { std.json.encode(qs) } else { format_queue_status_text(qs) }
+            write_stdout_line(out)?
+        }
+        .QueueStatus { queue } => {
+            execute_queue_status(queue, as_json)?
+        }
+        .Tui { .. } => fail Error.Usage("tui subcommand must be launched interactively via main"),
+    }
+}
+
+/// Execute a non-interactive CLI subcommand against the provided `Store`, writing output to stdout or errors to stderr.
+pub fn execute_command(
+    cmd: Subcommand,
+    as_json: bool,
+) -> u8 needs { flatline.workflow.Store, std.sys.Clock, std.sys.Stdio } {
+    execute_command_inner(cmd, as_json) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${sanitize_inline(format_cli_error(err))}")
+            return 1u8
+        }
+    }
+    0u8
+}

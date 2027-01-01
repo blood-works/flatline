@@ -94,105 +94,105 @@ export const handbook = {
           "name": "flatline.cli.Args",
           "kind": "struct",
           "sig": "pub struct flatline.cli.Args {\n    pub sqlite: Option<str> = .None\n    pub pg: Option<str> = .None\n    pub json: bool = false\n    pub command: Subcommand\n}",
-          "file": "apps/cli/commands.blood",
+          "file": "apps/cli/commands/inspect.blood",
           "doc": "Top-level command-line arguments for the `flatline` CLI."
         },
         {
           "name": "flatline.cli.BackendTarget",
           "kind": "enum",
           "sig": "pub enum flatline.cli.BackendTarget {\n    Sqlite(str)\n    Postgres(str)\n}",
-          "file": "apps/cli/commands.blood",
+          "file": "apps/cli/commands/inspect.blood",
           "doc": "Selected durable store backend target for CLI/TUI execution."
         },
         {
           "name": "flatline.cli.DEFAULT_LIST_LIMIT",
           "kind": "const",
           "sig": "pub const flatline.cli.DEFAULT_LIST_LIMIT: u64",
-          "file": "apps/cli/commands.blood",
+          "file": "apps/cli/commands/inspect.blood",
           "doc": "Default maximum number of workflows or intents returned by list subcommands."
         },
         {
           "name": "flatline.cli.Error",
           "kind": "enum",
           "sig": "pub enum flatline.cli.Error {\n    Usage(str)\n    Store(str)\n    Io(str)\n}",
-          "file": "apps/cli/commands.blood",
+          "file": "apps/cli/commands/inspect.blood",
           "doc": "Typed operator CLI error for argument validation, store operations, and I/O failures."
         },
         {
           "name": "flatline.cli.OperatorMsg",
           "kind": "enum",
           "sig": "pub enum flatline.cli.OperatorMsg {\n    SelectTab(OperatorTab)\n    SelectRow(u64)\n    RequestRefresh\n    RequestReconcileNotExecuted\n    RequestReconcileFailed\n    RequestBulkReplayDlq\n    Loaded(OperatorSnapshot)\n    ActionCompleted { message: str, snapshot: OperatorSnapshot }\n    ActionFailed { message: str }\n    DismissStatus\n    Quit\n}",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/state.blood",
           "doc": "UI and background-worker messages routed through the operator TUI state machine."
         },
         {
           "name": "flatline.cli.OperatorSnapshot",
           "kind": "struct",
           "sig": "pub struct flatline.cli.OperatorSnapshot {\n    pub workflows: Vec<flatline.workflow.SnapshotEnvelope>\n    pub dead_letters: Vec<flatline.workflow.ActivityIntent>\n    pub unknown_outcomes: Vec<flatline.workflow.ActivityIntent>\n    pub more_dead_letters: bool = false\n    pub more_unknown: bool = false\n    pub watched_barrier: Option<flatline.workflow.BatchBarrier>\n}",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/state.blood",
           "doc": "Immutable point-in-time snapshot loaded from `flatline.workflow.Store` for the operator TUI."
         },
         {
           "name": "flatline.cli.OperatorState",
           "kind": "struct",
           "sig": "pub struct flatline.cli.OperatorState {\n    pub evidence: Option<flatline.workflow.OperatorEvidence> = .None\n    pub workflows: Vec<flatline.workflow.SnapshotEnvelope> = []\n    pub dead_letters: Vec<flatline.workflow.ActivityIntent> = []\n    pub unknown_outcomes: Vec<flatline.workflow.ActivityIntent> = []\n    pub more_dead_letters: bool = false\n    pub more_unknown: bool = false\n    pub watched_barrier: Option<flatline.workflow.BatchBarrier> = .None\n    pub active_tab: OperatorTab = .Workflows\n    pub selected_idx: u64 = 0\n    pub status_banner: Option<str> = .None\n    pub queue_filter: Option<str> = .None\n    pub barrier_id: Option<str> = .None\n}",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/state.blood",
           "doc": "Retained UI state for the Flatline operator TUI dashboard."
         },
         {
           "name": "flatline.cli.OperatorTab",
           "kind": "enum",
           "sig": "pub enum flatline.cli.OperatorTab {\n    Workflows\n    DeadLetters\n    UnknownOutcomes\n    Barriers\n}",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/state.blood",
           "doc": "Active dashboard view tab in the operator TUI."
         },
         {
           "name": "flatline.cli.StoreCommand",
           "kind": "enum",
           "sig": "pub enum flatline.cli.StoreCommand {\n    Refresh\n    ReconcileNotExecuted { idempotency_key: str, expected_attempt: u64, evidence: flatline.workflow.OperatorEvidence }\n    ReconcileFailed { idempotency_key: str, expected_attempt: u64, detail: str, evidence: flatline.workflow.OperatorEvidence }\n    BulkReplayDlq { reviewed: Vec<flatline.workflow.ReviewedAttempt>, evidence: flatline.workflow.OperatorEvidence }\n}",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/state.blood",
           "doc": "Asynchronous store commands emitted by the pure TUI reducer and executed on the background worker fiber."
         },
         {
           "name": "flatline.cli.Subcommand",
           "kind": "enum",
           "sig": "pub enum flatline.cli.Subcommand {\n    Recommend {\n        external_effects: bool = false\n        concurrent: bool = false\n        in_memory: bool = false\n        durable: bool = false\n        json: bool = false\n        task: Vec<str>\n    }\n    Init {\n        profile: str = \"state\"\n        project: str = \".\"\n        dry_run: bool = false\n        json: bool = false\n    }\n    Catalogue {\n        action: str\n        query: str\n        format: Option<str> = .None\n        industry: Option<str> = .None\n        pattern: Option<str> = .None\n        evidence: Option<str> = .None\n        level: Option<str> = .None\n        offset: Option<u64> = .None\n        limit: Option<u64> = .None\n    }\n    Workflows {\n        workflow_type: Option<str> = .None\n        definition_version: Option<u32> = .None\n        status_tag: Option<str> = .None\n        parent_workflow_id: Option<str> = .None\n        limit: u64 = 100\n    }\n    Inspect {\n        workflow_id: str\n    }\n    Barrier {\n        barrier_id: str\n    }\n    Dlq {\n        cursor: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n    }\n    Unknown {\n        cursor: Option<str> = .None\n        workflow_id: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n    }\n    Reconcile {\n        actor: str\n        evidence: str\n        late_effect_excluded: bool = false\n        idempotency_key: str\n        expected_attempt: u64\n        outcome: str\n        output_json: str = \"\"\n        detail: str = \"\"\n    }\n    Replay {\n        actor: str\n        evidence: str\n        expected_attempt: u64\n        idempotency_key: str\n        reason: str = \"\"\n    }\n    ReplayDlq {\n        actor: str = \"\"\n        evidence: str = \"\"\n        reviewed: str = \"\"\n        cursor: Option<str> = .None\n        queue: Option<str> = .None\n        limit: u64 = 100\n        reason: str = \"\"\n        dry_run: bool = false\n    }\n    QueuePause {\n        queue: str\n    }\n    QueueResume {\n        queue: str\n    }\n    QueueStatus {\n        queue: str\n    }\n    Tui {\n        actor: str = \"\"\n        evidence: str = \"\"\n        late_effect_excluded: bool = false\n        queue: Option<str> = .None\n        barrier_id: Option<str> = .None\n    }\n}",
-          "file": "apps/cli/commands.blood",
+          "file": "apps/cli/commands/inspect.blood",
           "doc": "Development and operator subcommands supported by `flatline`."
         },
         {
           "name": "flatline.cli.draw_operator_ui",
           "kind": "fn",
           "sig": "pub fn flatline.cli.draw_operator_ui(state: OperatorState, mut v: tui.View<OperatorMsg>)",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/render.blood",
           "doc": "Render the sanitized Flatline operator dashboard into a `tui.View<OperatorMsg>`."
         },
         {
           "name": "flatline.cli.execute_command",
           "kind": "fn",
           "sig": "pub fn flatline.cli.execute_command( cmd: Subcommand, as_json: bool, ) -> u8 needs { flatline.workflow.Store, std.sys.Clock, std.sys.Stdio }",
-          "file": "apps/cli/commands.blood",
+          "file": "apps/cli/commands/mutate.blood",
           "doc": "Execute a non-interactive CLI subcommand against the provided `Store`, writing output to stdout or errors to stderr."
         },
         {
           "name": "flatline.cli.execute_store_command",
           "kind": "fn",
           "sig": "pub fn flatline.cli.execute_store_command( cmd: StoreCommand, queue_filter: Option<str>, barrier_id: Option<str>, ) -> OperatorMsg needs { flatline.workflow.Store, std.sys.Clock }",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/loop.blood",
           "doc": "Execute a `StoreCommand` against `flatline.workflow.Store` and return the resulting `OperatorMsg`."
         },
         {
           "name": "flatline.cli.handle_operator_key",
           "kind": "fn",
           "sig": "pub fn flatline.cli.handle_operator_key(ev: terminal.Event) -> tui.Action",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/loop.blood",
           "doc": "Handle global keyboard quit events (`q` or `Ctrl+C`) cleanly."
         },
         {
           "name": "flatline.cli.load_operator_snapshot",
           "kind": "fn",
           "sig": "pub fn flatline.cli.load_operator_snapshot( queue_filter: Option<str>, barrier_id: Option<str>, ) -> OperatorSnapshot needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/loop.blood",
           "doc": "Load a fresh point-in-time `OperatorSnapshot` from the active `Store`."
         },
         {
@@ -206,28 +206,28 @@ export const handbook = {
           "name": "flatline.cli.parse_reconciliation_outcome",
           "kind": "fn",
           "sig": "pub fn flatline.cli.parse_reconciliation_outcome( outcome: str, output_json: str, detail: str, ) -> flatline.workflow.ReconciliationOutcome fails { Error }",
-          "file": "apps/cli/commands.blood",
+          "file": "apps/cli/commands/mutate.blood",
           "doc": "Parse CLI reconciliation flags into a `ReconciliationOutcome`, validating JSON syntax for `\"succeeded\"`."
         },
         {
           "name": "flatline.cli.resolve_backend",
           "kind": "fn",
           "sig": "pub fn flatline.cli.resolve_backend(sqlite: Option<str>, pg: Option<str>) -> BackendTarget fails { Error }",
-          "file": "apps/cli/commands.blood",
+          "file": "apps/cli/commands/mutate.blood",
           "doc": "Resolve the exclusive SQLite or PostgreSQL backend target, rejecting neither, both, or empty values."
         },
         {
           "name": "flatline.cli.run_tui",
           "kind": "fn",
           "sig": "pub fn flatline.cli.run_tui( queue_filter: Option<str>, barrier_id: Option<str>, evidence: flatline.workflow.OperatorEvidence, ) -> u8 needs { flatline.workflow.Store, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, }",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/loop.blood",
           "doc": "Run the interactive `pkg/tui` operator dashboard with a background `Store` worker fiber."
         },
         {
           "name": "flatline.cli.update_operator_ui",
           "kind": "fn",
           "sig": "pub fn flatline.cli.update_operator_ui( mut state: OperatorState, msg: OperatorMsg, ) -> (tui.Action, Option<StoreCommand>)",
-          "file": "apps/cli/tui_app.blood",
+          "file": "apps/cli/tui/state.blood",
           "doc": "Pure TUI state reducer matching `tui.run`'s effect-free `on` callback contract."
         }
       ]
@@ -395,518 +395,518 @@ export const handbook = {
           "name": "flatline.sim.Args",
           "kind": "struct",
           "sig": "pub struct flatline.sim.Args {\n    pub command: Subcommand\n}",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Top-level command-line arguments for `flatline-sim`."
         },
         {
           "name": "flatline.sim.COMMS_JAM_DURATION_SEC",
           "kind": "const",
           "sig": "pub const flatline.sim.COMMS_JAM_DURATION_SEC: u64",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Auto-recovery duration for `comms_jam` chaos commands (seconds)."
         },
         {
           "name": "flatline.sim.CRASH_WORKER_WINDOW_NS",
           "kind": "const",
           "sig": "pub const flatline.sim.CRASH_WORKER_WINDOW_NS: u64",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Cooldown window after a targeted `crash_worker` chaos event (nanoseconds)."
         },
         {
           "name": "flatline.sim.CallbackRequest",
           "kind": "struct",
           "sig": "pub struct flatline.sim.CallbackRequest {\n    pub workflow_id: str\n    pub kind: str\n    pub status: str\n}",
-          "file": "apps/sim/live_http.blood",
+          "file": "apps/sim/live/http_server.blood",
           "doc": "Request payload for `POST /live/callbacks`."
         },
         {
           "name": "flatline.sim.CallbackResponse",
           "kind": "struct",
           "sig": "pub struct flatline.sim.CallbackResponse {\n    pub accepted: bool\n    pub workflow_id: str\n    pub return_acks_delivered: u64\n}",
-          "file": "apps/sim/live_http.blood",
+          "file": "apps/sim/live/http_server.blood",
           "doc": "Response payload for `POST /live/callbacks`."
         },
         {
           "name": "flatline.sim.ChaosCommand",
           "kind": "struct",
           "sig": "pub struct flatline.sim.ChaosCommand {\n    pub cmd_id: u64\n    pub kind: str\n    pub target: str = \"\"\n    pub issued_at_ns: u64 = 0\n    pub expires_at_ns: u64 = 0\n    pub consumed_at_ns: u64 = 0\n    pub consumed_by: str = \"\"\n}",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Targeted or timed chaos command stored in `flatline_live_chaos_cmd`."
         },
         {
           "name": "flatline.sim.ChaosRequest",
           "kind": "struct",
           "sig": "pub struct flatline.sim.ChaosRequest {\n    pub kind: str\n    pub target: Option<str> = .None\n}",
-          "file": "apps/sim/live_http.blood",
+          "file": "apps/sim/live/http_server.blood",
           "doc": "Request payload for `POST /live/chaos`."
         },
         {
           "name": "flatline.sim.ChaosResponse",
           "kind": "struct",
           "sig": "pub struct flatline.sim.ChaosResponse {\n    pub accepted: bool\n    pub detail: str\n    pub auto_recover_sec: u64 = 0\n}",
-          "file": "apps/sim/live_http.blood",
+          "file": "apps/sim/live/http_server.blood",
           "doc": "Response payload for `POST /live/chaos`."
         },
         {
           "name": "flatline.sim.ClusterNodeStatus",
           "kind": "struct",
           "sig": "pub struct flatline.sim.ClusterNodeStatus {\n    pub node_id: str\n    pub role: str\n    pub status: str\n    pub active_workflow_id: str = \"\"\n    pub last_heartbeat_ns: u64 = 0\n    pub handled_count: u64 = 0\n}",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Heartbeat record for one cluster node (`flatline_live_nodes`)."
         },
         {
           "name": "flatline.sim.CreateLiveEventRequest",
           "kind": "struct",
           "sig": "pub struct flatline.sim.CreateLiveEventRequest {\n    pub family: str\n    pub simulate_crash: bool = false\n    pub emitter_label: str = \"\"\n}",
-          "file": "apps/sim/live_http.blood",
+          "file": "apps/sim/live/http_server.blood",
           "doc": "Request payload for `POST /live/events`."
         },
         {
           "name": "flatline.sim.CreateLiveEventResponse",
           "kind": "struct",
           "sig": "pub struct flatline.sim.CreateLiveEventResponse {\n    pub workflow_id: str\n    pub family: str\n    pub status_tag: str\n}",
-          "file": "apps/sim/live_http.blood",
+          "file": "apps/sim/live/http_server.blood",
           "doc": "Response payload for `POST /live/events`."
         },
         {
           "name": "flatline.sim.DEFAULT_MAX_RETAINED_WORKFLOWS",
           "kind": "const",
           "sig": "pub const flatline.sim.DEFAULT_MAX_RETAINED_WORKFLOWS: u64",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Default maximum number of terminal workflow rows kept in hot `workflows` storage."
         },
         {
           "name": "flatline.sim.DEFAULT_TICK_MS",
           "kind": "const",
           "sig": "pub const flatline.sim.DEFAULT_TICK_MS: u64",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/state.blood",
           "doc": "Default live TUI tick interval in milliseconds."
         },
         {
           "name": "flatline.sim.DELTA_EVENT_LIMIT",
           "kind": "const",
           "sig": "pub const flatline.sim.DELTA_EVENT_LIMIT: u64",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Maximum events returned in a single mid-stream delta response."
         },
         {
           "name": "flatline.sim.EventDeltaResult",
           "kind": "struct",
           "sig": "pub struct flatline.sim.EventDeltaResult {\n    pub cursor_seq: u64\n    pub cursor_reset: bool\n    pub events: Vec<flatline.sim.core.VisualEvent>\n}",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Result of slicing a retained event buffer for a requested `since_seq` cursor."
         },
         {
           "name": "flatline.sim.FRAME_CACHE_TTL_NS",
           "kind": "const",
           "sig": "pub const flatline.sim.FRAME_CACHE_TTL_NS: u64",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "TTL for the in-memory `/live/frame` snapshot cache (`200 ms`)."
         },
         {
           "name": "flatline.sim.HubConfig",
           "kind": "struct",
           "sig": "pub struct flatline.sim.HubConfig {\n    pub host: str = LIVE_DEFAULT_HOST\n    pub port: u16 = LIVE_DEFAULT_PORT\n    pub node_id: str = \"hub-1\"\n    pub sqlite_path: Option<str> = .None\n    pub pg_url: Option<str> = .None\n    pub max_retained: u64 = LIVE_DEFAULT_MAX_RETAINED\n}",
-          "file": "apps/sim/live_roles.blood",
+          "file": "apps/sim/live/role_config.blood",
           "doc": "Configuration for `flatline-sim hub`."
         },
         {
           "name": "flatline.sim.INITIAL_EVENT_WINDOW",
           "kind": "const",
           "sig": "pub const flatline.sim.INITIAL_EVENT_WINDOW: u64",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Number of most recent events returned on initial connect (`since_seq == 0`) or cursor reset."
         },
         {
           "name": "flatline.sim.LiveApi",
           "kind": "service",
           "sig": "pub service flatline.sim.LiveApi {\n    fn health() -> str\n    fn metrics() -> http.With<str>\n    fn live_stats() -> LiveClusterStats fails { flatline.admin.Error }\n    fn live_frame(query: LiveFrameQuery) -> LiveFrameResponse fails { flatline.admin.Error }\n    fn create_event(req: CreateLiveEventRequest) -> CreateLiveEventResponse fails { flatline.admin.Error }\n    fn trigger_chaos(req: ChaosRequest) -> ChaosResponse fails { flatline.admin.Error }\n    fn ingest_callback(req: CallbackRequest) -> CallbackResponse fails { flatline.admin.Error }\n    fn admin(mut r: http.At<flatline.admin.Api.Http.Routes>) -> http.Response\n}",
-          "file": "apps/sim/live_http.blood",
+          "file": "apps/sim/live/http_server.blood",
           "doc": "HTTP service exposing live cluster telemetry, 200 ms cached frame feed, event/chaos/callback ingestion, Prometheus metrics, and mounted `/admin`."
         },
         {
           "name": "flatline.sim.LiveApi.Live",
           "kind": "layer",
           "sig": "pub layer flatline.sim.LiveApi.Live( move cache: LiveFrameCache, move world: flatline.sim.core.ExternalWorld, recorder: flatline.telemetry.Recorder, charts: flatline.admin.StatechartRegistry, store_backend: str, ): LiveApi needs { flatline.workflow.Store, LiveStore, std.sys.Clock, std.Log }",
-          "file": "apps/sim/live_http.blood",
+          "file": "apps/sim/live/http_server.blood",
           "doc": "Live `LiveApi` layer backed by `Store`, `LiveStore`, `LiveFrameCache`, `ExternalWorld`, `Recorder`, and `StatechartRegistry`."
         },
         {
           "name": "flatline.sim.LiveClusterStats",
           "kind": "struct",
           "sig": "pub struct flatline.sim.LiveClusterStats {\n    pub started_at_ns: u64 = 0\n    pub uptime_sec: u64 = 0\n    pub store_backend: str = \"sqlite\"\n    pub events_ingested: u64 = 0\n    pub workflows_completed: u64 = 0\n    pub transitions_processed: u64 = 0\n    pub consumer_deliveries: u64 = 0\n    pub return_acks_delivered: u64 = 0\n    pub crashes_survived: u64 = 0\n    pub unknown_reconciled: u64 = 0\n    pub dlq_replayed: u64 = 0\n    pub double_executions: u64 = 0\n    pub invariant_violations: u64 = 0\n    pub events_per_sec: u64 = 0\n    pub workflows_per_sec: u64 = 0\n    pub nodes: Vec<ClusterNodeStatus> = []\n    pub active_interference: Option<str> = .None\n}",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Aggregate cluster statistics returned by `GET /live/stats` and embedded in `LiveFrameResponse`."
         },
         {
           "name": "flatline.sim.LiveFrameCache",
           "kind": "struct",
           "sig": "pub struct flatline.sim.LiveFrameCache",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_queries.blood",
           "doc": "Thread-safe 200 ms in-memory cache backing `GET /live/frame?since_seq=N`."
         },
         {
           "name": "flatline.sim.LiveFrameCache.close",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveFrameCache.close(move c: LiveFrameCache)",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_queries.blood",
           "doc": "Release this handle to the underlying frame cache."
         },
         {
           "name": "flatline.sim.LiveFrameCache.invalidate",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveFrameCache.invalidate(c: LiveFrameCache)",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_queries.blood",
           "doc": "Invalidate the cached snapshot so the next `/live/frame` request rebuilds immediately."
         },
         {
           "name": "flatline.sim.LiveFrameCache.new",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveFrameCache.new() -> LiveFrameCache",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_queries.blood",
           "doc": "Create an empty `LiveFrameCache`."
         },
         {
           "name": "flatline.sim.LiveFrameCache.next_submit_seq",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveFrameCache.next_submit_seq(c: LiveFrameCache, seed_ns: u64) -> u64",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_queries.blood",
           "doc": "Allocate a process-wide monotonic submission sequence seeded from `seed_ns`."
         },
         {
           "name": "flatline.sim.LiveFrameCache.share",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveFrameCache.share(c: LiveFrameCache) -> LiveFrameCache",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_queries.blood",
           "doc": "Share a handle referencing the same underlying cache state."
         },
         {
           "name": "flatline.sim.LiveFrameCache.stats",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveFrameCache.stats(c: LiveFrameCache) -> (u64, u64)",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_queries.blood",
           "doc": "Return `(builds, hits)` counters for cache observability and tests."
         },
         {
           "name": "flatline.sim.LiveFrameQuery",
           "kind": "struct",
           "sig": "pub struct flatline.sim.LiveFrameQuery {\n    pub since_seq: Option<u64> = .None\n}",
-          "file": "apps/sim/live_http.blood",
+          "file": "apps/sim/live/http_server.blood",
           "doc": "Query parameters for `GET /live/frame`."
         },
         {
           "name": "flatline.sim.LiveFrameResponse",
           "kind": "struct",
           "sig": "pub struct flatline.sim.LiveFrameResponse {\n    pub seq: u64 = 0\n    pub cursor_reset: bool = false\n    pub stats: LiveClusterStats\n    pub frame: flatline.sim.core.FramePacket\n}",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Cursor-delta frame payload returned by `GET /live/frame?since_seq=N`."
         },
         {
           "name": "flatline.sim.LiveMemory",
           "kind": "struct",
           "sig": "pub linear struct flatline.sim.LiveMemory",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_memory.blood",
           "doc": "Owned handle for an in-memory `LiveStore` implementation."
         },
         {
           "name": "flatline.sim.LiveMemory.close",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveMemory.close(move m: LiveMemory)",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_memory.blood",
           "doc": "Release this handle to the in-memory live store state."
         },
         {
           "name": "flatline.sim.LiveMemory.handle",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveMemory.handle(m: LiveMemory) -> std.sync.Shared<std.sync.Mutex<LiveMemoryState>>",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_memory.blood",
           "doc": "Share the underlying mutex handle for wiring `LiveStore.Memory`."
         },
         {
           "name": "flatline.sim.LiveMemory.new",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveMemory.new() -> LiveMemory",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_memory.blood",
           "doc": "Create an empty in-memory `LiveMemory` handle."
         },
         {
           "name": "flatline.sim.LivePostgres",
           "kind": "struct",
           "sig": "pub struct flatline.sim.LivePostgres",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_pg.blood",
           "doc": "Pooled PostgreSQL handle managing auxiliary `flatline_live_*` tables and terminal pruning."
         },
         {
           "name": "flatline.sim.LivePostgres.close",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LivePostgres.close(move s: LivePostgres) needs { std.sys.Net, std.sys.Poll, tls.Tls }",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_pg.blood",
           "doc": "Close the PostgreSQL pool backing `LivePostgres`."
         },
         {
           "name": "flatline.sim.LivePostgres.open_url",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LivePostgres.open_url( url: str, ) -> LivePostgres needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, } fails { flatline.workflow.StoreError }",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_pg.blood",
           "doc": "Open a dedicated `sql.pg.Pool` on `url` and idempotently initialize the `flatline_live_*` tables."
         },
         {
           "name": "flatline.sim.LiveRollup",
           "kind": "struct",
           "sig": "pub struct flatline.sim.LiveRollup {\n    pub events_ingested: u64 = 0\n    pub workflows_completed: u64 = 0\n    pub transitions_processed: u64 = 0\n    pub consumer_deliveries: u64 = 0\n    pub return_acks_delivered: u64 = 0\n    pub crashes_survived: u64 = 0\n    pub unknown_reconciled: u64 = 0\n    pub dlq_replayed: u64 = 0\n    pub double_executions: u64 = 0\n    pub invariant_violations: u64 = 0\n    pub started_at_ns: u64 = 0\n    pub next_event_seq: u64 = 1\n    pub updated_at_ns: u64 = 0\n}",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Durable single-row cumulative cluster rollup (`flatline_live_rollup`)."
         },
         {
           "name": "flatline.sim.LiveSqlite",
           "kind": "struct",
           "sig": "pub linear struct flatline.sim.LiveSqlite",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_sqlite.blood",
           "doc": "Owned linear handle to auxiliary live tables on a durable SQLite database file."
         },
         {
           "name": "flatline.sim.LiveSqlite.close",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveSqlite.close(move s: LiveSqlite) needs { std.sys.Fs }",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_sqlite.blood",
           "doc": "Release this handle to the SQLite live store connection."
         },
         {
           "name": "flatline.sim.LiveSqlite.handle",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveSqlite.handle(s: LiveSqlite) -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>>",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_sqlite.blood",
           "doc": "Share the underlying mutex handle for wiring `LiveStore.Sqlite`."
         },
         {
           "name": "flatline.sim.LiveSqlite.open",
           "kind": "fn",
           "sig": "pub fn flatline.sim.LiveSqlite.open(path: str) -> LiveSqlite needs { std.sys.Fs } fails { flatline.workflow.StoreError }",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_sqlite.blood",
           "doc": "Open a WAL-mode SQLite connection on `path` managing the 4 `flatline_live_*` auxiliary tables and bounded terminal workflow pruning."
         },
         {
           "name": "flatline.sim.LiveStore",
           "kind": "service",
           "sig": "pub shareable service flatline.sim.LiveStore {\n    fn ensure_initialized(now_ns: u64) fails { flatline.workflow.StoreError }\n    fn load_rollup() -> LiveRollup fails { flatline.workflow.StoreError }\n    fn record_rollup_delta(delta: RollupDelta, now_ns: u64) fails { flatline.workflow.StoreError }\n    fn append_event(now_ns: u64, event: flatline.sim.core.VisualEvent) -> u64 fails { flatline.workflow.StoreError }\n    fn event_count() -> u64 fails { flatline.workflow.StoreError }\n    fn load_recent_events(limit: u64) -> (u64, Vec<(u64, flatline.sim.core.VisualEvent)>) fails { flatline.workflow.StoreError }\n    fn upsert_node(node: ClusterNodeStatus) fails { flatline.workflow.StoreError }\n    fn list_nodes() -> Vec<ClusterNodeStatus> fails { flatline.workflow.StoreError }\n    fn enqueue_chaos(kind: str, target: str, now_ns: u64, expires_at_ns: u64) -> u64 fails { flatline.workflow.StoreError }\n    fn claim_crash_cmd(worker_id: str, now_ns: u64) -> Option<ChaosCommand> fails { flatline.workflow.StoreError }\n    fn list_active_chaos(now_ns: u64) -> Vec<ChaosCommand> fails { flatline.workflow.StoreError }\n    fn consume_expired_interference(now_ns: u64) -> Vec<ChaosCommand> fails { flatline.workflow.StoreError }\n    fn prune_terminal_workflows(max_retained: u64) -> u64 fails { flatline.workflow.StoreError }\n}",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Shareable auxiliary persistence service for live cluster rollups, heartbeats, bounded `VisualEvent` cursor history, chaos commands, and terminal workflow pruning."
         },
         {
           "name": "flatline.sim.LiveStore.Memory",
           "kind": "layer",
           "sig": "pub layer flatline.sim.LiveStore.Memory( move handle: std.sync.Shared<std.sync.Mutex<LiveMemoryState>>, ): LiveStore",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_memory.blood",
           "doc": "In-memory `LiveStore` layer backed by `LiveMemory.handle()`."
         },
         {
           "name": "flatline.sim.LiveStore.Postgres",
           "kind": "layer",
           "sig": "pub layer flatline.sim.LiveStore.Postgres( pg_live: LivePostgres, ): LiveStore needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, }",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_pg.blood",
           "doc": "PostgreSQL-backed `LiveStore` layer using `FOR UPDATE SKIP LOCKED` for multi-worker chaos claiming."
         },
         {
           "name": "flatline.sim.LiveStore.Sqlite",
           "kind": "layer",
           "sig": "pub layer flatline.sim.LiveStore.Sqlite( move handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, ): LiveStore needs { std.sys.Fs }",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_sqlite.blood",
           "doc": "SQLite-backed `LiveStore` layer sharing the durable database file via WAL + `busy_timeout`."
         },
         {
           "name": "flatline.sim.MAX_LIVE_EVENTS",
           "kind": "const",
           "sig": "pub const flatline.sim.MAX_LIVE_EVENTS: u64",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Maximum number of `VisualEvent` rows retained in `flatline_live_events`."
         },
         {
           "name": "flatline.sim.MAX_TICK_MS",
           "kind": "const",
           "sig": "pub const flatline.sim.MAX_TICK_MS: u64",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/state.blood",
           "doc": "Maximum allowed live TUI tick interval in milliseconds."
         },
         {
           "name": "flatline.sim.MIN_TICK_MS",
           "kind": "const",
           "sig": "pub const flatline.sim.MIN_TICK_MS: u64",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/state.blood",
           "doc": "Minimum allowed live TUI tick interval in milliseconds."
         },
         {
           "name": "flatline.sim.ProducerConfig",
           "kind": "struct",
           "sig": "pub struct flatline.sim.ProducerConfig {\n    pub hub_url: str = \"http://127.0.0.1:8081\"\n    pub node_id: str = \"producer-1\"\n    pub interval_ms: u64 = 1_500\n    pub max_events: u64 = 0\n}",
-          "file": "apps/sim/live_roles.blood",
+          "file": "apps/sim/live/role_config.blood",
           "doc": "Configuration for `flatline-sim producer`."
         },
         {
           "name": "flatline.sim.QUEUE_OUTAGE_DURATION_SEC",
           "kind": "const",
           "sig": "pub const flatline.sim.QUEUE_OUTAGE_DURATION_SEC: u64",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Auto-recovery duration for `queue_outage` chaos commands (seconds)."
         },
         {
           "name": "flatline.sim.RollupDelta",
           "kind": "struct",
           "sig": "pub struct flatline.sim.RollupDelta {\n    pub events_ingested: u64 = 0\n    pub workflows_completed: u64 = 0\n    pub transitions_processed: u64 = 0\n    pub consumer_deliveries: u64 = 0\n    pub return_acks_delivered: u64 = 0\n    pub crashes_survived: u64 = 0\n    pub unknown_reconciled: u64 = 0\n    pub dlq_replayed: u64 = 0\n    pub double_executions: u64 = 0\n    pub invariant_violations: u64 = 0\n}",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Additive delta applied atomically to `flatline_live_rollup`."
         },
         {
           "name": "flatline.sim.RunOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.RunOutput {\n    pub profile: str\n    pub store: str\n    pub seed_start: u64\n    pub seed_end: u64\n    pub seeds_run: u64\n    pub all_drained: bool\n    pub total_workflows: u64\n    pub total_transitions: u64\n    pub total_worker_crashes: u64\n    pub total_unknown_reconciled: u64\n    pub total_dlq_replays: u64\n    pub disk_crashes_survived: u64\n    pub total_double_executions: u64\n    pub total_violations: u64\n    pub replay_command: Option<str>\n    pub results: Vec<SeedSummary>\n}",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Structured JSON report emitted by `flatline-sim run --json`."
         },
         {
           "name": "flatline.sim.SeedSummary",
           "kind": "struct",
           "sig": "pub struct flatline.sim.SeedSummary {\n    pub seed: u64\n    pub ticks_executed: u64\n    pub total_workflows: u64\n    pub total_transitions: u64\n    pub payments_completed: u64\n    pub orders_completed: u64\n    pub docs_completed: u64\n    pub batches_completed: u64\n    pub worker_crashes_injected: u64\n    pub unknown_outcomes_reconciled: u64\n    pub dlq_replays: u64\n    pub disk_crashes_survived: u64\n    pub double_executions: u64\n    pub bank_total: u64\n    pub total_stock: u64\n    pub drained: bool\n    pub prometheus_bytes: u64\n    pub violations: Vec<flatline.sim.core.InvariantViolation>\n}",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Per-seed summary included inside `RunOutput`."
         },
         {
           "name": "flatline.sim.ServeConfig",
           "kind": "struct",
           "sig": "pub struct flatline.sim.ServeConfig {\n    pub host: str = LIVE_DEFAULT_HOST\n    pub port: u16 = LIVE_DEFAULT_PORT\n    pub sqlite_path: Option<str> = .None\n    pub pg_url: Option<str> = .None\n    pub producer_interval_ms: u64 = 1_500\n    pub max_retained: u64 = LIVE_DEFAULT_MAX_RETAINED\n}",
-          "file": "apps/sim/live_roles.blood",
+          "file": "apps/sim/live/role_config.blood",
           "doc": "Configuration for all-in-one local `flatline-sim serve`."
         },
         {
           "name": "flatline.sim.StatechartsOutput",
           "kind": "struct",
           "sig": "pub struct flatline.sim.StatechartsOutput {\n    pub payment_saga: str\n    pub order_fulfillment: str\n    pub doc_pipeline: str\n    pub batch_etl: str\n}",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Mermaid statechart bundle exported by `flatline-sim statecharts --json`."
         },
         {
           "name": "flatline.sim.Subcommand",
           "kind": "enum",
           "sig": "pub enum flatline.sim.Subcommand {\n    Run {\n        profile: str = \"combined\"\n        seed: u64 = 1\n        seeds: Option<str> = .None\n        ticks: Option<u64> = .None\n        workflows: Option<u64> = .None\n        store: str = \"memory\"\n        sqlite: Option<str> = .None\n        pg: Option<str> = .None\n        json: bool = false\n    }\n    Tui {\n        profile: str = \"combined\"\n        seed: u64 = 1\n        ticks: Option<u64> = .None\n        workflows: Option<u64> = .None\n        store: str = \"memory\"\n        sqlite: Option<str> = .None\n        pg: Option<str> = .None\n        tick_ms: u64 = 120\n    }\n    Statecharts {\n        json: bool = false\n    }\n    Hub {\n        host: str = \"127.0.0.1\"\n        port: u16 = 8081\n        node_id: str = \"hub-1\"\n        sqlite: Option<str> = .None\n        pg: Option<str> = .None\n        max_retained: u64 = 500\n    }\n    Worker {\n        worker_id: str = \"worker-alpha\"\n        sqlite: Option<str> = .None\n        pg: Option<str> = .None\n        poll_ms: u64 = 80\n        hub_url: Option<str> = .None\n    }\n    Producer {\n        hub_url: str = \"http://127.0.0.1:8081\"\n        node_id: str = \"producer-1\"\n        interval_ms: u64 = 1500\n        max_events: u64 = 0\n    }\n    Serve {\n        host: str = \"127.0.0.1\"\n        port: u16 = 8081\n        sqlite: Option<str> = .None\n        pg: Option<str> = .None\n        interval_ms: u64 = 1500\n        max_retained: u64 = 500\n    }\n}",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Subcommands supported by the `flatline-sim` CLI and live TUI binary."
         },
         {
           "name": "flatline.sim.UiCommand",
           "kind": "enum",
           "sig": "pub enum flatline.sim.UiCommand {\n    SetPaused(bool)\n    InjectSpike\n    InjectCrashWave\n    RunReconcileAndReplay\n    ToggleQueuePauseStorm\n    InjectDiskCrash\n    SetTickMs(u64)\n    Stop\n}",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/state.blood",
           "doc": "Commands sent from the pure Elm-style TUI reducer to the background `Session` worker fiber."
         },
         {
           "name": "flatline.sim.UiMsg",
           "kind": "enum",
           "sig": "pub enum flatline.sim.UiMsg {\n    TogglePause\n    InjectSpike\n    InjectCrashWave\n    RunReconcileAndReplay\n    ToggleQueuePauseStorm\n    InjectDiskCrash\n    SpeedUp\n    SlowDown\n    Snapshot(flatline.sim.core.LiveSnapshot)\n    Completed { message: str, snapshot: flatline.sim.core.LiveSnapshot }\n    Failed { message: str }\n    Quit\n}",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/state.blood",
           "doc": "Interactive keyboard, button, and background-worker messages handled by `update_ui`."
         },
         {
           "name": "flatline.sim.UiState",
           "kind": "struct",
           "sig": "pub struct flatline.sim.UiState {\n    pub snapshot: flatline.sim.core.LiveSnapshot\n    pub paused: bool = false\n    pub tick_ms: u64 = DEFAULT_TICK_MS\n    pub finished: bool = false\n    pub failed: bool = false\n    pub status_banner: str = \"\"\n    pub pending_commands: Vec<UiCommand> = []\n}",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/state.blood",
           "doc": "Pure retained UI state for the TigerBeetle-style live VOPR terminal visualizer."
         },
         {
           "name": "flatline.sim.UiState.new",
           "kind": "fn",
           "sig": "pub fn flatline.sim.UiState.new(config: flatline.sim.core.Config, tick_ms: u64) -> UiState",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/state.blood",
           "doc": "Construct initial `UiState` from `config` and `tick_ms`."
         },
         {
           "name": "flatline.sim.UiState.take_commands",
           "kind": "fn",
           "sig": "pub fn flatline.sim.UiState.take_commands(mut state: UiState) -> Vec<UiCommand>",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/state.blood",
           "doc": "Drain queued `UiCommand`s emitted by `update_ui`."
         },
         {
           "name": "flatline.sim.WorkerConfig",
           "kind": "struct",
           "sig": "pub struct flatline.sim.WorkerConfig {\n    pub worker_id: str = \"worker-alpha\"\n    pub sqlite_path: Option<str> = .None\n    pub pg_url: Option<str> = .None\n    pub poll_ms: u64 = LIVE_WORKER_POLL_MS\n    pub hub_url: Option<str> = .None\n}",
-          "file": "apps/sim/live_roles.blood",
+          "file": "apps/sim/live/role_config.blood",
           "doc": "Configuration for `flatline-sim worker`."
         },
         {
           "name": "flatline.sim.backend_kind_from_label",
           "kind": "fn",
           "sig": "pub fn flatline.sim.backend_kind_from_label(label: str) -> flatline.sim.core.BackendKind",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Map a hub/store backend label (`\"sqlite\"`, `\"sqlite-memory\"`, `\"postgres\"`, `\"pg\"`, `\"simfs\"`, `\"memory\"`) onto the canonical `flatline.sim.core.BackendKind`."
         },
         {
           "name": "flatline.sim.build_live_frame_response",
           "kind": "fn",
           "sig": "pub fn flatline.sim.build_live_frame_response( cache: LiveFrameCache, world: flatline.sim.core.ExternalWorld, store_backend: str, since_seq: u64, ) -> LiveFrameResponse needs { flatline.workflow.Store, LiveStore, std.sys.Clock } fails { flatline.workflow.StoreError }",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_queries.blood",
           "doc": "Build a cached `LiveFrameResponse` delta for `since_seq` using the `LiveStore` and `Store` in scope."
         },
         {
           "name": "flatline.sim.compute_live_cluster_stats",
           "kind": "fn",
           "sig": "pub fn flatline.sim.compute_live_cluster_stats( store_backend: str, now_ns: u64, ) -> LiveClusterStats needs { flatline.workflow.Store, LiveStore } fails { flatline.workflow.StoreError }",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_queries.blood",
           "doc": "Compute `LiveClusterStats` from `flatline_live_rollup`, `flatline_live_nodes`, and active chaos."
         },
         {
           "name": "flatline.sim.draw_dashboard",
           "kind": "fn",
           "sig": "pub fn flatline.sim.draw_dashboard(state: UiState, mut v: tui.View<UiMsg>)",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/layout.blood",
           "doc": "Render the sanitized adaptive TigerBeetle-style live VOPR dashboard into a `tui.View<UiMsg>`."
         },
         {
           "name": "flatline.sim.erp.main",
           "kind": "fn",
           "sig": "pub fn flatline.sim.erp.main() fails { std.sys.IoError, schedule.Error, std.NotFound }",
-          "file": "apps/sim/erp.blood",
+          "file": "apps/sim/erp/erp.blood",
           "doc": "Standalone NDJSON producer."
         },
         {
           "name": "flatline.sim.execute_run_command",
           "kind": "fn",
           "sig": "pub fn flatline.sim.execute_run_command( profile_raw: str, seed: u64, seeds: Option<str>, ticks_override: Option<u64>, workflows_override: Option<u64>, store_raw: str, sqlite_path: Option<str>, pg_url: Option<str>, as_json: bool, ) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.tasks.Tasks, }",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/commands.blood",
           "doc": "Execute the `flatline-sim run` subcommand, emitting text or JSON to stdout and returning `0u8` ONLY when `total_violations == 0 && all_drained`."
         },
         {
           "name": "flatline.sim.execute_statecharts_command",
           "kind": "fn",
           "sig": "pub fn flatline.sim.execute_statecharts_command(as_json: bool) -> u8 needs { std.sys.Stdio }",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/commands.blood",
           "doc": "Export all 4 simulated workflow Mermaid statecharts to stdout as text or JSON."
         },
         {
           "name": "flatline.sim.format_backend_flag",
           "kind": "fn",
           "sig": "pub fn flatline.sim.format_backend_flag(backend: flatline.sim.core.BackendKind) -> str",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Format `backend` as its canonical CLI flag value."
         },
         {
           "name": "flatline.sim.format_profile_flag",
           "kind": "fn",
           "sig": "pub fn flatline.sim.format_profile_flag(profile: flatline.sim.core.TrafficProfile) -> str",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Format `profile` as its canonical CLI flag value."
         },
         {
           "name": "flatline.sim.format_replay_command",
           "kind": "fn",
           "sig": "pub fn flatline.sim.format_replay_command( seed: u64, profile: flatline.sim.core.TrafficProfile, backend: flatline.sim.core.BackendKind, ) -> str",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Format the exact reproducible CLI replay command for a failing seed."
         },
         {
           "name": "flatline.sim.live_wall_now_ns",
           "kind": "fn",
           "sig": "pub fn flatline.sim.live_wall_now_ns() -> u64 needs { std.sys.Clock }",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Return the current wall-clock timestamp in nanoseconds from `std.sys.Clock`."
         },
         {
@@ -920,161 +920,161 @@ export const handbook = {
           "name": "flatline.sim.map_key_event",
           "kind": "fn",
           "sig": "pub fn flatline.sim.map_key_event(ev: terminal.Event) -> Option<UiMsg>",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/state.blood",
           "doc": "Map a terminal keyboard event to an interactive `UiMsg`, if bound."
         },
         {
           "name": "flatline.sim.parse_backend",
           "kind": "fn",
           "sig": "pub fn flatline.sim.parse_backend(raw: str) -> flatline.sim.core.BackendKind fails { flatline.sim.core.Error }",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Parse a CLI `--store` value into `BackendKind`."
         },
         {
           "name": "flatline.sim.parse_profile",
           "kind": "fn",
           "sig": "pub fn flatline.sim.parse_profile(raw: str) -> flatline.sim.core.TrafficProfile fails { flatline.sim.core.Error }",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Parse a CLI `--profile` value into `TrafficProfile`."
         },
         {
           "name": "flatline.sim.parse_seed_range",
           "kind": "fn",
           "sig": "pub fn flatline.sim.parse_seed_range(seed: u64, seeds: Option<str>) -> (u64, u64) fails { flatline.sim.core.Error }",
-          "file": "apps/sim/main.blood",
+          "file": "apps/sim/cli/args.blood",
           "doc": "Parse `--seed` / `--seeds start:end` into an exclusive `[start, end)` range."
         },
         {
           "name": "flatline.sim.pgauditor.main",
           "kind": "fn",
           "sig": "pub fn flatline.sim.pgauditor.main() -> u8",
-          "file": "apps/sim/rail_pg_main.blood",
+          "file": "apps/sim/rail/pg_main.blood",
           "doc": ""
         },
         {
           "name": "flatline.sim.rail.main",
           "kind": "fn",
           "sig": "pub fn flatline.sim.rail.main() -> u8",
-          "file": "apps/sim/rail_main.blood",
+          "file": "apps/sim/rail/main.blood",
           "doc": ""
         },
         {
           "name": "flatline.sim.rail.run_postgres",
           "kind": "fn",
           "sig": "pub fn flatline.sim.rail.run_postgres() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls }",
-          "file": "apps/sim/rail_postgres.blood",
+          "file": "apps/sim/rail/postgres.blood",
           "doc": ""
         },
         {
           "name": "flatline.sim.recover_expired_interference",
           "kind": "fn",
           "sig": "pub fn flatline.sim.recover_expired_interference( now_ns: u64, ) -> u64 needs { flatline.workflow.Store, LiveStore } fails { flatline.workflow.StoreError }",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_queries.blood",
           "doc": "Auto-resume ONLY queues targeted by expired `queue_outage` or `comms_jam` chaos commands when no remaining active chaos command still covers that queue."
         },
         {
           "name": "flatline.sim.register_sim_statecharts",
           "kind": "fn",
           "sig": "pub fn flatline.sim.register_sim_statecharts(charts: flatline.admin.StatechartRegistry)",
-          "file": "apps/sim/live_http.blood",
+          "file": "apps/sim/live/http_server.blood",
           "doc": "Register all 4 simulation workflow Mermaid statecharts into `charts`."
         },
         {
           "name": "flatline.sim.render_dashboard",
           "kind": "fn",
           "sig": "pub fn flatline.sim.render_dashboard(state: UiState, width: u16, height: u16) -> str",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/layout.blood",
           "doc": "Render `UiState` into a plain sanitized terminal buffer snapshot of `(width, height)` cells."
         },
         {
           "name": "flatline.sim.run_campaign",
           "kind": "fn",
           "sig": "pub fn flatline.sim.run_campaign( base_config: flatline.sim.core.Config, seed_start: u64, seed_end: u64, ) -> Vec<flatline.sim.core.Report> needs { std.tasks.Tasks } fails { flatline.sim.core.Error }",
-          "file": "apps/sim/engine.blood",
+          "file": "apps/sim/engine/runner.blood",
           "doc": "Execute a deterministic multi-seed VOPR campaign across `[seed_start, seed_end)` on `BackendKind.Memory` or `BackendKind.SimFs`, failing immediately with `Error.InvariantFailed` and exact seed + violation detail on any failure."
         },
         {
           "name": "flatline.sim.run_concurrent_soak",
           "kind": "fn",
           "sig": "pub fn flatline.sim.run_concurrent_soak( config: flatline.sim.core.Config, worker_pools: u64, ) -> flatline.sim.core.Report needs { flatline.workflow.Store, std.sys.Clock, std.tasks.Tasks } fails { flatline.sim.core.Error }",
-          "file": "apps/sim/engine.blood",
+          "file": "apps/sim/engine/runner.blood",
           "doc": "Run a real wall-clock concurrent multi-worker soak launching `worker_pools` independent `flatline.runner.run_until_cancelled` pools against the `flatline.workflow.Store` in scope (`worker_pools == 1` for disk SQLite, `worker_pools >= 2` for concurrent PostgreSQL 16 `FOR UPDATE SKIP LOCKED` contention), draining cleanly and verifying all 6 global invariants."
         },
         {
           "name": "flatline.sim.run_hub",
           "kind": "fn",
           "sig": "pub fn flatline.sim.run_hub(config: HubConfig) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.tasks.Tasks, }",
-          "file": "apps/sim/live_roles.blood",
+          "file": "apps/sim/live/role_hub.blood",
           "doc": "Run the standalone `flatline-sim hub` HTTP API service over SQLite or PostgreSQL 16."
         },
         {
           "name": "flatline.sim.run_live_tui",
           "kind": "fn",
           "sig": "pub fn flatline.sim.run_live_tui( config: flatline.sim.core.Config, tick_ms: u64, sqlite_path: str, pg_url: str, ) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, }",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/loop.blood",
           "doc": "Launch the interactive TigerBeetle-style live VOPR terminal visualizer driving a real background `Session` fiber over the configured storage backend."
         },
         {
           "name": "flatline.sim.run_memory",
           "kind": "fn",
           "sig": "pub fn flatline.sim.run_memory( config: flatline.sim.core.Config, ) -> flatline.sim.core.Report needs { std.tasks.Tasks } fails { flatline.sim.core.Error }",
-          "file": "apps/sim/engine.blood",
+          "file": "apps/sim/engine/simfs.blood",
           "doc": "Run a self-contained deterministic VOPR simulation over `Store.Memory` wrapped in `flatline.telemetry.Store.Instrumented`, verifying Prometheus export and all 6 invariants."
         },
         {
           "name": "flatline.sim.run_producer",
           "kind": "fn",
           "sig": "pub fn flatline.sim.run_producer(config: ProducerConfig) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, }",
-          "file": "apps/sim/live_roles.blood",
+          "file": "apps/sim/live/role_producer.blood",
           "doc": "Run the standalone `flatline-sim producer` posting continuous workflow events to `--hub-url` using Blood's `pkg/http` `http.Client` with exponential backoff retries."
         },
         {
           "name": "flatline.sim.run_serve",
           "kind": "fn",
           "sig": "pub fn flatline.sim.run_serve(config: ServeConfig) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.tasks.Tasks, }",
-          "file": "apps/sim/live_roles.blood",
+          "file": "apps/sim/live/role_hub.blood",
           "doc": "Run the all-in-one local `flatline-sim serve` process (hub + `worker-alpha` + `worker-beta` + local producer)."
         },
         {
           "name": "flatline.sim.run_simfs_crash",
           "kind": "fn",
           "sig": "pub fn flatline.sim.run_simfs_crash( config: flatline.sim.core.Config, ) -> flatline.sim.core.Report needs { std.tasks.Tasks } fails { flatline.sim.core.Error }",
-          "file": "apps/sim/engine.blood",
+          "file": "apps/sim/engine/simfs.blood",
           "doc": "Run a deterministic TigerBeetle-style `std.sim.SimDisk` + `std.sys.SimFs` SQLite WAL+FULL power-cut crash simulation, reopening the exact same `\"/flatline-sim.db\"` image across repeated sudden crashes, recovering `InFlight` leases via reaper + `ExternalWorld` reconciliation, draining 100%, and verifying all 6 invariants + Prometheus export."
         },
         {
           "name": "flatline.sim.run_sqlite",
           "kind": "fn",
           "sig": "pub fn flatline.sim.run_sqlite( path: str, config: flatline.sim.core.Config, ) -> flatline.sim.core.Report needs { std.sys.Fs, std.tasks.Tasks } fails { flatline.sim.core.Error }",
-          "file": "apps/sim/engine.blood",
+          "file": "apps/sim/engine/simfs.blood",
           "doc": "Run a deterministic virtual-clock simulation against a real file-backed SQLite database at `path` wrapped in `flatline.telemetry.Store.Instrumented`, verifying Prometheus export and all 6 invariants."
         },
         {
           "name": "flatline.sim.run_worker",
           "kind": "fn",
           "sig": "pub fn flatline.sim.run_worker(config: WorkerConfig) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.tasks.Tasks, }",
-          "file": "apps/sim/live_roles.blood",
+          "file": "apps/sim/live/role_worker.blood",
           "doc": "Run a standalone `flatline-sim worker` polling a shared SQLite or PostgreSQL 16 store."
         },
         {
           "name": "flatline.sim.slice_events_for_cursor",
           "kind": "fn",
           "sig": "pub fn flatline.sim.slice_events_for_cursor( all_events: Vec<(u64, flatline.sim.core.VisualEvent)>, latest_seq: u64, since_seq: u64, ) -> EventDeltaResult",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Slice an ascending retained event list for cursor `since_seq`, setting `cursor_reset = true` whenever `since_seq` points past `latest_seq` (restart) or before pruned-away history."
         },
         {
           "name": "flatline.sim.stamp_visual_event_seq",
           "kind": "fn",
           "sig": "pub fn flatline.sim.stamp_visual_event_seq( event: flatline.sim.core.VisualEvent, seq: u64, ) -> flatline.sim.core.VisualEvent",
-          "file": "apps/sim/live_store.blood",
+          "file": "apps/sim/live/store_types.blood",
           "doc": "Return a copy of `event` stamped with sequence number `seq`."
         },
         {
           "name": "flatline.sim.update_ui",
           "kind": "fn",
           "sig": "pub fn flatline.sim.update_ui(mut state: UiState, move msg: UiMsg) -> tui.Action",
-          "file": "apps/sim/tui_sim.blood",
+          "file": "apps/sim/tui/state.blood",
           "doc": "Pure Elm-style state reducer updating `UiState` and queueing `UiCommand`s for the worker fiber."
         }
       ]
