@@ -7,6 +7,7 @@ import {
   discoverAgentsFiles,
   loadArchitectureBudget,
 } from "./architecture-budget.ts";
+import { checkPackageBoundaries, parsePackageManifest } from "./package-boundaries.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const errors: string[] = [];
@@ -250,6 +251,11 @@ for (const guide of guides) {
     requireCondition(existsSync(target), `${relGuide} links to missing ${label}`);
   }
 }
+
+const parsedManifests = [...manifests.entries()].map(([folder, text]) =>
+  parsePackageManifest(folder, text),
+);
+errors.push(...checkPackageBoundaries(parsedManifests));
 
 errors.push(...checkArchitectureBudgets(ROOT, budget));
 

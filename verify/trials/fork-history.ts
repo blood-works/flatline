@@ -193,6 +193,9 @@ export function project(
       data.updated_at_ns = 1;
       msg.created_at_ns = 1;
       msg.payload_json = canonical(data);
+    } else if (pg && upgraded && String(msg.signal_id).startsWith("timer:")) {
+      require(toBigInt(msg.created_at_ns) > BigInt(3 * TICK), "wrong timer signal clock");
+      msg.created_at_ns = 3 * TICK;
     } else if (msg.signal_name === "joined") {
       const data = parseJsonStrict(msg.payload_json) as Record<string, any>;
       if (upgraded) {
@@ -226,6 +229,29 @@ export function project(
     require(canonical(parseJsonStrict(reqJson)) === "[]", "changed child membership");
   }
 
+  const timers = unpack(rows.timers!).map((t) => ({ ...t }));
+  if (pg && upgraded) {
+    for (const timer of timers) {
+      if (
+        timer.status === "Fired" ||
+        (timer.status === "Scheduled" && toBigInt(timer.fire_at_ns) > BigInt(TICK))
+      ) {
+        require(toBigInt(timer.updated_at_ns) > BigInt(3 * TICK), "wrong timer clock");
+        timer.updated_at_ns = 3 * TICK;
+      }
+    }
+    for (const row of audit) {
+      if (row.kind === "TimerFired") {
+        require(toBigInt(row.at_ns) > BigInt(3 * TICK), "wrong timer audit clock");
+        row.at_ns = 3 * TICK;
+      } else if (row.kind === "ActivityCompleted" || row.kind === "ActivityDeadLettered") {
+        const settleBig = toBigInt(clocks[`${row.idempotency_key}/settle`]);
+        require(toBigInt(row.at_ns) === settleBig, "wrong settlement audit clock");
+        row.at_ns = 1;
+      }
+    }
+  }
+
   const receipts: Record<string, string> = {};
   for (const i of intents) {
     if (i.status === "Succeeded") receipts[i.idempotency_key] = i.output_json;
@@ -237,7 +263,7 @@ export function project(
     audit,
     barrier,
     children: rows.barrier_children,
-    timers: unpack(rows.timers!),
+    timers,
     receipts,
   };
 }

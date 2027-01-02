@@ -1,0 +1,316 @@
+namespace flatline.store.pg
+
+priv fn query_pg_server_now_ns(
+    store: Store,
+) -> u64 needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { flatline.workflow.StoreError } {
+    let rs = pg_store_query_raw(
+        store,
+        "SELECT (extract(epoch FROM clock_timestamp()) * 1000000000)::bigint",
+        [],
+    )?
+    let raw = cell_i64(rs, 0, 0, "server_clock")?
+    if raw < 0 { 0 } else { raw.to_u64() }
+}
+
+@tag("pg")
+test "pg claim_due_timers ignores skewed caller clocks and uses server clock_timestamp" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+    } {
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_srv_clock_timers")?
+        let store = open_pg_pool(url, 2)?
+        defer Store.close(move store)
+
+        let pg_before = query_pg_server_now_ns(store)?
+        let far_future: u64 = 9_000_000_000_000_000_000
+        let far_past: u64 = 1
+
+        provide { Store.Postgres(store) } {
+            let created = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-srv-tmr"
+                    workflow_type: "srv.clock"
+                    status_tag: "Active"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "{}"
+                    created_at_ns: pg_before
+                    updated_at_ns: pg_before
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-srv-tmr"
+                    revision: 0
+                    at_ns: pg_before
+                    kind: .Initialized
+                },
+            )?
+            assert created is .Created(_)
+
+            let due_at = std.u64.saturating_sub(pg_before, 10_000_000_000)
+            let future_at = std.u64.saturating_add(pg_before, 3_600_000_000_000)
+            flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+                timer_id: "tmr-due-1"
+                workflow_id: "wf-srv-tmr"
+                event_name: "Wake"
+                payload_json: "{}"
+                kind: .OneShot
+                fire_at_ns: due_at
+                created_at_ns: due_at
+                updated_at_ns: due_at
+            })?
+            flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+                timer_id: "tmr-future"
+                workflow_id: "wf-srv-tmr"
+                event_name: "Later"
+                payload_json: "{}"
+                kind: .OneShot
+                fire_at_ns: future_at
+                created_at_ns: pg_before
+                updated_at_ns: pg_before
+            })?
+
+            // A caller skewed far into the future cannot prematurely fire `tmr-future`,
+            // and the fired timer's timestamp is anchored to PG server time.
+            let fired = flatline.workflow.Store.claim_due_timers(far_future, 10)?
+            let pg_after_first = query_pg_server_now_ns(store)?
+            assert fired.len() == 1
+            assert fired[0].timer_id == "tmr-due-1"
+            assert fired[0].updated_at_ns >= pg_before
+            assert fired[0].updated_at_ns <= pg_after_first
+
+            let log1 = flatline.workflow.Store.audit_log("wf-srv-tmr")?
+            assert log1.len() == 2
+            assert log1[1].kind == .TimerFired
+            assert log1[1].at_ns == fired[0].updated_at_ns
+
+            // A caller skewed far into the past cannot suppress an already-due timer.
+            flatline.workflow.Store.schedule_timer(flatline.workflow.TimerRecord {
+                timer_id: "tmr-due-2"
+                workflow_id: "wf-srv-tmr"
+                event_name: "Wake2"
+                payload_json: "{}"
+                kind: .OneShot
+                fire_at_ns: due_at
+                created_at_ns: due_at
+                updated_at_ns: due_at
+            })?
+            let fired2 = flatline.workflow.Store.claim_due_timers(far_past, 10)?
+            let pg_after_second = query_pg_server_now_ns(store)?
+            assert fired2.len() == 1
+            assert fired2[0].timer_id == "tmr-due-2"
+            assert fired2[0].updated_at_ns >= pg_before
+            assert fired2[0].updated_at_ns <= pg_after_second
+        }
+    }
+}
+
+@tag("pg")
+test "pg fail_activity, reconcile_intent_record, and replay_dead_letter anchor to server clock" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.Net.Live
+        std.sys.Dns.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Test
+        std.sys.Random.Live
+        std.sys.TlsRoots.Live
+        crypto.Unaudited
+        tls.Disabled
+    } {
+        // Skew the worker host clock decades behind real PostgreSQL server time.
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let url = prepare_isolated_pg_url(require_pg_url(), "flatline_t_srv_clock_ops")?
+        let store = open_pg_pool(url, 2)?
+        defer Store.close(move store)
+
+        let pg_before = query_pg_server_now_ns(store)?
+        let key_retry = flatline.workflow.new_idempotency_key("wf-srv-ops", 1, 0, "retry_op")?
+        let key_rec = flatline.workflow.new_idempotency_key("wf-srv-ops", 1, 1, "rec_op")?
+        let key_dlq = flatline.workflow.new_idempotency_key("wf-srv-ops", 1, 2, "dlq_op")?
+
+        provide { Store.Postgres(store) } {
+            let _ = flatline.workflow.Store.create_workflow(
+                flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-srv-ops"
+                    workflow_type: "srv.clock"
+                    status_tag: "Init"
+                    schema_version: 1
+                    revision: 0
+                    state_json: "{}"
+                    created_at_ns: pg_before
+                    updated_at_ns: pg_before
+                },
+                .None,
+                flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-srv-ops"
+                    revision: 0
+                    at_ns: pg_before
+                    kind: .Initialized
+                },
+            )?
+
+            let intents: Vec<flatline.workflow.ActivityIntent> = [
+                flatline.workflow.ActivityIntent {
+                    idempotency_key: key_retry.clone()
+                    workflow_id: "wf-srv-ops"
+                    workflow_revision: 1
+                    cmd_index: 0
+                    queue: "q-retry"
+                    activity_name: "retry_op"
+                    payload_json: "{}"
+                    status: .Pending
+                    next_attempt_at_ns: pg_before
+                    created_at_ns: pg_before
+                    updated_at_ns: pg_before
+                },
+                flatline.workflow.ActivityIntent {
+                    idempotency_key: key_rec.clone()
+                    workflow_id: "wf-srv-ops"
+                    workflow_revision: 1
+                    cmd_index: 1
+                    queue: "q-rec"
+                    activity_name: "rec_op"
+                    payload_json: "{}"
+                    status: .Pending
+                    next_attempt_at_ns: pg_before
+                    created_at_ns: pg_before
+                    updated_at_ns: pg_before
+                },
+                flatline.workflow.ActivityIntent {
+                    idempotency_key: key_dlq.clone()
+                    workflow_id: "wf-srv-ops"
+                    workflow_revision: 1
+                    cmd_index: 2
+                    queue: "q-dlq"
+                    activity_name: "dlq_op"
+                    payload_json: "{}"
+                    status: .Pending
+                    next_attempt_at_ns: pg_before
+                    created_at_ns: pg_before
+                    updated_at_ns: pg_before
+                },
+            ]
+            flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+                expected_revision: 0
+                next: flatline.workflow.SnapshotEnvelope {
+                    workflow_id: "wf-srv-ops"
+                    workflow_type: "srv.clock"
+                    status_tag: "Running"
+                    schema_version: 1
+                    revision: 1
+                    state_json: "{}"
+                    created_at_ns: pg_before
+                    updated_at_ns: pg_before
+                }
+                intents
+                audit: flatline.workflow.AuditEntry {
+                    seq: 0
+                    workflow_id: "wf-srv-ops"
+                    revision: 1
+                    at_ns: pg_before
+                    kind: .TransitionAccepted
+                    event_name: "Start"
+                }
+            })?
+
+            // 1. fail_activity from a worker with a decades-old wall clock still schedules
+            //    its exact 30s backoff relative to PG server time and records server audit time.
+            let backoff_ns: u64 = 30_000_000_000
+            let policy = flatline.workflow.RetryPolicy.exponential_capped(
+                schedule.secs(30),
+                schedule.secs(30),
+                3,
+                .Range { min_bps: 10000, max_bps: 10000 },
+            )?
+            let t_retry = flatline.workflow.begin_activity(key_retry, "w-skew", 30_000_000_000)?
+            let _ = flatline.workflow.fail_activity(
+                move t_retry,
+                policy,
+                true,
+                .SendToDeadLetter,
+                "transient",
+                0,
+                .None,
+            )?
+            let pg_after_retry = query_pg_server_now_ns(store)?
+            let stored_retry = flatline.workflow.Store.load_intent(key_retry)?
+            assert stored_retry.status == .Pending
+            assert stored_retry.updated_at_ns >= pg_before
+            assert stored_retry.updated_at_ns <= pg_after_retry
+            assert stored_retry.next_attempt_at_ns == stored_retry.updated_at_ns + backoff_ns
+            // Backoff is respected on server clock (cannot be claimed immediately).
+            assert flatline.workflow.Store.claim_next_due("q-retry", "w-fast", 9_000_000_000_000_000_000, 10_000_000_000)? == .None
+
+            // 2. reconcile_intent_record ignores a far-future caller timestamp so
+            //    ConfirmedNotExecuted becomes immediately claimable at PG server time.
+            let t_rec = flatline.workflow.begin_activity(key_rec, "w-rec", 30_000_000_000)?
+            let _ = flatline.workflow.mark_unknown_outcome(move t_rec, "lost reply")?
+            let evidence = flatline.workflow.OperatorEvidence {
+                actor: "ops"
+                reference: "case-1"
+                late_effect_excluded: true
+            }
+            let reconciled = flatline.workflow.Store.reconcile_intent_record(
+                key_rec,
+                1,
+                .ConfirmedNotExecuted,
+                9_000_000_000_000_000_000,
+                evidence,
+            )?
+            let pg_after_rec = query_pg_server_now_ns(store)?
+            assert reconciled.status == .Pending
+            assert reconciled.updated_at_ns >= pg_before
+            assert reconciled.updated_at_ns <= pg_after_rec
+            assert reconciled.next_attempt_at_ns == reconciled.updated_at_ns
+            assert flatline.workflow.Store.claim_next_due("q-rec", "w-rec-2", 1, 10_000_000_000)?.is_some()
+
+            // 3. replay_dead_letter ignores a far-past caller timestamp and stamps server time.
+            let t_dlq = flatline.workflow.begin_activity(key_dlq, "w-dlq", 30_000_000_000)?
+            let _ = flatline.workflow.dead_letter_activity(move t_dlq, "poison")?
+            let replayed = flatline.workflow.Store.replay_dead_letter(
+                key_dlq,
+                1,
+                1,
+                "fixed downstream",
+                evidence,
+            )?
+            let pg_after_dlq = query_pg_server_now_ns(store)?
+            assert replayed.status == .Pending
+            assert replayed.updated_at_ns >= pg_before
+            assert replayed.updated_at_ns <= pg_after_dlq
+            assert replayed.next_attempt_at_ns == replayed.updated_at_ns
+
+            // All retry/reconcile/replay audit entries carry server-ordered timestamps >= pg_before.
+            let history = flatline.workflow.Store.audit_log("wf-srv-ops")?
+            for entry in history {
+                if entry.kind == .ActivityRetryScheduled
+                    || entry.kind == .ActivityReconciled
+                    || entry.kind == .DeadLetterReplayed
+                {
+                    assert entry.at_ns >= pg_before
+                    assert entry.at_ns <= pg_after_dlq
+                }
+            }
+        }
+    }
+}

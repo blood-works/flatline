@@ -1,0 +1,271 @@
+namespace flatline.store.sqlite
+
+priv fn read_only_error() -> flatline.workflow.StoreError {
+    flatline.workflow.StoreError.InvalidState {
+        detail: "Store.SqliteView is read-only and does not permit mutations"
+    }
+}
+
+/// Fast read-only SQLite `flatline.workflow.Store` layer for UI, CLI, and monitoring lists.
+///
+/// Unlike `Store.Sqlite`, `Store.SqliteView` skips WAL `fsync` settlement on reads so
+/// list and inspection queries avoid disk stalls. Because observed state may include
+/// unflushed WAL frames from an active writer, never trigger external side effects
+/// based on `Store.SqliteView` alone — re-read through `Store.Sqlite` first.
+/// Every mutating operation fails closed with `StoreError.InvalidState`.
+pub layer Store.SqliteView(
+    move handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>,
+): flatline.workflow.Store needs { std.sys.Fs } {
+    defer release_sqlite_handle(move handle)
+
+    fn start_workflow(
+        _req: flatline.workflow.StartWorkflowRequest,
+    ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn create_workflow(
+        _env: flatline.workflow.SnapshotEnvelope,
+        _dedupe_key: Option<str>,
+        _audit: flatline.workflow.AuditEntry,
+    ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn load_workflow(workflow_id: str) -> flatline.workflow.SnapshotEnvelope fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => load_workflow_db(mut tx, workflow_id)? }?
+        }
+    }
+
+    fn find_by_dedupe_key(dedupe_key: str) -> Option<str> fails { flatline.workflow.StoreError } {
+        if dedupe_key.is_empty() {
+            return .None
+        }
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => find_by_dedupe_key_db(mut tx, dedupe_key)? }?
+        }
+    }
+
+    fn list_workflows(filter: flatline.workflow.Filter) -> Vec<flatline.workflow.SnapshotEnvelope> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => list_workflows_db(mut tx, filter)? }?
+        }
+    }
+
+    fn pending_delivery(now_ns: u64) -> Option<str> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => pending_delivery_db(mut tx, now_ns)? }?
+        }
+    }
+
+    fn migrate_definition(_req: flatline.workflow.DefinitionMigration) fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn commit_transition(_req: flatline.workflow.CommitTransitionRequest) fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn commit_noop_transition(
+        _workflow_id: str,
+        _expected_revision: u64,
+        _ack_signal: Option<flatline.workflow.SignalRecord>,
+        _audit: flatline.workflow.AuditEntry,
+        _now_ns: u64,
+    ) fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn append_audit(
+        _workflow_id: str,
+        _audit: flatline.workflow.AuditEntry,
+        _once_for_definition: Option<u32>,
+    ) fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn audit_log(workflow_id: str) -> Vec<flatline.workflow.AuditEntry> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => audit_log_db(mut tx, workflow_id)? }?
+        }
+    }
+
+    fn load_intent(idempotency_key: str) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => load_intent_db(mut tx, idempotency_key)? }?
+        }
+    }
+
+    fn list_intents(workflow_id: str) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => list_intents_db(mut tx, workflow_id)? }?
+        }
+    }
+
+    fn list_dead_letters(queue: Option<str>, limit: u64) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        if limit == 0 {
+            return []
+        }
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => select_outcomes(mut tx, .DeadLetter, .None, queue, .None, limit)? }?
+        }
+    }
+
+    fn list_unknown_outcomes(queue: Option<str>, limit: u64) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        if limit == 0 {
+            return []
+        }
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => select_outcomes(mut tx, .UnknownOutcome, .None, queue, .None, limit)? }?
+        }
+    }
+
+    fn review_page(
+        status: flatline.workflow.ActivityStatus,
+        workflow_id: Option<str>,
+        queue: Option<str>,
+        after: Option<flatline.workflow.ReviewCursor>,
+        limit: u64,
+    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => select_outcomes(mut tx, status, workflow_id, queue, after, limit)? }?
+        }
+    }
+
+    fn claim_intent(
+        _idempotency_key: str,
+        _owner: str,
+        _now_ns: u64,
+        _lease_ttl_ns: u64,
+        _definition_version: u32,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn claim_next_due(
+        _queue: str,
+        _owner: str,
+        _now_ns: u64,
+        _lease_ttl_ns: u64,
+        _definition_version: u32,
+    ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn heartbeat_intent(
+        _idempotency_key: str,
+        _expected_attempt: u64,
+        _owner: str,
+        _now_ns: u64,
+        _lease_ttl_ns: u64,
+        _progress_json: Option<str>,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn update_intent(
+        _expected_attempt: u64,
+        _expected_owner: str,
+        _intent: flatline.workflow.ActivityIntent,
+        _audit: flatline.workflow.AuditEntry,
+    ) fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn reconcile_intent_record(
+        _idempotency_key: str,
+        _expected_attempt: u64,
+        _outcome: flatline.workflow.ReconciliationOutcome,
+        _now_ns: u64,
+        _evidence: flatline.workflow.OperatorEvidence,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn replay_dead_letter(
+        _idempotency_key: str,
+        _expected_attempt: u64,
+        _now_ns: u64,
+        _reason: str,
+        _evidence: flatline.workflow.OperatorEvidence,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn recover_expired(
+        _workflow_id: Option<str>,
+        _now_ns: u64,
+        _limit: u64,
+    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn set_queue_paused(_queue: str, _paused: bool, _now_ns: u64) fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn is_queue_paused(queue: str) -> bool fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => is_queue_paused_db(mut tx, queue)? }?
+        }
+    }
+
+    fn schedule_timer(_timer: flatline.workflow.TimerRecord) fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn cancel_timer(_timer_id: str, _now_ns: u64) -> bool fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn claim_due_timers(
+        _now_ns: u64,
+        _limit: u64,
+        _definition_version: u32,
+    ) -> Vec<flatline.workflow.TimerRecord> fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn enqueue_signal(_signal: flatline.workflow.SignalRecord) -> bool fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn claim_pending_signals(
+        _workflow_id: Option<str>,
+        _owner: str,
+        _now_ns: u64,
+        _lease_ttl_ns: u64,
+        _limit: u64,
+        _definition_version: u32,
+    ) -> Vec<flatline.workflow.SignalRecord> fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn ack_signal(
+        _claim: flatline.workflow.SignalRecord,
+        _now_ns: u64,
+        _confirm_only: bool,
+    ) fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn create_barrier(_barrier: flatline.workflow.BatchBarrier) fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn record_child_outcome(
+        _barrier_id: str,
+        _child_workflow_id: str,
+        _outcome: flatline.workflow.ChildOutcome,
+        _now_ns: u64,
+    ) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
+        fail read_only_error()
+    }
+
+    fn load_barrier(barrier_id: str) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
+        std.sync.Shared.with_mutex(handle) { mut db =>
+            with_read_tx_fast(mut db) { mut tx => load_barrier_db(mut tx, barrier_id)? }?
+        }
+    }
+}

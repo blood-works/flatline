@@ -166,6 +166,38 @@ Prefetch locked Blood `0.0.28` packages and pinned AWS-LC native archives once b
 blood pkg fetch
 ```
 
+### Minimal Single-Process Workflow (`run_local_until_idle`, Zero Daemon)
+
+For CLIs, scripts, local agents, or crash-sweep tests that do not need a background worker pool, `flatline.workflow.run_local_until_idle` drives timers, signals, and linear `DispatchTicket`-fenced activities synchronously in one process (`caps: [.Clock]`):
+
+```blood
+// package.blood
+Package {
+    name: "my_app"
+    version: "0.1.0"
+    caps: [.Clock]
+    deps: [
+        Dep { name: "flatline.state", source: .Path { path: "../flatline/packages/state" } }
+        Dep { name: "flatline.workflow", source: .Path { path: "../flatline/packages/workflow" }, caps: [.Clock] }
+    ]
+}
+```
+
+```blood
+let report = flatline.workflow.run_local_until_idle(
+    RefundMachine {},
+    "wf-1",
+    1,
+    flatline.workflow.LocalRunOptions { queues: ["refunds"] },
+    { _v, raw => raw.clone() },
+    encode_refund_cmd,
+    decode_refund_signal,
+    { intent => flatline.workflow.LocalActivityOutcome.Succeeded { output_json: "rcpt-1" } },
+)?
+```
+
+See the complete runnable test in [`packages/workflow/tests/local_runner_tests.blood`](packages/workflow/tests/local_runner_tests.blood) and exhaustive single/double-crash verification via `Store.Mortal` + `crash_sweep` in [`packages/stores/conformance/tests/crash_sweep_tests.blood`](packages/stores/conformance/tests/crash_sweep_tests.blood).
+
 ### Demo 1 — TigerBeetle-Style Workflow VOPR Cockpit (`flatline-sim`)
 
 Launch the live deterministic multi-workflow simulator on `std.sim.SimFs` power-cut SQLite (`WAL + synchronous = FULL`) and watch 4 concurrent workflow families hammer bank accounts, inventory SKUs, leases, DLQs, and disk cuts in real time while a continuous oracle verifies all 6 invariants on every tick:
@@ -298,13 +330,13 @@ The [workspace](workspace.blood) contains 16 packages at version `0.1.1`. The [h
 | Package | Path | Capabilities | Responsibility |
 | --- | --- | --- | --- |
 | `flatline.state` | [`packages/state/`](packages/state/) | `caps: []` | Pure `Machine<S, E, Cmd>` contract, explicit `Transition<S, Cmd>` (`Accepted`/`Ignored`/`Rejected`), `run_events`, `pkg/verify` (`MachineModel<M, S, Cmd>`, `verify_spec`) + `@derive(verify.Statechart)` Mermaid bridge, and `@budget(max_heap_allocs: 0)` guards. Zero I/O, WASM-friendly. |
-| `flatline.workflow` | [`packages/workflow/`](packages/workflow/) | `caps: [.Clock]` | Durable multi-worker kernel: versioned `std.json` envelopes & upcasting, business-key deduping, injective keys (`new_idempotency_key`, `new_intent_signal_id`, `new_intent_outbox_signal`, `new_timer_signal_id`, `new_barrier_signal_id`), priority queues, heartbeats, monotonic `attempt` fencing vs. resettable `retry_attempt`, sealed `linear struct DispatchTicket`, `UnknownOutcome` recovery + reconciliation, `DeadLetter` replay, atomic outbox signals, durable timers/cron (`schedule.CronSchedule`), leased signals (`SignalRequest`, `send_signal`), converging `BatchBarrier`s, `Filter` queries, `pkg/schedule` retries/budgets, and 34-op `Store` `service` + `Store.Memory`. |
-| `flatline.store.conformance` | [`packages/stores/conformance/`](packages/stores/conformance/) | `caps: [.Clock]` | Bounded intent protocol model and store trace replay (`IntentProtocolModel`, pure `verify.Spec.conform` for `Store.Memory`, and effectful `verify_store_conformance` trace-replay harness for SQLite, Postgres, and external adapters). |
-| `flatline.store.sqlite` | [`packages/stores/sqlite/`](packages/stores/sqlite/) | `caps: [.Fs, .Clock, .Random, .Stdio]` | Zero-ops durable 34-op `Store` handle and `Store.Sqlite` layer on `pkg/bsqlite` with verified WAL mode + `synchronous = FULL`, `transaction_immediate` atomicity, `@budget(max_heap_allocs: 0)` XOR-biased order-preserving `u64 <-> i64` codec, intent protocol replay and integration tests (memory & disk), and close/reopen durability tests. Free of crypto/TLS/HTTP/TUI deps. |
-| `flatline.store.pg` | [`packages/stores/pg/`](packages/stores/pg/) | `caps: [.Clock, .Fs, .Net, .Random]` | Multi-worker durable 34-op `Store` handle and `Store.Postgres` layer on `pkg/pg` + `pkg/sql.pg.Pool`. FFI-free, backend-agnostic library threading `needs { crypto.Crypto, tls.Tls }` with advisory-locked idempotent schema init, `COLLATE "C"` ordering, `@budget(max_heap_allocs: 0)` `u64 <-> i64` `BIGINT` codec, `FOR UPDATE SKIP LOCKED` claiming/recovery, PgBouncer `stmt_cache: .Off` support, intent protocol replay, and multi-worker E2E tests. *(Pre-alpha caution below.)* |
-| `flatline.runner` | [`packages/runner/`](packages/runner/) | `caps: [.Clock, .Scheduler]` | Bounded multi-queue worker runtime (`Config`, `QueueConfig`, `Stats`) over `std.tasks`, `pkg/ratelimit`, and `pkg/schedule`: `ActivityExecutor`/`WorkflowDriver` `shareable service` hooks, linear `ActivityContext`, background lease heartbeating with lease-loss cancellation and `max_execution_ns` capping, pre-claim rate limiting with idle/paused refund, `RetryBudget` support, reaper/timer/signal loops with per-signal isolation, and graceful mid-flight drain in `run_until_cancelled`. |
-| `flatline.patterns` | [`packages/patterns/`](packages/patterns/) | `caps: []` | Pure, JSON-serializable, `pkg/verify`-embeddable patterns: LIFO `SagaTracker<StepId>`, confidence-routed `RouteDecision<Stage>` + `ConfidencePolicy` (`evaluate_confidence_route`), and converging `BatchTracker` (`apply_barrier_report`), with bounded `pkg/verify` checks of the modelled states and actions, `@budget(max_heap_allocs: 0)` guards, and Legal Document Ingestion & Financial Saga reference suites. |
-| `flatline.telemetry` | [`packages/telemetry/`](packages/telemetry/) | `caps: [.Clock, .Env, .Random]` | Composable `Store.Instrumented` layer (`Config`, `Recorder`, `Recorder.export_prometheus`, `Recorder.span_processor`) over `std.Log`, `pkg/metrics` (Prometheus text exposition 0.0.4), and `pkg/otel` (`otel.SpanStatus`), verified against `flatline.store.conformance`. Free of `http`, `tls`, `.Net`, `.Process`, and `.Scheduler` deps. |
+| `flatline.workflow` | [`packages/workflow/`](packages/workflow/) | `caps: [.Clock]` | Durable multi-worker kernel: versioned `std.json` envelopes & upcasting, business-key deduping, injective keys (`new_idempotency_key`, `new_intent_signal_id`, `new_intent_outbox_signal`, `new_timer_signal_id`, `new_barrier_signal_id`), priority queues, heartbeats, monotonic `attempt` fencing vs. resettable `retry_attempt`, sealed `linear struct DispatchTicket`, `UnknownOutcome` recovery + reconciliation, `DeadLetter` replay, atomic outbox signals, durable timers/cron (`schedule.CronSchedule`), leased signals (`SignalRequest`, `send_signal`), converging `BatchBarrier`s, synchronous zero-daemon `run_local_until_idle`, `Filter` queries, `pkg/schedule` retries/budgets, and 34-op `Store` `service` + `Store.Memory`. |
+| `flatline.store.conformance` | [`packages/stores/conformance/`](packages/stores/conformance/) | `caps: [.Clock]` | Bounded intent protocol model, store trace replay (`IntentProtocolModel`, pure `verify.Spec.conform` for `Store.Memory`, effectful `verify_store_conformance` for SQLite, Postgres, and external adapters), and `Store.Mortal` + `crash_sweep` exhaustive single/double-crash harness. |
+| `flatline.store.sqlite` | [`packages/stores/sqlite/`](packages/stores/sqlite/) | `caps: [.Fs, .Clock, .Random, .Stdio]` | Zero-ops durable 34-op `Store` handle and `Store.Sqlite` layer on `pkg/bsqlite` with cached WAL settle (`SyncDurability.Ordered` default + opt-in `FullFsync`), parent-dir sync, jittered 5s `Error.Busy` retry, fast fail-closed `Store.open_read_only` / `Store.SqliteView`, `transaction_immediate` atomicity, `@budget(max_heap_allocs: 0)` XOR-biased `u64 <-> i64` codec, and every-FS-edge `SimFs` `Power`/`Read`/`Repeat` durability tests. Free of crypto/TLS/HTTP/TUI deps. |
+| `flatline.store.pg` | [`packages/stores/pg/`](packages/stores/pg/) | `caps: [.Clock, .Fs, .Net, .Random]` | Multi-worker durable 34-op `Store` handle and `Store.Postgres` layer on `pkg/pg` + `pkg/sql.pg.Pool`. FFI-free, backend-agnostic library threading `needs { crypto.Crypto, tls.Tls }` with advisory-locked idempotent schema init, authoritative server `clock_timestamp()` across claim/heartbeat/timer/recovery/reconcile/replay/retry paths, prepared-statement/CTE RTT fusion, `COLLATE "C"` ordering, `@budget(max_heap_allocs: 0)` `u64 <-> i64` `BIGINT` codec, `FOR UPDATE SKIP LOCKED` claiming/recovery, PgBouncer `stmt_cache: .Off` support, intent protocol replay, and multi-worker E2E tests. *(Pre-alpha caution below.)* |
+| `flatline.runner` | [`packages/runner/`](packages/runner/) | `caps: [.Clock, .Scheduler]` | Bounded multi-queue worker runtime (`Config`, `QueueConfig`, `Stats`) over `std.tasks`, `pkg/ratelimit`, and `pkg/schedule`: `ActivityExecutor`/`WorkflowDriver` `shareable service` hooks, linear `ActivityContext`, background lease heartbeating with lease-loss cancellation and `max_execution_ns` capping, transient-error backoff (`TransientBackoff`), multi-version `definition_versions` dispatch, `ClusterAdmission` cluster-wide concurrency/rate service hook (`Unlimited`, `Memory`), pre-claim rate limiting with idle/paused refund, `RetryBudget` support, reaper/timer/signal loops with per-signal isolation, and graceful mid-flight drain in `run_until_cancelled`. |
+| `flatline.patterns` | [`packages/patterns/`](packages/patterns/) | `caps: []` | Pure, JSON-serializable, `pkg/verify`-embeddable patterns: LIFO `SagaTracker<StepId>`, confidence-routed `RouteDecision<Stage>` + `ConfidencePolicy` (`evaluate_confidence_route`), converging `BatchTracker` (`apply_barrier_report`), and round/token-fenced HITL `PromptTracker<Q, A>` (`AnswerSchema`, deterministic FNV-1a short codes), with bounded `pkg/verify` proofs, `@budget(max_heap_allocs: 0)` guards, and reference suites. |
+| `flatline.telemetry` | [`packages/telemetry/`](packages/telemetry/) | `caps: [.Clock, .Env, .Random]` | Composable `Store.Instrumented` layer (`Config`, `Recorder`, `Recorder.export_prometheus`, `Recorder.refresh_gauges`, `Recorder.sync_from_store`, `Recorder.span_processor`) over `std.Log`, `pkg/metrics` (9 Prometheus counters, histograms, and live operational queue-age/expired-lease/unresolved gauges in exposition format 0.0.4), and `pkg/otel` (`otel.SpanStatus`), verified against `flatline.store.conformance`. Free of `http`, `tls`, `.Net`, `.Process`, and `.Scheduler` deps. |
 | `flatline.admin` | [`packages/admin/`](packages/admin/) | `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | Embeddable `@derive(http.Api)` HTTP/JSON admin service (`Api`, `Api.Live`, `StatechartRegistry`) over `pkg/http` for workflow/audit/barrier/statechart inspection, DLQ & `UnknownOutcome` triage, explicit reconciliation, single/bulk DLQ replay, and queue pause/resume. *(Pre-alpha caution below.)* |
 | `flatline.cli` | [`apps/cli/`](apps/cli/) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Native SQLite/PostgreSQL operator CLI (`@derive(cli.Command)` with human text & `--json` output) and interactive `pkg/tui` + `pkg/terminal` dashboard with sanitized rendering and background `Store` worker fiber. Wires `crypto.awslc.{Sys, Live}` + `tls.awslc.{Sys, Live}` once at root `main()`. *(Pre-alpha caution below.)* |
 | `flatline.dev` | [`apps/dev-cli/`](apps/dev-cli/) | `caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]` | Developer CLI for project setup, agent discovery and read-only catalogue access over MCP. |

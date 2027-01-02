@@ -1,0 +1,231 @@
+namespace flatline.workflow
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum LocalRefundPhase {
+    Draft
+    Refunding
+    Settled
+    ParkedForReview
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LocalRefundState {
+    phase: LocalRefundPhase = .Draft
+    amount_cents: u64 = 0
+    receipt_id: str = ""
+}
+
+@derive(Eq, Show)
+priv enum LocalRefundEvent {
+    Request { amount_cents: u64 }
+    RefundSettled { receipt_id: str }
+    RefundUnknown
+}
+
+@derive(Copy, Eq, Show)
+priv enum LocalRefundCmd {
+    IssueRefund { amount_cents: u64 }
+}
+
+@derive(Copy)
+priv struct LocalRefundMachine {}
+
+impl flatline.state.Machine<LocalRefundState, LocalRefundEvent, LocalRefundCmd> for LocalRefundMachine {
+    fn initial(_m: LocalRefundMachine) -> LocalRefundState {
+        LocalRefundState {}
+    }
+
+    fn step(
+        _m: LocalRefundMachine,
+        s: LocalRefundState,
+        e: LocalRefundEvent,
+    ) -> flatline.state.Transition<LocalRefundState, LocalRefundCmd> {
+        match e {
+            .Request { amount_cents } if s.phase == .Draft && amount_cents > 0 => {
+                let next = LocalRefundState { phase: .Refunding, amount_cents, receipt_id: "" }
+                flatline.state.accept(move next, [LocalRefundCmd.IssueRefund { amount_cents }])
+            }
+            .RefundSettled { receipt_id } if s.phase == .Refunding || s.phase == .ParkedForReview => {
+                let next = LocalRefundState {
+                    phase: .Settled
+                    amount_cents: s.amount_cents
+                    receipt_id: receipt_id.clone()
+                }
+                flatline.state.accept_quiet(move next)
+            }
+            .RefundUnknown if s.phase == .Refunding => {
+                let next = LocalRefundState {
+                    phase: .ParkedForReview
+                    amount_cents: s.amount_cents
+                    receipt_id: ""
+                }
+                flatline.state.accept_quiet(move next)
+            }
+            _ => flatline.state.reject(s.clone(), "invalid refund event")
+        }
+    }
+
+    fn events(_m: LocalRefundMachine, _s: LocalRefundState, mut _out: Vec<LocalRefundEvent>) {}
+
+    fn event_name(_m: LocalRefundMachine, e: LocalRefundEvent) -> str {
+        match e {
+            .Request { .. } => "Request"
+            .RefundSettled { .. } => "RefundSettled"
+            .RefundUnknown => "RefundUnknown"
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum LocalTestError {
+    BadPayload
+}
+
+priv fn encode_refund_cmd(cmd: LocalRefundCmd) -> CommandSpec {
+    match cmd {
+        .IssueRefund { amount_cents } => CommandSpec {
+            queue: "refunds"
+            activity_name: "issue_refund"
+            payload_json: "{\"amount_cents\":$amount_cents}"
+        }
+    }
+}
+
+priv fn decode_refund_signal(sig: SignalRecord) -> Option<LocalRefundEvent> fails { LocalTestError } {
+    if sig.signal_name == SIGNAL_ACTIVITY_SUCCEEDED {
+        let intent = std.json.decode<ActivityIntent>(sig.payload_json) catch {
+            _ => fail LocalTestError.BadPayload
+        }
+        return .Some(LocalRefundEvent.RefundSettled { receipt_id: intent.output_json.clone() })
+    }
+    if sig.signal_name == SIGNAL_ACTIVITY_UNKNOWN_OUTCOME {
+        return .Some(LocalRefundEvent.RefundUnknown)
+    }
+    .None
+}
+
+test "run_local_until_idle drives workflow synchronously with zero daemon or tasks capability" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+
+    provide {
+        std.sys.Clock.Test
+        Store.Memory(store.handle())
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(50))
+        let _ = init_workflow(LocalRefundMachine {}, "wf-local-1", 1)?
+        let _ = apply_event(
+            LocalRefundMachine {},
+            "wf-local-1",
+            1,
+            LocalRefundEvent.Request { amount_cents: 4_500 },
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            encode_refund_cmd,
+        )?
+
+        let report = run_local_until_idle(
+            LocalRefundMachine {},
+            "wf-local-1",
+            1,
+            LocalRunOptions { queues: ["refunds"] },
+            { _v, raw => raw.clone() },
+            encode_refund_cmd,
+            decode_refund_signal,
+            { intent =>
+                assert intent.activity_name == "issue_refund"
+                LocalActivityOutcome.Succeeded { output_json: "rcpt-4500" }
+            },
+        )?
+
+        assert !report.hit_step_limit
+        assert report.activities_claimed == 1
+        assert report.signals_delivered == 1
+        assert report.unknown_outcomes == 0
+
+        let (rev, final_state) = load_state<LocalRefundState>("wf-local-1", 1, { _v, raw => raw.clone() })?
+        assert rev == 2
+        assert final_state.phase == LocalRefundPhase.Settled
+        assert final_state.receipt_id == "rcpt-4500"
+    }
+}
+
+test "run_local_until_idle parks UnknownOutcome safely, never silently retries, and resumes after reconcile" {
+    let store = MemoryStore.new()
+    defer MemoryStore.close(move store)
+
+    provide {
+        std.sys.Clock.Test
+        Store.Memory(store.handle())
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let _ = init_workflow(LocalRefundMachine {}, "wf-local-unk", 1)?
+        let applied = apply_event(
+            LocalRefundMachine {},
+            "wf-local-unk",
+            1,
+            LocalRefundEvent.Request { amount_cents: 9_900 },
+            ApplyEventOptions {},
+            { _v, raw => raw.clone() },
+            encode_refund_cmd,
+        )?
+        let key = applied.scheduled_keys[0].clone()
+
+        let r1 = run_local_until_idle(
+            LocalRefundMachine {},
+            "wf-local-unk",
+            1,
+            LocalRunOptions { queues: ["refunds"] },
+            { _v, raw => raw.clone() },
+            encode_refund_cmd,
+            decode_refund_signal,
+            { _intent => LocalActivityOutcome.UnknownOutcome { reason: "bank gateway timed out" } },
+        )?
+        assert r1.activities_claimed == 1
+        assert r1.unknown_outcomes == 1
+        assert r1.signals_delivered == 1
+
+        // Intent MUST stay parked in UnknownOutcome and workflow transitioned to ParkedForReview.
+        let parked = Store.load_intent(key)?
+        assert parked.status == ActivityStatus.UnknownOutcome
+        let (_, mid_state) = load_state<LocalRefundState>("wf-local-unk", 1, { _v, raw => raw.clone() })?
+        assert mid_state.phase == LocalRefundPhase.ParkedForReview
+
+        // Running again does NOT re-execute the parked activity.
+        let r2 = run_local_until_idle(
+            LocalRefundMachine {},
+            "wf-local-unk",
+            1,
+            LocalRunOptions { queues: ["refunds"] },
+            { _v, raw => raw.clone() },
+            encode_refund_cmd,
+            decode_refund_signal,
+            { _intent => LocalActivityOutcome.Succeeded { output_json: "must-not-run" } },
+        )?
+        assert r2.activities_claimed == 0
+        assert r2.signals_delivered == 0
+
+        // Operator confirms external receipt -> workflow settles cleanly.
+        let _ = reconcile_intent(
+            key,
+            parked.attempt,
+            ReconciliationOutcome.ConfirmedSucceeded { output_json: "rcpt-confirmed" },
+            OperatorEvidence { actor: "ops", reference: "bank-ledger-77" },
+        )?
+        let r3 = run_local_until_idle(
+            LocalRefundMachine {},
+            "wf-local-unk",
+            1,
+            LocalRunOptions { queues: ["refunds"] },
+            { _v, raw => raw.clone() },
+            encode_refund_cmd,
+            decode_refund_signal,
+            { _intent => LocalActivityOutcome.Succeeded { output_json: "must-not-run" } },
+        )?
+        assert r3.activities_claimed == 0
+        assert r3.signals_delivered == 1
+        let (_, done_state) = load_state<LocalRefundState>("wf-local-unk", 1, { _v, raw => raw.clone() })?
+        assert done_state.phase == LocalRefundPhase.Settled
+        assert done_state.receipt_id == "rcpt-confirmed"
+    }
+}

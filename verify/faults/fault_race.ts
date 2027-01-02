@@ -94,12 +94,15 @@ export async function three_way(
   });
   await commit(trial, `race-${third}`);
   const initial = await commit(trial, `race-${winner}`);
-  assert(
-    deepEqual(
-      [...new Set(unpack(initial.signals).map((s) => s.created_at_ns))],
-      [100],
-    ),
-  );
+  const initialSignals = unpack(initial.signals);
+  assert(initialSignals.length === 3);
+  for (const sig of initialSignals) {
+    if (String(sig.signal_id).startsWith("timer:") && trial.url) {
+      assert(toBigInt(sig.created_at_ns) >= 100n, `timer signal clock regressed: ${sig.created_at_ns}`);
+    } else {
+      assert(toBigInt(sig.created_at_ns) === 100n, `unexpected signal created_at_ns: ${sig.created_at_ns}`);
+    }
+  }
   assert((await trial.kill("race-payment")) === "DUPLICATE");
   assert((await trial.kill("race-cancel")) === "DUPLICATE");
   if (winner === "payment") {

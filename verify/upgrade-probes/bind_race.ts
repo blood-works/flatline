@@ -140,8 +140,12 @@ export async function run(
         await withDemo(old, source, {}, async (p: number) => {
           await request(p, "/queues/payments/pause", {});
           await submit(p, "broken", false);
-          row = await wait_for(p, path("broken"), (d) =>
-            d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
+          row = await wait_for(
+            p,
+            path("broken"),
+            (d) =>
+              d.envelope.status_tag === "Charging" &&
+              d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
           );
           charge = activity(row, "charge_payment");
           assert(charge.status === "Pending" && charge.attempt === 0);

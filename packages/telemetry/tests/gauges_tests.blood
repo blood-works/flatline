@@ -1,0 +1,248 @@
+namespace flatline.telemetry
+
+priv fn parse_prom_f64(prom: str, sample_prefix: str) -> f64 fails { std.Malformed } {
+    let .Some(raw) = find_prom_sample_value(prom, sample_prefix) else {
+        return -1.0
+    }
+    std.num.parse_f64(raw)?
+}
+
+priv fn setup_gauge_workflow(
+    wf_id: str,
+    t0: u64,
+    move intents: Vec<flatline.workflow.ActivityIntent>,
+) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let _ = flatline.workflow.Store.create_workflow(
+        flatline.workflow.SnapshotEnvelope {
+            workflow_id: wf_id.clone()
+            workflow_type: "gauge.test"
+            status_tag: "Init"
+            schema_version: 1
+            revision: 0
+            state_json: r#"{}"#
+            created_at_ns: t0
+            updated_at_ns: t0
+        },
+        .None,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: wf_id.clone()
+            revision: 0
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.Initialized
+        },
+    )?
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: flatline.workflow.SnapshotEnvelope {
+            workflow_id: wf_id.clone()
+            workflow_type: "gauge.test"
+            status_tag: "Running"
+            schema_version: 1
+            revision: 1
+            state_json: r#"{}"#
+            created_at_ns: t0
+            updated_at_ns: t0
+        }
+        intents: move intents
+        audit: flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: wf_id.clone()
+            revision: 1
+            at_ns: t0
+            kind: flatline.workflow.AuditKind.TransitionAccepted
+            event_name: "Enqueue"
+        }
+    })?
+}
+
+test "live operational gauges track queue age, expired-lease backlog, heartbeat extension, and unresolved age" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let recorder = Recorder.new_seeded(Config {}, 77)?
+    defer Recorder.close(move recorder)
+
+    provide {
+        std.sys.Clock.Test
+        std.Log.Null
+        flatline.workflow.Store.Memory(store.handle())
+        Store.Instrumented(recorder)
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let t0 = std.sys.Clock.now()
+
+        let i1 = make_intent("wf-g1", 1, 0, "payments", "charge", t0)?
+        let i2 = make_intent("wf-g1", 1, 1, "payments", "notify", t0 + 2_000_000_000)?
+        setup_gauge_workflow("wf-g1", t0, [i1.clone(), i2.clone()])?
+
+        // Right after commit: pending age is 0s, expired leases 0, unresolved 0.
+        let p0 = recorder.export_prometheus()
+        assert parse_prom_f64(p0, r#"flatline_queue_oldest_pending_age_seconds{queue="payments"} "#)? == 0.0
+        assert find_prom_sample_value(p0, r#"flatline_expired_leases_backlog{queue="payments"} "#) == .Some("0")
+        assert find_prom_sample_value(p0, r#"flatline_unresolved_intents{queue="payments"} "#) == .Some("0")
+        assert parse_prom_f64(p0, r#"flatline_oldest_unresolved_age_seconds{queue="payments"} "#)? == 0.0
+
+        // Advance 5s without writes; explicit refresh_gauges reflects oldest ready pending age == 5.0s.
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let t1 = std.sys.Clock.now()
+        recorder.refresh_gauges(t1)
+        let p1 = recorder.export_prometheus()
+        assert parse_prom_f64(p1, r#"flatline_queue_oldest_pending_age_seconds{queue="payments"} "#)? == 5.0
+
+        // Claim i1 (oldest, ready at t0) with 3s lease -> oldest remaining pending is i2 (ready at t0+2s -> age 3.0s).
+        let .Some(claimed_1) = flatline.workflow.Store.claim_next_due(
+            "payments",
+            "w1",
+            t1,
+            3_000_000_000,
+        )? else {
+            assert false
+            return
+        }
+        assert claimed_1.idempotency_key == i1.idempotency_key
+        let p2 = recorder.export_prometheus()
+        assert parse_prom_f64(p2, r#"flatline_queue_oldest_pending_age_seconds{queue="payments"} "#)? == 3.0
+        assert find_prom_sample_value(p2, r#"flatline_expired_leases_backlog{queue="payments"} "#) == .Some("0")
+
+        // Claim i2 with 2s lease -> pending queue empty (age drops to 0.0).
+        let .Some(claimed_2) = flatline.workflow.Store.claim_next_due(
+            "payments",
+            "w2",
+            t1,
+            2_000_000_000,
+        )? else {
+            assert false
+            return
+        }
+        let p3 = recorder.export_prometheus()
+        assert parse_prom_f64(p3, r#"flatline_queue_oldest_pending_age_seconds{queue="payments"} "#)? == 0.0
+
+        // Advance 1.5s and heartbeat claimed_1 (extending its lease by 10s), while claimed_2 expires at t1+2s.
+        std.sys.Clock.Test.advance(std.time.millis(1500))
+        let t_hb = std.sys.Clock.now()
+        let extended = flatline.workflow.Store.heartbeat_intent(
+            claimed_1.idempotency_key,
+            claimed_1.attempt,
+            "w1",
+            t_hb,
+            10_000_000_000,
+            .Some(r#"{"pct":50}"#),
+        )?
+        assert extended.lease_expires_at_ns == t_hb + 10_000_000_000
+
+        // Advance 2.5s (total 4s past t1): claimed_1 is still alive (expires at t1+11.5s), claimed_2 expired at t1+2s.
+        std.sys.Clock.Test.advance(std.time.millis(2500))
+        let t2 = std.sys.Clock.now()
+        // An idle claim_next_due refreshes gauges automatically even when returning .None.
+        assert flatline.workflow.Store.claim_next_due("payments", "w3", t2, 3_000_000_000)?.is_none()
+        let p4 = recorder.export_prometheus()
+        assert find_prom_sample_value(p4, r#"flatline_expired_leases_backlog{queue="payments"} "#) == .Some("1")
+
+        // Recover expired -> claimed_2 moves to UnknownOutcome; expired backlog drops to 0, unresolved becomes 1.
+        let recovered = flatline.workflow.Store.recover_expired(.Some("wf-g1"), t2, 10)?
+        assert recovered.len() == 1
+        let p5 = recorder.export_prometheus()
+        assert find_prom_sample_value(p5, r#"flatline_expired_leases_backlog{queue="payments"} "#) == .Some("0")
+        assert find_prom_sample_value(p5, r#"flatline_unresolved_intents{queue="payments"} "#) == .Some("1")
+        assert parse_prom_f64(p5, r#"flatline_oldest_unresolved_age_seconds{queue="payments"} "#)? == 0.0
+
+        // Advance 4s -> unresolved age rises to 4.0s.
+        std.sys.Clock.Test.advance(std.time.seconds(4))
+        let t3 = std.sys.Clock.now()
+        recorder.refresh_gauges(t3)
+        let p6 = recorder.export_prometheus()
+        assert parse_prom_f64(p6, r#"flatline_oldest_unresolved_age_seconds{queue="payments"} "#)? == 4.0
+
+        // Reconcile claimed_2 as ConfirmedSucceeded -> unresolved count and age drop back to 0.
+        let _ = flatline.workflow.Store.reconcile_intent_record(
+            claimed_2.idempotency_key,
+            claimed_2.attempt,
+            flatline.workflow.ReconciliationOutcome.ConfirmedSucceeded { output_json: r#"{"ok":true}"# },
+            t3,
+            flatline.workflow.OperatorEvidence { actor: "ops", reference: "inc-9" },
+        )?
+        let p7 = recorder.export_prometheus()
+        assert find_prom_sample_value(p7, r#"flatline_unresolved_intents{queue="payments"} "#) == .Some("0")
+        assert parse_prom_f64(p7, r#"flatline_oldest_unresolved_age_seconds{queue="payments"} "#)? == 0.0
+    }
+}
+
+test "Recorder.sync_from_store hydrates live pending, expired-lease, and unresolved gauges after restart" {
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let t_restart: u64 = 0
+
+    // Populate the store directly without any Recorder attached (simulating work left by a previous process).
+    provide {
+        std.sys.Clock.Test
+        flatline.workflow.Store.Memory(store.handle())
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let t0 = wall_now_ns()
+
+        let i_pending = make_intent("wf-sync", 1, 0, "billing", "invoice", t0)?
+        let i_inflight = make_intent("wf-sync", 1, 1, "billing", "capture", t0)?
+        let i_unk = make_intent("wf-sync", 1, 2, "billing", "refund", t0)?
+        setup_gauge_workflow("wf-sync", t0, [i_pending.clone(), i_inflight.clone(), i_unk.clone()])?
+
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let t_claim = wall_now_ns()
+
+        // Claim i_inflight with a 3s lease (expires at t0+5s -> expired by t_restart=t0+10s).
+        let _ = flatline.workflow.Store.claim_intent(
+            i_inflight.idempotency_key,
+            "old-worker",
+            t_claim,
+            3_000_000_000,
+        )?
+        // Claim i_unk and park it in UnknownOutcome at t0+4s (age 6s at t_restart=t0+10s).
+        let claimed_unk = flatline.workflow.Store.claim_intent(
+            i_unk.idempotency_key,
+            "old-worker",
+            t_claim,
+            5_000_000_000,
+        )?
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let t_unk = wall_now_ns()
+        let parked = claimed_unk.clone()
+        parked.status = flatline.workflow.ActivityStatus.UnknownOutcome
+        parked.lease_owner = ""
+        parked.lease_expires_at_ns = 0
+        parked.updated_at_ns = t_unk
+        flatline.workflow.Store.update_intent(
+            claimed_unk.attempt,
+            "old-worker",
+            parked,
+            flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: "wf-sync"
+                revision: 1
+                at_ns: t_unk
+                kind: flatline.workflow.AuditKind.ActivityUnknownOutcome
+                idempotency_key: claimed_unk.idempotency_key.clone()
+            },
+        )?
+
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        t_restart = wall_now_ns()
+    }
+
+    // Boot a brand-new Recorder after restart and hydrate from the authoritative store.
+    let fresh = Recorder.new_seeded(Config {}, 123)?
+    defer Recorder.close(move fresh)
+
+    provide {
+        std.sys.Clock.Test
+        flatline.workflow.Store.Memory(store.handle())
+    } {
+        fresh.sync_from_store(t_restart, 100)?
+    }
+
+    let prom = fresh.export_prometheus()
+    assert parse_prom_f64(prom, r#"flatline_queue_oldest_pending_age_seconds{queue="billing"} "#)? == 10.0
+    assert find_prom_sample_value(prom, r#"flatline_expired_leases_backlog{queue="billing"} "#) == .Some("1")
+    assert find_prom_sample_value(prom, r#"flatline_unresolved_intents{queue="billing"} "#) == .Some("1")
+    assert parse_prom_f64(prom, r#"flatline_oldest_unresolved_age_seconds{queue="billing"} "#)? == 6.0
+}

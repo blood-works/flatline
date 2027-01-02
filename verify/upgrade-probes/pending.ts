@@ -47,8 +47,12 @@ export async function probe(
           await withDemo(writer, db, {}, async (p: number) => {
             await request(p, "/queues/payments/pause", {});
             await submit(p, "held", false);
-            const old = await wait_for(p, order, (d) =>
-              d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
+            const old = await wait_for(
+              p,
+              order,
+              (d) =>
+                d.envelope.status_tag === "Charging" &&
+                d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
             );
             c = charge(old);
             assert(c.attempt === 0 && c.status === "Pending");

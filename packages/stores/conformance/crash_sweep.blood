@@ -1,0 +1,524 @@
+namespace flatline.store.conformance
+
+/// Mutable crash-injection state shared between `MortalGate` and `Store.Mortal`.
+pub struct MortalState {
+    pub armed: bool = false
+    pub cut_at: u64 = 0
+    pub cut_before: bool = true
+    pub writes: u64 = 0
+    pub poisoned: bool = false
+    pub hit: bool = false
+    pub hit_op: str = ""
+}
+
+/// Linear handle controlling crash-cut injection for `Store.Mortal`.
+pub linear struct MortalGate {
+    priv handle: std.sync.Shared<std.sync.Mutex<MortalState>>
+}
+
+/// Create a new disarmed `MortalGate`.
+pub fn MortalGate.new() -> MortalGate {
+    MortalGate {
+        handle: std.sync.Shared.new_mutex(MortalState {})
+    }
+}
+
+/// Return a shared handle to pass into `Store.Mortal`.
+pub fn MortalGate.handle(g: MortalGate) -> std.sync.Shared<std.sync.Mutex<MortalState>> {
+    g.handle.share()
+}
+
+/// Arm `Store.Mortal` to fail on the `at`-th mutating operation (1-indexed), either
+/// immediately before delegating (`before = true`) or immediately after committing (`before = false`).
+pub fn MortalGate.arm(g: MortalGate, at: u64, before: bool) {
+    std.sync.Shared.with_mutex(g.handle) { mut st =>
+        st.armed = at > 0
+        st.cut_at = at
+        st.cut_before = before
+        st.writes = 0
+        st.poisoned = false
+        st.hit = false
+        st.hit_op = ""
+    }
+}
+
+/// Disarm crash injection without resetting observed write counts.
+pub fn MortalGate.disarm(g: MortalGate) {
+    std.sync.Shared.with_mutex(g.handle) { mut st =>
+        st.armed = false
+        st.cut_at = 0
+    }
+}
+
+/// Simulate a fresh process restart against the same underlying durable `Store`,
+/// clearing poison/cut flags and resetting the per-process write counter.
+pub fn MortalGate.restart(g: MortalGate) {
+    std.sync.Shared.with_mutex(g.handle) { mut st =>
+        st.armed = false
+        st.cut_at = 0
+        st.cut_before = true
+        st.writes = 0
+        st.poisoned = false
+        st.hit = false
+        st.hit_op = ""
+    }
+}
+
+/// Return how many mutating `Store` operations have been observed since the last `arm` or `restart`.
+pub fn MortalGate.writes(g: MortalGate) -> u64 {
+    std.sync.Shared.with_mutex(g.handle) { mut st => st.writes }
+}
+
+/// Return `true` if the armed crash cut fired.
+pub fn MortalGate.hit(g: MortalGate) -> bool {
+    std.sync.Shared.with_mutex(g.handle) { mut st => st.hit }
+}
+
+/// Return the name of the store operation where the crash cut fired (or `""` if not hit).
+pub fn MortalGate.hit_op(g: MortalGate) -> str {
+    std.sync.Shared.with_mutex(g.handle) { mut st => st.hit_op.clone() }
+}
+
+/// Release the underlying shared mutex handle owned by `MortalGate`.
+pub fn MortalGate.close(move g: MortalGate) {
+    let MortalGate { handle } = move g
+    std.sync.Shared.release_mutex(move handle)
+}
+
+priv fn mortal_before(
+    handle: std.sync.Shared<std.sync.Mutex<MortalState>>,
+    op: str,
+) fails { flatline.workflow.StoreError } {
+    std.sync.Shared.with_mutex(handle) { mut st =>
+        if st.poisoned {
+            fail flatline.workflow.StoreError.FaultInjected { op: op.clone() }
+        }
+        st.writes = std.u64.saturating_add(st.writes, 1)
+        if st.armed && st.cut_at > 0 && st.writes == st.cut_at && st.cut_before {
+            st.poisoned = true
+            st.hit = true
+            st.hit_op = op.clone()
+            fail flatline.workflow.StoreError.FaultInjected { op: op.clone() }
+        }
+    }
+}
+
+priv fn mortal_after(
+    handle: std.sync.Shared<std.sync.Mutex<MortalState>>,
+    op: str,
+) fails { flatline.workflow.StoreError } {
+    std.sync.Shared.with_mutex(handle) { mut st =>
+        if st.armed && st.cut_at > 0 && st.writes == st.cut_at && !st.cut_before {
+            st.poisoned = true
+            st.hit = true
+            st.hit_op = op.clone()
+            fail flatline.workflow.StoreError.FaultInjected { op: op.clone() }
+        }
+    }
+}
+
+/// Wrapping `Store` layer that counts every mutating write and deterministically injects a
+/// process crash (`StoreError.FaultInjected`) either immediately before or immediately after
+/// a chosen write, poisoning all subsequent writes until `MortalGate.restart()` is called.
+pub layer Store.Mortal(
+    move handle: std.sync.Shared<std.sync.Mutex<MortalState>>,
+): flatline.workflow.Store needs { flatline.workflow.Store } {
+    fn start_workflow(
+        req: flatline.workflow.StartWorkflowRequest,
+    ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "start_workflow")?
+        let out = flatline.workflow.Store.start_workflow(req)?
+        mortal_after(handle, "start_workflow")?
+        out
+    }
+
+    fn create_workflow(
+        env: flatline.workflow.SnapshotEnvelope,
+        dedupe_key: Option<str>,
+        audit: flatline.workflow.AuditEntry,
+    ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "create_workflow")?
+        let out = flatline.workflow.Store.create_workflow(env, dedupe_key, audit)?
+        mortal_after(handle, "create_workflow")?
+        out
+    }
+
+    fn migrate_definition(
+        req: flatline.workflow.DefinitionMigration,
+    ) fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "migrate_definition")?
+        flatline.workflow.Store.migrate_definition(req)?
+        mortal_after(handle, "migrate_definition")?
+    }
+
+    fn commit_transition(
+        req: flatline.workflow.CommitTransitionRequest,
+    ) fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "commit_transition")?
+        flatline.workflow.Store.commit_transition(req)?
+        mortal_after(handle, "commit_transition")?
+    }
+
+    fn commit_noop_transition(
+        workflow_id: str,
+        expected_revision: u64,
+        ack_signal: Option<flatline.workflow.SignalRecord>,
+        audit: flatline.workflow.AuditEntry,
+        now_ns: u64,
+    ) fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "commit_noop_transition")?
+        flatline.workflow.Store.commit_noop_transition(
+            workflow_id,
+            expected_revision,
+            ack_signal,
+            audit,
+            now_ns,
+        )?
+        mortal_after(handle, "commit_noop_transition")?
+    }
+
+    fn append_audit(
+        workflow_id: str,
+        audit: flatline.workflow.AuditEntry,
+        once_for_definition: Option<u32>,
+    ) fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "append_audit")?
+        flatline.workflow.Store.append_audit(workflow_id, audit, once_for_definition)?
+        mortal_after(handle, "append_audit")?
+    }
+
+    fn claim_intent(
+        idempotency_key: str,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        definition_version: u32,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "claim_intent")?
+        let out = flatline.workflow.Store.claim_intent(
+            idempotency_key,
+            owner,
+            now_ns,
+            lease_ttl_ns,
+            definition_version,
+        )?
+        mortal_after(handle, "claim_intent")?
+        out
+    }
+
+    fn claim_next_due(
+        queue: str,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        definition_version: u32,
+    ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "claim_next_due")?
+        let out = flatline.workflow.Store.claim_next_due(
+            queue,
+            owner,
+            now_ns,
+            lease_ttl_ns,
+            definition_version,
+        )?
+        mortal_after(handle, "claim_next_due")?
+        out
+    }
+
+    fn heartbeat_intent(
+        idempotency_key: str,
+        expected_attempt: u64,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        progress_json: Option<str>,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "heartbeat_intent")?
+        let out = flatline.workflow.Store.heartbeat_intent(
+            idempotency_key,
+            expected_attempt,
+            owner,
+            now_ns,
+            lease_ttl_ns,
+            progress_json,
+        )?
+        mortal_after(handle, "heartbeat_intent")?
+        out
+    }
+
+    fn update_intent(
+        expected_attempt: u64,
+        expected_owner: str,
+        intent: flatline.workflow.ActivityIntent,
+        audit: flatline.workflow.AuditEntry,
+    ) fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "update_intent")?
+        flatline.workflow.Store.update_intent(expected_attempt, expected_owner, intent, audit)?
+        mortal_after(handle, "update_intent")?
+    }
+
+    fn reconcile_intent_record(
+        idempotency_key: str,
+        expected_attempt: u64,
+        outcome: flatline.workflow.ReconciliationOutcome,
+        now_ns: u64,
+        evidence: flatline.workflow.OperatorEvidence,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "reconcile_intent_record")?
+        let out = flatline.workflow.Store.reconcile_intent_record(
+            idempotency_key,
+            expected_attempt,
+            outcome,
+            now_ns,
+            evidence,
+        )?
+        mortal_after(handle, "reconcile_intent_record")?
+        out
+    }
+
+    fn replay_dead_letter(
+        idempotency_key: str,
+        expected_attempt: u64,
+        now_ns: u64,
+        reason: str,
+        evidence: flatline.workflow.OperatorEvidence,
+    ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "replay_dead_letter")?
+        let out = flatline.workflow.Store.replay_dead_letter(
+            idempotency_key,
+            expected_attempt,
+            now_ns,
+            reason,
+            evidence,
+        )?
+        mortal_after(handle, "replay_dead_letter")?
+        out
+    }
+
+    fn recover_expired(
+        workflow_id: Option<str>,
+        now_ns: u64,
+        limit: u64,
+    ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "recover_expired")?
+        let out = flatline.workflow.Store.recover_expired(workflow_id, now_ns, limit)?
+        mortal_after(handle, "recover_expired")?
+        out
+    }
+
+    fn set_queue_paused(
+        queue: str,
+        paused: bool,
+        now_ns: u64,
+    ) fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "set_queue_paused")?
+        flatline.workflow.Store.set_queue_paused(queue, paused, now_ns)?
+        mortal_after(handle, "set_queue_paused")?
+    }
+
+    fn schedule_timer(
+        timer: flatline.workflow.TimerRecord,
+    ) fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "schedule_timer")?
+        flatline.workflow.Store.schedule_timer(timer)?
+        mortal_after(handle, "schedule_timer")?
+    }
+
+    fn cancel_timer(
+        timer_id: str,
+        now_ns: u64,
+    ) -> bool fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "cancel_timer")?
+        let out = flatline.workflow.Store.cancel_timer(timer_id, now_ns)?
+        mortal_after(handle, "cancel_timer")?
+        out
+    }
+
+    fn claim_due_timers(
+        now_ns: u64,
+        limit: u64,
+        definition_version: u32,
+    ) -> Vec<flatline.workflow.TimerRecord> fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "claim_due_timers")?
+        let out = flatline.workflow.Store.claim_due_timers(now_ns, limit, definition_version)?
+        mortal_after(handle, "claim_due_timers")?
+        out
+    }
+
+    fn enqueue_signal(
+        signal: flatline.workflow.SignalRecord,
+    ) -> bool fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "enqueue_signal")?
+        let out = flatline.workflow.Store.enqueue_signal(signal)?
+        mortal_after(handle, "enqueue_signal")?
+        out
+    }
+
+    fn claim_pending_signals(
+        workflow_id: Option<str>,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        limit: u64,
+        definition_version: u32,
+    ) -> Vec<flatline.workflow.SignalRecord> fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "claim_pending_signals")?
+        let out = flatline.workflow.Store.claim_pending_signals(
+            workflow_id,
+            owner,
+            now_ns,
+            lease_ttl_ns,
+            limit,
+            definition_version,
+        )?
+        mortal_after(handle, "claim_pending_signals")?
+        out
+    }
+
+    fn ack_signal(
+        claim: flatline.workflow.SignalRecord,
+        now_ns: u64,
+        confirm_only: bool,
+    ) fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "ack_signal")?
+        flatline.workflow.Store.ack_signal(claim, now_ns, confirm_only)?
+        mortal_after(handle, "ack_signal")?
+    }
+
+    fn create_barrier(
+        barrier: flatline.workflow.BatchBarrier,
+    ) fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "create_barrier")?
+        flatline.workflow.Store.create_barrier(barrier)?
+        mortal_after(handle, "create_barrier")?
+    }
+
+    fn record_child_outcome(
+        barrier_id: str,
+        child_workflow_id: str,
+        outcome: flatline.workflow.ChildOutcome,
+        now_ns: u64,
+    ) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
+        mortal_before(handle, "record_child_outcome")?
+        let out = flatline.workflow.Store.record_child_outcome(
+            barrier_id,
+            child_workflow_id,
+            outcome,
+            now_ns,
+        )?
+        mortal_after(handle, "record_child_outcome")?
+        out
+    }
+
+    ..
+}
+
+/// Summary report returned by `crash_sweep`.
+@derive(Copy, Eq, Show)
+pub struct CrashSweepReport {
+    pub baseline_writes: u64
+    pub single_cuts_checked: u64
+    pub double_cuts_checked: u64
+    pub claim_after_cuts_hit: u64
+}
+
+/// Exhaustively inject crash cuts before and after every mutating `Store` write observed
+/// during a baseline run of `run_life`, restarting `gate` after each crash and asserting
+/// that `recover_and_verify` converges cleanly.
+///
+/// When `max_double_crash_writes > 0`, also sweeps every `(cut1, cut2)` pair where a second
+/// crash interrupts `recover_and_verify` itself, followed by a second clean restart and
+/// final `recover_and_verify`.
+pub fn crash_sweep<E>(
+    gate: MortalGate,
+    max_double_crash_writes: u64,
+    reset: () -> (),
+    run_life: () -> Result<(), E>,
+    recover_and_verify: () -> Result<(), E>,
+) -> Result<CrashSweepReport, E> {
+    gate.restart()
+    reset()
+    match move run_life() {
+        .Ok(()) => {}
+        .Err(err) => return .Err(move err)
+    }
+    let baseline_writes = gate.writes()
+    match move recover_and_verify() {
+        .Ok(()) => {}
+        .Err(err) => return .Err(move err)
+    }
+
+    let single_cuts_checked: u64 = 0
+    let double_cuts_checked: u64 = 0
+    let claim_after_cuts_hit: u64 = 0
+
+    for at in 1u64..=baseline_writes {
+        for phase in 0u64..2u64 {
+            let before = phase == 0
+            gate.restart()
+            reset()
+            gate.arm(at, before)
+            let life_res = run_life()
+            if !gate.hit() {
+                match move life_res {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(move err)
+                }
+            }
+            if !before {
+                let op = gate.hit_op()
+                if op == "claim_intent" || op == "claim_next_due" {
+                    claim_after_cuts_hit = std.u64.saturating_add(claim_after_cuts_hit, 1)
+                }
+            }
+            gate.restart()
+            match move recover_and_verify() {
+                .Ok(()) => {}
+                .Err(err) => return .Err(move err)
+            }
+            let rec_writes = gate.writes()
+            single_cuts_checked = std.u64.saturating_add(single_cuts_checked, 1)
+
+            if max_double_crash_writes > 0 && rec_writes > 0 {
+                let limit2 = std.num.min(rec_writes, max_double_crash_writes)
+                for at2 in 1u64..=limit2 {
+                    for phase2 in 0u64..2u64 {
+                        let before2 = phase2 == 0
+                        gate.restart()
+                        reset()
+                        gate.arm(at, before)
+                        let r1 = run_life()
+                        if !gate.hit() {
+                            match move r1 {
+                                .Ok(()) => {}
+                                .Err(err) => return .Err(move err)
+                            }
+                        }
+                        gate.restart()
+                        gate.arm(at2, before2)
+                        let r2 = recover_and_verify()
+                        if !gate.hit() {
+                            match move r2 {
+                                .Ok(()) => {}
+                                .Err(err) => return .Err(move err)
+                            }
+                        }
+                        gate.restart()
+                        match move recover_and_verify() {
+                            .Ok(()) => {}
+                            .Err(err) => return .Err(move err)
+                        }
+                        double_cuts_checked = std.u64.saturating_add(double_cuts_checked, 1)
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(CrashSweepReport {
+        baseline_writes
+        single_cuts_checked
+        double_cuts_checked
+        claim_after_cuts_hit
+    })
+}

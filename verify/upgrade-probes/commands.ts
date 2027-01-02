@@ -58,8 +58,12 @@ export async function seed(old: string, db: string): Promise<Record<string, AnyR
     await request(port, "/queues/payments/pause", {});
     for (const c of CASES) {
       await submit(port, c, false);
-      const row = await wait_for(port, path(c), (d) =>
-        d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
+      const row = await wait_for(
+        port,
+        path(c),
+        (d) =>
+          d.envelope.status_tag === "Charging" &&
+          d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
       );
       const payment = activity(row, "charge_payment");
       assert(payment.status === "Pending" && payment.attempt === 0);

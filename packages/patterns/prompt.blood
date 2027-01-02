@@ -1,0 +1,315 @@
+namespace flatline.patterns
+
+/// Lifecycle phase of a typed human-in-the-loop (HITL) prompt.
+@derive(Copy, Eq, Hash, Show, std.Json, verify.Statechart)
+pub enum PromptPhase {
+    Idle
+    AwaitingAnswer
+    Answered
+    Cancelled
+    TimedOut
+}
+
+/// Errors returned when advancing or validating a `PromptTracker`.
+@derive(Eq, Show)
+pub enum PromptError {
+    InvalidInput { detail: str }
+    WrongPhase { expected: PromptPhase, actual: PromptPhase }
+    StalePrompt { expected_round: u64, actual_round: u64 }
+    WorkflowMismatch { expected: str, actual: str }
+    TokenMismatch
+}
+
+/// Declarative input kind for an answer form field rendered by external HITL UIs or CLIs.
+@derive(Eq, Show, std.Json)
+pub enum AnswerFieldKind {
+    Text
+    Integer
+    Boolean
+    Choice { options: Vec<str> }
+}
+
+/// One typed field inside an `AnswerSchema`.
+@derive(Eq, Show, std.Json)
+pub struct AnswerField {
+    pub name: str
+    pub label: str
+    pub required: bool = true
+    pub kind: AnswerFieldKind
+}
+
+/// Lightweight declarative answer-form descriptor attached to an outbound HITL prompt.
+@derive(Eq, Show, std.Json)
+pub struct AnswerSchema {
+    pub title: str
+    pub fields: Vec<AnswerField> = []
+}
+
+/// Deterministic, replay-safe fencing identity for one round of a human-in-the-loop prompt.
+@derive(Eq, Hash, Show, std.Json)
+pub struct PromptId {
+    pub workflow_id: str
+    pub revision: u64
+    pub round: u64
+    pub token: str
+    pub short_code: str
+}
+
+/// Pure, JSON-serializable state tracker for typed human-in-the-loop questions and answers.
+///
+/// Tracks prompt round fencing so stale replies from earlier validation rounds are rejected,
+/// attaches a declarative `AnswerSchema` for external UI/CLI rendering, and stays 100% pure
+/// (`caps: []`) with deterministic token and short confirmation-code derivation.
+@derive(Eq, Show, std.Json)
+pub struct PromptTracker<Q, A> {
+    pub phase: PromptPhase = .Idle
+    pub prompt_id: Option<PromptId> = .None
+    pub question: Option<Q> = .None
+    pub schema: Option<AnswerSchema> = .None
+    pub answer: Option<A> = .None
+    pub validation_hint: str = ""
+    pub close_reason: str = ""
+    pub round: u64 = 0
+}
+
+priv const FNV1A_OFFSET_64: u64 = 14_695_981_039_346_656_037
+priv const FNV1A_PRIME_64: u64 = 1_099_511_628_211
+
+priv fn fnv1a_mix_byte(hash: u64, b: u8) -> u64 {
+    std.u64.wrapping_mul(hash ^ b.to_u64(), FNV1A_PRIME_64)
+}
+
+priv fn fnv1a_mix_u64(hash: u64, value: u64) -> u64 {
+    let h = hash
+    for shift in 0u64..8u64 {
+        let byte = ((value >> (shift * 8)) & 0xFF).to_u8()
+        h = fnv1a_mix_byte(h, byte)
+    }
+    h
+}
+
+/// Deterministically hash `(workflow_id, revision, round)` using FNV-1a 64-bit with zero heap allocations.
+pub fn prompt_hash64(workflow_id: str, revision: u64, round: u64) -> u64 {
+    let h = FNV1A_OFFSET_64
+    for i in 0u64..workflow_id.len() {
+        h = fnv1a_mix_byte(h, workflow_id.byte(i))
+    }
+    h = fnv1a_mix_byte(h, 0xFFu8)
+    h = fnv1a_mix_u64(h, revision)
+    h = fnv1a_mix_byte(h, 0xFEu8)
+    h = fnv1a_mix_u64(h, round)
+    h
+}
+
+priv fn hex_nibble_byte(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 55u8 + nibble }
+}
+
+priv fn format_hex_u64(value: u64, digits: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(digits)
+    for i in 0u64..digits {
+        let shift = (digits - 1 - i) * 4
+        let nibble = ((value >> shift) & 0xF).to_u8()
+        buf.push_byte(hex_nibble_byte(nibble))
+    }
+    buf.to_str() catch { std.Malformed { .. } => "00000000" }
+}
+
+/// Derive a deterministic `PromptId` containing a 16-hex fencing token and 8-hex human confirmation code.
+pub fn PromptId.derive(workflow_id: str, revision: u64, round: u64) -> PromptId {
+    let h = prompt_hash64(workflow_id, revision, round)
+    let full_hex = format_hex_u64(h, 16)
+    let short_code = format_hex_u64(h >> 32, 8)
+    PromptId {
+        workflow_id: workflow_id.clone()
+        revision
+        round
+        token: "prm_$full_hex"
+        short_code
+    }
+}
+
+priv fn validate_answer_schema(schema: AnswerSchema) fails { PromptError } {
+    if schema.title.trim().is_empty() {
+        fail PromptError.InvalidInput { detail: "AnswerSchema.title must not be empty" }
+    }
+    for field in schema.fields {
+        if field.name.trim().is_empty() {
+            fail PromptError.InvalidInput { detail: "AnswerField.name must not be empty" }
+        }
+        if field.label.trim().is_empty() {
+            fail PromptError.InvalidInput { detail: "AnswerField.label must not be empty" }
+        }
+        if field.kind is .Choice { options } && options.is_empty() {
+            fail PromptError.InvalidInput {
+                detail: "Choice field '${field.name}' must provide at least one option"
+            }
+        }
+    }
+}
+
+/// Create a new idle `PromptTracker<Q, A>`.
+pub fn PromptTracker.new<Q, A>() -> PromptTracker<Q, A> {
+    PromptTracker {}
+}
+
+/// Return `true` when the prompt has reached a terminal phase (`Answered`, `Cancelled`, or `TimedOut`).
+pub fn PromptTracker.is_terminal<Q, A>(tracker: PromptTracker<Q, A>) -> bool {
+    tracker.phase is .Answered | .Cancelled | .TimedOut
+}
+
+/// Zero-allocation fencing predicate verifying whether `(workflow_id, round, token)` matches the active prompt.
+pub fn PromptTracker.accepts_fence<Q, A>(
+    tracker: PromptTracker<Q, A>,
+    workflow_id: str,
+    round: u64,
+    token: str,
+) -> bool {
+    if tracker.phase != .AwaitingAnswer {
+        return false
+    }
+    match tracker.prompt_id {
+        .Some(pid) => pid.workflow_id == workflow_id && pid.round == round && pid.token == token
+        .None => false
+    }
+}
+
+/// Transition an `Idle` prompt tracker to `AwaitingAnswer` at round `1` with a derived `PromptId`.
+pub fn PromptTracker.ask<Q: std.Clone, A: std.Clone>(
+    tracker: PromptTracker<Q, A>,
+    workflow_id: str,
+    revision: u64,
+    move question: Q,
+    schema: AnswerSchema,
+) -> PromptTracker<Q, A> fails { PromptError } {
+    if tracker.phase != .Idle {
+        fail PromptError.WrongPhase { expected: .Idle, actual: tracker.phase }
+    }
+    if workflow_id.trim().is_empty() {
+        fail PromptError.InvalidInput { detail: "workflow_id must not be empty" }
+    }
+    validate_answer_schema(schema)?
+    let pid = PromptId.derive(workflow_id, revision, 1)
+    PromptTracker {
+        phase: .AwaitingAnswer
+        prompt_id: .Some(pid)
+        question: .Some(move question)
+        schema: .Some(schema.clone())
+        answer: .None
+        validation_hint: ""
+        close_reason: ""
+        round: 1
+    }
+}
+
+/// Re-prompt an `AwaitingAnswer` tracker with a validation hint, incrementing `round` and rotating
+/// `PromptId` so stale answers to earlier rounds are rejected.
+pub fn PromptTracker.ask_again<Q: std.Clone, A: std.Clone>(
+    tracker: PromptTracker<Q, A>,
+    revision: u64,
+    validation_hint: str,
+) -> PromptTracker<Q, A> fails { PromptError } {
+    if tracker.phase != .AwaitingAnswer {
+        fail PromptError.WrongPhase { expected: .AwaitingAnswer, actual: tracker.phase }
+    }
+    if validation_hint.trim().is_empty() {
+        fail PromptError.InvalidInput { detail: "validation_hint must not be empty" }
+    }
+    let .Some(current_pid) = tracker.prompt_id else {
+        fail PromptError.InvalidInput { detail: "missing active prompt_id" }
+    }
+    if tracker.round == std.u64.MAX {
+        fail PromptError.InvalidInput { detail: "prompt round exhausted" }
+    }
+    let next_round = tracker.round + 1
+    let next_pid = PromptId.derive(current_pid.workflow_id, revision, next_round)
+    PromptTracker {
+        phase: .AwaitingAnswer
+        prompt_id: .Some(next_pid)
+        question: tracker.question.clone()
+        schema: tracker.schema.clone()
+        answer: .None
+        validation_hint: validation_hint.clone()
+        close_reason: ""
+        round: next_round
+    }
+}
+
+/// Apply a human answer fenced by `prompt_id`, rejecting stale rounds, wrong workflows, or forged tokens.
+pub fn PromptTracker.apply_answer<Q: std.Clone, A: std.Clone>(
+    tracker: PromptTracker<Q, A>,
+    prompt_id: PromptId,
+    move answer: A,
+) -> PromptTracker<Q, A> fails { PromptError } {
+    if tracker.phase != .AwaitingAnswer {
+        fail PromptError.WrongPhase { expected: .AwaitingAnswer, actual: tracker.phase }
+    }
+    let .Some(current_pid) = tracker.prompt_id else {
+        fail PromptError.InvalidInput { detail: "missing active prompt_id" }
+    }
+    if prompt_id.workflow_id != current_pid.workflow_id {
+        fail PromptError.WorkflowMismatch {
+            expected: current_pid.workflow_id.clone()
+            actual: prompt_id.workflow_id.clone()
+        }
+    }
+    if prompt_id.round != current_pid.round {
+        fail PromptError.StalePrompt {
+            expected_round: current_pid.round
+            actual_round: prompt_id.round
+        }
+    }
+    if prompt_id.token != current_pid.token || prompt_id.short_code != current_pid.short_code {
+        fail PromptError.TokenMismatch
+    }
+    PromptTracker {
+        phase: .Answered
+        prompt_id: .Some(current_pid.clone())
+        question: tracker.question.clone()
+        schema: tracker.schema.clone()
+        answer: .Some(move answer)
+        validation_hint: ""
+        close_reason: ""
+        round: tracker.round
+    }
+}
+
+/// Cancel an `Idle` or `AwaitingAnswer` prompt with an explicit reason.
+pub fn PromptTracker.cancel<Q: std.Clone, A: std.Clone>(
+    tracker: PromptTracker<Q, A>,
+    reason: str,
+) -> PromptTracker<Q, A> fails { PromptError } {
+    if tracker.is_terminal() {
+        fail PromptError.WrongPhase { expected: .AwaitingAnswer, actual: tracker.phase }
+    }
+    PromptTracker {
+        phase: .Cancelled
+        prompt_id: tracker.prompt_id.clone()
+        question: tracker.question.clone()
+        schema: tracker.schema.clone()
+        answer: .None
+        validation_hint: ""
+        close_reason: reason.clone()
+        round: tracker.round
+    }
+}
+
+/// Mark an `AwaitingAnswer` prompt `TimedOut` after its SLA deadline elapses.
+pub fn PromptTracker.timeout<Q: std.Clone, A: std.Clone>(
+    tracker: PromptTracker<Q, A>,
+    reason: str,
+) -> PromptTracker<Q, A> fails { PromptError } {
+    if tracker.phase != .AwaitingAnswer {
+        fail PromptError.WrongPhase { expected: .AwaitingAnswer, actual: tracker.phase }
+    }
+    PromptTracker {
+        phase: .TimedOut
+        prompt_id: tracker.prompt_id.clone()
+        question: tracker.question.clone()
+        schema: tracker.schema.clone()
+        answer: .None
+        validation_hint: ""
+        close_reason: reason.clone()
+        round: tracker.round
+    }
+}

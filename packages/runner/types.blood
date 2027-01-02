@@ -136,11 +136,24 @@ pub struct RetryBudgetConfig {
     pub cost: u64 = 1
 }
 
+/// Bounded exponential backoff policy for transient store/transport errors in runner loops.
+/// When `max_consecutive_errors > 0`, exceeding that threshold escalates the error and stops
+/// the runner; `0` retries indefinitely until shutdown is cancelled.
+@derive(Copy, Eq, Show)
+pub struct TransientBackoff {
+    pub initial_ns: u64 = 50_000_000
+    pub max_ns: u64 = 5_000_000_000
+    pub max_consecutive_errors: u64 = 0
+}
+
 /// Configuration for a single work queue hosted by the runner.
 @derive(Eq, Show)
 pub struct QueueConfig {
-    /// Worker bindings claim only activities for this workflow definition.
+    /// Worker bindings claim activities for this workflow definition when `definition_versions` is empty.
     pub definition_version: u32 = 1
+    /// Optional list of workflow definition versions served concurrently by this queue.
+    /// When empty, defaults to `[definition_version]`.
+    pub definition_versions: Vec<u32> = []
     pub queue: str
     pub max_concurrency: u64 = 4
     pub lease_ttl_ns: u64 = 30_000_000_000
@@ -190,8 +203,14 @@ pub fn validate_handlers(handlers: Vec<HandlerRegistration>) fails { RunnerError
 @derive(Eq, Show)
 pub struct Config {
     pub handlers: Vec<HandlerRegistration> = []
-    /// Signal and timer handlers serve exactly this workflow definition.
+    /// Signal and timer handlers serve this workflow definition when `definition_versions` is empty.
     pub definition_version: u32 = 1
+    /// Optional list of workflow definition versions served concurrently by signal and timer loops.
+    /// When empty, defaults to `[definition_version]`.
+    pub definition_versions: Vec<u32> = []
+    /// Optional bounded exponential backoff for transient store errors (`Backend`, `FaultInjected`).
+    /// When `.None`, any store error fails the runner immediately.
+    pub transient_backoff: Option<TransientBackoff> = .None
     pub worker_id: str
     pub queues: Vec<QueueConfig>
     pub reaper_interval_ns: u64 = 5_000_000_000
@@ -215,6 +234,8 @@ pub struct Stats {
     pub heartbeats: u64 = 0
     pub lease_losses: u64 = 0
     pub rate_limited: u64 = 0
+    pub cluster_rate_limited: u64 = 0
+    pub transient_errors: u64 = 0
     pub reaped: u64 = 0
     pub timers_fired: u64 = 0
     pub signals_delivered: u64 = 0
@@ -223,11 +244,60 @@ pub struct Stats {
     pub first_signal_failure: Option<SignalFailure> = .None
 }
 
+/// Return the effective non-empty list of workflow definition versions for `q`.
+pub fn effective_queue_versions(q: QueueConfig) -> Vec<u32> {
+    if q.definition_versions.is_empty() {
+        [q.definition_version]
+    } else {
+        q.definition_versions.clone()
+    }
+}
+
+/// Return the effective non-empty list of workflow definition versions for `config`.
+pub fn effective_config_versions(config: Config) -> Vec<u32> {
+    if config.definition_versions.is_empty() {
+        [config.definition_version]
+    } else {
+        config.definition_versions.clone()
+    }
+}
+
+/// Return whether `q` is configured to execute activities for workflow `version`.
+pub fn queue_accepts_definition(q: QueueConfig, version: u32) -> bool {
+    if q.definition_versions.is_empty() {
+        version == q.definition_version
+    } else {
+        q.definition_versions.contains(version)
+    }
+}
+
+priv fn validate_version_list(versions: [u32], scope: str) fails { RunnerError } {
+    let seen: std.BTreeMap<u32, bool> = std.BTreeMap.new()
+    for v in versions {
+        if v == 0 {
+            fail RunnerError.InvalidConfig { detail: "$scope definition_versions entries must be nonzero" }
+        }
+        if seen.contains(v) {
+            fail RunnerError.InvalidConfig { detail: "$scope duplicate definition_version: $v" }
+        }
+        seen.insert(v, true)
+    }
+}
+
 /// Validate a `Config` and all of its `QueueConfig` entries fail-fast.
 pub fn validate_runner_config(config: Config) fails { RunnerError } {
     validate_handlers(config.handlers)?
     if config.definition_version == 0 {
         fail RunnerError.InvalidConfig { detail: "handler definition_version must be nonzero" }
+    }
+    validate_version_list(config.definition_versions.view_of(), "runner")?
+    if config.transient_backoff is .Some(tb) {
+        if tb.initial_ns == 0 {
+            fail RunnerError.InvalidConfig { detail: "transient_backoff.initial_ns must be > 0" }
+        }
+        if tb.max_ns < tb.initial_ns {
+            fail RunnerError.InvalidConfig { detail: "transient_backoff.max_ns must be >= initial_ns" }
+        }
     }
     if config.worker_id.is_empty() {
         fail RunnerError.InvalidConfig { detail: "worker_id must not be empty" }
@@ -262,6 +332,7 @@ pub fn validate_runner_config(config: Config) fails { RunnerError } {
         if q.definition_version == 0 {
             fail RunnerError.InvalidConfig { detail: "queue definition_version must be nonzero" }
         }
+        validate_version_list(q.definition_versions.view_of(), "queue '${q.queue}'")?
         if q.queue.is_empty() {
             fail RunnerError.InvalidConfig { detail: "queue name must not be empty" }
         }
@@ -340,6 +411,8 @@ pub fn Stats.merge(mut dst: Stats, src: Stats) {
     dst.heartbeats = std.u64.saturating_add(dst.heartbeats, src.heartbeats)
     dst.lease_losses = std.u64.saturating_add(dst.lease_losses, src.lease_losses)
     dst.rate_limited = std.u64.saturating_add(dst.rate_limited, src.rate_limited)
+    dst.cluster_rate_limited = std.u64.saturating_add(dst.cluster_rate_limited, src.cluster_rate_limited)
+    dst.transient_errors = std.u64.saturating_add(dst.transient_errors, src.transient_errors)
     dst.reaped = std.u64.saturating_add(dst.reaped, src.reaped)
     dst.timers_fired = std.u64.saturating_add(dst.timers_fired, src.timers_fired)
     dst.signals_delivered = std.u64.saturating_add(dst.signals_delivered, src.signals_delivered)

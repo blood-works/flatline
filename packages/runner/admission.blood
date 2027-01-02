@@ -1,0 +1,326 @@
+namespace flatline.runner
+
+/// Decision returned by `ClusterAdmission.try_acquire` before a worker claims queue work.
+@derive(Eq, Show)
+pub enum AdmissionDecision {
+    Allowed { permit_id: str }
+    Denied { retry_after_ns: u64 }
+}
+
+/// Cluster-wide admission coordinator enforcing cross-process concurrency ceilings and
+/// rate limits per queue. Permits carry `lease_ttl_ns` so crashed workers automatically
+/// free cluster capacity on expiry.
+pub shareable service ClusterAdmission {
+    fn try_acquire(
+        queue: str,
+        worker_id: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+    ) -> AdmissionDecision fails { flatline.workflow.StoreError }
+
+    fn release(
+        queue: str,
+        permit_id: str,
+        refund: bool,
+    ) fails { flatline.workflow.StoreError }
+}
+
+/// Pass-through `ClusterAdmission` layer permitting all claims with zero coordination.
+pub layer ClusterAdmission.Unlimited: ClusterAdmission {
+    fn try_acquire(
+        _queue: str,
+        _worker_id: str,
+        _now_ns: u64,
+        _lease_ttl_ns: u64,
+    ) -> AdmissionDecision fails { flatline.workflow.StoreError } {
+        AdmissionDecision.Allowed { permit_id: "" }
+    }
+
+    fn release(
+        _queue: str,
+        _permit_id: str,
+        _refund: bool,
+    ) fails { flatline.workflow.StoreError } {}
+}
+
+/// Per-queue cluster-wide concurrency and optional rate limit enforced by `ClusterAdmission.Memory`.
+@derive(Eq, Show)
+pub struct ClusterQueueLimit {
+    pub queue: str
+    pub max_in_flight: u64
+    pub rate_limit: Option<ratelimit.Config> = .None
+}
+
+priv struct ActivePermit {
+    worker_id: str
+    expires_at_ns: u64
+    reservation: Option<ratelimit.Reservation> = .None
+}
+
+priv struct QueueAdmissionBucket {
+    max_in_flight: u64
+    limiter: Option<ratelimit.Limiter> = .None
+    permits: std.BTreeMap<str, ActivePermit> = std.BTreeMap.new()
+}
+
+/// Mutable state backing `ClusterAdmissionStore` and `ClusterAdmission.Memory`.
+pub struct ClusterAdmissionState {
+    priv next_seq: u64 = 1
+    priv buckets: std.BTreeMap<str, QueueAdmissionBucket> = std.BTreeMap.new()
+}
+
+/// Owned linear handle to an in-memory cluster admission coordinator shared across runners.
+pub linear struct ClusterAdmissionStore {
+    priv state: std.sync.Shared<std.sync.Mutex<ClusterAdmissionState>>
+}
+
+/// Construct a validated `ClusterAdmissionStore` enforcing every `ClusterQueueLimit`.
+pub fn ClusterAdmissionStore.new(
+    limits: [ClusterQueueLimit],
+) -> ClusterAdmissionStore fails { RunnerError } {
+    let buckets: std.BTreeMap<str, QueueAdmissionBucket> = std.BTreeMap.new()
+    for lim in limits {
+        if lim.queue.is_empty() {
+            fail RunnerError.InvalidConfig { detail: "cluster limit queue name must not be empty" }
+        }
+        if buckets.contains(lim.queue) {
+            fail RunnerError.InvalidConfig { detail: "duplicate cluster limit for queue '${lim.queue}'" }
+        }
+        if lim.max_in_flight == 0 {
+            fail RunnerError.InvalidConfig { detail: "cluster limit '${lim.queue}': max_in_flight must be > 0" }
+        }
+        let limiter: Option<ratelimit.Limiter> = match lim.rate_limit {
+            .Some(rl) => {
+                if !rl.rate.is_unlimited() {
+                    if rl.rate.is_zero() {
+                        fail RunnerError.InvalidConfig {
+                            detail: "cluster limit '${lim.queue}': rate_limit.rate must not be zero"
+                        }
+                    }
+                    if rl.burst == 0 {
+                        fail RunnerError.InvalidConfig {
+                            detail: "cluster limit '${lim.queue}': rate_limit.burst must be > 0"
+                        }
+                    }
+                }
+                .Some(ratelimit.Limiter.new(rl))
+            }
+            .None => .None
+        }
+        buckets.insert(
+            lim.queue.clone(),
+            QueueAdmissionBucket {
+                max_in_flight: lim.max_in_flight
+                limiter
+                permits: std.BTreeMap.new()
+            },
+        )
+    }
+    ClusterAdmissionStore {
+        state: std.sync.Shared.new_mutex(ClusterAdmissionState { next_seq: 1, buckets })
+    }
+}
+
+/// Share the underlying mutex-guarded handle for wiring `ClusterAdmission.Memory`.
+pub fn ClusterAdmissionStore.handle(
+    s: ClusterAdmissionStore,
+) -> std.sync.Shared<std.sync.Mutex<ClusterAdmissionState>> {
+    s.state.share()
+}
+
+/// Return the count of unexpired active permits for `queue` at `now_ns`.
+pub fn ClusterAdmissionStore.active_permits(
+    s: ClusterAdmissionStore,
+    queue: str,
+    now_ns: u64,
+) -> u64 {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        let .Some(bucket) = st.buckets.remove(queue) else {
+            return 0u64
+        }
+        evict_expired_permits(mut bucket, now_ns)
+        let count = bucket.permits.len()
+        st.buckets.insert(queue.clone(), move bucket)
+        count
+    }
+}
+
+/// Release the underlying shared handle owned by `ClusterAdmissionStore`.
+pub fn ClusterAdmissionStore.close(move s: ClusterAdmissionStore) {
+    let ClusterAdmissionStore { state } = move s
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn evict_expired_permits(mut bucket: QueueAdmissionBucket, now_ns: u64) {
+    let expired: Vec<str> = []
+    bucket.permits.for_each { id, permit =>
+        if permit.expires_at_ns <= now_ns {
+            expired.push(id.clone())
+        }
+    }
+    for id in expired {
+        let _ = bucket.permits.remove(id)
+    }
+}
+
+priv fn earliest_expiry_wait_ns(bucket: QueueAdmissionBucket, now_ns: u64) -> u64 {
+    let earliest: u64 = std.u64.MAX
+    bucket.permits.for_each { _id, permit =>
+        if permit.expires_at_ns < earliest {
+            earliest = permit.expires_at_ns
+        }
+    }
+    if earliest == std.u64.MAX || earliest <= now_ns {
+        1_000_000
+    } else {
+        earliest - now_ns
+    }
+}
+
+/// Shared in-memory `ClusterAdmission` layer enforcing per-queue cluster concurrency
+/// ceilings, optional GCRA rate limits, and TTL lease expiry across multiple runner instances.
+pub layer ClusterAdmission.Memory(
+    move handle: std.sync.Shared<std.sync.Mutex<ClusterAdmissionState>>,
+): ClusterAdmission {
+    fn try_acquire(
+        queue: str,
+        worker_id: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+    ) -> AdmissionDecision fails { flatline.workflow.StoreError } {
+        if queue.is_empty() || worker_id.is_empty() || lease_ttl_ns == 0 {
+            fail flatline.workflow.StoreError.InvalidState {
+                detail: "invalid cluster admission acquire arguments"
+            }
+        }
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            let .Some(bucket) = st.buckets.remove(queue) else {
+                return AdmissionDecision.Allowed { permit_id: "" }
+            }
+            evict_expired_permits(mut bucket, now_ns)
+            if bucket.permits.len() >= bucket.max_in_flight {
+                let wait_ns = earliest_expiry_wait_ns(bucket, now_ns)
+                st.buckets.insert(queue.clone(), move bucket)
+                return AdmissionDecision.Denied { retry_after_ns: wait_ns }
+            }
+
+            let reservation: Option<ratelimit.Reservation> = match bucket.limiter {
+                .Some(lim_val) => {
+                    let lim = lim_val
+                    let dec = lim.reserve(now_ns, 0)
+                    bucket.limiter = .Some(move lim)
+                    match dec {
+                        .Reserved(r) => .Some(r)
+                        .Denied { retry_after_ns } => {
+                            st.buckets.insert(queue.clone(), move bucket)
+                            return AdmissionDecision.Denied {
+                                retry_after_ns: std.num.max(retry_after_ns, 1)
+                            }
+                        }
+                        .ExceedsBurst => {
+                            st.buckets.insert(queue.clone(), move bucket)
+                            return AdmissionDecision.Denied { retry_after_ns: 1_000_000 }
+                        }
+                    }
+                }
+                .None => .None
+            }
+
+            let seq = st.next_seq
+            st.next_seq = std.u64.saturating_add(st.next_seq, 1)
+            let permit_id = "$worker_id:$seq"
+            bucket.permits.insert(
+                permit_id.clone(),
+                ActivePermit {
+                    worker_id: worker_id.clone()
+                    expires_at_ns: std.u64.saturating_add(now_ns, lease_ttl_ns)
+                    reservation
+                },
+            )
+            st.buckets.insert(queue.clone(), move bucket)
+            AdmissionDecision.Allowed { permit_id }
+        }
+    }
+
+    fn release(
+        queue: str,
+        permit_id: str,
+        refund: bool,
+    ) fails { flatline.workflow.StoreError } {
+        if permit_id.is_empty() {
+            return
+        }
+        std.sync.Shared.with_mutex(handle) { mut st =>
+            let .Some(bucket) = st.buckets.remove(queue) else {
+                return
+            }
+            if bucket.permits.remove(permit_id) is .Some(permit) {
+                if refund && permit.reservation is .Some(res) {
+                    if bucket.limiter is .Some(lim_val) {
+                        let lim = lim_val
+                        lim.cancel(res.ready_at_ns, res)
+                        bucket.limiter = .Some(move lim)
+                    }
+                }
+            }
+            st.buckets.insert(queue.clone(), move bucket)
+        }
+    }
+}
+
+/// Poll `config.queue` once under `ClusterAdmission`, acquiring a leased cluster permit
+/// before claiming across all configured workflow definition versions and releasing or
+/// refunding the permit cleanly on exit.
+pub fn poll_queue_once_admitted(
+    config: QueueConfig,
+    worker_id: str,
+    limiter: Option<view ratelimit.AtomicLimiter>,
+    budget: Option<view schedule.RetryBudget>,
+    entropy: u64,
+) -> Stats needs {
+    flatline.workflow.Store,
+    ActivityExecutor,
+    ClusterAdmission,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { RunnerError } {
+    validate_poll_inputs(config, worker_id)?
+
+    match limiter {
+        .Some(lim) => {
+            if !lim.allow(wall_now_ns()) {
+                return Stats { rate_limited: 1 }
+            }
+        }
+        .None => {}
+    }
+
+    let decision = ClusterAdmission.try_acquire(
+        config.queue,
+        worker_id,
+        wall_now_ns(),
+        config.lease_ttl_ns,
+    ) catch {
+        err => fail RunnerError.Workflow(flatline.workflow.WorkflowError.Store(err))
+    }
+    let permit_id = match decision {
+        .Allowed { permit_id } => permit_id
+        .Denied { .. } => return Stats { cluster_rate_limited: 1 }
+    }
+
+    let maybe_ticket = claim_next_due_versions(config, worker_id, entropy) catch {
+        err => {
+            release_cluster_permit_best_effort(config.queue, permit_id, true)
+            fail err
+        }
+    }
+    let .Some(ticket) = move maybe_ticket else {
+        release_cluster_permit_best_effort(config.queue, permit_id, true)
+        return Stats {}
+    }
+
+    let exec_res = try execute_claimed_ticket(move ticket, config, budget, entropy)
+    release_cluster_permit_best_effort(config.queue, permit_id, false)
+    let report = exec_res?
+    stats_from_report(report)
+}

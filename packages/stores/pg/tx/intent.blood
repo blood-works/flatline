@@ -120,6 +120,30 @@ priv fn lock_intent_tx(
     decode_intent_row(rs, 0)?
 }
 
+/// Acquire `FOR UPDATE` on an intent row and sample authoritative `clock_timestamp()`
+/// strictly after the lock in a single PostgreSQL round-trip. When `injected` is true
+/// (deterministic test fixtures only), returns `injected_now_ns` instead of server time.
+priv fn lock_intent_with_clock_tx(
+    mut tx: pg.Conn,
+    idempotency_key: str,
+    injected: bool,
+    injected_now_ns: u64,
+) -> (flatline.workflow.ActivityIntent, u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
+    let rs = pg_query(
+        mut tx,
+        "WITH locked AS MATERIALIZED (SELECT $INTENT_COLS FROM intents i WHERE i.idempotency_key = $1 FOR UPDATE) SELECT locked.*, CASE WHEN $2 THEN $3 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS decision_stamp FROM locked",
+        [param_text(idempotency_key), param_bool(injected), param_u64(injected_now_ns)],
+        STMT_LOCK_INTENT_WITH_CLOCK,
+        pg.PrepareMode.Auto,
+    )?
+    if rs.rows.is_empty() {
+        fail flatline.workflow.StoreError.NotFound { key: idempotency_key.clone() }
+    }
+    let intent = decode_intent_row(rs, 0)?
+    let stamp = cell_u64(rs, 0, 20, "decision_stamp")?
+    (intent, stamp)
+}
+
 priv fn list_intents_conn(
     mut conn: pg.Conn,
     workflow_id: str,
@@ -156,7 +180,7 @@ priv fn claim_intent_tx(
     let binding = pg_query(
         mut tx,
         "SELECT definition_version, closure FROM workflows WHERE workflow_id = $1 FOR KEY SHARE",
-        [param_text(cur.workflow_id)], 0, pg.PrepareMode.None,
+        [param_text(cur.workflow_id)], STMT_CLAIM_INTENT_WORKFLOW, pg.PrepareMode.Auto,
     )?
     if binding.rows.is_empty() {
         fail flatline.workflow.StoreError.NotFound { key: cur.workflow_id.clone() }
@@ -199,10 +223,10 @@ priv fn claim_next_due_tx(
     }
     // Materialize the locked pick before taking the lease sample. Arithmetic
     // on the biased BIGINT runs in numeric to saturate the deadline safely.
-    let now_ns = lease_now_tx(mut tx, injected)?
+    let now_ns = if injected { flatline.workflow.lease_clock_ns()? } else { 0u64 }
     let rs = pg_query(
         mut tx,
-        "WITH picked AS MATERIALIZED (SELECT idempotency_key, next_attempt_at_ns FROM intents WHERE (queue = $1 AND status = 'Pending' AND attempt < 9223372036854775807 AND next_attempt_at_ns <= $2) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = intents.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $6 FOR KEY SHARE SKIP LOCKED) ORDER BY priority DESC, next_attempt_at_ns ASC, created_at_ns ASC, idempotency_key ASC LIMIT 1 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $5 THEN $2 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE intents SET status = 'InFlight', attempt = attempt + 1, lease_owner = $3, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $4::text::numeric)::bigint, updated_at_ns = decision.stamp FROM decision WHERE intents.idempotency_key = decision.idempotency_key AND decision.next_attempt_at_ns <= decision.stamp RETURNING intents.idempotency_key, intents.workflow_id, intents.workflow_revision, intents.cmd_index, intents.queue, intents.priority, intents.activity_name, intents.payload_json, intents.status, intents.attempt, intents.retry_attempt, intents.lease_owner, intents.lease_expires_at_ns, intents.next_attempt_at_ns, intents.progress_json, intents.output_json, intents.error_detail, intents.created_at_ns, intents.updated_at_ns, intents.retry_profile_json",
+        "WITH cutoff AS MATERIALIZED (SELECT CASE WHEN $5 THEN $2 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp), picked AS MATERIALIZED (SELECT idempotency_key, next_attempt_at_ns FROM intents WHERE (queue = $1 AND status = 'Pending' AND attempt < 9223372036854775807 AND next_attempt_at_ns <= (SELECT stamp FROM cutoff)) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = intents.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $6 FOR KEY SHARE SKIP LOCKED) ORDER BY priority DESC, next_attempt_at_ns ASC, created_at_ns ASC, idempotency_key ASC LIMIT 1 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $5 THEN $2 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE intents SET status = 'InFlight', attempt = attempt + 1, lease_owner = $3, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $4::text::numeric)::bigint, updated_at_ns = decision.stamp FROM decision WHERE intents.idempotency_key = decision.idempotency_key AND decision.next_attempt_at_ns <= decision.stamp RETURNING intents.idempotency_key, intents.workflow_id, intents.workflow_revision, intents.cmd_index, intents.queue, intents.priority, intents.activity_name, intents.payload_json, intents.status, intents.attempt, intents.retry_attempt, intents.lease_owner, intents.lease_expires_at_ns, intents.next_attempt_at_ns, intents.progress_json, intents.output_json, intents.error_detail, intents.created_at_ns, intents.updated_at_ns, intents.retry_profile_json",
         [param_text(queue), param_u64(now_ns), param_text(owner), param_text("$lease_ttl_ns"), param_bool(injected), param_i64(definition_version.to_i64())],
         STMT_CLAIM_NEXT_DUE,
         pg.PrepareMode.Auto,
@@ -251,8 +275,8 @@ priv fn heartbeat_intent_tx(
     lease_ttl_ns: u64,
     progress_json: Option<str>,
 ) -> flatline.workflow.ActivityIntent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
-    let cur = lock_intent_tx(mut tx, idempotency_key)?
-    let now_ns = lease_now_tx(mut tx, injected)?
+    let fallback = if injected { flatline.workflow.lease_clock_ns()? } else { 0u64 }
+    let (cur, now_ns) = lock_intent_with_clock_tx(mut tx, idempotency_key, injected, fallback)?
     flatline.workflow.validate_active_lease(cur, expected_attempt, owner, now_ns)?
     cur.lease_expires_at_ns = std.u64.saturating_add(now_ns, lease_ttl_ns)
     let updated_progress = progress_json is .Some(_)
@@ -298,9 +322,29 @@ priv fn update_intent_tx(
     audit: flatline.workflow.AuditEntry,
     injected: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
-    let cur = lock_intent_tx(mut tx, intent.idempotency_key)?
-    let next = flatline.workflow.prepare_intent_update(cur, expected_attempt, expected_owner, intent, lease_now_tx(mut tx, injected)?)?
-    let sig_ts = if next.updated_at_ns > 0 { next.updated_at_ns } else { audit.at_ns }
+    let fallback = if injected { flatline.workflow.lease_clock_ns()? } else { 0u64 }
+    let (cur, decision_ns) = lock_intent_with_clock_tx(mut tx, intent.idempotency_key, injected, fallback)?
+    let next = flatline.workflow.prepare_intent_update(cur, expected_attempt, expected_owner, intent, decision_ns)?
+    let stamped_audit = audit.clone()
+    let sig_ts = if !injected {
+        // Re-anchor retry backoff and audit/outbox timestamps to PostgreSQL server time
+        // so skewed worker clocks cannot bypass backoff or distort cross-host audit ordering.
+        if next.status == flatline.workflow.ActivityStatus.Pending {
+            let delay_ns = if intent.updated_at_ns > 0 {
+                std.u64.saturating_sub(intent.next_attempt_at_ns, intent.updated_at_ns)
+            } else {
+                0u64
+            }
+            next.next_attempt_at_ns = std.u64.saturating_add(decision_ns, delay_ns)
+        }
+        next.updated_at_ns = decision_ns
+        stamped_audit.at_ns = decision_ns
+        decision_ns
+    } else if next.updated_at_ns > 0 {
+        next.updated_at_ns
+    } else {
+        audit.at_ns
+    }
     let maybe_signal = flatline.workflow.intent_outbox_signal(next, sig_ts)?
 
     let _ = pg_exec(
@@ -324,7 +368,7 @@ priv fn update_intent_tx(
     if maybe_signal is .Some(sig) {
         insert_outbox_tx(mut tx, sig)?
     }
-    push_audit_tx(mut tx, next.workflow_id, audit)?
+    push_audit_tx(mut tx, next.workflow_id, stamped_audit)?
 }
 
 priv fn recover_expired_tx(
@@ -333,20 +377,20 @@ priv fn recover_expired_tx(
     injected: bool,
     limit: u64,
 ) -> Vec<flatline.workflow.ActivityIntent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { flatline.workflow.StoreError } {
-    let cutoff = lease_now_tx(mut tx, injected)?
+    let cutoff = if injected { flatline.workflow.lease_clock_ns()? } else { 0u64 }
     let lim = param_i64(clamp_limit_i64(limit))
     let rs = match workflow_id {
         .Some(wf) => pg_query(
             mut tx,
-            "SELECT $INTENT_COLS FROM intents WHERE status = 'InFlight' AND lease_expires_at_ns <= $1 AND workflow_id = $2 ORDER BY lease_expires_at_ns ASC, idempotency_key ASC LIMIT $3 FOR UPDATE SKIP LOCKED",
-            [param_u64(cutoff), param_text(wf), move lim],
+            "WITH cutoff AS MATERIALIZED (SELECT CASE WHEN $4 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp), picked AS MATERIALIZED (SELECT $INTENT_COLS FROM intents WHERE status = 'InFlight' AND lease_expires_at_ns <= (SELECT stamp FROM cutoff) AND workflow_id = $2 ORDER BY lease_expires_at_ns ASC, idempotency_key ASC LIMIT $3 FOR UPDATE SKIP LOCKED) SELECT picked.*, CASE WHEN $4 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS decision_stamp FROM picked",
+            [param_u64(cutoff), param_text(wf), move lim, param_bool(injected)],
             STMT_RECOVER_EXPIRED_WF,
             pg.PrepareMode.Auto,
         )?
         .None => pg_query(
             mut tx,
-            "SELECT $INTENT_COLS FROM intents WHERE status = 'InFlight' AND lease_expires_at_ns <= $1 ORDER BY lease_expires_at_ns ASC, idempotency_key ASC LIMIT $2 FOR UPDATE SKIP LOCKED",
-            [param_u64(cutoff), move lim],
+            "WITH cutoff AS MATERIALIZED (SELECT CASE WHEN $3 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp), picked AS MATERIALIZED (SELECT $INTENT_COLS FROM intents WHERE status = 'InFlight' AND lease_expires_at_ns <= (SELECT stamp FROM cutoff) ORDER BY lease_expires_at_ns ASC, idempotency_key ASC LIMIT $2 FOR UPDATE SKIP LOCKED) SELECT picked.*, CASE WHEN $3 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS decision_stamp FROM picked",
+            [param_u64(cutoff), move lim, param_bool(injected)],
             STMT_RECOVER_EXPIRED_ALL,
             pg.PrepareMode.Auto,
         )?
@@ -355,7 +399,7 @@ priv fn recover_expired_tx(
         return []
     }
 
-    let now_ns = lease_now_tx(mut tx, injected)?
+    let now_ns = cell_u64(rs, 0, 20, "decision_stamp")?
     let plans: Vec<(flatline.workflow.ActivityIntent, flatline.workflow.SignalRecord)> = Vec.with_capacity(rs.rows.len())
     let lock_wf_set: std.BTreeMap<str, bool> = std.BTreeMap.new()
     for row in 0..rs.rows.len() {

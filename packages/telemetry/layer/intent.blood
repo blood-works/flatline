@@ -19,6 +19,8 @@ priv fn instr_claim_intent(
             let mono_ns = std.sys.Clock.now()
             record_in_flight(recorder, intent.idempotency_key, intent.attempt, mono_ns)
             inc_counter(recorder.intents_claimed_total, METRIC_INTENTS_CLAIMED_TOTAL, [intent.queue.clone()])
+            let obs_ns = choose_observation_ns(intent.updated_at_ns, now_ns)
+            gauge_track_intent(recorder, intent, obs_ns)
             span.set_str("workflow_id", intent.workflow_id)
             span.set_str("queue", intent.queue)
             span.set_str("activity_name", intent.activity_name)
@@ -73,6 +75,8 @@ priv fn instr_claim_next_due(
                     let mono_ns = std.sys.Clock.now()
                     record_in_flight(recorder, intent.idempotency_key, intent.attempt, mono_ns)
                     inc_counter(recorder.intents_claimed_total, METRIC_INTENTS_CLAIMED_TOTAL, [intent.queue.clone()])
+                    let obs_ns = choose_observation_ns(intent.updated_at_ns, now_ns)
+                    gauge_track_intent(recorder, intent, obs_ns)
                     span.set_bool("claimed", true)
                     span.set_str("workflow_id", intent.workflow_id)
                     span.set_str("idempotency_key", intent.idempotency_key)
@@ -92,6 +96,8 @@ priv fn instr_claim_next_due(
                     .Some(intent)
                 }
                 .None => {
+                    let obs_ns = choose_observation_ns(now_ns, 0)
+                    recorder.refresh_gauges(obs_ns)
                     span.set_bool("claimed", false)
                     finish_span_ok(recorder, move span)
                     std.Log.debug(
@@ -112,6 +118,75 @@ priv fn instr_claim_next_due(
                 "claim_next_due failed",
                 [
                     std.log.Field.Str("queue", queue),
+                    std.log.Field.Str("owner", owner),
+                    std.log.Field.Str("error", err_msg),
+                ],
+            )
+            fail err
+        }
+    }
+}
+
+priv fn instr_heartbeat_intent(
+    recorder: Recorder,
+    idempotency_key: str,
+    expected_attempt: u64,
+    owner: str,
+    now_ns: u64,
+    lease_ttl_ns: u64,
+    progress_json: Option<str>,
+) -> flatline.workflow.ActivityIntent needs {
+    flatline.workflow.Store, std.sys.Clock, std.Log,
+} fails { flatline.workflow.StoreError } {
+    let span = start_store_span(recorder, "flatline.store.heartbeat_intent")
+    span.set_str("idempotency_key", idempotency_key)
+    span.set_str("owner", owner)
+    span.set_int("expected_attempt", u64_to_otel_i64(expected_attempt))
+    span.set_bool("has_progress", progress_json.is_some())
+    let res = try flatline.workflow.Store.heartbeat_intent(
+        idempotency_key,
+        expected_attempt,
+        owner,
+        now_ns,
+        lease_ttl_ns,
+        progress_json,
+    )
+    match res {
+        .Ok(updated) => {
+            let obs_ns = choose_observation_ns(updated.updated_at_ns, now_ns)
+            gauge_track_intent(recorder, updated, obs_ns)
+            span.set_str("workflow_id", updated.workflow_id)
+            span.set_str("queue", updated.queue)
+            finish_span_ok(recorder, move span)
+            if progress_json.is_some() {
+                std.Log.info(
+                    "activity intent heartbeated with progress",
+                    [
+                        std.log.Field.Str("workflow_id", updated.workflow_id),
+                        std.log.Field.Str("idempotency_key", updated.idempotency_key),
+                        std.log.Field.Str("queue", updated.queue),
+                        std.log.Field.Str("owner", owner),
+                    ],
+                )
+            } else {
+                std.Log.debug(
+                    "activity intent lease extended",
+                    [
+                        std.log.Field.Str("workflow_id", updated.workflow_id),
+                        std.log.Field.Str("idempotency_key", updated.idempotency_key),
+                        std.log.Field.Str("queue", updated.queue),
+                    ],
+                )
+            }
+            updated
+        }
+        .Err(err) => {
+            finish_span_err(recorder, move span, err)
+            let err_msg = std.text.show(err)
+            std.Log.warn(
+                "heartbeat_intent failed",
+                [
+                    std.log.Field.Str("idempotency_key", idempotency_key),
                     std.log.Field.Str("owner", owner),
                     std.log.Field.Str("error", err_msg),
                 ],
@@ -154,6 +229,8 @@ priv fn instr_update_intent(
                 }
                 .Pending | .InFlight | .Succeeded | .Failed => {}
             }
+            let obs_ns = choose_observation_ns(intent.updated_at_ns, audit.at_ns)
+            gauge_track_intent(recorder, intent, obs_ns)
             finish_span_ok(recorder, move span)
             if intent.status is .DeadLetter | .UnknownOutcome | .Failed {
                 std.Log.warn(
@@ -221,6 +298,8 @@ priv fn instr_reconcile_intent_record(
     )
     match res {
         .Ok(intent) => {
+            let obs_ns = choose_observation_ns(intent.updated_at_ns, now_ns)
+            gauge_track_intent(recorder, intent, obs_ns)
             let status_str = activity_status_label(intent.status)
             span.set_str("workflow_id", intent.workflow_id)
             span.set_str("queue", intent.queue)
@@ -270,6 +349,8 @@ priv fn instr_replay_dead_letter(
     let res = try flatline.workflow.Store.replay_dead_letter(idempotency_key, expected_attempt, now_ns, reason, evidence)
     match res {
         .Ok(intent) => {
+            let obs_ns = choose_observation_ns(intent.updated_at_ns, now_ns)
+            gauge_track_intent(recorder, intent, obs_ns)
             span.set_str("workflow_id", intent.workflow_id)
             span.set_str("queue", intent.queue)
             span.set_int("attempt", u64_to_otel_i64(intent.attempt))
@@ -323,6 +404,14 @@ priv fn instr_recover_expired(
         .Ok(recovered) => {
             remove_in_flight_intents(recorder, recovered.view_of())
             add_counter(recorder.unknown_outcomes_total, METRIC_UNKNOWN_OUTCOMES_TOTAL, ["lease_recovered"], recovered.len())
+            let obs_ns: u64 = 0
+            for item in recovered {
+                if item.updated_at_ns > obs_ns {
+                    obs_ns = item.updated_at_ns
+                }
+            }
+            let resolved_obs_ns = choose_observation_ns(obs_ns, now_ns)
+            gauge_track_intents(recorder, recovered.view_of(), resolved_obs_ns)
             span.set_int("recovered_count", u64_to_otel_i64(recovered.len()))
             finish_span_ok(recorder, move span)
             if !recovered.is_empty() {

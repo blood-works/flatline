@@ -90,17 +90,19 @@ priv fn claim_due_timers_tx(
     now_ns: u64,
     limit: u64,
     definition_version: u32,
+    injected: bool,
 ) -> Vec<flatline.workflow.TimerRecord> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { flatline.workflow.StoreError } {
     let rs = pg_query(
         mut tx,
-        "SELECT $TIMER_COLS FROM timers WHERE (status = 'Scheduled' AND fire_at_ns <= $1) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = timers.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $3 FOR KEY SHARE SKIP LOCKED) ORDER BY fire_at_ns ASC, timer_id ASC LIMIT $2 FOR UPDATE SKIP LOCKED",
-        [param_u64(now_ns), param_i64(clamp_limit_i64(limit)), param_i64(definition_version.to_i64())],
+        "WITH cutoff AS MATERIALIZED (SELECT CASE WHEN $4 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp), picked AS MATERIALIZED (SELECT $TIMER_COLS FROM timers WHERE (status = 'Scheduled' AND fire_at_ns <= (SELECT stamp FROM cutoff)) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = timers.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $3 FOR KEY SHARE SKIP LOCKED) ORDER BY fire_at_ns ASC, timer_id ASC LIMIT $2 FOR UPDATE SKIP LOCKED) SELECT picked.*, CASE WHEN $4 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS decision_stamp FROM picked",
+        [param_u64(now_ns), param_i64(clamp_limit_i64(limit)), param_i64(definition_version.to_i64()), param_bool(injected)],
         STMT_CLAIM_DUE_TIMERS,
         pg.PrepareMode.Auto,
     )?
     if rs.rows.is_empty() {
         return []
     }
+    let decision_ns = cell_u64(rs, 0, 11, "decision_stamp")?
 
     let plans: Vec<PlannedTimerFire> = Vec.with_capacity(rs.rows.len())
     let lock_wf_set: std.BTreeMap<str, bool> = std.BTreeMap.new()
@@ -116,18 +118,18 @@ priv fn claim_due_timers_tx(
             signal_name: timer.event_name.clone()
             payload_json: timer.payload_json.clone()
             status: flatline.workflow.SignalStatus.Pending
-            created_at_ns: now_ns
+            created_at_ns: decision_ns
         }
         match timer.kind {
             .OneShot => {
                 timer.status = flatline.workflow.TimerStatus.Fired
-                timer.updated_at_ns = now_ns
+                timer.updated_at_ns = decision_ns
             }
             .Cron { expr, missed } => {
                 let next_fire = flatline.workflow.next_cron_fire_ns(
                     expr,
                     fired_at_ns,
-                    now_ns,
+                    decision_ns,
                     missed,
                 ) catch {
                     err => fail flatline.workflow.StoreError.InvalidState {
@@ -138,11 +140,11 @@ priv fn claim_due_timers_tx(
                     .Some(next_ns) => {
                         timer.status = flatline.workflow.TimerStatus.Scheduled
                         timer.fire_at_ns = next_ns
-                        timer.updated_at_ns = now_ns
+                        timer.updated_at_ns = decision_ns
                     }
                     .None => {
                         timer.status = flatline.workflow.TimerStatus.Fired
-                        timer.updated_at_ns = now_ns
+                        timer.updated_at_ns = decision_ns
                     }
                 }
             }
@@ -192,7 +194,7 @@ priv fn claim_due_timers_tx(
                 seq: 0
                 workflow_id: updated.workflow_id.clone()
                 revision: wf_rev
-                at_ns: now_ns
+                at_ns: decision_ns
                 kind: flatline.workflow.AuditKind.TimerFired
                 event_name: updated.event_name.clone()
                 detail: "${updated.timer_id}@$fired_at_ns"

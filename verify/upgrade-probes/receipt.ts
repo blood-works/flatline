@@ -85,10 +85,14 @@ export async function probe(
           let intent: AnyRow = {};
           await withDemo(writer, db, {}, async (p: number) => {
             await submit(p, "receipt", false);
-            const old = await wait_for(p, path, (d) =>
-              d.intents.some(
-                (i: AnyRow) => i.activity_name === "charge_payment" && i.status === "Succeeded",
-              ),
+            const old = await wait_for(
+              p,
+              path,
+              (d) =>
+                d.envelope.status_tag === "Charging" &&
+                d.intents.some(
+                  (i: AnyRow) => i.activity_name === "charge_payment" && i.status === "Succeeded",
+                ),
             );
             assert(old.envelope.status_tag === "Charging");
             const intents = old.intents.filter((x: AnyRow) => x.activity_name === "charge_payment");
