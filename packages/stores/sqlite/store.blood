@@ -1,5 +1,21 @@
 namespace flatline.store.sqlite
 
+/// Sync strength for SQLite WAL durability (`PRAGMA synchronous = FULL`).
+@derive(Copy, Eq, Show)
+pub enum SyncDurability {
+    /// Ordered flush (`fdatasync` on Linux, `F_BARRIERFSYNC` on macOS).
+    Ordered
+    /// Full drive-cache flush (`PRAGMA fullfsync = ON`: `fsync` on Linux, `F_FULLFSYNC` on macOS).
+    FullFsync
+}
+
+/// Options for opening a file-backed SQLite `Store`.
+@derive(Copy, Eq, Show)
+pub struct OpenOptions {
+    pub isolated_v1: bool = false
+    pub sync: SyncDurability = .Ordered
+}
+
 /// Owned linear handle to a durable SQLite-backed `flatline.workflow.Store`.
 pub linear struct Store {
     priv db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>
@@ -23,9 +39,17 @@ priv fn is_wal_mode(mode: str) -> bool {
     (b0 == 'w' || b0 == 'W') && (b1 == 'a' || b1 == 'A') && (b2 == 'l' || b2 == 'L')
 }
 
+priv fn is_busy_store_error(err: flatline.workflow.StoreError) -> bool {
+    match err {
+        .Backend { detail } => detail.contains("Error.Busy")
+        _ => false
+    }
+}
+
 priv fn configure_wal_connection(
     mut db: bsqlite.Database,
     isolated_v1: bool,
+    fullfsync: bool,
 ) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     let rs = db.query("PRAGMA journal_mode = WAL") catch {
         err => fail map_bsqlite_err(err)
@@ -41,7 +65,12 @@ priv fn configure_wal_connection(
             detail: "failed to activate SQLite WAL journal_mode: got '$mode'"
         }
     }
-    sql_exec(mut db, "PRAGMA synchronous = FULL;")?
+    let sync_sql = if fullfsync {
+        "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;"
+    } else {
+        "PRAGMA synchronous = FULL;"
+    }
+    sql_exec(mut db, sync_sql)?
     init_schema(mut db, isolated_v1)?
 }
 
@@ -94,14 +123,26 @@ priv fn admit_writer(path: str, deadline: u64) -> bsqlite.Database
     }
 }
 
-/// Open (or create) a file-backed `Store` at `path` with verified WAL
-/// mode, `synchronous = FULL`, a 5-second busy timeout, and idempotent Flatline
-/// schema initialization.
+/// Open (or create) a file-backed `Store` at `path` with verified WAL mode,
+/// `synchronous = FULL`, parent-directory sync on creation, jittered 5-second
+/// busy contention handling, and idempotent Flatline schema init.
 pub fn Store.open(path: str, isolated_v1: bool = false) -> Store needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    Store.open_with_options(path, OpenOptions { isolated_v1 })?
+}
+
+/// Open (or create) a file-backed `Store` at `path` with explicit `OpenOptions`
+/// (including `SyncDurability.FullFsync` for drive-cache `F_FULLFSYNC`/`fsync` flushes).
+pub fn Store.open_with_options(
+    path: str,
+    options: OpenOptions,
+) -> Store needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let isolated_v1 = options.isolated_v1
+    let fullfsync = options.sync == .FullFsync
     // bsqlite's busy timeout applies only after open_rw succeeds. Serialise
     // writer admission, WAL setup and migration across cooperating processes.
     // Keep the lock file in place so waiters always agree on the same inode.
-    let parent = std.path.parent(path) ?? "."
+    let created_dir = false
+    let parent = std.path.parent(path) catch { NotFound => "." }
     if !parent.is_empty() && parent != "." {
         let exists = std.sys.Fs.exists(parent) catch { err => fail flatline.workflow.StoreError.Backend {
             detail: "check journal directory: ${std.text.show(err)}"
@@ -110,15 +151,57 @@ pub fn Store.open(path: str, isolated_v1: bool = false) -> Store needs { std.sys
             std.sys.Fs.make_dir_all(parent) catch { err => fail flatline.workflow.StoreError.Backend {
                 detail: "create journal directory: ${std.text.show(err)}"
             } }
+            created_dir = true
         }
     }
-    let deadline = std.u64.saturating_add(std.perf.now_ns(), 5_000_000_000)
+    let existed = std.sys.Fs.exists(path) catch { err => fail flatline.workflow.StoreError.Backend {
+        detail: "check journal path: ${std.text.show(err)}"
+    } }
+    let deadline = std.u64.saturating_add(std.perf.now_ns(), DEFAULT_BUSY_BUDGET_NS)
     let lock = lock_startup(path, deadline)?
     defer std.sys.Fs.Lock.release(move lock)
     let db = admit_writer(path, deadline)?
-    db.set_busy_timeout(std.time.seconds(5))
-    let init_res = try configure_wal_connection(mut db, isolated_v1)
+    // Keep PRAGMA busy_timeout at 5000ms for external inspection; begin_write_tx /
+    // begin_read_tx scope short per-attempt waits with jittered retries across the 5s budget.
+    db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
+    let init_res = try configure_wal_connection(mut db, isolated_v1, fullfsync)
     match init_res {
+        .Ok(()) => {
+            if !existed || created_dir {
+                let sync_res = try {
+                    sync_parent_dir(path)?
+                    if created_dir && !parent.is_empty() && parent != "." {
+                        sync_parent_dir(parent)?
+                    }
+                }
+                if sync_res is .Err(err) {
+                    bsqlite.Database.close(move db)
+                    fail err
+                }
+            }
+            Store {
+                db: std.sync.Shared.new_mutex(move db)
+            }
+        }
+        .Err(err) => {
+            bsqlite.Database.close(move db)
+            fail err
+        }
+    }
+}
+
+/// Open an existing file-backed SQLite journal in read-only mode (`PRAGMA query_only = ON`),
+/// verifying the Flatline schema-2 protocol without acquiring a write lock or running DDL.
+/// Pair with `Store.SqliteView` for fast, non-WAL-settled inspection and list queries.
+pub fn Store.open_read_only(path: str) -> Store needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let db = bsqlite.Database.open(path) catch {
+        err => fail map_bsqlite_err(err)
+    }
+    db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
+    let check_res = try {
+        with_read_tx_fast(mut db) { mut _tx => () }?
+    }
+    match check_res {
         .Ok(()) => Store {
             db: std.sync.Shared.new_mutex(move db)
         }
@@ -146,7 +229,7 @@ pub fn Store.open_memory() -> Store needs { std.sys.Fs } fails { flatline.workfl
     }
 }
 
-/// Share the underlying mutex-guarded `bsqlite.Database` handle for wiring `Store.Sqlite`.
+/// Share the underlying mutex-guarded `bsqlite.Database` handle for wiring `Store.Sqlite` or `Store.SqliteView`.
 pub fn Store.handle(s: Store) -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> {
     s.db.share()
 }
@@ -155,11 +238,16 @@ pub fn Store.handle(s: Store) -> std.sync.Shared<std.sync.Mutex<bsqlite.Database
 /// transaction while preserving `schema_meta`.
 pub fn Store.clear(s: Store) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
     std.sync.Shared.with_mutex(s.db) { mut db =>
-        db.transaction_immediate { mut tx =>
-            check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-            sql_exec(
-                mut tx,
-                """
+        begin_write_tx(mut db)?
+        let committed = false
+        defer {
+            if !committed {
+                rollback_if_open(mut db)
+            }
+        }
+        sql_exec(
+            mut db,
+            """
 DELETE FROM workflows;
 DELETE FROM intents;
 DELETE FROM timers;
@@ -169,13 +257,9 @@ DELETE FROM barrier_children;
 DELETE FROM queues;
 DELETE FROM audit_log;
 """,
-            ) catch {
-                err => fail TxStoreError { err }
-            }
-        } catch {
-            TxStoreError { err } => fail err
-            db_err => fail map_bsqlite_err(db_err)
-        }
+        )?
+        commit_tx(mut db)?
+        committed = true
     }
 }
 

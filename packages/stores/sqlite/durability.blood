@@ -1,0 +1,394 @@
+namespace flatline.store.sqlite
+
+priv const DEFAULT_BUSY_BUDGET_NS: u64 = 5_000_000_000
+priv const DEFAULT_BUSY_TIMEOUT_MS: i64 = 5000
+priv const PER_TRY_BUSY_TIMEOUT_MS: i64 = 250
+
+@derive(Copy, Eq)
+priv struct WalStamp {
+    size: u64 = 0
+    salt1: u64 = 0
+    salt2: u64 = 0
+    tail_s1: u64 = 0
+    tail_s2: u64 = 0
+}
+
+@derive(Copy)
+priv struct WalSettleCache {
+    valid: bool = false
+    stamp: WalStamp = WalStamp {}
+}
+
+priv fn decode_be_u32(bytes: [u8], off: u64) -> u64 {
+    ((bytes[off].to_u64() << 24)
+        | (bytes[off + 1].to_u64() << 16)
+        | (bytes[off + 2].to_u64() << 8)
+        | bytes[off + 3].to_u64())
+}
+
+priv fn read_wal_stamp(wal_path: str, fd: std.os.Fd) -> Option<WalStamp> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(wal_path) else { return .None }
+    let size = st.len
+    if size < 32 {
+        return .Some(WalStamp { size })
+    }
+    let .Ok(head) = try std.sys.Fs.read_exact_at(fd, 0, 32) else { return .None }
+    let h = head.view_of()
+    let page_size = decode_be_u32(h, 8)
+    let salt1 = decode_be_u32(h, 16)
+    let salt2 = decode_be_u32(h, 20)
+    let stride = if page_size >= 512 && page_size <= 65536 { 24 + page_size } else { 0 }
+    if stride == 0 || size < 32 + stride {
+        return .Some(WalStamp { size, salt1, salt2 })
+    }
+    let frames = (size - 32) / stride
+    let last_off = 32 + (frames - 1) * stride
+    let .Ok(tail) = try std.sys.Fs.read_exact_at(fd, last_off, 24) else { return .None }
+    let t = tail.view_of()
+    .Some(WalStamp {
+        size
+        salt1
+        salt2
+        tail_s1: decode_be_u32(t, 16)
+        tail_s2: decode_be_u32(t, 20)
+    })
+}
+
+priv fn sync_parent_dir(path: str) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    let dir = if parent.is_empty() { "." } else { parent }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch {
+        err => fail flatline.workflow.StoreError.Backend {
+            detail: "sync journal directory: ${std.text.show(err)}"
+        }
+    }
+}
+
+priv fn resolve_db_wal_path(
+    handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>,
+) -> str needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(handle) { mut db =>
+        match try db.query("PRAGMA database_list") {
+            .Ok(rs) => {
+                if rs.is_empty() {
+                    ""
+                } else {
+                    match try cell_str(rs, 0, 2, "database_list.file") {
+                        .Ok(file_path) => {
+                            if file_path.is_empty() || file_path == ":memory:" {
+                                ""
+                            } else {
+                                "$file_path-wal"
+                            }
+                        }
+                        .Err(_) => ""
+                    }
+                }
+            }
+            .Err(_) => ""
+        }
+    }
+}
+
+priv fn resolve_db_fullfsync(
+    handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>,
+) -> bool needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(handle) { mut db =>
+        match try db.query("PRAGMA fullfsync") {
+            .Ok(rs) => {
+                if rs.is_empty() {
+                    false
+                } else {
+                    match try cell_i64(rs, 0, 0, "fullfsync") {
+                        .Ok(v) => v != 0
+                        .Err(_) => false
+                    }
+                }
+            }
+            .Err(_) => false
+        }
+    }
+}
+
+/// Flush any visible but unflushed `-wal` frames left by a killed writer before
+/// returning observed state or confirming a zero-change idempotent commit.
+/// Caches the settled `(size, wal_header, last_frame_header)` stamp so repeated
+/// reads against an unchanged WAL avoid redundant `fsync` calls.
+priv fn settle_wal_cached(
+    wal_path: str,
+    fullfsync: bool,
+    cache: std.sync.Shared<std.sync.Mutex<WalSettleCache>>,
+) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    if wal_path.is_empty() {
+        return
+    }
+    let fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.ReadWrite) catch {
+        err => {
+            if err.kind == std.sys.IoKind.NotFound {
+                return
+            }
+            fail flatline.workflow.StoreError.Backend {
+                detail: "open sqlite wal for settle: ${std.text.show(err)}"
+            }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stamp = read_wal_stamp(wal_path, fd)
+    let need_dir_sync = true
+    if stamp is .Some(s) {
+        let already_settled = std.sync.Shared.with_mutex(cache) { mut c =>
+            if c.valid && c.stamp == s {
+                true
+            } else {
+                need_dir_sync = !c.valid || c.stamp.salt1 != s.salt1 || c.stamp.salt2 != s.salt2
+                false
+            }
+        }
+        if already_settled {
+            return
+        }
+    }
+    let sync_mode = if fullfsync {
+        std.os.SyncMode.Stable
+    } else {
+        std.os.SyncMode.Ordered
+    }
+    std.sys.Fs.sync(fd, sync_mode) catch {
+        err => fail flatline.workflow.StoreError.Backend {
+            detail: "sync sqlite wal: ${std.text.show(err)}"
+        }
+    }
+    if need_dir_sync {
+        sync_parent_dir(wal_path)?
+    }
+    if stamp is .Some(s) {
+        std.sync.Shared.with_mutex(cache) { mut c =>
+            c.valid = true
+            c.stamp = s
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn busy_jitter_ns(attempt: u64, now_ns: u64) -> u64 {
+    // Stagger competing OS processes (2ms..34ms) to break lockstep convoys on WAL write locks.
+    let mixed = (now_ns ^ (attempt * 0x9e37_79b9_7f4a_7c15)) * 0xbf58_476d_1ce4_e5b9
+    let spread = (mixed >> 32) % 32_000_000
+    2_000_000 + spread
+}
+
+priv fn wait_busy_jitter(deadline: u64, attempt: u64) -> bool {
+    let now = std.perf.now_ns()
+    if now >= deadline {
+        return false
+    }
+    let delay = std.num.min(deadline - now, busy_jitter_ns(attempt, now))
+    let flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
+    let _ = flag.wait_timeout(delay)
+    true
+}
+
+priv fn rollback_if_open(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if !db.is_in_transaction() {
+        return
+    }
+    match try db.exec("ROLLBACK") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Acquire an immediate SQLite write lock with bounded jittered retry on `Error.Busy`
+/// and validate the schema-2 journal protocol inside the transaction.
+priv fn begin_write_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    db.set_busy_timeout(std.time.millis(PER_TRY_BUSY_TIMEOUT_MS))
+    defer db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
+    let deadline: u64 = 0
+    for attempt in 1u64..=2000 {
+        let res = try db.exec("BEGIN IMMEDIATE")
+        match res {
+            .Ok(_) => {
+                let proto = try check_protocol(mut db)
+                match proto {
+                    .Ok(()) => return
+                    .Err(err) => {
+                        rollback_if_open(mut db)
+                        fail err
+                    }
+                }
+            }
+            .Err(bsqlite.Error.Busy) => {
+                if deadline == 0 {
+                    deadline = std.u64.saturating_add(std.perf.now_ns(), DEFAULT_BUSY_BUDGET_NS)
+                }
+                if !wait_busy_jitter(deadline, attempt) {
+                    fail map_bsqlite_err(bsqlite.Error.Busy)
+                }
+            }
+            .Err(err) => fail map_bsqlite_err(err)
+        }
+    }
+    fail map_bsqlite_err(bsqlite.Error.Busy)
+}
+
+/// Pin a SQLite read snapshot and validate the schema-2 journal protocol with
+/// bounded jittered retry on `Error.Busy`.
+priv fn begin_read_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    db.set_busy_timeout(std.time.millis(PER_TRY_BUSY_TIMEOUT_MS))
+    defer db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
+    let deadline: u64 = 0
+    for attempt in 1u64..=2000 {
+        let started = try db.exec("BEGIN")
+        match started {
+            .Ok(_) => {
+                let rows_res = try db.query_params("SELECT key, value FROM schema_meta", [])
+                match rows_res {
+                    .Ok(rows) => {
+                        let marker = flatline.workflow.JournalProtocol {}
+                        for row in 0..rows.len() {
+                            let k = cell_str(rows, row, 0, "key") catch {
+                                err => {
+                                    rollback_if_open(mut db)
+                                    fail err
+                                }
+                            }
+                            let v = cell_str(rows, row, 1, "value") catch {
+                                err => {
+                                    rollback_if_open(mut db)
+                                    fail err
+                                }
+                            }
+                            flatline.workflow.journal_marker(mut marker, k, v)
+                        }
+                        let _ = flatline.workflow.needs_journal_install(marker, false) catch {
+                            err => {
+                                rollback_if_open(mut db)
+                                fail err
+                            }
+                        }
+                        return
+                    }
+                    .Err(bsqlite.Error.Busy) => {
+                        rollback_if_open(mut db)
+                        if deadline == 0 {
+                            deadline = std.u64.saturating_add(std.perf.now_ns(), DEFAULT_BUSY_BUDGET_NS)
+                        }
+                        if !wait_busy_jitter(deadline, attempt) {
+                            fail map_bsqlite_err(bsqlite.Error.Busy)
+                        }
+                    }
+                    .Err(err) => {
+                        rollback_if_open(mut db)
+                        fail map_bsqlite_err(err)
+                    }
+                }
+            }
+            .Err(bsqlite.Error.Busy) => {
+                if deadline == 0 {
+                    deadline = std.u64.saturating_add(std.perf.now_ns(), DEFAULT_BUSY_BUDGET_NS)
+                }
+                if !wait_busy_jitter(deadline, attempt) {
+                    fail map_bsqlite_err(bsqlite.Error.Busy)
+                }
+            }
+            .Err(err) => fail map_bsqlite_err(err)
+        }
+    }
+    fail map_bsqlite_err(bsqlite.Error.Busy)
+}
+
+priv fn commit_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { flatline.workflow.StoreError } {
+    let _ = db.exec("COMMIT") catch { err => fail map_bsqlite_err(err) }
+}
+
+priv fn record_wal_settled(
+    wal_path: str,
+    cache: std.sync.Shared<std.sync.Mutex<WalSettleCache>>,
+) needs { std.sys.Fs } {
+    if wal_path.is_empty() {
+        return
+    }
+    let .Ok(fd) = try std.sys.Fs.open(wal_path, std.sys.OpenHow.Read) else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    if read_wal_stamp(wal_path, fd) is .Some(s) {
+        std.sync.Shared.with_mutex(cache) { mut c =>
+            c.valid = true
+            c.stamp = s
+        }
+    }
+}
+
+/// Run an immediate SQLite write transaction with bounded jittered retry on
+/// `bsqlite.Error.Busy`, settling `-wal` if the transaction confirmed state
+/// without writing new rows (e.g., deduplicated start or duplicate signal).
+@inline
+priv fn with_write_tx<T>(
+    mut db: bsqlite.Database,
+    wal_path: str,
+    fullfsync: bool,
+    cache: std.sync.Shared<std.sync.Mutex<WalSettleCache>>,
+    body: (mut bsqlite.Database) -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { flatline.workflow.StoreError, E } {
+    let before = db.total_changes()
+    begin_write_tx(mut db)?
+    let committed = false
+    defer {
+        if !committed {
+            rollback_if_open(mut db)
+        }
+    }
+    let val = body(mut db)?
+    commit_tx(mut db)?
+    committed = true
+    if db.total_changes() == before {
+        settle_wal_cached(wal_path, fullfsync, cache)?
+    } else {
+        record_wal_settled(wal_path, cache)
+    }
+    val
+}
+
+/// Run a SQLite read transaction with bounded jittered retry on `bsqlite.Error.Busy`,
+/// settling `-wal` before returning so observed state survives power loss.
+@inline
+priv fn with_read_tx<T>(
+    mut db: bsqlite.Database,
+    wal_path: str,
+    fullfsync: bool,
+    cache: std.sync.Shared<std.sync.Mutex<WalSettleCache>>,
+    body: (mut bsqlite.Database) -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { flatline.workflow.StoreError, E } {
+    begin_read_tx(mut db)?
+    let committed = false
+    defer {
+        if !committed {
+            rollback_if_open(mut db)
+        }
+    }
+    let val = body(mut db)?
+    commit_tx(mut db)?
+    committed = true
+    settle_wal_cached(wal_path, fullfsync, cache)?
+    val
+}
+
+/// Run a non-WAL-settled SQLite read transaction with bounded jittered retry on
+/// `bsqlite.Error.Busy` (used by `Store.SqliteView` and read-only startup checks).
+@inline
+priv fn with_read_tx_fast<T>(
+    mut db: bsqlite.Database,
+    body: (mut bsqlite.Database) -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { flatline.workflow.StoreError, E } {
+    begin_read_tx(mut db)?
+    let committed = false
+    defer {
+        if !committed {
+            rollback_if_open(mut db)
+        }
+    }
+    let val = body(mut db)?
+    commit_tx(mut db)?
+    committed = true
+    val
+}

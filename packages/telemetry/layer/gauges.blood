@@ -1,0 +1,330 @@
+namespace flatline.telemetry
+
+priv struct GaugeEntry {
+    queue: str
+    timestamp_ns: u64
+    seq: u64
+}
+
+priv struct GaugeOrderItem {
+    key: str
+    seq: u64
+}
+
+priv struct BoundedGaugeMap {
+    max_entries: u64
+    next_seq: u64
+    entries: std.BTreeMap<str, GaugeEntry>
+    order: std.VecDeque<GaugeOrderItem>
+}
+
+priv struct OperationalGaugeState {
+    max_queues: u64
+    pending: BoundedGaugeMap
+    in_flight_leases: BoundedGaugeMap
+    unresolved: BoundedGaugeMap
+    known_queues: std.BTreeMap<str, bool>
+}
+
+priv struct QueueGaugeSnapshot {
+    queue: str
+    oldest_pending_age_secs: f64
+    expired_leases: i64
+    oldest_unresolved_age_secs: f64
+    unresolved_count: i64
+}
+
+priv fn new_bounded_gauge_map(max_entries: u64) -> BoundedGaugeMap {
+    BoundedGaugeMap {
+        max_entries
+        next_seq: 1
+        entries: std.BTreeMap.new()
+        order: std.VecDeque.new()
+    }
+}
+
+priv fn new_operational_gauge_state(max_entries: u64) -> OperationalGaugeState {
+    OperationalGaugeState {
+        max_queues: max_entries
+        pending: new_bounded_gauge_map(max_entries)
+        in_flight_leases: new_bounded_gauge_map(max_entries)
+        unresolved: new_bounded_gauge_map(max_entries)
+        known_queues: std.BTreeMap.new()
+    }
+}
+
+priv fn gauge_order_item_live(map: BoundedGaugeMap, item: GaugeOrderItem) -> bool {
+    match map.entries.get_view(item.key) {
+        .Some(entry) => entry.seq == item.seq
+        .None => false
+    }
+}
+
+priv fn compact_gauge_map(mut map: BoundedGaugeMap) {
+    if map.entries.is_empty() {
+        map.order.clear()
+        return
+    }
+    while true {
+        let should_pop = match map.order.front() {
+            .Some(front_item) => !gauge_order_item_live(map, front_item)
+            .None => false
+        }
+        if !should_pop {
+            break
+        }
+        let _ = map.order.pop_front()
+    }
+    let threshold = std.u64.saturating_mul(map.max_entries, 2)
+    if map.order.len() > threshold {
+        let compacted: std.VecDeque<GaugeOrderItem> = std.VecDeque.with_capacity(map.entries.len())
+        while true {
+            let .Some(item) = map.order.pop_front() else {
+                break
+            }
+            if gauge_order_item_live(map, item) {
+                compacted.push_back(move item)
+            }
+        }
+        map.order = move compacted
+    }
+}
+
+priv fn gauge_map_upsert(mut map: BoundedGaugeMap, move key: str, move queue: str, timestamp_ns: u64) {
+    let seq = map.next_seq
+    map.next_seq = std.u64.saturating_add(map.next_seq, 1)
+    if !map.entries.contains(key) {
+        while map.entries.len() >= map.max_entries {
+            let .Some(oldest) = map.order.pop_front() else {
+                break
+            }
+            if gauge_order_item_live(map, oldest) {
+                let _ = map.entries.remove(oldest.key)
+            }
+        }
+    }
+    map.entries.insert(key.clone(), GaugeEntry { queue: move queue, timestamp_ns, seq })
+    map.order.push_back(GaugeOrderItem { key: move key, seq })
+    compact_gauge_map(mut map)
+}
+
+priv fn gauge_map_remove(mut map: BoundedGaugeMap, key: str) {
+    let _ = map.entries.remove(key)
+    compact_gauge_map(mut map)
+}
+
+priv fn gauge_map_clear(mut map: BoundedGaugeMap) {
+    map.entries = std.BTreeMap.new()
+    map.order.clear()
+}
+
+priv fn register_queue(mut state: OperationalGaugeState, queue: str) {
+    if queue.is_empty() {
+        return
+    }
+    if state.known_queues.contains(queue) {
+        return
+    }
+    if state.known_queues.len() < state.max_queues {
+        state.known_queues.insert(queue.clone(), true)
+    }
+}
+
+priv fn apply_intent_to_state(
+    mut state: OperationalGaugeState,
+    intent: flatline.workflow.ActivityIntent,
+) {
+    register_queue(mut state, intent.queue)
+    gauge_map_remove(mut state.pending, intent.idempotency_key)
+    gauge_map_remove(mut state.in_flight_leases, intent.idempotency_key)
+    gauge_map_remove(mut state.unresolved, intent.idempotency_key)
+    match intent.status {
+        .Pending => {
+            let ready_ns = if intent.next_attempt_at_ns > 0 {
+                intent.next_attempt_at_ns
+            } else {
+                intent.created_at_ns
+            }
+            gauge_map_upsert(
+                mut state.pending,
+                intent.idempotency_key.clone(),
+                intent.queue.clone(),
+                ready_ns,
+            )
+        }
+        .InFlight => {
+            gauge_map_upsert(
+                mut state.in_flight_leases,
+                intent.idempotency_key.clone(),
+                intent.queue.clone(),
+                intent.lease_expires_at_ns,
+            )
+        }
+        .UnknownOutcome => {
+            gauge_map_upsert(
+                mut state.unresolved,
+                intent.idempotency_key.clone(),
+                intent.queue.clone(),
+                intent.updated_at_ns,
+            )
+        }
+        .Succeeded | .Failed | .DeadLetter => {}
+    }
+}
+
+priv fn snapshot_operational_gauges(
+    state: OperationalGaugeState,
+    now_ns: u64,
+) -> Vec<QueueGaugeSnapshot> {
+    let queues: Vec<str> = []
+    state.known_queues.for_each { q, _ =>
+        queues.push(q.clone())
+    }
+    let snapshots: Vec<QueueGaugeSnapshot> = []
+    for queue in queues {
+        let oldest_pending_ns: u64 = 0
+        state.pending.entries.for_each { _k, entry =>
+            if entry.queue == queue {
+                let age = std.u64.saturating_sub(now_ns, entry.timestamp_ns)
+                if age > oldest_pending_ns {
+                    oldest_pending_ns = age
+                }
+            }
+        }
+        let expired: i64 = 0
+        state.in_flight_leases.entries.for_each { _k, entry =>
+            if entry.queue == queue && entry.timestamp_ns > 0 && entry.timestamp_ns <= now_ns {
+                expired = std.i64.saturating_add(expired, 1)
+            }
+        }
+        let oldest_unresolved_ns: u64 = 0
+        let unresolved_count: i64 = 0
+        state.unresolved.entries.for_each { _k, entry =>
+            if entry.queue == queue {
+                unresolved_count = std.i64.saturating_add(unresolved_count, 1)
+                let age = std.u64.saturating_sub(now_ns, entry.timestamp_ns)
+                if age > oldest_unresolved_ns {
+                    oldest_unresolved_ns = age
+                }
+            }
+        }
+        snapshots.push(QueueGaugeSnapshot {
+            queue: queue.clone()
+            oldest_pending_age_secs: oldest_pending_ns.to_f64() / NANOS_PER_SECOND_F64
+            expired_leases: expired
+            oldest_unresolved_age_secs: oldest_unresolved_ns.to_f64() / NANOS_PER_SECOND_F64
+            unresolved_count
+        })
+    }
+    snapshots
+}
+
+priv fn publish_gauge_snapshots(r: Recorder, snapshots: [QueueGaugeSnapshot]) {
+    for snap in snapshots {
+        let r1 = try r.queue_oldest_pending_age_seconds.set(
+            [snap.queue.clone()],
+            snap.oldest_pending_age_secs,
+        )
+        let _ = r1.is_ok()
+        let r2 = try r.expired_leases_backlog.set(
+            [snap.queue.clone()],
+            snap.expired_leases,
+        )
+        let _ = r2.is_ok()
+        let r3 = try r.oldest_unresolved_age_seconds.set(
+            [snap.queue.clone()],
+            snap.oldest_unresolved_age_secs,
+        )
+        let _ = r3.is_ok()
+        let r4 = try r.unresolved_intents.set(
+            [snap.queue.clone()],
+            snap.unresolved_count,
+        )
+        let _ = r4.is_ok()
+    }
+}
+
+priv fn choose_observation_ns(primary_ns: u64, fallback_ns: u64) -> u64 needs { std.sys.Clock } {
+    if primary_ns > 0 {
+        return primary_ns
+    }
+    if fallback_ns > 0 {
+        return fallback_ns
+    }
+    wall_now_ns()
+}
+
+/// Recompute and publish all live operational Prometheus gauges at `now_ns` (UTC Unix epoch nanoseconds).
+pub fn Recorder.refresh_gauges(r: Recorder, now_ns: u64) {
+    let snapshots = std.sync.Shared.with_mutex(r.operational) { mut state =>
+        snapshot_operational_gauges(state, now_ns)
+    }
+    publish_gauge_snapshots(r, snapshots.view_of())
+}
+
+/// Hydrate live pending, in-flight, and unresolved intent gauges from the authoritative `Store`
+/// (e.g., on process startup or periodic multi-host scrape sync) and publish gauges at `now_ns`.
+pub fn Recorder.sync_from_store(
+    r: Recorder,
+    now_ns: u64,
+    limit: u64,
+) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let pending = flatline.workflow.Store.review_page(
+        flatline.workflow.ActivityStatus.Pending,
+        .None,
+        .None,
+        .None,
+        limit,
+    )?
+    let in_flight = flatline.workflow.Store.review_page(
+        flatline.workflow.ActivityStatus.InFlight,
+        .None,
+        .None,
+        .None,
+        limit,
+    )?
+    let unresolved = flatline.workflow.Store.list_unknown_outcomes(.None, limit)?
+
+    let snapshots = std.sync.Shared.with_mutex(r.operational) { mut state =>
+        gauge_map_clear(mut state.pending)
+        gauge_map_clear(mut state.in_flight_leases)
+        gauge_map_clear(mut state.unresolved)
+        for item in pending {
+            apply_intent_to_state(mut state, item)
+        }
+        for item in in_flight {
+            apply_intent_to_state(mut state, item)
+        }
+        for item in unresolved {
+            apply_intent_to_state(mut state, item)
+        }
+        snapshot_operational_gauges(state, now_ns)
+    }
+    publish_gauge_snapshots(r, snapshots.view_of())
+}
+
+priv fn gauge_track_intents(
+    r: Recorder,
+    intents: [flatline.workflow.ActivityIntent],
+    now_ns: u64,
+) {
+    let snapshots = std.sync.Shared.with_mutex(r.operational) { mut state =>
+        for item in intents {
+            apply_intent_to_state(mut state, item)
+        }
+        snapshot_operational_gauges(state, now_ns)
+    }
+    publish_gauge_snapshots(r, snapshots.view_of())
+}
+
+priv fn gauge_track_intent(
+    r: Recorder,
+    intent: flatline.workflow.ActivityIntent,
+    now_ns: u64,
+) {
+    let snapshots = std.sync.Shared.with_mutex(r.operational) { mut state =>
+        apply_intent_to_state(mut state, intent)
+        snapshot_operational_gauges(state, now_ns)
+    }
+    publish_gauge_snapshots(r, snapshots.view_of())
+}

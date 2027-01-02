@@ -1,0 +1,167 @@
+namespace flatline.runner
+
+test "ClusterAdmission.Memory enforces cross-runner concurrency, rate limits, refund on idle, and TTL expiry" {
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let admission = ClusterAdmissionStore.new([
+        ClusterQueueLimit {
+            queue: "cluster-q"
+            max_in_flight: 1
+        },
+        ClusterQueueLimit {
+            queue: "rate-q"
+            max_in_flight: 4
+            rate_limit: .Some(ratelimit.Config {
+                rate: ratelimit.Rate.per_second(1)
+                burst: 1
+            })
+        },
+    ])?
+    defer ClusterAdmissionStore.close(move admission)
+
+    let probe = std.sync.Shared.new_mutex(ConcurrencyProbeState {})
+    defer std.sync.Shared.release_mutex(move probe)
+    let sigs = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move sigs)
+    let done = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move done)
+
+    // 1. Direct TTL expiry & refund checks on ClusterAdmission.Memory.
+    provide {
+        std.tasks.PoolTasks
+        std.sys.Clock.Test
+        flatline.workflow.Store.Memory(store.handle())
+        ClusterAdmission.Memory(admission.handle())
+        ConcurrencyProbeExecutor(probe.share(), 100, done.share())
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let t0 = wall_now_ns()
+        let first = ClusterAdmission.try_acquire("cluster-q", "crashed-node", t0, 1_000_000_000)?
+        assert first is .Allowed { .. }
+        assert admission.active_permits("cluster-q", t0) == 1
+        assert (ClusterAdmission.try_acquire("cluster-q", "node-2", t0 + 500_000_000, 1_000_000_000)?) is .Denied { .. }
+        let recovered = ClusterAdmission.try_acquire("cluster-q", "node-2", t0 + 1_500_000_000, 1_000_000_000)?
+        let .Allowed { permit_id } = recovered else {
+            assert false
+            return
+        }
+        ClusterAdmission.release("cluster-q", permit_id, false)?
+        assert admission.active_permits("cluster-q", t0 + 1_500_000_000) == 0
+
+        let r1 = ClusterAdmission.try_acquire("rate-q", "n1", t0, 1_000_000_000)?
+        let .Allowed { permit_id: p1 } = r1 else {
+            assert false
+            return
+        }
+        ClusterAdmission.release("rate-q", p1, true)?
+        let r2 = ClusterAdmission.try_acquire("rate-q", "n2", t0, 1_000_000_000)?
+        let .Allowed { permit_id: p2 } = r2 else {
+            assert false
+            return
+        }
+        ClusterAdmission.release("rate-q", p2, false)?
+        assert (ClusterAdmission.try_acquire("rate-q", "n3", t0, 1_000_000_000)?) is .Denied { .. }
+
+        // Direct poll_queue_once_admitted respects cluster rate limits and refunds on idle.
+        let idle_st = poll_queue_once_admitted(
+            QueueConfig {
+                queue: "cluster-q"
+                retry_policy: policy.clone()
+                lease_ttl_ns: 5_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+            },
+            "direct-worker",
+            .None,
+            .None,
+            1,
+        )?
+        assert idle_st.claimed == 0 && idle_st.cluster_rate_limited == 0
+        assert admission.active_permits("cluster-q", t0) == 0
+        let denied_st = poll_queue_once_admitted(
+            QueueConfig {
+                queue: "rate-q"
+                retry_policy: policy.clone()
+                lease_ttl_ns: 5_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+            },
+            "direct-worker",
+            .None,
+            .None,
+            2,
+        )?
+        assert denied_st.cluster_rate_limited == 1
+    }
+
+    // 2. Two independent runner instances (each max_concurrency=2) sharing ClusterAdmission(max_in_flight=1)
+    //    must process all 4 items with cluster-wide peak concurrency strictly == 1.
+    provide {
+        std.tasks.PoolTasks
+        std.sys.Clock.Live
+        flatline.workflow.Store.Memory(store.handle())
+        ClusterAdmission.Memory(admission.handle())
+        ConcurrencyProbeExecutor(probe.share(), 4, done.share())
+        VersionSignalDriver(sigs.share(), 0, done.share())
+    } {
+        for i in 0u64..4 {
+            let _ = seed_versioned_work("wf-cl-$i", 1, "cluster-q", false, false)?
+        }
+
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let cfg_a = Config {
+            worker_id: "runner-a"
+            queues: [QueueConfig {
+                queue: "cluster-q"
+                max_concurrency: 2
+                lease_ttl_ns: 5_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy.clone()
+                poll_interval_ns: 5_000_000
+            }]
+            reaper_interval_ns: 500_000_000
+            timer_interval_ns: 500_000_000
+            signal_interval_ns: 500_000_000
+        }
+        let cfg_b = cfg_a.clone()
+        cfg_b.worker_id = "runner-b"
+
+        let stats_a = Stats {}
+        let stats_b = Stats {}
+        scope {
+            let task_a = fork {
+                let s = stop.share()
+                defer std.tasks.CancelSource.close(move s)
+                run_until_cancelled_admitted(cfg_a, s)?
+            }
+            let task_b = fork {
+                let s = stop.share()
+                defer std.tasks.CancelSource.close(move s)
+                run_until_cancelled_admitted(cfg_b, s)?
+            }
+            let obs = fork {
+                let s = stop.share()
+                defer std.tasks.CancelSource.close(move s)
+                defer s.cancel()
+                let d = done.share()
+                defer std.tasks.CancelSource.close(move d)
+                let _ = d.token().wait_timeout(5_000_000_000)
+            }
+            let res_a = std.tasks.Task.join(move task_a)
+            let res_b = std.tasks.Task.join(move task_b)
+            std.tasks.Task.join_ok(move obs)
+            stats_a = res_a?
+            stats_b = res_b?
+        }
+
+        let (peak, executed) = std.sync.Shared.with_mutex(probe) { mut st =>
+            (st.peak_in_flight, st.executed)
+        }
+        assert executed == 4
+        assert peak == 1
+        assert stats_a.succeeded + stats_b.succeeded == 4
+        assert stats_a.cluster_rate_limited + stats_b.cluster_rate_limited > 0
+        assert admission.active_permits("cluster-q", wall_now_ns()) == 0
+    }
+}

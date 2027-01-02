@@ -42,15 +42,19 @@ priv fn acknowledge_tx(
     injected: bool,
     park: bool = false,
 ) needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let fallback = if injected { flatline.workflow.lease_clock_ns()? } else { 0u64 }
     let rs = pg_query(
-        mut tx, "SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1 FOR UPDATE",
-        [param_text(claim.signal_id)], STMT_LOCK_SIGNAL_FOR_ACK, pg.PrepareMode.Auto,
+        mut tx,
+        "WITH locked AS MATERIALIZED (SELECT $SIGNAL_COLS FROM signals WHERE signal_id = $1 FOR UPDATE) SELECT locked.*, CASE WHEN $2 THEN $3 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS decision_stamp FROM locked",
+        [param_text(claim.signal_id), param_bool(injected), param_u64(fallback)],
+        STMT_LOCK_SIGNAL_FOR_ACK,
+        pg.PrepareMode.Auto,
     )?
     if rs.rows.is_empty() {
         fail flatline.workflow.StoreError.NotFound { key: claim.signal_id.clone() }
     }
     let current = decode_signal_row(rs, 0)?
-    let decision = lease_now_tx(mut tx, injected)?
+    let decision = cell_u64(rs, 0, 12, "decision_stamp")?
     if !flatline.workflow.should_ack_signal(current, claim, workflow_id, decision, direct)? {
         return
     }
@@ -117,19 +121,19 @@ priv fn claim_pending_signals_conn(
     limit: u64,
     definition_version: u32,
 ) -> Vec<flatline.workflow.SignalRecord> needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { flatline.workflow.StoreError } {
-    let now_ns = lease_now_tx(mut conn, injected)?
+    let now_ns = if injected { flatline.workflow.lease_clock_ns()? } else { 0u64 }
     let lim = param_i64(clamp_limit_i64(limit))
     let rs = match workflow_id {
         .Some(wf) => pg_query(
             mut conn,
-            "WITH picked AS MATERIALIZED (SELECT signal_id, status, lease_expires_at_ns FROM signals WHERE workflow_id = $1 AND claim_generation < 9223372036854775807 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= $2)) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $7 FOR KEY SHARE SKIP LOCKED) ORDER BY created_at_ns ASC, signal_id ASC LIMIT $3 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $6 THEN $2 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE signals SET status = 'InFlight', lease_owner = $4, claim_generation = signals.claim_generation + 1, claimed_at_ns = decision.stamp, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $5::text::numeric)::bigint FROM decision WHERE signals.signal_id = decision.signal_id AND (decision.status = 'Pending' OR decision.lease_expires_at_ns <= decision.stamp) RETURNING signals.signal_id, signals.workflow_id, signals.signal_name, signals.payload_json, signals.status, signals.lease_owner, signals.lease_expires_at_ns, signals.created_at_ns, signals.processed_at_ns, signals.claim_generation, signals.claimed_at_ns, signals.processed_by",
+            "WITH cutoff AS MATERIALIZED (SELECT CASE WHEN $6 THEN $2 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp), picked AS MATERIALIZED (SELECT signal_id, status, lease_expires_at_ns FROM signals WHERE workflow_id = $1 AND claim_generation < 9223372036854775807 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= (SELECT stamp FROM cutoff))) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $7 FOR KEY SHARE SKIP LOCKED) ORDER BY created_at_ns ASC, signal_id ASC LIMIT $3 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $6 THEN $2 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE signals SET status = 'InFlight', lease_owner = $4, claim_generation = signals.claim_generation + 1, claimed_at_ns = decision.stamp, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $5::text::numeric)::bigint FROM decision WHERE signals.signal_id = decision.signal_id AND (decision.status = 'Pending' OR decision.lease_expires_at_ns <= decision.stamp) RETURNING signals.signal_id, signals.workflow_id, signals.signal_name, signals.payload_json, signals.status, signals.lease_owner, signals.lease_expires_at_ns, signals.created_at_ns, signals.processed_at_ns, signals.claim_generation, signals.claimed_at_ns, signals.processed_by",
             [param_text(wf), param_u64(now_ns), move lim, param_text(owner), param_text("$lease_ttl_ns"), param_bool(injected), param_i64(definition_version.to_i64())],
             STMT_CLAIM_SIGNALS_WF,
             pg.PrepareMode.Auto,
         )?
         .None => pg_query(
             mut conn,
-            "WITH picked AS MATERIALIZED (SELECT signal_id, status, lease_expires_at_ns FROM signals WHERE claim_generation < 9223372036854775807 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= $1)) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $6 FOR KEY SHARE SKIP LOCKED) ORDER BY CASE WHEN status = 'InFlight' THEN lease_expires_at_ns ELSE created_at_ns END ASC, created_at_ns ASC, signal_id ASC LIMIT $2 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $5 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE signals SET status = 'InFlight', lease_owner = $3, claim_generation = signals.claim_generation + 1, claimed_at_ns = decision.stamp, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $4::text::numeric)::bigint FROM decision WHERE signals.signal_id = decision.signal_id AND (decision.status = 'Pending' OR decision.lease_expires_at_ns <= decision.stamp) RETURNING signals.signal_id, signals.workflow_id, signals.signal_name, signals.payload_json, signals.status, signals.lease_owner, signals.lease_expires_at_ns, signals.created_at_ns, signals.processed_at_ns, signals.claim_generation, signals.claimed_at_ns, signals.processed_by",
+            "WITH cutoff AS MATERIALIZED (SELECT CASE WHEN $5 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp), picked AS MATERIALIZED (SELECT signal_id, status, lease_expires_at_ns FROM signals WHERE claim_generation < 9223372036854775807 AND (status = 'Pending' OR (status = 'InFlight' AND lease_expires_at_ns <= (SELECT stamp FROM cutoff))) AND EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = signals.workflow_id AND w.closure = 'Open' AND w.definition_version > 0 AND w.definition_version = $6 FOR KEY SHARE SKIP LOCKED) ORDER BY CASE WHEN status = 'InFlight' THEN lease_expires_at_ns ELSE created_at_ns END ASC, created_at_ns ASC, signal_id ASC LIMIT $2 FOR UPDATE SKIP LOCKED), decision AS MATERIALIZED (SELECT *, CASE WHEN $5 THEN $1 ELSE (extract(epoch FROM clock_timestamp()) * 1000000000 - 9223372036854775808)::bigint END AS stamp FROM picked) UPDATE signals SET status = 'InFlight', lease_owner = $3, claim_generation = signals.claim_generation + 1, claimed_at_ns = decision.stamp, lease_expires_at_ns = LEAST(9223372036854775807, decision.stamp::numeric + $4::text::numeric)::bigint FROM decision WHERE signals.signal_id = decision.signal_id AND (decision.status = 'Pending' OR decision.lease_expires_at_ns <= decision.stamp) RETURNING signals.signal_id, signals.workflow_id, signals.signal_name, signals.payload_json, signals.status, signals.lease_owner, signals.lease_expires_at_ns, signals.created_at_ns, signals.processed_at_ns, signals.claim_generation, signals.claimed_at_ns, signals.processed_by",
             [param_u64(now_ns), move lim, param_text(owner), param_text("$lease_ttl_ns"), param_bool(injected), param_i64(definition_version.to_i64())],
             STMT_CLAIM_SIGNALS_ALL,
             pg.PrepareMode.Auto,

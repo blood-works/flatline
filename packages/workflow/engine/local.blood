@@ -1,0 +1,296 @@
+namespace flatline.workflow
+
+/// Outcome returned by a synchronous single-process activity handler in `run_local_until_idle`.
+@derive(Eq, Show)
+pub enum LocalActivityOutcome {
+    Succeeded { output_json: str }
+    RetryableFailure { detail: str, delay_hint_ns: Option<u64> = .None }
+    TerminalFailure { detail: str }
+    DeadLetter { detail: str }
+    UnknownOutcome { reason: str }
+}
+
+/// Configuration for `run_local_until_idle`.
+@derive(Eq, Show)
+pub struct LocalRunOptions {
+    pub definition_version: u32 = 1
+    pub worker_id: str = "local"
+    pub lease_ttl_ns: u64 = 30_000_000_000
+    pub max_steps: u64 = 256
+    pub queues: Vec<str> = ["default"]
+    pub retry_policy: Option<RetryPolicy> = .None
+    pub failure_action: FailureAction = .SendToDeadLetter
+    pub timer_batch_limit: u64 = 32
+    pub signal_batch_limit: u64 = 32
+}
+
+/// Summary counters returned by `run_local_until_idle`.
+@derive(Copy, Eq, Show)
+pub struct LocalRunReport {
+    pub steps: u64 = 0
+    pub timers_fired: u64 = 0
+    pub signals_delivered: u64 = 0
+    pub activities_claimed: u64 = 0
+    pub unknown_outcomes: u64 = 0
+    pub hit_step_limit: bool = false
+}
+
+priv fn validate_local_run_options(options: LocalRunOptions) fails { WorkflowError } {
+    if options.worker_id.trim().is_empty() {
+        fail WorkflowError.Store(StoreError.InvalidState {
+            detail: "LocalRunOptions.worker_id must not be empty"
+        })
+    }
+    if options.lease_ttl_ns == 0 {
+        fail WorkflowError.Store(StoreError.InvalidState {
+            detail: "LocalRunOptions.lease_ttl_ns must be greater than 0"
+        })
+    }
+    if options.max_steps == 0 {
+        fail WorkflowError.Store(StoreError.InvalidState {
+            detail: "LocalRunOptions.max_steps must be greater than 0"
+        })
+    }
+    if options.queues.is_empty() {
+        fail WorkflowError.Store(StoreError.InvalidState {
+            detail: "LocalRunOptions.queues must not be empty"
+        })
+    }
+    if options.timer_batch_limit == 0 || options.signal_batch_limit == 0 {
+        fail WorkflowError.Store(StoreError.InvalidState {
+            detail: "LocalRunOptions batch limits must be greater than 0"
+        })
+    }
+}
+
+priv fn queue_selected(queues: [str], target: str) -> bool {
+    for q in queues {
+        if q == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pick_next_due_workflow_intent(
+    intents: [ActivityIntent],
+    queues: [str],
+    now_ns: u64,
+) -> Option<ActivityIntent> {
+    let best: Option<ActivityIntent> = .None
+    for item in intents {
+        if item.status != ActivityStatus.Pending {
+            continue
+        }
+        if item.next_attempt_at_ns > now_ns {
+            continue
+        }
+        if !queue_selected(queues, item.queue) {
+            continue
+        }
+        let better = match best {
+            .None => true
+            .Some(cur) => {
+                if item.priority != cur.priority {
+                    item.priority > cur.priority
+                } else if item.next_attempt_at_ns != cur.next_attempt_at_ns {
+                    item.next_attempt_at_ns < cur.next_attempt_at_ns
+                } else if item.created_at_ns != cur.created_at_ns {
+                    item.created_at_ns < cur.created_at_ns
+                } else {
+                    item.idempotency_key < cur.idempotency_key
+                }
+            }
+        }
+        if better {
+            best = .Some(item.clone())
+        }
+    }
+    best
+}
+
+priv fn fail_local_terminal(
+    move ticket: DispatchTicket,
+    reason: ExhaustedReason,
+    detail: str,
+) -> ActivityIntent needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let parts = consume_ticket(move ticket)
+    let current = Store.load_intent(parts.idempotency_key) catch {
+        err => fail map_store_error(err)
+    }
+    persist_retry_decision(
+        move parts,
+        current,
+        wall_now_ns(),
+        RetryDecision.Exhausted { reason },
+        FailureAction.MarkFailed,
+        detail,
+    )?
+}
+
+priv fn dispatch_local_activity(
+    move ticket: DispatchTicket,
+    claimed: ActivityIntent,
+    options: LocalRunOptions,
+    entropy: u64,
+    execute_activity: ActivityIntent -> LocalActivityOutcome,
+) -> bool needs { Store, std.sys.Clock } fails { WorkflowError } {
+    let outcome = execute_activity(claimed)
+    match outcome {
+        .Succeeded { output_json } => {
+            let _ = complete_activity(move ticket, output_json)?
+            false
+        }
+        .RetryableFailure { detail, delay_hint_ns } => {
+            match options.retry_policy {
+                .Some(policy) => {
+                    let _ = fail_activity(
+                        move ticket,
+                        policy,
+                        true,
+                        options.failure_action,
+                        detail,
+                        entropy,
+                        delay_hint_ns,
+                    )?
+                }
+                .None => match options.failure_action {
+                    .SendToDeadLetter => {
+                        let _ = dead_letter_activity(move ticket, detail)?
+                    }
+                    .MarkFailed => {
+                        let _ = fail_local_terminal(
+                            move ticket,
+                            ExhaustedReason.ScheduleDone,
+                            detail,
+                        )?
+                    }
+                }
+            }
+            false
+        }
+        .TerminalFailure { detail } => {
+            let _ = fail_local_terminal(
+                move ticket,
+                ExhaustedReason.NonRetryable,
+                detail,
+            )?
+            false
+        }
+        .DeadLetter { detail } => {
+            let _ = dead_letter_activity(move ticket, detail)?
+            false
+        }
+        .UnknownOutcome { reason } => {
+            let _ = mark_unknown_outcome(move ticket, reason)?
+            true
+        }
+    }
+}
+
+/// Drive a single durable workflow synchronously in-process until no more due timers,
+/// deliverable signals, or ready activities remain (or `options.max_steps` is reached).
+///
+/// Requires no daemon, background worker pool, or `std.tasks.Tasks` capability while
+/// enforcing the same durable `Store` transactions, linear `DispatchTicket` fencing,
+/// and `UnknownOutcome` safety guarantees as `flatline.runner`.
+pub fn run_local_until_idle<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json + std.Clone, Ev, Cmd>(
+    m: M,
+    workflow_id: str,
+    schema_version: u32,
+    options: LocalRunOptions,
+    upcast: (u32, str) -> str fails E,
+    encode_cmd: Cmd -> CommandSpec,
+    decode_signal: SignalRecord -> Option<Ev> fails E,
+    execute_activity: ActivityIntent -> LocalActivityOutcome,
+) -> LocalRunReport needs { Store, std.sys.Clock } fails { WorkflowError, E } {
+    validate_local_run_options(options)?
+    let report = LocalRunReport {}
+
+    while report.steps < options.max_steps {
+        let progressed = false
+
+        let fired = poll_due_timers(options.timer_batch_limit, options.definition_version)?
+        if !fired.is_empty() {
+            report.timers_fired = std.u64.saturating_add(report.timers_fired, fired.len())
+            progressed = true
+        }
+
+        let signals = claim_signals(
+            .Some(workflow_id.clone()),
+            options.worker_id,
+            options.lease_ttl_ns,
+            options.signal_batch_limit,
+            options.definition_version,
+        )?
+        for sig in signals {
+            let maybe_ev = decode_signal(sig)?
+            if maybe_ev is .Some(ev) {
+                let _ = apply_event<M, S, Ev, Cmd>(
+                    m,
+                    workflow_id,
+                    schema_version,
+                    ev,
+                    ApplyEventOptions {
+                        definition_version: options.definition_version
+                        ack_signal: .Some(sig.clone())
+                    },
+                    upcast,
+                    encode_cmd,
+                )?
+                report.signals_delivered = std.u64.saturating_add(report.signals_delivered, 1)
+                progressed = true
+            }
+        }
+
+        let intents = Store.list_intents(workflow_id) catch {
+            err => fail map_store_error(err)
+        }
+        let now_ns = wall_now_ns()
+        if pick_next_due_workflow_intent(intents.view_of(), options.queues.view_of(), now_ns) is .Some(candidate) {
+            let paused = Store.is_queue_paused(candidate.queue) catch {
+                err => fail map_store_error(err)
+            }
+            if !paused {
+                let ticket = begin_activity(
+                    candidate.idempotency_key,
+                    options.worker_id,
+                    options.lease_ttl_ns,
+                    options.definition_version,
+                )?
+                let claimed = Store.load_intent(ticket.idempotency_key()) catch {
+                    err => {
+                        match try mark_unknown_outcome(
+                            move ticket,
+                            "failed to reload claimed intent before local execution",
+                        ) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                        fail map_store_error(err)
+                    }
+                }
+                report.activities_claimed = std.u64.saturating_add(report.activities_claimed, 1)
+                let parked = dispatch_local_activity(
+                    move ticket,
+                    claimed,
+                    options,
+                    report.activities_claimed,
+                    execute_activity,
+                )?
+                if parked {
+                    report.unknown_outcomes = std.u64.saturating_add(report.unknown_outcomes, 1)
+                }
+                progressed = true
+            }
+        }
+
+        if !progressed {
+            return report
+        }
+        report.steps = std.u64.saturating_add(report.steps, 1)
+    }
+
+    report.hit_step_limit = true
+    report
+}

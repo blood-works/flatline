@@ -29,7 +29,12 @@ Beyond the initial `0.1.1` P0/P1/P2 baseline recorded in the [core reliability p
 6. **Store-delegated signal timestamps & duplicate ordering ([`packages/workflow/engine/lifecycle.blood`](../packages/workflow/engine/lifecycle.blood), [`packages/workflow/store_rules.blood`](../packages/workflow/store_rules.blood), [`packages/stores/pg/store.blood`](../packages/stores/pg/store.blood)):** `send_signal` dropped `std.sys.Clock` from its `needs` row and delegates authoritative timestamps to the store; `prepare_intent_update` normalizes `updated_at_ns`; PostgreSQL `enqueue_signal` checks duplicate `signal_id` before receiver existence checks.
 7. **Admin query filtering and bounded limits ([`packages/admin/types.blood`](../packages/admin/types.blood), [`packages/admin/admin.blood`](../packages/admin/admin.blood)):** Added `definition_version` filtering to `WorkflowListQuery` and capped `list_workflows` `limit` strictly to `1..=1000`.
 8. **Operator CLI inspection & filtering ([`apps/cli/commands/render.blood`](../apps/cli/commands/render.blood)):** Removed a duplicated `attempt=` field in `format_inspect_text`, added `definition_version` and `closure` output lines, and added `--definition-version` filtering to `workflows`.
-9. **Telemetry coverage for workflow start & definition migration ([`packages/telemetry/layer/store.blood`](../packages/telemetry/layer/store.blood)):** Added structured `std.Log` entries and transition outcome/error counters to `start_workflow` and OpenTelemetry spans + structured logs to `migrate_definition` across the 34-op `Store.Instrumented` layer.
+9. **Telemetry coverage for workflow start, definition migration, heartbeats & live operational gauges ([`packages/telemetry/layer/store.blood`](../packages/telemetry/layer/store.blood), [`packages/telemetry/layer/gauges.blood`](../packages/telemetry/layer/gauges.blood)):** Added structured `std.Log` entries and transition outcome/error counters to `start_workflow`, OpenTelemetry spans + structured logs to `migrate_definition` and `heartbeat_intent`, and **4 live operational Prometheus gauges** emitted directly by `Store.Instrumented` (`flatline_queue_oldest_pending_age_seconds`, `flatline_expired_leases_backlog`, `flatline_oldest_unresolved_age_seconds`, and `flatline_unresolved_intents`) plus `Recorder.refresh_gauges` and `Recorder.sync_from_store` for restart/multi-host hydration (total: 9 Prometheus metrics, `0B` live heap at exit).
+10. **PostgreSQL authoritative server clock (`clock_timestamp()`) & RTT fusion ([`packages/stores/pg/tx/intent.blood`](../packages/stores/pg/tx/intent.blood), [`packages/stores/pg/tx/timer.blood`](../packages/stores/pg/tx/timer.blood), [`packages/stores/pg/tx/operator.blood`](../packages/stores/pg/tx/operator.blood), [`packages/stores/pg/tests/core/server_clock_tests.blood`](../packages/stores/pg/tests/core/server_clock_tests.blood)):** `claim_due_timers`, `reconcile_intent_record`, `replay_dead_letter`, and `update_intent`/`fail_activity` now anchor eligibility, retry backoffs, outbox signals, and audit timestamps to PostgreSQL's `clock_timestamp()` (preserving `store.injected_clock = true` for deterministic fixture suites). Fused `cutoff` CTEs, `FOR UPDATE` + `clock_timestamp()` projections, and prepared `STMT_*` plans across claim, heartbeat, recovery, audit, and signal paths while preserving index scans.
+11. **SQLite WAL power-loss hardening, jittered busy contention & read-only view ([`packages/stores/sqlite/durability.blood`](../packages/stores/sqlite/durability.blood), [`packages/stores/sqlite/view.blood`](../packages/stores/sqlite/view.blood), [`packages/stores/sqlite/tests/faults/power_loss_tests.blood`](../packages/stores/sqlite/tests/faults/power_loss_tests.blood)):** Added cached WAL settle (`SyncDurability.Ordered` default + opt-in `SyncDurability.FullFsync` via `Store.open_with_options`), parent-directory sync on database and fresh WAL creation, jittered 5-second retry loops on `Error.Busy` (preserving `PRAGMA busy_timeout = 5000`), fast fail-closed `Store.open_read_only` / `Store.SqliteView`, and exhaustive every-FS-edge `SimFs` `Power`/`Read`/`Repeat` durability tests.
+12. **Distributed runner resilience (`flatline.runner` P3 upgrades) ([`packages/runner/backoff.blood`](../packages/runner/backoff.blood), [`packages/runner/admission.blood`](../packages/runner/admission.blood), [`packages/runner/runtime.blood`](../packages/runner/runtime.blood)):** Added bounded exponential transient-error backoff (`TransientBackoff`, escalating past `max_consecutive_errors` while stopping immediately on fatal errors), multi-version dispatch (`definition_versions: Vec<u32>` across activity, timer, and signal loops in a single `Config`), and `shareable service ClusterAdmission` (`ClusterAdmission.Unlimited`, `ClusterAdmission.Memory`, `poll_queue_once_admitted`, `run_until_cancelled_admitted`) for cluster-wide concurrency and rate admission beyond process-local token buckets.
+13. **Ergonomic testing, single-process execution & pure HITL pattern ([`packages/stores/conformance/crash_sweep.blood`](../packages/stores/conformance/crash_sweep.blood), [`packages/workflow/engine/local.blood`](../packages/workflow/engine/local.blood), [`packages/patterns/prompt.blood`](../packages/patterns/prompt.blood)):** Added `Store.Mortal` + `crash_sweep` (exhaustive single- and double-crash injection before/after every mutating store write, including post-claim `UnknownOutcome` fencing), synchronous zero-daemon `run_local_until_idle` inside `flatline.workflow` (`caps: [.Clock]`), and pure `PromptTracker<Q, A>` (`caps: []`, deterministic round/token fencing, `AnswerSchema`, `pkg/verify` safety proof, and `@budget(max_heap_allocs: 0)` guard).
+14. **P1 concurrent-load contention resolution & mechanical boundary enforcement ([`verify/operations/test-process-kill-watchdog.ts`](../verify/operations/test-process-kill-watchdog.ts), [`scripts/package-boundaries.ts`](../scripts/package-boundaries.ts)):** Explained and closed the earlier `restart-contention-2027-01-01.json` failures via SQLite jittered busy retry + WAL settle caching and PG prepared-statement/CTE RTT fusion. On synthetic local 256-workflow restart matrices (macOS arm64, `bsqlite 0.1.0`, Colima PostgreSQL `16.16`), all 8 schedules pass (`1w`/`8w`/`32w`/`8w-interrupted` on SQLite and PG16: `pg 1w/256` dropped from `>45s` timeout to **`10.79s`**, `sqlite 32w/256` drained in **`4.23s`** with `0 Error.Busy`), and all 3 `--combined` pressure schedules (2 CPU burners + `>1s` held writer lock + competing commits) pass (`sqlite 8w/128` **`3.20s`**, `pg 1w/256` **`12.37s`**, `sqlite 32w/256` **`9.50s`**). Added real-process `SIGKILL` + 3-process SQLite contention + progress watchdog verification and mechanical inter-package capability/FFI boundary checks in `scripts/check-workspace.ts`. *(Synthetic local measurements only; production capacity still requires environment-specific sizing.)*
 
 ---
 
@@ -37,32 +42,7 @@ Beyond the initial `0.1.1` P0/P1/P2 baseline recorded in the [core reliability p
 
 Every gap below is tracked explicitly rather than papered over. None of these items is hidden behind green unit tests.
 
-### 1. Store & Clock Authority Surfaces (Pre-P3)
-
-- On PostgreSQL (`packages/stores/pg/store.blood`), `claim_due_timers`, `reconcile_intent_record`, `replay_dead_letter`, and `fail_activity` still accept caller-supplied wall-clock timestamps. This behaviour is currently preserved for deterministic tests; before multi-node P3 qualification, each of those four paths must be audited for server-clock authority (`clock_timestamp()`) vs. explicitly bounded logical timestamps so skewed worker hosts cannot distort timer eligibility or audit ordering.
-
-### 2. Runner Cluster & Multi-Version Readiness (P3)
-
-- `flatline.runner` currently has three structural limitations for distributed cluster operation:
-  - **No transient-error backoff in `run_until_cancelled` loops:** Transient store/network failures currently require external supervision or immediate retry discipline rather than bounded built-in loop backoff.
-  - **Single `definition_version` per `Config`:** Running overlapping workflow definitions in one worker pool requires separate runner instances or process deployments rather than multi-version dispatch inside a single `Config`.
-  - **Process-local rate limiting:** `pkg/ratelimit` token buckets enforce limits per worker process. Cluster-wide concurrency and rate ceilings (required for [`FL-36` / `R01`](core-tickets/p3.md#fl-36)) require external or shared admission coordination.
-
-### 3. Live Operational Gauges
-
-- `flatline.telemetry` currently exposes **5 Prometheus metrics**:
-  - `flatline_transitions_total`
-  - `flatline_intents_claimed_total`
-  - `flatline_unknown_outcomes_total`
-  - `flatline_dead_letters_total`
-  - `flatline_activity_duration_seconds`
-- Live queue-age, expired-lease backlog, and oldest-unresolved-work gauges are not yet emitted directly by `Store.Instrumented`; today operators inspect them offline via [`verify/operations/journal-health.ts`](../verify/operations/journal-health.ts).
-
-### 4. P1 Concurrent-Load Restart Failures
-
-- Although sequential 128- and 256-workflow restart matrices and bounded pressure controls pass, the earlier concurrent-load failures recorded in [`verify/evidence/restart-contention-2027-01-01.json`](../verify/evidence/restart-contention-2027-01-01.json) (SQLite `Error.Busy` exits under competing host load and a PostgreSQL single-worker 45-second drain deadline miss) remain unexplained. No steady-state capacity limit is adopted until a reproducible mixed-load workload explains and bounds them.
-
-### 5. P2 Independent Qualification (`FL-32`, `FL-33`, `FL-34`)
+### 1. P2 Independent Qualification (`FL-32`, `FL-33`, `FL-34`)
 
 - Offline preparation, history comparators, kit builds, and combined ledger checkers are complete and verified (`3/6` P2 tickets closed locally: `FL-29`, `FL-30`, `FL-31`).
 - Closing [`FL-32`](core-tickets/p2.md#fl-32), [`FL-33`](core-tickets/p2.md#fl-33), and [`FL-34`](core-tickets/p2.md#fl-34) requires **external human evidence** that maintainers cannot self-certify:
@@ -70,15 +50,16 @@ Every gap below is tracked explicitly rather than papered over. None of these it
   - Two independent non-core engineers building the order-fulfilment and document-publication applications against public APIs only.
   - Independent human reconciliation of every journal checkpoint, operator decision, and provider ledger entry, followed by clean-install reruns after any repairs.
 
-### 6. P3 Distributed Runtime Qualification (`FL-35–FL-40`)
+### 2. P3 Distributed Runtime Qualification (`FL-35–FL-40`)
 
-- All six P3 tickets have completed offline preparation, negative controls, and synthetic verifiers under [`verify/cluster/`](../verify/cluster/).
+- All six P3 tickets have completed offline preparation, negative controls, and synthetic verifiers under [`verify/cluster/`](../verify/cluster/), and the local engine prerequisites (PostgreSQL server-clock authority, `flatline.runner` transient backoff, multi-version dispatch, `ClusterAdmission` service hook, and `flatline.telemetry` live gauges) are landed.
+- Production clusters still need an external backing implementation of `ClusterAdmission` (e.g., PostgreSQL advisory/lease table or Redis) wired in place of the in-memory/test `ClusterAdmission.Memory` reference layer.
 - Hosted Railway + PostgreSQL 16 HA trials (`R01–R07`, `C093–C095`) remain strictly gated on:
-  1. Integrated P0–P2 clearance (including `FL-32–FL-34` and concurrent-load resolution).
+  1. Integrated P0–P2 clearance (including `FL-32–FL-34`).
   2. Independent review of the [`FL-35`](core-tickets/work/FL-35.md) baseline, topology, durability settings, and stop conditions.
   3. Explicit infrastructure approval before provisioning any hosted cluster resources.
 
-### 7. Versioning, Breaking Changes & Pre-Alpha Toolchain
+### 3. Versioning, Breaking Changes & Pre-Alpha Toolchain
 
 - [`CHANGELOG.md`](../CHANGELOG.md) currently accumulates breaking schema-2, `Store` (34-op), `OperatorEvidence`, `ack_signal`, and `append_audit` changes under `## Unreleased` while all 16 workspace `package.blood` manifests and `apps/web/package.json` remain at `0.1.1`. Bump the workspace version across all manifests together before tagging or publishing a release.
 - Blood `0.0.28` is early pre-alpha with no backward-compatibility guarantee before `1.0`, and its crypto/TLS packages (`crypto.awslc`, `tls.awslc`, `std.crypto`, `pkg/tls`) remain unaudited. Keep production TLS termination and external API exposure behind established infrastructure until Blood matures.
@@ -91,10 +72,9 @@ Flatline follows the [Release compatibility policy](../packages/AGENTS.md#releas
 
 | Milestone | Exit Gate |
 | --- | --- |
-| **1. Next `0.x` Pre-Release** | Bump manifests from `0.1.1` to reflect `[Unreleased]` breaking changes; verify full hosted CI across SQLite, PostgreSQL 16, VM/native/release guards, simulation, WASM, and portal; close P1 concurrent-load contention diagnostics. |
+| **1. Next `0.x` Pre-Release** | Bump manifests from `0.1.1` to reflect `[Unreleased]` breaking changes; verify full hosted CI across SQLite, PostgreSQL 16, VM/native/release guards, simulation, WASM, and portal; retain updated contention & `SIGKILL`/watchdog regressions in CI. |
 | **2. P2 Closure (`FL-32–FL-34`)** | Tag and publish the trial kit; complete two independent external application trials and independent human reconciliation; retain every discrepancy as a permanent regression. |
-| **3. Pre-P3 Engine Hardening** | Audit remaining PostgreSQL caller-clock ops (`claim_due_timers`, `reconcile_intent_record`, `replay_dead_letter`, `fail_activity`); add bounded transient-error backoff and multi-version routing options in `flatline.runner`; expose live queue-age/unresolved gauges in `flatline.telemetry`. |
-| **4. P3 Cluster Qualification (`FL-35–FL-40`)** | Obtain infrastructure approval; execute and independently reproduce `R01–R07` and `C093–C095` on isolated private PostgreSQL 16 HA; wire cluster checks into release gates for any release claiming multi-replica support. |
-| **5. Flatline `1.0.0` + Blood `1.0.0` (`FL-41–FL-43`)** | Blood `1.0.0` ships with verified checksums and audited crypto/TLS posture (or explicit boundary); public API and upgrade matrix are frozen and documented; previous journals reopen, mid-flight work resumes safely, interrupted operations reconcile without loss or duplication, and `UnknownOutcome` remains parked until explicit reconciliation. |
+| **3. P3 Cluster Qualification (`FL-35–FL-40`)** | Wire a shared multi-node `ClusterAdmission` backend; obtain infrastructure approval; execute and independently reproduce `R01–R07` and `C093–C095` on isolated private PostgreSQL 16 HA; wire cluster checks into release gates for any release claiming multi-replica support. |
+| **4. Flatline `1.0.0` + Blood `1.0.0` (`FL-41–FL-43`)** | Blood `1.0.0` ships with verified checksums and audited crypto/TLS posture (or explicit boundary); public API and upgrade matrix are frozen and documented; previous journals reopen, mid-flight work resumes safely, interrupted operations reconcile without loss or duplication, and `UnknownOutcome` remains parked until explicit reconciliation. |
 
 For day-to-day verification status, see [Core Reliability Plan](core-reliability.md) and [Roadmap Progress](core-tickets/progress.md).

@@ -1,0 +1,142 @@
+namespace flatline.runner
+
+/// Return whether `err` represents a transient storage or transport fault that is safe
+/// to retry with bounded backoff in runner loops. Protocol, configuration, and state
+/// refusals return `false` and remain fatal.
+pub fn is_transient_error(err: RunnerError) -> bool {
+    match err {
+        .Workflow(.Store(.Backend { .. })) | .Workflow(.Store(.FaultInjected { .. })) => true
+        _ => false
+    }
+}
+
+/// Compute a bounded exponential backoff delay in nanoseconds for `consecutive >= 1`
+/// consecutive transient errors using deterministic jitter (`80%..100%` of the base delay).
+@overflow(wrap)
+pub fn compute_transient_delay_ns(
+    policy: TransientBackoff,
+    consecutive: u64,
+    entropy: u64,
+) -> u64 {
+    let shift = if consecutive <= 1 {
+        0u64
+    } else {
+        std.num.min(consecutive - 1, 30)
+    }
+    let delay = policy.initial_ns
+    for _ in 0u64..shift {
+        if delay >= policy.max_ns {
+            delay = policy.max_ns
+            break
+        }
+        if delay > policy.max_ns / 2 {
+            delay = policy.max_ns
+            break
+        }
+        delay = delay * 2
+    }
+    let capped = std.num.min(delay, policy.max_ns)
+    if capped <= 1 {
+        return std.num.max(capped, 1)
+    }
+    let mixed = (entropy ^ (consecutive * 0x9e37_79b9_7f4a_7c15)) * 0xbf58_476d_1ce4_e5b9
+    let pct = 80u64 + ((mixed >> 32) % 21)
+    let jittered = (capped / 100) * pct + ((capped % 100) * pct) / 100
+    std.num.clamp(jittered, 1, policy.max_ns)
+}
+
+priv fn handle_loop_error(
+    err: RunnerError,
+    policy: Option<TransientBackoff>,
+    mut consecutive: u64,
+    entropy: u64,
+    stop: std.tasks.CancelSource,
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeSharedState>>,
+) -> bool needs { std.tasks.Tasks } {
+    if policy is .Some(tb) && is_transient_error(err) {
+        consecutive = std.u64.saturating_add(consecutive, 1)
+        record_stats(shared, Stats { transient_errors: 1 })
+        if tb.max_consecutive_errors == 0 || consecutive <= tb.max_consecutive_errors {
+            let delay = compute_transient_delay_ns(tb, consecutive, entropy)
+            let _ = stop.token().wait_timeout(delay)
+            return true
+        }
+    }
+    record_fatal_error(shared, err, stop)
+    false
+}
+
+@overflow(wrap)
+priv fn derive_worker_entropy(queue_idx: u64, worker_slot: u64, iter: u64) -> u64 {
+    let x = (queue_idx + 1) * 0x9e37_79b9_7f4a_7c15
+    let y = (worker_slot + 1) * 0xbf58_476d_1ce4_e5b9
+    let z = iter * 0x94d0_49bb_1331_11eb
+    x ^ y ^ z
+}
+
+priv fn close_optional_limiter(
+    move opt: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>>,
+) {
+    match move opt {
+        .Some(h) => std.sync.Shared.release_mutex(move h)
+        .None => {}
+    }
+}
+
+priv fn close_optional_budget(move opt: Option<std.sync.Shared<schedule.RetryBudget>>) {
+    match move opt {
+        .Some(h) => std.sync.Shared.release_with(move h) { move b =>
+            schedule.RetryBudget.close(move b)
+        }
+        .None => {}
+    }
+}
+
+priv fn share_optional_limiter(
+    opt: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>>,
+) -> Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>> {
+    match opt {
+        .Some(h) => .Some(h.share())
+        .None => .None
+    }
+}
+
+priv fn share_optional_budget(
+    opt: Option<std.sync.Shared<schedule.RetryBudget>>,
+) -> Option<std.sync.Shared<schedule.RetryBudget>> {
+    match opt {
+        .Some(h) => .Some(h.share())
+        .None => .None
+    }
+}
+
+priv fn refund_limiter_reservation(
+    limiter: Option<std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>>,
+    reservation: Option<ratelimit.Reservation>,
+) {
+    match limiter {
+        .Some(lim_shared) => match reservation {
+            .Some(r) => {
+                std.sync.Shared.with_mutex(lim_shared) { mut lim =>
+                    lim.cancel(r.ready_at_ns, r)
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+}
+
+priv fn release_cluster_permit_best_effort(
+    queue: str,
+    permit_id: str,
+    refund: bool,
+) needs { ClusterAdmission } {
+    if permit_id.is_empty() {
+        return
+    }
+    match try ClusterAdmission.release(queue, permit_id, refund) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}

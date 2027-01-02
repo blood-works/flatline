@@ -1,0 +1,270 @@
+namespace flatline.store.sqlite
+
+@derive(Copy, Eq)
+priv enum PowerLossMode {
+    Power
+    Read
+    Repeat
+}
+
+priv fn pl_create_and_commit(wf_id: str, dedupe: str, now_ns: u64) needs {
+    flatline.workflow.Store,
+} fails { flatline.workflow.StoreError } {
+    let key = "${wf_id.len()}:$wf_id/1/0/6:charge"
+    let initial = flatline.workflow.SnapshotEnvelope {
+        workflow_id: wf_id.clone()
+        workflow_type: "order"
+        definition_version: 1
+        schema_version: 1
+        revision: 0
+        dedupe_key: dedupe.clone()
+        state_json: r#"{"phase":"Pending"}"#
+        created_at_ns: now_ns
+        updated_at_ns: now_ns
+    }
+    let audit0 = flatline.workflow.AuditEntry {
+        seq: 0
+        workflow_id: wf_id.clone()
+        revision: 0
+        at_ns: now_ns
+        kind: .Initialized
+    }
+    let res = flatline.workflow.Store.create_workflow(initial, .Some(dedupe.clone()), audit0)?
+    let env = match res {
+        .Created(e) => e
+        .Deduplicated { envelope, .. } => envelope
+    }
+    if env.revision == 0 {
+        let next = flatline.workflow.SnapshotEnvelope {
+            workflow_id: wf_id.clone()
+            workflow_type: "order"
+            definition_version: 1
+            schema_version: 1
+            revision: 1
+            dedupe_key: dedupe.clone()
+            state_json: r#"{"phase":"Charging"}"#
+            created_at_ns: now_ns
+            updated_at_ns: now_ns
+        }
+        let intent = flatline.workflow.ActivityIntent {
+            idempotency_key: key
+            workflow_id: wf_id.clone()
+            workflow_revision: 1
+            cmd_index: 0
+            queue: "payments"
+            activity_name: "charge"
+            payload_json: r#"{"cents":500}"#
+            status: .Pending
+            created_at_ns: now_ns
+            updated_at_ns: now_ns
+        }
+        flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+            expected_revision: 0
+            next
+            intents: [intent]
+            audit: flatline.workflow.AuditEntry {
+                seq: 0
+                workflow_id: wf_id.clone()
+                revision: 1
+                at_ns: now_ns
+                kind: .TransitionAccepted
+                event_name: "Submit"
+            }
+        })?
+    }
+}
+
+priv fn pl_signal(wf_id: str, sig_id: str, now_ns: u64) -> flatline.workflow.SignalRecord {
+    flatline.workflow.SignalRecord {
+        signal_id: sig_id.clone()
+        workflow_id: wf_id.clone()
+        signal_name: "approve"
+        payload_json: r#"{"ok":true}"#
+        created_at_ns: now_ns
+    }
+}
+
+priv fn pl_cut_state() -> (u64, bool) needs { std.sim.Disk } fails { std.sys.IoError } {
+    let .Cut { edges, hit } = std.sim.Disk.run(std.sim.SimOp.CutState)? else {
+        return (0, false)
+    }
+    (edges, hit)
+}
+
+priv fn pl_read_state() -> (u64, bool, u64) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError } {
+    let rev: u64 = match try flatline.workflow.Store.load_workflow("wf-pl-2") {
+        .Ok(env) => env.revision + 1
+        .Err(.NotFound { .. }) => 0
+        .Err(err) => fail err
+    }
+    let has_intent = match try flatline.workflow.Store.load_intent("7:wf-pl-2/1/0/6:charge") {
+        .Ok(_) => true
+        .Err(.NotFound { .. }) => false
+        .Err(err) => fail err
+    }
+    let intents = flatline.workflow.Store.list_intents("wf-pl-1")?
+    (rev, has_intent, intents.len())
+}
+
+priv fn pl_probe_state(path: str) -> (u64, bool, u64) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let s = Store.open(path)?
+    defer Store.close(move s)
+    provide { Store.Sqlite(s.handle()) } {
+        pl_read_state()?
+    }
+}
+
+priv fn pl_run_ops() -> u64 needs { flatline.workflow.Store } {
+    let r1 = try pl_create_and_commit("wf-pl-2", "order-pl-2", 2_000)
+    if r1.is_err() { return 0 }
+    let r2 = try flatline.workflow.Store.enqueue_signal(pl_signal("wf-pl-2", "sig-pl-2", 2_001))
+    if r2.is_err() { return 1 }
+    2
+}
+
+priv fn pl_seed_base(path: str) needs { std.sys.Fs, std.sys.Clock } fails { flatline.workflow.StoreError } {
+    let s = Store.open(path)?
+    defer Store.close(move s)
+    provide { Store.Sqlite(s.handle()) } {
+        pl_create_and_commit("wf-pl-1", "order-pl-1", 1_000)?
+    }
+}
+
+priv fn pl_check_mode(mode: PowerLossMode, seed: u64) needs {
+    std.sim.Disk,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.test.Asserts,
+} fails { std.sys.IoError, flatline.workflow.StoreError } {
+    let path = "/pl-dir/journal.db"
+    // Measure total write/flush/rename edges of the live operations (without closing Store).
+    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+    pl_seed_base(path)?
+    let edges: u64 = 0
+    {
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0, before: true })?
+        provide { Store.Sqlite(s.handle()) } {
+            assert pl_run_ops() == 2
+        }
+        let (e, _) = pl_cut_state()?
+        edges = e
+    }
+    assert edges > 0
+
+    for at in 1u64..=edges {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        pl_seed_base(path)?
+        let confirmed: u64 = 0
+        // Run writer until cut edge `at`; `defer Store.close(move writer)` runs while the cut
+        // is already tripped, so teardown cannot write or checkpoint (faithfully modeling SIGKILL).
+        {
+            let writer = Store.open(path)?
+            defer Store.close(move writer)
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before: true })?
+            provide { Store.Sqlite(writer.handle()) } {
+                confirmed = pl_run_ops()
+            }
+            let (_, hit) = pl_cut_state()?
+            assert hit
+        }
+
+        match mode {
+            .Power => {
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                let (rev, has_intent, base_intents) = pl_probe_state(path)?
+                assert base_intents == 1
+                assert (rev == 2) == has_intent
+                if confirmed >= 1 {
+                    assert rev == 2
+                    assert has_intent
+                }
+            }
+            .Read => {
+                // Writer died (cut hit), power stays ON. Surviving reader inspects via
+                // Store.Sqlite, then power fails BEFORE reader can close or checkpoint.
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0, before: true })?
+                let seen_before = {
+                    let reader = Store.open(path)?
+                    defer Store.close(move reader)
+                    let res = provide { Store.Sqlite(reader.handle()) } {
+                        pl_read_state()?
+                    }
+                    // Arm cut before defer Store.close so close cannot flush or checkpoint.
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 1, before: true })?
+                    res
+                }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                let seen_after = pl_probe_state(path)?
+                assert seen_after == seen_before
+            }
+            .Repeat => {
+                // Writer died (cut hit), power stays ON. Surviving peer repeats idempotent
+                // ops, then power fails BEFORE peer can close or checkpoint.
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0, before: true })?
+                {
+                    let peer = Store.open(path)?
+                    defer Store.close(move peer)
+                    let retry_confirmed = provide { Store.Sqlite(peer.handle()) } {
+                        pl_run_ops()
+                    }
+                    assert retry_confirmed == 2
+                    // Arm cut before defer Store.close so close cannot flush or checkpoint.
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 1, before: true })?
+                }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                let (rev, has_intent, base_intents) = pl_probe_state(path)?
+                assert base_intents == 1
+                assert rev == 2
+                assert has_intent
+                let verify_store = Store.open(path)?
+                defer Store.close(move verify_store)
+                provide { Store.Sqlite(verify_store.handle()) } {
+                    assert !flatline.workflow.Store.enqueue_signal(pl_signal("wf-pl-2", "sig-pl-2", 2_001))?
+                }
+            }
+        }
+    }
+}
+
+test "simfs sqlite survives every-edge power loss, kill-read-power-loss, and kill-repeat-power-loss" {
+    provide { std.sim.SimDisk(), std.sys.Clock.Fixed } {
+        provide { std.sys.SimFs } {
+            pl_check_mode(PowerLossMode.Power, 1)?
+            pl_check_mode(PowerLossMode.Read, 1)?
+            pl_check_mode(PowerLossMode.Repeat, 1)?
+        }
+    }
+}
+
+test "sqlite read-only view serves reads without writes and fails closed on mutations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("flatline-sqlite-view")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("journal.db")?
+        {
+            let rw = Store.open_with_options(path, OpenOptions { sync: .FullFsync })?
+            defer Store.close(move rw)
+            let rw_h = rw.handle()
+            defer release_sqlite_handle(move rw_h)
+            assert resolve_db_fullfsync(rw_h)
+            provide { Store.Sqlite(rw.handle()) } {
+                pl_create_and_commit("wf-view-1", "order-view-1", 10_000)?
+            }
+        }
+        let ro = Store.open_read_only(path)?
+        defer Store.close(move ro)
+        provide { Store.SqliteView(ro.handle()) } {
+            let env = flatline.workflow.Store.load_workflow("wf-view-1")?
+            assert env.revision == 1
+            assert flatline.workflow.Store.find_by_dedupe_key("order-view-1")? == .Some("wf-view-1")
+            assert flatline.workflow.Store.list_intents("wf-view-1")?.len() == 1
+            assert flatline.workflow.Store.audit_log("wf-view-1")?.len() == 2
+            assert !flatline.workflow.Store.is_queue_paused("payments")?
+            assert (try flatline.workflow.Store.set_queue_paused("payments", true, 10_001)) is .Err(.InvalidState { .. })
+            assert (try flatline.workflow.Store.enqueue_signal(pl_signal("wf-view-1", "sig-view-1", 10_002))) is .Err(.InvalidState { .. })
+            assert (try flatline.workflow.Store.claim_next_due("payments", "w1", 10_003, 1_000)) is .Err(.InvalidState { .. })
+        }
+    }
+}

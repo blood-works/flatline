@@ -1,22 +1,24 @@
 namespace flatline.store.sqlite
 
 /// Durable SQLite `flatline.workflow.Store` layer backed by `pkg/bsqlite`.
+///
+/// Settles `-wal` before returning observed reads or confirming zero-change
+/// idempotent writes so state observed or confirmed after a peer crash survives
+/// an immediate power loss. Use `Store.SqliteView` when non-settled fast reads
+/// are preferred for UI/CLI list screens.
 pub layer Store.Sqlite(
     move handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>,
 ): flatline.workflow.Store needs { std.sys.Fs, std.sys.Clock } {
+    let wal_path: str = resolve_db_wal_path(handle)
+    let fullfsync: bool = resolve_db_fullfsync(handle)
+    let wal_cache: std.sync.Shared<std.sync.Mutex<WalSettleCache>> = std.sync.Shared.new_mutex(WalSettleCache {})
     defer release_sqlite_handle(move handle)
 
     fn start_workflow(
         req: flatline.workflow.StartWorkflowRequest,
     ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                start_workflow_tx(mut tx, req) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => start_workflow_tx(mut tx, req)? }?
         }
     }
 
@@ -26,25 +28,15 @@ pub layer Store.Sqlite(
         audit: flatline.workflow.AuditEntry,
     ) -> flatline.workflow.CreateWorkflowResult fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                create_workflow_tx(mut tx, env, dedupe_key, audit, flatline.workflow.creation_identity(env)) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                create_workflow_tx(mut tx, env, dedupe_key, audit, flatline.workflow.creation_identity(env))?
+            }?
         }
     }
 
     fn load_workflow(workflow_id: str) -> flatline.workflow.SnapshotEnvelope fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                load_workflow_db(mut db, workflow_id) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => load_workflow_db(mut tx, workflow_id)? }?
         }
     }
 
@@ -53,61 +45,31 @@ pub layer Store.Sqlite(
             return .None
         }
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                find_by_dedupe_key_db(mut db, dedupe_key) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => find_by_dedupe_key_db(mut tx, dedupe_key)? }?
         }
     }
 
     fn list_workflows(filter: flatline.workflow.Filter) -> Vec<flatline.workflow.SnapshotEnvelope> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                list_workflows_db(mut db, filter) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => list_workflows_db(mut tx, filter)? }?
         }
     }
 
     fn pending_delivery(now_ns: u64) -> Option<str> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                pending_delivery_db(mut db, now_ns) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => pending_delivery_db(mut tx, now_ns)? }?
         }
     }
 
     fn migrate_definition(req: flatline.workflow.DefinitionMigration) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                migrate_definition_tx(mut tx, req) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => migrate_definition_tx(mut tx, req)? }?
         }
     }
 
     fn commit_transition(req: flatline.workflow.CommitTransitionRequest) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                commit_transition_tx(mut tx, req) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => commit_transition_tx(mut tx, req)? }?
         }
     }
 
@@ -119,13 +81,9 @@ pub layer Store.Sqlite(
         now_ns: u64,
     ) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                commit_noop_transition_tx(mut tx, workflow_id, expected_revision, ack_signal, audit, now_ns) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                commit_noop_transition_tx(mut tx, workflow_id, expected_revision, ack_signal, audit, now_ns)?
+            }?
         }
     }
 
@@ -135,49 +93,25 @@ pub layer Store.Sqlite(
         once_for_definition: Option<u32>,
     ) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                append_audit_tx(mut tx, workflow_id, audit, once_for_definition) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => append_audit_tx(mut tx, workflow_id, audit, once_for_definition)? }?
         }
     }
 
     fn audit_log(workflow_id: str) -> Vec<flatline.workflow.AuditEntry> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                audit_log_db(mut db, workflow_id) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => audit_log_db(mut tx, workflow_id)? }?
         }
     }
 
     fn load_intent(idempotency_key: str) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                load_intent_db(mut db, idempotency_key) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => load_intent_db(mut tx, idempotency_key)? }?
         }
     }
 
     fn list_intents(workflow_id: str) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                list_intents_db(mut db, workflow_id) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => list_intents_db(mut tx, workflow_id)? }?
         }
     }
 
@@ -186,13 +120,7 @@ pub layer Store.Sqlite(
             return []
         }
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                select_outcomes(mut db, .DeadLetter, .None, queue, .None, limit) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => select_outcomes(mut tx, .DeadLetter, .None, queue, .None, limit)? }?
         }
     }
 
@@ -201,13 +129,7 @@ pub layer Store.Sqlite(
             return []
         }
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                select_outcomes(mut db, .UnknownOutcome, .None, queue, .None, limit) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => select_outcomes(mut tx, .UnknownOutcome, .None, queue, .None, limit)? }?
         }
     }
 
@@ -219,13 +141,7 @@ pub layer Store.Sqlite(
         limit: u64,
     ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                select_outcomes(mut db, status, workflow_id, queue, after, limit) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => select_outcomes(mut tx, status, workflow_id, queue, after, limit)? }?
         }
     }
 
@@ -237,14 +153,10 @@ pub layer Store.Sqlite(
         definition_version: u32,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                let decision_ns = flatline.workflow.lease_clock_ns() catch { err => fail TxStoreError { err } }
-                claim_intent_tx(mut tx, idempotency_key, owner, decision_ns, lease_ttl_ns, definition_version) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                let decision_ns = flatline.workflow.lease_clock_ns()?
+                claim_intent_tx(mut tx, idempotency_key, owner, decision_ns, lease_ttl_ns, definition_version)?
+            }?
         }
     }
 
@@ -256,14 +168,10 @@ pub layer Store.Sqlite(
         definition_version: u32,
     ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                let decision_ns = flatline.workflow.lease_clock_ns() catch { err => fail TxStoreError { err } }
-                claim_next_due_tx(mut tx, queue, owner, decision_ns, lease_ttl_ns, definition_version) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                let decision_ns = flatline.workflow.lease_clock_ns()?
+                claim_next_due_tx(mut tx, queue, owner, decision_ns, lease_ttl_ns, definition_version)?
+            }?
         }
     }
 
@@ -276,14 +184,10 @@ pub layer Store.Sqlite(
         progress_json: Option<str>,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                let decision_ns = flatline.workflow.lease_clock_ns() catch { err => fail TxStoreError { err } }
-                heartbeat_intent_tx(mut tx, idempotency_key, expected_attempt, owner, decision_ns, lease_ttl_ns, progress_json) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                let decision_ns = flatline.workflow.lease_clock_ns()?
+                heartbeat_intent_tx(mut tx, idempotency_key, expected_attempt, owner, decision_ns, lease_ttl_ns, progress_json)?
+            }?
         }
     }
 
@@ -294,13 +198,9 @@ pub layer Store.Sqlite(
         audit: flatline.workflow.AuditEntry,
     ) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                update_intent_tx(mut tx, expected_attempt, expected_owner, intent, audit) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                update_intent_tx(mut tx, expected_attempt, expected_owner, intent, audit)?
+            }?
         }
     }
 
@@ -312,13 +212,9 @@ pub layer Store.Sqlite(
         evidence: flatline.workflow.OperatorEvidence,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                reconcile_intent_tx(mut tx, idempotency_key, expected_attempt, outcome, now_ns, evidence) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                reconcile_intent_tx(mut tx, idempotency_key, expected_attempt, outcome, now_ns, evidence)?
+            }?
         }
     }
 
@@ -330,13 +226,9 @@ pub layer Store.Sqlite(
         evidence: flatline.workflow.OperatorEvidence,
     ) -> flatline.workflow.ActivityIntent fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                replay_dead_letter_tx(mut tx, idempotency_key, expected_attempt, now_ns, reason, evidence) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                replay_dead_letter_tx(mut tx, idempotency_key, expected_attempt, now_ns, reason, evidence)?
+            }?
         }
     }
 
@@ -346,14 +238,10 @@ pub layer Store.Sqlite(
         limit: u64,
     ) -> Vec<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                let decision_ns = flatline.workflow.lease_clock_ns() catch { err => fail TxStoreError { err } }
-                recover_expired_tx(mut tx, workflow_id, decision_ns, limit) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                let decision_ns = flatline.workflow.lease_clock_ns()?
+                recover_expired_tx(mut tx, workflow_id, decision_ns, limit)?
+            }?
         }
     }
 
@@ -364,49 +252,25 @@ pub layer Store.Sqlite(
             }
         }
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                set_queue_paused_tx(mut tx, queue, paused, now_ns) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => set_queue_paused_tx(mut tx, queue, paused, now_ns)? }?
         }
     }
 
     fn is_queue_paused(queue: str) -> bool fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                is_queue_paused_db(mut db, queue) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => is_queue_paused_db(mut tx, queue)? }?
         }
     }
 
     fn schedule_timer(timer: flatline.workflow.TimerRecord) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                schedule_timer_tx(mut tx, timer) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => schedule_timer_tx(mut tx, timer)? }?
         }
     }
 
     fn cancel_timer(timer_id: str, now_ns: u64) -> bool fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                cancel_timer_tx(mut tx, timer_id, now_ns) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => cancel_timer_tx(mut tx, timer_id, now_ns)? }?
         }
     }
 
@@ -416,25 +280,13 @@ pub layer Store.Sqlite(
         definition_version: u32,
     ) -> Vec<flatline.workflow.TimerRecord> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                claim_due_timers_tx(mut tx, now_ns, limit, definition_version) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => claim_due_timers_tx(mut tx, now_ns, limit, definition_version)? }?
         }
     }
 
     fn enqueue_signal(signal: flatline.workflow.SignalRecord) -> bool fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                enqueue_signal_tx(mut tx, signal) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => enqueue_signal_tx(mut tx, signal)? }?
         }
     }
 
@@ -447,38 +299,22 @@ pub layer Store.Sqlite(
         definition_version: u32,
     ) -> Vec<flatline.workflow.SignalRecord> fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                let decision = flatline.workflow.lease_clock_ns() catch { err => fail TxStoreError { err } }
-                claim_pending_signals_tx(mut tx, workflow_id, owner, decision, lease_ttl_ns, limit, definition_version) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                let decision = flatline.workflow.lease_clock_ns()?
+                claim_pending_signals_tx(mut tx, workflow_id, owner, decision, lease_ttl_ns, limit, definition_version)?
+            }?
         }
     }
 
     fn ack_signal(claim: flatline.workflow.SignalRecord, now_ns: u64, confirm_only: bool) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                acknowledge_tx(mut tx, claim.workflow_id, claim, true, confirm_only) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => acknowledge_tx(mut tx, claim.workflow_id, claim, true, confirm_only)? }?
         }
     }
 
     fn create_barrier(barrier: flatline.workflow.BatchBarrier) fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                create_barrier_tx(mut tx, barrier) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => create_barrier_tx(mut tx, barrier)? }?
         }
     }
 
@@ -489,25 +325,15 @@ pub layer Store.Sqlite(
         now_ns: u64,
     ) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction_immediate { mut tx =>
-                check_protocol(mut tx) catch { err => fail TxStoreError { err } }
-                record_child_outcome_tx(mut tx, barrier_id, child_workflow_id, outcome, now_ns) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_write_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx =>
+                record_child_outcome_tx(mut tx, barrier_id, child_workflow_id, outcome, now_ns)?
+            }?
         }
     }
 
     fn load_barrier(barrier_id: str) -> flatline.workflow.BatchBarrier fails { flatline.workflow.StoreError } {
         std.sync.Shared.with_mutex(handle) { mut db =>
-            db.transaction { mut db =>
-                check_protocol(mut db) catch { err => fail TxStoreError { err } }
-                load_barrier_db(mut db, barrier_id) catch { err => fail TxStoreError { err } }
-            } catch {
-                TxStoreError { err } => fail err
-                db_err => fail map_bsqlite_err(db_err)
-            }
+            with_read_tx(mut db, wal_path, fullfsync, wal_cache) { mut tx => load_barrier_db(mut tx, barrier_id)? }?
         }
     }
 }

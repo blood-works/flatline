@@ -1,0 +1,472 @@
+namespace flatline.runner
+
+@derive(Copy)
+priv struct FlakyStoreState {
+    remaining_backend_faults: u64
+    fatal_invalid_state: bool = false
+}
+
+priv layer Store.TransientFlaky(
+    move state: std.sync.Shared<std.sync.Mutex<FlakyStoreState>>,
+): flatline.workflow.Store needs { flatline.workflow.Store } {
+    fn claim_next_due(
+        queue: str,
+        owner: str,
+        now_ns: u64,
+        lease_ttl_ns: u64,
+        definition_version: u32,
+    ) -> Option<flatline.workflow.ActivityIntent> fails { flatline.workflow.StoreError } {
+        let should_fail = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.fatal_invalid_state {
+                2u64
+            } else if st.remaining_backend_faults > 0 {
+                st.remaining_backend_faults -= 1
+                1u64
+            } else {
+                0u64
+            }
+        }
+        if should_fail == 1 {
+            fail flatline.workflow.StoreError.Backend { detail: "transient pool disconnect" }
+        }
+        if should_fail == 2 {
+            fail flatline.workflow.StoreError.InvalidState { detail: "blocked journal" }
+        }
+        flatline.workflow.Store.claim_next_due(queue, owner, now_ns, lease_ttl_ns, definition_version)?
+    }
+    ..
+}
+
+priv layer VersionEchoExecutor(
+    move versions_seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>>,
+    target_count: u64,
+    move done: std.tasks.CancelSource,
+): ActivityExecutor {
+    defer std.tasks.CancelSource.close(move done)
+
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(ctx: ActivityContext) -> ActivityOutcome {
+        let count = std.sync.Shared.with_mutex(versions_seen) { mut list =>
+            list.push(ctx.definition_version)
+            list.len()
+        }
+        if target_count > 0 && count >= target_count {
+            done.cancel()
+        }
+        ActivityOutcome.Succeeded {
+            output_json: "{\"v\":${ctx.definition_version}}"
+        }
+    }
+}
+
+priv layer VersionSignalDriver(
+    move signals_seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    target_count: u64,
+    move done: std.tasks.CancelSource,
+): WorkflowDriver needs { flatline.workflow.Store } {
+    defer std.tasks.CancelSource.close(move done)
+
+    fn deliver_signal(
+        workflow_id: str,
+        _workflow_type: str,
+        signal: flatline.workflow.SignalRecord,
+    ) -> SignalDisposition fails { flatline.workflow.WorkflowError } {
+        let count = std.sync.Shared.with_mutex(signals_seen) { mut list =>
+            list.push("$workflow_id:${signal.signal_name}")
+            list.len()
+        }
+        if target_count > 0 && count >= target_count {
+            done.cancel()
+        }
+        .Handled
+    }
+}
+
+@derive(Copy)
+priv struct ConcurrencyProbeState {
+    in_flight: u64 = 0
+    peak_in_flight: u64 = 0
+    executed: u64 = 0
+}
+
+priv layer ConcurrencyProbeExecutor(
+    move probe: std.sync.Shared<std.sync.Mutex<ConcurrencyProbeState>>,
+    target_count: u64,
+    move done: std.tasks.CancelSource,
+): ActivityExecutor {
+    defer std.tasks.CancelSource.close(move done)
+
+    fn dispatch_refusal(_env: flatline.workflow.SnapshotEnvelope) -> Option<str> {
+        .None
+    }
+
+    fn execute(_ctx: ActivityContext) -> ActivityOutcome {
+        std.sync.Shared.with_mutex(probe) { mut st =>
+            st.in_flight += 1
+            if st.in_flight > st.peak_in_flight {
+                st.peak_in_flight = st.in_flight
+            }
+        }
+        let flag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move flag)
+        let _ = flag.wait_timeout(20_000_000)
+        let count = std.sync.Shared.with_mutex(probe) { mut st =>
+            st.in_flight -= 1
+            st.executed += 1
+            st.executed
+        }
+        if count >= target_count {
+            done.cancel()
+        }
+        ActivityOutcome.Succeeded { output_json: "{\"ok\":true}" }
+    }
+}
+
+priv fn seed_versioned_work(
+    wf_id: str,
+    version: u32,
+    queue: str,
+    with_timer: bool,
+    with_signal: bool,
+) -> str needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError, flatline.workflow.KeyError } {
+    let now = wall_now_ns()
+    let env0 = flatline.workflow.SnapshotEnvelope {
+        workflow_id: wf_id.clone()
+        workflow_type: "multi.ver"
+        definition_version: version
+        schema_version: 1
+        revision: 0
+        state_json: "{}"
+        created_at_ns: now
+        updated_at_ns: now
+    }
+    let _ = flatline.workflow.Store.create_workflow(
+        env0,
+        .None,
+        flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: wf_id.clone()
+            revision: 0
+            at_ns: now
+            kind: .Initialized
+        },
+    )?
+    let key = flatline.workflow.new_idempotency_key(wf_id, 1, 0, "step")?
+    let timers: Vec<flatline.workflow.TimerRecord> = if with_timer {
+        [flatline.workflow.TimerRecord {
+            timer_id: "tmr-$wf_id"
+            workflow_id: wf_id.clone()
+            event_name: "tick"
+            payload_json: "{}"
+            kind: .OneShot
+            fire_at_ns: now
+            created_at_ns: now
+            updated_at_ns: now
+        }]
+    } else {
+        []
+    }
+    let env1 = env0
+    env1.revision = 1
+    flatline.workflow.Store.commit_transition(flatline.workflow.CommitTransitionRequest {
+        expected_revision: 0
+        next: env1
+        intents: [flatline.workflow.ActivityIntent {
+            idempotency_key: key.clone()
+            workflow_id: wf_id.clone()
+            workflow_revision: 1
+            cmd_index: 0
+            queue: queue.clone()
+            activity_name: "step"
+            payload_json: "{}"
+            status: .Pending
+            next_attempt_at_ns: now
+            created_at_ns: now
+            updated_at_ns: now
+        }]
+        timers
+        audit: flatline.workflow.AuditEntry {
+            seq: 0
+            workflow_id: wf_id.clone()
+            revision: 1
+            at_ns: now
+            kind: .TransitionAccepted
+            event_name: "Go"
+        }
+    })?
+    if with_signal {
+        let _ = flatline.workflow.Store.enqueue_signal(flatline.workflow.SignalRecord {
+            signal_id: "sig-$wf_id"
+            workflow_id: wf_id.clone()
+            signal_name: "ping"
+            payload_json: "{}"
+            created_at_ns: now
+        })?
+    }
+    key
+}
+
+test "runner config validates transient_backoff, definition_versions, and ClusterAdmissionStore limits" {
+    let policy = test_retry_policy()?
+    let base_q = QueueConfig { queue: "q", retry_policy: policy.clone() }
+
+    let bad_initial = Config {
+        worker_id: "w"
+        queues: [base_q.clone()]
+        transient_backoff: .Some(TransientBackoff { initial_ns: 0, max_ns: 1_000 })
+    }
+    assert (try validate_runner_config(bad_initial)) is .Err(.InvalidConfig { .. })
+
+    let bad_max = Config {
+        worker_id: "w"
+        queues: [base_q.clone()]
+        transient_backoff: .Some(TransientBackoff { initial_ns: 5_000, max_ns: 1_000 })
+    }
+    assert (try validate_runner_config(bad_max)) is .Err(.InvalidConfig { .. })
+
+    let dup_cfg_ver = Config {
+        worker_id: "w"
+        definition_versions: [1, 2, 1]
+        queues: [base_q.clone()]
+    }
+    assert (try validate_runner_config(dup_cfg_ver)) is .Err(.InvalidConfig { .. })
+
+    let zero_q_ver = QueueConfig {
+        queue: "q"
+        definition_versions: [1, 0]
+        retry_policy: policy.clone()
+    }
+    assert (try validate_runner_config(Config { worker_id: "w", queues: [zero_q_ver] })) is .Err(.InvalidConfig { .. })
+
+    let good_cfg = Config {
+        worker_id: "w"
+        definition_versions: [1, 2]
+        transient_backoff: .Some(TransientBackoff { initial_ns: 1_000_000, max_ns: 10_000_000, max_consecutive_errors: 3 })
+        queues: [QueueConfig { queue: "q", definition_versions: [1, 2], retry_policy: policy }]
+    }
+    validate_runner_config(good_cfg)?
+
+    let delay1 = compute_transient_delay_ns(TransientBackoff { initial_ns: 100, max_ns: 500 }, 1, 7)
+    let delay3 = compute_transient_delay_ns(TransientBackoff { initial_ns: 100, max_ns: 500 }, 3, 7)
+    let delay8 = compute_transient_delay_ns(TransientBackoff { initial_ns: 100, max_ns: 500 }, 8, 7)
+    assert delay1 >= 80 && delay1 <= 100
+    assert delay3 >= 320 && delay3 <= 400
+    assert delay8 >= 400 && delay8 <= 500
+
+    match move (try ClusterAdmissionStore.new([ClusterQueueLimit { queue: "", max_in_flight: 1 }])) {
+        .Ok(s) => { ClusterAdmissionStore.close(move s); assert false }
+        .Err(.InvalidConfig { .. }) => {}
+        .Err(_) => assert false
+    }
+    match move (try ClusterAdmissionStore.new([ClusterQueueLimit { queue: "q", max_in_flight: 0 }])) {
+        .Ok(s) => { ClusterAdmissionStore.close(move s); assert false }
+        .Err(.InvalidConfig { .. }) => {}
+        .Err(_) => assert false
+    }
+    match move (try ClusterAdmissionStore.new([
+        ClusterQueueLimit { queue: "q", max_in_flight: 1 },
+        ClusterQueueLimit { queue: "q", max_in_flight: 2 },
+    ])) {
+        .Ok(s) => { ClusterAdmissionStore.close(move s); assert false }
+        .Err(.InvalidConfig { .. }) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "run_until_cancelled recovers from transient store faults, escalates past max_consecutive_errors, and stops immediately on fatal errors" {
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let flaky = std.sync.Shared.new_mutex(FlakyStoreState { remaining_backend_faults: 3 })
+    defer std.sync.Shared.release_mutex(move flaky)
+    let seen = std.sync.Shared.new_mutex(Vec.new<u32>())
+    defer std.sync.Shared.release_mutex(move seen)
+    let sigs = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move sigs)
+    let done = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move done)
+
+    provide {
+        std.tasks.PoolTasks
+        std.sys.Clock.Live
+        flatline.workflow.Store.Memory(store.handle())
+        Store.TransientFlaky(flaky.share())
+        VersionEchoExecutor(seen.share(), 1, done.share())
+        VersionSignalDriver(sigs.share(), 0, done.share())
+    } {
+        let key = seed_versioned_work("wf-flaky", 1, "q-flaky", false, false)?
+        let shutdown = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move shutdown)
+
+        let cfg = Config {
+            worker_id: "w-flaky"
+            transient_backoff: .Some(TransientBackoff {
+                initial_ns: 2_000_000
+                max_ns: 10_000_000
+                max_consecutive_errors: 5
+            })
+            queues: [QueueConfig {
+                queue: "q-flaky"
+                max_concurrency: 1
+                lease_ttl_ns: 5_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy.clone()
+                poll_interval_ns: 5_000_000
+            }]
+            reaper_interval_ns: 500_000_000
+            timer_interval_ns: 500_000_000
+            signal_interval_ns: 500_000_000
+        }
+
+        let stats = Stats {}
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                run_until_cancelled(cfg, r_stop)?
+            }
+            let obs_task = fork {
+                let o_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move o_stop)
+                defer o_stop.cancel()
+                let d = done.share()
+                defer std.tasks.CancelSource.close(move d)
+                let _ = d.token().wait_timeout(5_000_000_000)
+            }
+            let r_res = std.tasks.Task.join(move runner_task)
+            std.tasks.Task.join_ok(move obs_task)
+            stats = r_res?
+        }
+        assert stats.transient_errors == 3
+        assert stats.succeeded == 1
+        assert flatline.workflow.Store.load_intent(key)?.status == .Succeeded
+
+        // Exceeding max_consecutive_errors escalates the transient Backend error.
+        std.sync.Shared.with_mutex(flaky) { mut st =>
+            st.remaining_backend_faults = 10
+        }
+        let esc_stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move esc_stop)
+        let esc_cfg = Config {
+            worker_id: "w-esc"
+            transient_backoff: .Some(TransientBackoff {
+                initial_ns: 1_000_000
+                max_ns: 2_000_000
+                max_consecutive_errors: 2
+            })
+            queues: [QueueConfig {
+                queue: "q-flaky"
+                max_concurrency: 1
+                lease_ttl_ns: 5_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy.clone()
+                poll_interval_ns: 5_000_000
+            }]
+        }
+        let esc_res = try run_until_cancelled(esc_cfg, esc_stop)
+        assert esc_res is .Err(.Workflow(.Store(.Backend { .. })))
+
+        // Fatal InvalidState stops immediately even when transient_backoff is unlimited.
+        std.sync.Shared.with_mutex(flaky) { mut st =>
+            st.remaining_backend_faults = 0
+            st.fatal_invalid_state = true
+        }
+        let fatal_stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move fatal_stop)
+        let fatal_cfg = Config {
+            worker_id: "w-fatal"
+            transient_backoff: .Some(TransientBackoff {
+                initial_ns: 1_000_000
+                max_ns: 2_000_000
+                max_consecutive_errors: 0
+            })
+            queues: [QueueConfig {
+                queue: "q-flaky"
+                max_concurrency: 1
+                lease_ttl_ns: 5_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy
+                poll_interval_ns: 5_000_000
+            }]
+        }
+        let fatal_res = try run_until_cancelled(fatal_cfg, fatal_stop)
+        assert fatal_res is .Err(.Workflow(.Store(.InvalidState { .. })))
+    }
+}
+
+test "single runner Config dispatches multiple definition_versions for activities, timers, and signals" {
+    let policy = test_retry_policy()?
+    let store = flatline.workflow.MemoryStore.new()
+    defer flatline.workflow.MemoryStore.close(move store)
+
+    let seen_versions = std.sync.Shared.new_mutex(Vec.new<u32>())
+    defer std.sync.Shared.release_mutex(move seen_versions)
+    let seen_signals = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move seen_signals)
+    let done = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move done)
+
+    provide {
+        std.tasks.PoolTasks
+        std.sys.Clock.Live
+        flatline.workflow.Store.Memory(store.handle())
+        VersionEchoExecutor(seen_versions.share(), 0, done.share())
+        VersionSignalDriver(seen_signals.share(), 6, done.share())
+    } {
+        let k1 = seed_versioned_work("wf-v1", 1, "shared-q", true, true)?
+        let k2 = seed_versioned_work("wf-v2", 2, "shared-q", true, true)?
+        let k3 = seed_versioned_work("wf-v3", 3, "shared-q", true, true)?
+
+        let shutdown = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move shutdown)
+        let cfg = Config {
+            worker_id: "multi-ver-worker"
+            definition_versions: [1, 2]
+            queues: [QueueConfig {
+                queue: "shared-q"
+                definition_versions: [1, 2]
+                max_concurrency: 2
+                lease_ttl_ns: 5_000_000_000
+                heartbeat_interval_ns: 1_000_000_000
+                retry_policy: policy
+                poll_interval_ns: 5_000_000
+            }]
+            reaper_interval_ns: 500_000_000
+            timer_interval_ns: 5_000_000
+            signal_interval_ns: 5_000_000
+        }
+
+        let stats = Stats {}
+        scope {
+            let runner_task = fork {
+                let r_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move r_stop)
+                run_until_cancelled(cfg, r_stop)?
+            }
+            let obs_task = fork {
+                let o_stop = shutdown.share()
+                defer std.tasks.CancelSource.close(move o_stop)
+                defer o_stop.cancel()
+                let d = done.share()
+                defer std.tasks.CancelSource.close(move d)
+                let _ = d.token().wait_timeout(5_000_000_000)
+            }
+            let r_res = std.tasks.Task.join(move runner_task)
+            std.tasks.Task.join_ok(move obs_task)
+            stats = r_res?
+        }
+
+        assert stats.succeeded == 2
+        assert stats.timers_fired == 2
+        assert stats.signals_delivered == 6
+        let executed = std.sync.Shared.with_mutex(seen_versions) { mut list => list.clone() }
+        assert executed.contains(1) && executed.contains(2) && !executed.contains(3)
+        assert flatline.workflow.Store.load_intent(k1)?.status == .Succeeded
+        assert flatline.workflow.Store.load_intent(k2)?.status == .Succeeded
+        assert flatline.workflow.Store.load_intent(k3)?.status == .Pending
+    }
+}

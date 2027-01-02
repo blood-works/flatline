@@ -70,6 +70,10 @@ priv fn validate_poll_inputs(config: QueueConfig, worker_id: str) fails { Runner
     if worker_id.is_empty() {
         fail RunnerError.InvalidConfig { detail: "worker_id must not be empty" }
     }
+    if config.definition_version == 0 {
+        fail RunnerError.InvalidConfig { detail: "queue definition_version must be nonzero" }
+    }
+    validate_version_list(config.definition_versions.view_of(), "queue '${config.queue}'")?
     if config.queue.is_empty() {
         fail RunnerError.InvalidConfig { detail: "queue name must not be empty" }
     }
@@ -123,7 +127,7 @@ pub fn execute_claimed_ticket(
     std.sys.Clock,
     std.tasks.Tasks,
 } fails { RunnerError } {
-    if ticket.definition_version() != config.definition_version {
+    if !queue_accepts_definition(config, ticket.definition_version()) {
         let result = try flatline.workflow.mark_unknown_outcome(
             move ticket, "worker cannot execute the claimed workflow definition",
         )
@@ -478,8 +482,38 @@ priv fn stats_from_report(report: ExecutionOutcomeReport) -> Stats {
     stats
 }
 
-/// Poll `config.queue` once: check `limiter` before claiming, claim at most one due intent,
-/// execute it with background heartbeating, and return the resulting `Stats`.
+priv fn claim_next_due_versions(
+    config: QueueConfig,
+    worker_id: str,
+    entropy: u64,
+) -> Option<flatline.workflow.DispatchTicket> needs {
+    flatline.workflow.Store,
+    std.sys.Clock,
+} fails { RunnerError } {
+    let versions = effective_queue_versions(config)
+    let count = versions.len()
+    let start = entropy % count
+    for offset in 0u64..count {
+        let version = versions[(start + offset) % count]
+        let maybe_ticket = flatline.workflow.claim_next_activity(
+            config.queue,
+            worker_id,
+            config.lease_ttl_ns,
+            version,
+        ) catch {
+            err => fail RunnerError.Workflow(err)
+        }
+        match move maybe_ticket {
+            .Some(t) => return .Some(move t)
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Poll `config.queue` once: check `limiter` before claiming, claim at most one due intent
+/// across all configured definition versions, execute it with background heartbeating, and
+/// return the resulting `Stats`.
 ///
 /// Direct calls passing a `ratelimit.AtomicLimiter` consume one token per poll attempt even when
 /// the queue is empty or paused (because `AtomicLimiter` has no reservation cancel/refund);
@@ -508,14 +542,7 @@ pub fn poll_queue_once(
         .None => {}
     }
 
-    let maybe_ticket = flatline.workflow.claim_next_activity(
-        config.queue,
-        worker_id,
-        config.lease_ttl_ns,
-        config.definition_version,
-    ) catch {
-        err => fail RunnerError.Workflow(err)
-    }
+    let maybe_ticket = claim_next_due_versions(config, worker_id, entropy)?
 
     let .Some(ticket) = move maybe_ticket else {
         return Stats {}
