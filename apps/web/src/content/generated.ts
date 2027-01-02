@@ -1246,6 +1246,27 @@ export const handbook = {
       "caps": "[]",
       "entries": [
         {
+          "name": "flatline.patterns.AnswerField",
+          "kind": "struct",
+          "sig": "pub struct flatline.patterns.AnswerField {\n    pub name: str\n    pub label: str\n    pub required: bool = true\n    pub kind: AnswerFieldKind\n}",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "One typed field inside an `AnswerSchema`."
+        },
+        {
+          "name": "flatline.patterns.AnswerFieldKind",
+          "kind": "enum",
+          "sig": "pub enum flatline.patterns.AnswerFieldKind {\n    Text\n    Integer\n    Boolean\n    Choice { options: Vec<str> }\n}",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Declarative input kind for an answer form field rendered by external HITL UIs or CLIs."
+        },
+        {
+          "name": "flatline.patterns.AnswerSchema",
+          "kind": "struct",
+          "sig": "pub struct flatline.patterns.AnswerSchema {\n    pub title: str\n    pub fields: Vec<AnswerField> = []\n}",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Lightweight declarative answer-form descriptor attached to an outbound HITL prompt."
+        },
+        {
           "name": "flatline.patterns.BatchError",
           "kind": "enum",
           "sig": "pub enum flatline.patterns.BatchError {\n    InvalidTotal\n    InvalidState { detail: str }\n    StaleRevision { current_revision: u64, incoming_revision: u64 }\n    CountMismatch { total: u64, sum: u64 }\n    NonMonotonicConvergence { detail: str }\n}",
@@ -1426,6 +1447,97 @@ export const handbook = {
           "sig": "pub struct flatline.patterns.PageRun {\n    pub binding: PageRule\n    pub key: str\n    pub budget: u64\n    pub phase: PagePhase = .Initial\n    pub page: u64 = 0\n    pub cursor: u64 = 0\n    pub seen: Vec<u64> = []\n    pub pending: u64 = 0\n    pub receipt: u64 = 0\n}",
           "file": "packages/patterns/page.blood",
           "doc": "Fresh run key per immutable account, filter, API revision and generation."
+        },
+        {
+          "name": "flatline.patterns.PromptError",
+          "kind": "enum",
+          "sig": "pub enum flatline.patterns.PromptError {\n    InvalidInput { detail: str }\n    WrongPhase { expected: PromptPhase, actual: PromptPhase }\n    StalePrompt { expected_round: u64, actual_round: u64 }\n    WorkflowMismatch { expected: str, actual: str }\n    TokenMismatch\n}",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Errors returned when advancing or validating a `PromptTracker`."
+        },
+        {
+          "name": "flatline.patterns.PromptId",
+          "kind": "struct",
+          "sig": "pub struct flatline.patterns.PromptId {\n    pub workflow_id: str\n    pub revision: u64\n    pub round: u64\n    pub token: str\n    pub short_code: str\n}",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Deterministic, replay-safe fencing identity for one round of a human-in-the-loop prompt."
+        },
+        {
+          "name": "flatline.patterns.PromptId.derive",
+          "kind": "fn",
+          "sig": "pub fn flatline.patterns.PromptId.derive(workflow_id: str, revision: u64, round: u64) -> PromptId",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Derive a deterministic `PromptId` containing a 16-hex fencing token and 8-hex human confirmation code."
+        },
+        {
+          "name": "flatline.patterns.PromptPhase",
+          "kind": "enum",
+          "sig": "pub enum flatline.patterns.PromptPhase {\n    Idle\n    AwaitingAnswer\n    Answered\n    Cancelled\n    TimedOut\n}",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Lifecycle phase of a typed human-in-the-loop (HITL) prompt."
+        },
+        {
+          "name": "flatline.patterns.PromptTracker",
+          "kind": "struct",
+          "sig": "pub struct flatline.patterns.PromptTracker<Q, A> {\n    pub phase: PromptPhase = .Idle\n    pub prompt_id: Option<PromptId> = .None\n    pub question: Option<Q> = .None\n    pub schema: Option<AnswerSchema> = .None\n    pub answer: Option<A> = .None\n    pub validation_hint: str = \"\"\n    pub close_reason: str = \"\"\n    pub round: u64 = 0\n}",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Pure, JSON-serializable state tracker for typed human-in-the-loop questions and answers."
+        },
+        {
+          "name": "flatline.patterns.PromptTracker.accepts_fence",
+          "kind": "fn",
+          "sig": "pub fn flatline.patterns.PromptTracker.accepts_fence<Q, A>( tracker: PromptTracker<Q, A>, workflow_id: str, round: u64, token: str, ) -> bool",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Zero-allocation fencing predicate verifying whether `(workflow_id, round, token)` matches the active prompt."
+        },
+        {
+          "name": "flatline.patterns.PromptTracker.apply_answer",
+          "kind": "fn",
+          "sig": "pub fn flatline.patterns.PromptTracker.apply_answer<Q: std.Clone, A: std.Clone>( tracker: PromptTracker<Q, A>, prompt_id: PromptId, move answer: A, ) -> PromptTracker<Q, A> fails { PromptError }",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Apply a human answer fenced by `prompt_id`, rejecting stale rounds, wrong workflows, or forged tokens."
+        },
+        {
+          "name": "flatline.patterns.PromptTracker.ask",
+          "kind": "fn",
+          "sig": "pub fn flatline.patterns.PromptTracker.ask<Q: std.Clone, A: std.Clone>( tracker: PromptTracker<Q, A>, workflow_id: str, revision: u64, move question: Q, schema: AnswerSchema, ) -> PromptTracker<Q, A> fails { PromptError }",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Transition an `Idle` prompt tracker to `AwaitingAnswer` at round `1` with a derived `PromptId`."
+        },
+        {
+          "name": "flatline.patterns.PromptTracker.ask_again",
+          "kind": "fn",
+          "sig": "pub fn flatline.patterns.PromptTracker.ask_again<Q: std.Clone, A: std.Clone>( tracker: PromptTracker<Q, A>, revision: u64, validation_hint: str, ) -> PromptTracker<Q, A> fails { PromptError }",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Re-prompt an `AwaitingAnswer` tracker with a validation hint, incrementing `round` and rotating `PromptId` so stale answers to earlier rounds are rejected."
+        },
+        {
+          "name": "flatline.patterns.PromptTracker.cancel",
+          "kind": "fn",
+          "sig": "pub fn flatline.patterns.PromptTracker.cancel<Q: std.Clone, A: std.Clone>( tracker: PromptTracker<Q, A>, reason: str, ) -> PromptTracker<Q, A> fails { PromptError }",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Cancel an `Idle` or `AwaitingAnswer` prompt with an explicit reason."
+        },
+        {
+          "name": "flatline.patterns.PromptTracker.is_terminal",
+          "kind": "fn",
+          "sig": "pub fn flatline.patterns.PromptTracker.is_terminal<Q, A>(tracker: PromptTracker<Q, A>) -> bool",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Return `true` when the prompt has reached a terminal phase (`Answered`, `Cancelled`, or `TimedOut`)."
+        },
+        {
+          "name": "flatline.patterns.PromptTracker.new",
+          "kind": "fn",
+          "sig": "pub fn flatline.patterns.PromptTracker.new<Q, A>() -> PromptTracker<Q, A>",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Create a new idle `PromptTracker<Q, A>`."
+        },
+        {
+          "name": "flatline.patterns.PromptTracker.timeout",
+          "kind": "fn",
+          "sig": "pub fn flatline.patterns.PromptTracker.timeout<Q: std.Clone, A: std.Clone>( tracker: PromptTracker<Q, A>, reason: str, ) -> PromptTracker<Q, A> fails { PromptError }",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Mark an `AwaitingAnswer` prompt `TimedOut` after its SLA deadline elapses."
         },
         {
           "name": "flatline.patterns.RouteDecision",
@@ -1629,6 +1741,13 @@ export const handbook = {
           "sig": "pub fn flatline.patterns.evaluate_confidence_route<Stage: std.Clone>( policy: ConfidencePolicy, current_stage: Stage, next_stage: Option<Stage>, current_tier: u8, confidence_bps: u16, ) -> RouteDecision<Stage> fails { RouteError }",
           "file": "packages/patterns/pipeline.blood",
           "doc": "Evaluate a stage confidence score (in basis points, 0..=10_000) against `policy` and `current_tier`."
+        },
+        {
+          "name": "flatline.patterns.prompt_hash64",
+          "kind": "fn",
+          "sig": "pub fn flatline.patterns.prompt_hash64(workflow_id: str, revision: u64, round: u64) -> u64",
+          "file": "packages/patterns/prompt.blood",
+          "doc": "Deterministically hash `(workflow_id, revision, round)` using FNV-1a 64-bit with zero heap allocations."
         }
       ]
     },
@@ -1687,9 +1806,86 @@ export const handbook = {
           "doc": "Outcome returned by an `ActivityExecutor` handler for a claimed activity."
         },
         {
+          "name": "flatline.runner.AdmissionDecision",
+          "kind": "enum",
+          "sig": "pub enum flatline.runner.AdmissionDecision {\n    Allowed { permit_id: str }\n    Denied { retry_after_ns: u64 }\n}",
+          "file": "packages/runner/admission.blood",
+          "doc": "Decision returned by `ClusterAdmission.try_acquire` before a worker claims queue work."
+        },
+        {
+          "name": "flatline.runner.ClusterAdmission",
+          "kind": "service",
+          "sig": "pub shareable service flatline.runner.ClusterAdmission {\n    fn try_acquire(\n        queue: str,\n        worker_id: str,\n        now_ns: u64,\n        lease_ttl_ns: u64,\n    ) -> AdmissionDecision fails { flatline.workflow.StoreError }\n    fn release(\n        queue: str,\n        permit_id: str,\n        refund: bool,\n    ) fails { flatline.workflow.StoreError }\n}",
+          "file": "packages/runner/admission.blood",
+          "doc": "Cluster-wide admission coordinator enforcing cross-process concurrency ceilings and rate limits per queue."
+        },
+        {
+          "name": "flatline.runner.ClusterAdmission.Memory",
+          "kind": "layer",
+          "sig": "pub layer flatline.runner.ClusterAdmission.Memory( move handle: std.sync.Shared<std.sync.Mutex<ClusterAdmissionState>>, ): ClusterAdmission",
+          "file": "packages/runner/admission.blood",
+          "doc": "Shared in-memory `ClusterAdmission` layer enforcing per-queue cluster concurrency ceilings, optional GCRA rate limits, and TTL lease expiry across multiple runner instances."
+        },
+        {
+          "name": "flatline.runner.ClusterAdmission.Unlimited",
+          "kind": "layer",
+          "sig": "pub layer flatline.runner.ClusterAdmission.Unlimited: ClusterAdmission",
+          "file": "packages/runner/admission.blood",
+          "doc": "Pass-through `ClusterAdmission` layer permitting all claims with zero coordination."
+        },
+        {
+          "name": "flatline.runner.ClusterAdmissionState",
+          "kind": "struct",
+          "sig": "pub struct flatline.runner.ClusterAdmissionState",
+          "file": "packages/runner/admission.blood",
+          "doc": "Mutable state backing `ClusterAdmissionStore` and `ClusterAdmission.Memory`."
+        },
+        {
+          "name": "flatline.runner.ClusterAdmissionStore",
+          "kind": "struct",
+          "sig": "pub linear struct flatline.runner.ClusterAdmissionStore",
+          "file": "packages/runner/admission.blood",
+          "doc": "Owned linear handle to an in-memory cluster admission coordinator shared across runners."
+        },
+        {
+          "name": "flatline.runner.ClusterAdmissionStore.active_permits",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.ClusterAdmissionStore.active_permits( s: ClusterAdmissionStore, queue: str, now_ns: u64, ) -> u64",
+          "file": "packages/runner/admission.blood",
+          "doc": "Return the count of unexpired active permits for `queue` at `now_ns`."
+        },
+        {
+          "name": "flatline.runner.ClusterAdmissionStore.close",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.ClusterAdmissionStore.close(move s: ClusterAdmissionStore)",
+          "file": "packages/runner/admission.blood",
+          "doc": "Release the underlying shared handle owned by `ClusterAdmissionStore`."
+        },
+        {
+          "name": "flatline.runner.ClusterAdmissionStore.handle",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.ClusterAdmissionStore.handle( s: ClusterAdmissionStore, ) -> std.sync.Shared<std.sync.Mutex<ClusterAdmissionState>>",
+          "file": "packages/runner/admission.blood",
+          "doc": "Share the underlying mutex-guarded handle for wiring `ClusterAdmission.Memory`."
+        },
+        {
+          "name": "flatline.runner.ClusterAdmissionStore.new",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.ClusterAdmissionStore.new( limits: [ClusterQueueLimit], ) -> ClusterAdmissionStore fails { RunnerError }",
+          "file": "packages/runner/admission.blood",
+          "doc": "Construct a validated `ClusterAdmissionStore` enforcing every `ClusterQueueLimit`."
+        },
+        {
+          "name": "flatline.runner.ClusterQueueLimit",
+          "kind": "struct",
+          "sig": "pub struct flatline.runner.ClusterQueueLimit {\n    pub queue: str\n    pub max_in_flight: u64\n    pub rate_limit: Option<ratelimit.Config> = .None\n}",
+          "file": "packages/runner/admission.blood",
+          "doc": "Per-queue cluster-wide concurrency and optional rate limit enforced by `ClusterAdmission.Memory`."
+        },
+        {
           "name": "flatline.runner.Config",
           "kind": "struct",
-          "sig": "pub struct flatline.runner.Config {\n    pub handlers: Vec<HandlerRegistration> = []\n    pub definition_version: u32 = 1\n    pub worker_id: str\n    pub queues: Vec<QueueConfig>\n    pub reaper_interval_ns: u64 = 5_000_000_000\n    pub reaper_batch_limit: u64 = 64\n    pub timer_interval_ns: u64 = 1_000_000_000\n    pub timer_batch_limit: u64 = 64\n    pub signal_interval_ns: u64 = 100_000_000\n    pub signal_lease_ttl_ns: u64 = 30_000_000_000\n    pub signal_batch_limit: u64 = 64\n}",
+          "sig": "pub struct flatline.runner.Config {\n    pub handlers: Vec<HandlerRegistration> = []\n    pub definition_version: u32 = 1\n    pub definition_versions: Vec<u32> = []\n    pub transient_backoff: Option<TransientBackoff> = .None\n    pub worker_id: str\n    pub queues: Vec<QueueConfig>\n    pub reaper_interval_ns: u64 = 5_000_000_000\n    pub reaper_batch_limit: u64 = 64\n    pub timer_interval_ns: u64 = 1_000_000_000\n    pub timer_batch_limit: u64 = 64\n    pub signal_interval_ns: u64 = 100_000_000\n    pub signal_lease_ttl_ns: u64 = 30_000_000_000\n    pub signal_batch_limit: u64 = 64\n}",
           "file": "packages/runner/types.blood",
           "doc": "Multi-queue worker runtime configuration."
         },
@@ -1710,7 +1906,7 @@ export const handbook = {
         {
           "name": "flatline.runner.QueueConfig",
           "kind": "struct",
-          "sig": "pub struct flatline.runner.QueueConfig {\n    pub definition_version: u32 = 1\n    pub queue: str\n    pub max_concurrency: u64 = 4\n    pub lease_ttl_ns: u64 = 30_000_000_000\n    pub heartbeat_interval_ns: u64 = 10_000_000_000\n    pub max_execution_ns: u64 = 0\n    pub retry_policy: flatline.workflow.RetryPolicy\n    pub failure_action: flatline.workflow.FailureAction = .SendToDeadLetter\n    pub rate_limit: Option<ratelimit.Config> = .None\n    pub retry_budget: Option<RetryBudgetConfig> = .None\n    pub poll_interval_ns: u64 = 100_000_000\n}",
+          "sig": "pub struct flatline.runner.QueueConfig {\n    pub definition_version: u32 = 1\n    pub definition_versions: Vec<u32> = []\n    pub queue: str\n    pub max_concurrency: u64 = 4\n    pub lease_ttl_ns: u64 = 30_000_000_000\n    pub heartbeat_interval_ns: u64 = 10_000_000_000\n    pub max_execution_ns: u64 = 0\n    pub retry_policy: flatline.workflow.RetryPolicy\n    pub failure_action: flatline.workflow.FailureAction = .SendToDeadLetter\n    pub rate_limit: Option<ratelimit.Config> = .None\n    pub retry_budget: Option<RetryBudgetConfig> = .None\n    pub poll_interval_ns: u64 = 100_000_000\n}",
           "file": "packages/runner/types.blood",
           "doc": "Configuration for a single work queue hosted by the runner."
         },
@@ -1759,7 +1955,7 @@ export const handbook = {
         {
           "name": "flatline.runner.Stats",
           "kind": "struct",
-          "sig": "pub struct flatline.runner.Stats {\n    pub claimed: u64 = 0\n    pub succeeded: u64 = 0\n    pub retried: u64 = 0\n    pub failed: u64 = 0\n    pub dead_lettered: u64 = 0\n    pub unknown_outcomes: u64 = 0\n    pub heartbeats: u64 = 0\n    pub lease_losses: u64 = 0\n    pub rate_limited: u64 = 0\n    pub reaped: u64 = 0\n    pub timers_fired: u64 = 0\n    pub signals_delivered: u64 = 0\n    pub signal_errors: u64 = 0\n    pub first_signal_failure: Option<SignalFailure> = .None\n}",
+          "sig": "pub struct flatline.runner.Stats {\n    pub claimed: u64 = 0\n    pub succeeded: u64 = 0\n    pub retried: u64 = 0\n    pub failed: u64 = 0\n    pub dead_lettered: u64 = 0\n    pub unknown_outcomes: u64 = 0\n    pub heartbeats: u64 = 0\n    pub lease_losses: u64 = 0\n    pub rate_limited: u64 = 0\n    pub cluster_rate_limited: u64 = 0\n    pub transient_errors: u64 = 0\n    pub reaped: u64 = 0\n    pub timers_fired: u64 = 0\n    pub signals_delivered: u64 = 0\n    pub signal_errors: u64 = 0\n    pub first_signal_failure: Option<SignalFailure> = .None\n}",
           "file": "packages/runner/types.blood",
           "doc": "Cumulative counters emitted by runner polling and maintenance loops."
         },
@@ -1771,11 +1967,39 @@ export const handbook = {
           "doc": "Accumulate all counter fields from `src` into `dst` using saturating addition."
         },
         {
+          "name": "flatline.runner.TransientBackoff",
+          "kind": "struct",
+          "sig": "pub struct flatline.runner.TransientBackoff {\n    pub initial_ns: u64 = 50_000_000\n    pub max_ns: u64 = 5_000_000_000\n    pub max_consecutive_errors: u64 = 0\n}",
+          "file": "packages/runner/types.blood",
+          "doc": "Bounded exponential backoff policy for transient store/transport errors in runner loops."
+        },
+        {
           "name": "flatline.runner.WorkflowDriver",
           "kind": "service",
           "sig": "pub shareable service flatline.runner.WorkflowDriver {\n    fn deliver_signal(\n        workflow_id: str,\n        workflow_type: str,\n        signal: flatline.workflow.SignalRecord,\n    ) -> SignalDisposition fails { flatline.workflow.WorkflowError }\n}",
           "file": "packages/runner/types.blood",
           "doc": "Host-provided workflow signal dispatch hook invoked by the runner signal pump."
+        },
+        {
+          "name": "flatline.runner.compute_transient_delay_ns",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.compute_transient_delay_ns( policy: TransientBackoff, consecutive: u64, entropy: u64, ) -> u64",
+          "file": "packages/runner/backoff.blood",
+          "doc": "Compute a bounded exponential backoff delay in nanoseconds for `consecutive >= 1` consecutive transient errors using deterministic jitter (`80%..100%` of the base delay)."
+        },
+        {
+          "name": "flatline.runner.effective_config_versions",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.effective_config_versions(config: Config) -> Vec<u32>",
+          "file": "packages/runner/types.blood",
+          "doc": "Return the effective non-empty list of workflow definition versions for `config`."
+        },
+        {
+          "name": "flatline.runner.effective_queue_versions",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.effective_queue_versions(q: QueueConfig) -> Vec<u32>",
+          "file": "packages/runner/types.blood",
+          "doc": "Return the effective non-empty list of workflow definition versions for `q`."
         },
         {
           "name": "flatline.runner.execute_claimed_ticket",
@@ -1785,11 +2009,32 @@ export const handbook = {
           "doc": "Execute a claimed `DispatchTicket` with a background heartbeater, lease-loss cancellation, optional `max_execution_ns` bound, and optional `RetryBudget` enforcement."
         },
         {
+          "name": "flatline.runner.is_transient_error",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.is_transient_error(err: RunnerError) -> bool",
+          "file": "packages/runner/backoff.blood",
+          "doc": "Return whether `err` represents a transient storage or transport fault that is safe to retry with bounded backoff in runner loops."
+        },
+        {
           "name": "flatline.runner.poll_queue_once",
           "kind": "fn",
           "sig": "pub fn flatline.runner.poll_queue_once( config: QueueConfig, worker_id: str, limiter: Option<view ratelimit.AtomicLimiter>, budget: Option<view schedule.RetryBudget>, entropy: u64, ) -> Stats needs { flatline.workflow.Store, ActivityExecutor, std.sys.Clock, std.tasks.Tasks, } fails { RunnerError }",
           "file": "packages/runner/worker.blood",
-          "doc": "Poll `config.queue` once: check `limiter` before claiming, claim at most one due intent, execute it with background heartbeating, and return the resulting `Stats`."
+          "doc": "Poll `config.queue` once: check `limiter` before claiming, claim at most one due intent across all configured definition versions, execute it with background heartbeating, and return the resulting `Stats`."
+        },
+        {
+          "name": "flatline.runner.poll_queue_once_admitted",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.poll_queue_once_admitted( config: QueueConfig, worker_id: str, limiter: Option<view ratelimit.AtomicLimiter>, budget: Option<view schedule.RetryBudget>, entropy: u64, ) -> Stats needs { flatline.workflow.Store, ActivityExecutor, ClusterAdmission, std.sys.Clock, std.tasks.Tasks, } fails { RunnerError }",
+          "file": "packages/runner/admission.blood",
+          "doc": "Poll `config.queue` once under `ClusterAdmission`, acquiring a leased cluster permit before claiming across all configured workflow definition versions and releasing or refunding the permit cleanly on exit."
+        },
+        {
+          "name": "flatline.runner.queue_accepts_definition",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.queue_accepts_definition(q: QueueConfig, version: u32) -> bool",
+          "file": "packages/runner/types.blood",
+          "doc": "Return whether `q` is configured to execute activities for workflow `version`."
         },
         {
           "name": "flatline.runner.run_reaper_once",
@@ -1806,6 +2051,13 @@ export const handbook = {
           "doc": "Claim up to `limit` pending or lease-expired signals for `owner` and dispatch each one to `WorkflowDriver.deliver_signal` with per-signal error isolation."
         },
         {
+          "name": "flatline.runner.run_signal_pump_once_versions",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.run_signal_pump_once_versions( owner: str, lease_ttl_ns: u64, limit: u64, versions: [u32], start_offset: u64 = 0, ) -> SignalPumpResult needs { flatline.workflow.Store, WorkflowDriver, std.sys.Clock, } fails { RunnerError }",
+          "file": "packages/runner/maintenance.blood",
+          "doc": "Claim up to `limit` pending or lease-expired signals across multiple workflow `versions` and dispatch each one to `WorkflowDriver.deliver_signal`."
+        },
+        {
           "name": "flatline.runner.run_timer_sweep_once",
           "kind": "fn",
           "sig": "pub fn flatline.runner.run_timer_sweep_once( limit: u64, definition_version: u32 = 1, ) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { RunnerError }",
@@ -1813,11 +2065,25 @@ export const handbook = {
           "doc": "Fire up to `limit` due one-shot or cron timers and return the number of fired timers."
         },
         {
+          "name": "flatline.runner.run_timer_sweep_once_versions",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.run_timer_sweep_once_versions( limit: u64, versions: [u32], start_offset: u64 = 0, ) -> u64 needs { flatline.workflow.Store, std.sys.Clock } fails { RunnerError }",
+          "file": "packages/runner/maintenance.blood",
+          "doc": "Fire up to `limit` due one-shot or cron timers across multiple workflow `versions` and return the total number of fired timers."
+        },
+        {
           "name": "flatline.runner.run_until_cancelled",
           "kind": "fn",
           "sig": "pub fn flatline.runner.run_until_cancelled( config: Config, shutdown: std.tasks.CancelSource, ) -> Stats needs { flatline.workflow.Store, ActivityExecutor, WorkflowDriver, std.sys.Clock, std.tasks.Tasks, } fails { RunnerError }",
           "file": "packages/runner/runtime.blood",
           "doc": "Run bounded multi-queue activity workers together with lease-reaper, timer/cron-sweeper, and signal-pump loops until `shutdown` is cancelled or a fatal `RunnerError` occurs."
+        },
+        {
+          "name": "flatline.runner.run_until_cancelled_admitted",
+          "kind": "fn",
+          "sig": "pub fn flatline.runner.run_until_cancelled_admitted( config: Config, shutdown: std.tasks.CancelSource, ) -> Stats needs { flatline.workflow.Store, ActivityExecutor, WorkflowDriver, ClusterAdmission, std.sys.Clock, std.tasks.Tasks, } fails { RunnerError }",
+          "file": "packages/runner/runtime.blood",
+          "doc": "Run bounded multi-queue activity workers together with lease-reaper, timer/cron-sweeper, and signal-pump loops under `ClusterAdmission`, supporting multi-version dispatch and optional bounded transient-error backoff until `shutdown` is cancelled or a fatal `RunnerError` occurs."
         },
         {
           "name": "flatline.runner.validate_handlers",
@@ -3500,6 +3766,13 @@ export const handbook = {
       "caps": "[.Clock]",
       "entries": [
         {
+          "name": "flatline.store.conformance.CrashSweepReport",
+          "kind": "struct",
+          "sig": "pub struct flatline.store.conformance.CrashSweepReport {\n    pub baseline_writes: u64\n    pub single_cuts_checked: u64\n    pub double_cuts_checked: u64\n    pub claim_after_cuts_hit: u64\n}",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Summary report returned by `crash_sweep`."
+        },
+        {
           "name": "flatline.store.conformance.Inspection",
           "kind": "enum",
           "sig": "pub enum flatline.store.conformance.Inspection {\n    Pass\n    Reject\n    Cancel\n}",
@@ -3512,6 +3785,83 @@ export const handbook = {
           "sig": "pub struct flatline.store.conformance.IntentProtocolModel {\n    pub max_attempts: u64 = 3\n}",
           "file": "packages/stores/conformance/model/types.blood",
           "doc": "Finite-state `pkg/verify` specification of Flatline's `Store` intent fencing, pause, recovery, DLQ, and outbox protocol."
+        },
+        {
+          "name": "flatline.store.conformance.MortalGate",
+          "kind": "struct",
+          "sig": "pub linear struct flatline.store.conformance.MortalGate",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Linear handle controlling crash-cut injection for `Store.Mortal`."
+        },
+        {
+          "name": "flatline.store.conformance.MortalGate.arm",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.MortalGate.arm(g: MortalGate, at: u64, before: bool)",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Arm `Store.Mortal` to fail on the `at`-th mutating operation (1-indexed), either immediately before delegating (`before = true`) or immediately after committing (`before = false`)."
+        },
+        {
+          "name": "flatline.store.conformance.MortalGate.close",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.MortalGate.close(move g: MortalGate)",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Release the underlying shared mutex handle owned by `MortalGate`."
+        },
+        {
+          "name": "flatline.store.conformance.MortalGate.disarm",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.MortalGate.disarm(g: MortalGate)",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Disarm crash injection without resetting observed write counts."
+        },
+        {
+          "name": "flatline.store.conformance.MortalGate.handle",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.MortalGate.handle(g: MortalGate) -> std.sync.Shared<std.sync.Mutex<MortalState>>",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Return a shared handle to pass into `Store.Mortal`."
+        },
+        {
+          "name": "flatline.store.conformance.MortalGate.hit",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.MortalGate.hit(g: MortalGate) -> bool",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Return `true` if the armed crash cut fired."
+        },
+        {
+          "name": "flatline.store.conformance.MortalGate.hit_op",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.MortalGate.hit_op(g: MortalGate) -> str",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Return the name of the store operation where the crash cut fired (or `\"\"` if not hit)."
+        },
+        {
+          "name": "flatline.store.conformance.MortalGate.new",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.MortalGate.new() -> MortalGate",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Create a new disarmed `MortalGate`."
+        },
+        {
+          "name": "flatline.store.conformance.MortalGate.restart",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.MortalGate.restart(g: MortalGate)",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Simulate a fresh process restart against the same underlying durable `Store`, clearing poison/cut flags and resetting the per-process write counter."
+        },
+        {
+          "name": "flatline.store.conformance.MortalGate.writes",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.MortalGate.writes(g: MortalGate) -> u64",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Return how many mutating `Store` operations have been observed since the last `arm` or `restart`."
+        },
+        {
+          "name": "flatline.store.conformance.MortalState",
+          "kind": "struct",
+          "sig": "pub struct flatline.store.conformance.MortalState {\n    pub armed: bool = false\n    pub cut_at: u64 = 0\n    pub cut_before: bool = true\n    pub writes: u64 = 0\n    pub poisoned: bool = false\n    pub hit: bool = false\n    pub hit_op: str = \"\"\n}",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Mutable crash-injection state shared between `MortalGate` and `Store.Mortal`."
         },
         {
           "name": "flatline.store.conformance.ProtoAction",
@@ -3533,6 +3883,13 @@ export const handbook = {
           "sig": "pub enum flatline.store.conformance.ProtoStatus {\n    Pending\n    InFlight\n    Succeeded\n    Failed\n    DeadLetter\n    UnknownOutcome\n}",
           "file": "packages/stores/conformance/model/types.blood",
           "doc": "Abstract durable lifecycle status of an `ActivityIntent` in the formal `Store` protocol model."
+        },
+        {
+          "name": "flatline.store.conformance.Store.Mortal",
+          "kind": "layer",
+          "sig": "pub layer flatline.store.conformance.Store.Mortal( move handle: std.sync.Shared<std.sync.Mutex<MortalState>>, ): flatline.workflow.Store needs { flatline.workflow.Store }",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Wrapping `Store` layer that counts every mutating write and deterministically injects a process crash (`StoreError.FaultInjected`) either immediately before or immediately after a chosen write, poisoning all subsequent writes until `MortalGate.restart()` is called."
         },
         {
           "name": "flatline.store.conformance.cancel_submissions",
@@ -3582,6 +3939,13 @@ export const handbook = {
           "sig": "pub fn flatline.store.conformance.competing_replay(row: flatline.workflow.ReviewedAttempt, actor: str) -> flatline.workflow.ActivityIntent needs { flatline.workflow.Store, std.sys.Clock } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/conformance/suites/faults/operator_race.blood",
           "doc": ""
+        },
+        {
+          "name": "flatline.store.conformance.crash_sweep",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.conformance.crash_sweep<E>( gate: MortalGate, max_double_crash_writes: u64, reset: () -> (), run_life: () -> Result<(), E>, recover_and_verify: () -> Result<(), E>, ) -> Result<CrashSweepReport, E>",
+          "file": "packages/stores/conformance/crash_sweep.blood",
+          "doc": "Exhaustively inject crash cuts before and after every mutating `Store` write observed during a baseline run of `run_life`, restarting `gate` after each crash and asserting that `recover_and_verify` converges cleanly."
         },
         {
           "name": "flatline.store.conformance.defer_first_attempt",
@@ -4186,6 +4550,13 @@ export const handbook = {
       "caps": "[.Fs, .Clock, .Random, .Stdio]",
       "entries": [
         {
+          "name": "flatline.store.sqlite.OpenOptions",
+          "kind": "struct",
+          "sig": "pub struct flatline.store.sqlite.OpenOptions {\n    pub isolated_v1: bool = false\n    pub sync: SyncDurability = .Ordered\n}",
+          "file": "packages/stores/sqlite/store.blood",
+          "doc": "Options for opening a file-backed SQLite `Store`."
+        },
+        {
           "name": "flatline.store.sqlite.SCHEMA_VERSION",
           "kind": "const",
           "sig": "pub const flatline.store.sqlite.SCHEMA_VERSION: u32",
@@ -4207,6 +4578,13 @@ export const handbook = {
           "doc": "Durable SQLite `flatline.workflow.Store` layer backed by `pkg/bsqlite`."
         },
         {
+          "name": "flatline.store.sqlite.Store.SqliteView",
+          "kind": "layer",
+          "sig": "pub layer flatline.store.sqlite.Store.SqliteView( move handle: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, ): flatline.workflow.Store needs { std.sys.Fs }",
+          "file": "packages/stores/sqlite/view.blood",
+          "doc": "Fast read-only SQLite `flatline.workflow.Store` layer for UI, CLI, and monitoring lists."
+        },
+        {
           "name": "flatline.store.sqlite.Store.clear",
           "kind": "fn",
           "sig": "pub fn flatline.store.sqlite.Store.clear(s: Store) needs { std.sys.Fs } fails { flatline.workflow.StoreError }",
@@ -4225,14 +4603,14 @@ export const handbook = {
           "kind": "fn",
           "sig": "pub fn flatline.store.sqlite.Store.handle(s: Store) -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>>",
           "file": "packages/stores/sqlite/store.blood",
-          "doc": "Share the underlying mutex-guarded `bsqlite.Database` handle for wiring `Store.Sqlite`."
+          "doc": "Share the underlying mutex-guarded `bsqlite.Database` handle for wiring `Store.Sqlite` or `Store.SqliteView`."
         },
         {
           "name": "flatline.store.sqlite.Store.open",
           "kind": "fn",
           "sig": "pub fn flatline.store.sqlite.Store.open(path: str, isolated_v1: bool = false) -> Store needs { std.sys.Fs } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/sqlite/store.blood",
-          "doc": "Open (or create) a file-backed `Store` at `path` with verified WAL mode, `synchronous = FULL`, a 5-second busy timeout, and idempotent Flatline schema initialization."
+          "doc": "Open (or create) a file-backed `Store` at `path` with verified WAL mode, `synchronous = FULL`, parent-directory sync on creation, jittered 5-second busy contention handling, and idempotent Flatline schema init."
         },
         {
           "name": "flatline.store.sqlite.Store.open_memory",
@@ -4242,11 +4620,32 @@ export const handbook = {
           "doc": "Open a private in-memory `Store` initialized with the Flatline schema."
         },
         {
+          "name": "flatline.store.sqlite.Store.open_read_only",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.sqlite.Store.open_read_only(path: str) -> Store needs { std.sys.Fs } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/sqlite/store.blood",
+          "doc": "Open an existing file-backed SQLite journal in read-only mode (`PRAGMA query_only = ON`), verifying the Flatline schema-2 protocol without acquiring a write lock or running DDL."
+        },
+        {
+          "name": "flatline.store.sqlite.Store.open_with_options",
+          "kind": "fn",
+          "sig": "pub fn flatline.store.sqlite.Store.open_with_options( path: str, options: OpenOptions, ) -> Store needs { std.sys.Fs } fails { flatline.workflow.StoreError }",
+          "file": "packages/stores/sqlite/store.blood",
+          "doc": "Open (or create) a file-backed `Store` at `path` with explicit `OpenOptions` (including `SyncDurability.FullFsync` for drive-cache `F_FULLFSYNC`/`fsync` flushes)."
+        },
+        {
+          "name": "flatline.store.sqlite.SyncDurability",
+          "kind": "enum",
+          "sig": "pub enum flatline.store.sqlite.SyncDurability {\n    Ordered\n    FullFsync\n}",
+          "file": "packages/stores/sqlite/store.blood",
+          "doc": "Sync strength for SQLite WAL durability (`PRAGMA synchronous = FULL`)."
+        },
+        {
           "name": "flatline.store.sqlite.init_schema",
           "kind": "fn",
           "sig": "pub fn flatline.store.sqlite.init_schema(mut db: bsqlite.Database, isolated_v1: bool = false) needs { std.sys.Fs } fails { flatline.workflow.StoreError }",
           "file": "packages/stores/sqlite/schema.blood",
-          "doc": "Idempotently initialize the Flatline SQLite schema (`schema_meta`, all 8 domain tables, uniqueness constraints, and composite indexes) inside an immediate transaction."
+          "doc": "Idempotently initialize the Flatline SQLite schema (`schema_meta`, all 8 domain tables, uniqueness constraints, and composite indexes) inside an immediate transaction with bounded busy retry."
         },
         {
           "name": "flatline.store.sqlite.sql_i64_to_u64",
@@ -4288,7 +4687,7 @@ export const handbook = {
           "kind": "struct",
           "sig": "pub struct flatline.telemetry.Recorder",
           "file": "packages/telemetry/recorder.blood",
-          "doc": "Shareable, linearly tracked telemetry recorder holding Prometheus metrics, an OpenTelemetry tracer/processor, and bounded in-flight intent timing state."
+          "doc": "Shareable, linearly tracked telemetry recorder holding Prometheus metrics, live operational gauges, an OpenTelemetry tracer/processor, and bounded in-flight intent timing state."
         },
         {
           "name": "flatline.telemetry.Recorder.close",
@@ -4333,11 +4732,25 @@ export const handbook = {
           "doc": "Record one activity execution duration sample in seconds under `(queue, status)`."
         },
         {
+          "name": "flatline.telemetry.Recorder.refresh_gauges",
+          "kind": "fn",
+          "sig": "pub fn flatline.telemetry.Recorder.refresh_gauges(r: Recorder, now_ns: u64)",
+          "file": "packages/telemetry/layer/gauges.blood",
+          "doc": "Recompute and publish all live operational Prometheus gauges at `now_ns` (UTC Unix epoch nanoseconds)."
+        },
+        {
           "name": "flatline.telemetry.Recorder.span_processor",
           "kind": "fn",
           "sig": "pub fn flatline.telemetry.Recorder.span_processor(r: Recorder) -> otel.SharedBatchProcessor",
           "file": "packages/telemetry/recorder.blood",
           "doc": "Return a shared handle to the underlying `otel.SharedBatchProcessor` for external OTLP flushing."
+        },
+        {
+          "name": "flatline.telemetry.Recorder.sync_from_store",
+          "kind": "fn",
+          "sig": "pub fn flatline.telemetry.Recorder.sync_from_store( r: Recorder, now_ns: u64, limit: u64, ) needs { flatline.workflow.Store } fails { flatline.workflow.StoreError }",
+          "file": "packages/telemetry/layer/gauges.blood",
+          "doc": "Hydrate live pending, in-flight, and unresolved intent gauges from the authoritative `Store` (e.g., on process startup or periodic multi-host scrape sync) and publish gauges at `now_ns`."
         },
         {
           "name": "flatline.telemetry.Recorder.tracked_in_flight_len",
@@ -4611,6 +5024,27 @@ export const handbook = {
           "sig": "pub enum flatline.workflow.KeyError {\n    EmptyWorkflowId\n    EmptyActivityName\n    EmptySegment { field: str }\n}",
           "file": "packages/workflow/intent.blood",
           "doc": "Errors returned when constructing deterministic, length-prefixed workflow keys."
+        },
+        {
+          "name": "flatline.workflow.LocalActivityOutcome",
+          "kind": "enum",
+          "sig": "pub enum flatline.workflow.LocalActivityOutcome {\n    Succeeded { output_json: str }\n    RetryableFailure { detail: str, delay_hint_ns: Option<u64> = .None }\n    TerminalFailure { detail: str }\n    DeadLetter { detail: str }\n    UnknownOutcome { reason: str }\n}",
+          "file": "packages/workflow/engine/local.blood",
+          "doc": "Outcome returned by a synchronous single-process activity handler in `run_local_until_idle`."
+        },
+        {
+          "name": "flatline.workflow.LocalRunOptions",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.LocalRunOptions {\n    pub definition_version: u32 = 1\n    pub worker_id: str = \"local\"\n    pub lease_ttl_ns: u64 = 30_000_000_000\n    pub max_steps: u64 = 256\n    pub queues: Vec<str> = [\"default\"]\n    pub retry_policy: Option<RetryPolicy> = .None\n    pub failure_action: FailureAction = .SendToDeadLetter\n    pub timer_batch_limit: u64 = 32\n    pub signal_batch_limit: u64 = 32\n}",
+          "file": "packages/workflow/engine/local.blood",
+          "doc": "Configuration for `run_local_until_idle`."
+        },
+        {
+          "name": "flatline.workflow.LocalRunReport",
+          "kind": "struct",
+          "sig": "pub struct flatline.workflow.LocalRunReport {\n    pub steps: u64 = 0\n    pub timers_fired: u64 = 0\n    pub signals_delivered: u64 = 0\n    pub activities_claimed: u64 = 0\n    pub unknown_outcomes: u64 = 0\n    pub hit_step_limit: bool = false\n}",
+          "file": "packages/workflow/engine/local.blood",
+          "doc": "Summary counters returned by `run_local_until_idle`."
         },
         {
           "name": "flatline.workflow.MemoryState",
@@ -5311,6 +5745,13 @@ export const handbook = {
           "sig": "pub fn flatline.workflow.reviewed_attempts(items: Vec<ActivityIntent>) -> Vec<ReviewedAttempt>",
           "file": "packages/workflow/operator.blood",
           "doc": ""
+        },
+        {
+          "name": "flatline.workflow.run_local_until_idle",
+          "kind": "fn",
+          "sig": "pub fn flatline.workflow.run_local_until_idle<M: flatline.state.Machine<S, Ev, Cmd>, S: std.Json + std.Clone, Ev, Cmd>( m: M, workflow_id: str, schema_version: u32, options: LocalRunOptions, upcast: (u32, str) -> str fails E, encode_cmd: Cmd -> CommandSpec, decode_signal: SignalRecord -> Option<Ev> fails E, execute_activity: ActivityIntent -> LocalActivityOutcome, ) -> LocalRunReport needs { Store, std.sys.Clock } fails { WorkflowError, E }",
+          "file": "packages/workflow/engine/local.blood",
+          "doc": "Drive a single durable workflow synchronously in-process until no more due timers, deliverable signals, or ready activities remain (or `options.max_steps` is reached)."
         },
         {
           "name": "flatline.workflow.schedule_timer",
