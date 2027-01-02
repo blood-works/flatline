@@ -95,8 +95,12 @@ export async function seed(
     await request(port, "/queues/payments/pause", {});
     for (const c of CASES) {
       await submit(port, c, false);
-      const row = await wait_for(port, path(c), (d) =>
-        d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
+      const row = await wait_for(
+        port,
+        path(c),
+        (d) =>
+          d.envelope.status_tag === "Charging" &&
+          d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
       );
       const reservation = activity(row, "reserve_inventory");
       const charge = activity(row, "charge_payment");

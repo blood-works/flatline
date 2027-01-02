@@ -27,8 +27,12 @@ export async function pending_charges(old: string, candidate: string, db: string
       await submit(port, `held-${c}`, false);
     }
     for (const c of cases) {
-      const detail = await wait_for(port, paths[c], (d) =>
-        d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
+      const detail = await wait_for(
+        port,
+        paths[c],
+        (d) =>
+          d.envelope.status_tag === "Charging" &&
+          d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
       );
       const charges = detail.intents.filter((i: AnyRow) => i.activity_name === "charge_payment");
       assert(charges.length === 1);
@@ -220,16 +224,24 @@ export async function receipt_delivery(old: string, candidate: string, db: strin
     await request(port, "/queues/payments/pause", {});
     for (const c of cases) {
       await submit(port, `receipt-${c}`, false);
-      await wait_for(port, paths[c], (d) =>
-        d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
+      await wait_for(
+        port,
+        paths[c],
+        (d) =>
+          d.envelope.status_tag === "Charging" &&
+          d.intents.some((i: AnyRow) => i.activity_name === "charge_payment"),
       );
     }
     await request(port, "/queues/payments/resume", {});
     for (const c of cases) {
-      const original = await wait_for(port, paths[c], (d) =>
-        d.intents.some(
-          (i: AnyRow) => i.activity_name === "charge_payment" && i.status === "Succeeded",
-        ),
+      const original = await wait_for(
+        port,
+        paths[c],
+        (d) =>
+          d.envelope.status_tag === "Charging" &&
+          d.intents.some(
+            (i: AnyRow) => i.activity_name === "charge_payment" && i.status === "Succeeded",
+          ),
       );
       assert(original.envelope.status_tag === "Charging");
       const charges = original.intents.filter((i: AnyRow) => i.activity_name === "charge_payment");
